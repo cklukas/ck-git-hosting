@@ -143,6 +143,9 @@ int setup(int argc, char** argv) {
   const auto service_tmp = work.parent_path()/("ckgit-service-"+name);
   check(!fs::exists(service_tmp), "service temporary directory already exists");
   fs::create_directory(service_tmp); ::chown(service_tmp.c_str(),broker_uid,broker_gid); ::chmod(service_tmp.c_str(),0700);
+  // launchd creates a missing StandardErrorPath with its own mode, independent
+  // of the child Umask. Precreate it privately before registering the service.
+  writeNew(state / "supervisor.stderr", "", 0600);
   writeNew(service,plist(label,{helper.string(),"serve",state.string()},false),0644);
   writeNew(broker_service,plist("org.ckgit.runner."+name,{daemon.string(),"serve","--remote","--config",installed_config.string()},true),0644);
   command({"/bin/launchctl","bootstrap","system",service.string()});

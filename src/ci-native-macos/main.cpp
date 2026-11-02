@@ -42,7 +42,10 @@ unsigned number(const std::string& s, unsigned low, unsigned high) {
 }
 std::string readFile(const fs::path& p, std::size_t maximum = 1024*1024) {
   Fd fd(::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-  check(fd.value >= 0, "cannot open native configuration");
+  if (fd.value < 0) {
+    const int error = errno;
+    throw std::runtime_error("cannot open native file " + p.string() + ": " + std::strerror(error));
+  }
   struct stat st{};
   check(::fstat(fd.value, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
         static_cast<std::size_t>(st.st_size) <= maximum, "invalid native configuration file");
