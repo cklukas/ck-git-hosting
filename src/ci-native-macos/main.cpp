@@ -482,9 +482,8 @@ int serve(const fs::path& state) {
   ::signal(SIGTERM, stop); ::signal(SIGINT, stop); ::signal(SIGPIPE, SIG_IGN);
   while (!stopping) {
     pollfd p{listener.value,POLLIN,0}; if (::poll(&p,1,200) <= 0) continue;
-    Fd client(::accept(listener.value,nullptr,nullptr)); if (client.value < 0) continue; noSigpipe(client.value);
-    uid_t uid; gid_t gid;
-    if (::getpeereid(client.value,&uid,&gid) != 0 || uid != c.broker) continue;
+    Fd client(::accept(listener.value,nullptr,nullptr)); if (client.value < 0) continue;
+    if (!prepareClient(client.value,c.broker)) continue;
     try {
       const auto fields = decode(receive(client.value));
       if (fields.size() == 2 && (fields[0] == "health" || fields[0] == "probe") && fields[1] == c.work.string()) {

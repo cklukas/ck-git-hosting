@@ -200,6 +200,9 @@ if(NOT WIN32)
       add_dependencies(ckgit-admin ckgit-macos-native ck-ci-runnerd)
     endif()
     if(BUILD_TESTING)
+      add_executable(ckgit-macos-native-client-test tests/platform/macos_native_client_test.cpp)
+      target_link_libraries(ckgit-macos-native-client-test PRIVATE ckgit_options)
+      add_test(NAME macos-native-client COMMAND ckgit-macos-native-client-test)
       add_test(NAME macos-native-policy COMMAND /bin/sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_native_policy.sh"
         "$<TARGET_FILE:ckgit-macos-native>" "${CMAKE_BINARY_DIR}/test-tmp")

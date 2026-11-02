@@ -73,4 +73,12 @@ inline sockaddr_un address(const std::string& path) {
 inline void noSigpipe(int fd) {
   int one = 1; check(::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0, "socket setup failed");
 }
+// A peer can disconnect between connect and accept. Authentication or socket
+// setup failure is local to that connection, never fatal to the supervisor.
+inline bool prepareClient(int fd, uid_t expected_uid) noexcept {
+  uid_t uid; gid_t gid;
+  if (::getpeereid(fd, &uid, &gid) != 0 || uid != expected_uid) return false;
+  int one = 1;
+  return ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+}
 } // namespace ckgit::native
