@@ -46,6 +46,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include "ckgit/macos_vm_workspace.hpp"
+#include "ckgit/macos_sdk_guard.hpp"
 #include "../ci-vm-host-macos/run_job.hpp"
 #endif
 
@@ -440,8 +441,13 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
   }
   struct BrokerLock { int fd = -1; ~BrokerLock() { if (fd >= 0) ::close(fd); } } broker_lock;
   std::unique_ptr<ckgit::MacosVmRunnerLock> vm_lock;
+  std::unique_ptr<ckgit::MacosSdkGuard> sdk_guard;
   std::filesystem::path vm_helper;
   if (config.macos_native_socket) {
+    if (config.macos_sdk_mount) {
+      sdk_guard = std::make_unique<ckgit::MacosSdkGuard>(config_path, *config.macos_sdk_mount,
+                                                        *config.macos_sdk_image, *config.macos_sdk_sha256);
+    }
     ckgit::macNativeReady(*config.macos_native_socket, config.build_root);
     broker_lock.fd = ::open((config.macos_native_socket->string()+".broker-lock").c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
     struct stat lock_info{};
@@ -517,6 +523,9 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
   bool negotiated = false;
   unsigned failures = 0;
   while (g_stop == 0) {
+#ifdef __APPLE__
+    if (sdk_guard) sdk_guard->verify();
+#endif
     ckgit::CiRunnerCommand claim;
     claim.op = ckgit::CiRunnerOp::kClaim;
     claim.wait_seconds = once ? 0 : config.claim_wait_seconds;
@@ -530,6 +539,11 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     const auto answer = negotiated
         ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60))
         : ckgit::CiRemoteTransport::Result{};
+#ifdef __APPLE__
+    // A long poll can outlive a mount change. Refuse execution even if the
+    // server has just leased a job; the lease will expire without a start.
+    if (sdk_guard) sdk_guard->verify();
+#endif
     std::optional<ckgit::CiRemoteJob> job;
     bool ok = answer.exit_code == 0;
     if (ok) {

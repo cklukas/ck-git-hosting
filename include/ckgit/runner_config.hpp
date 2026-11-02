@@ -48,6 +48,10 @@ struct RunnerConfig {
   std::map<std::string, std::string> toolchain_environment;
   // Authenticated root supervisor; exclusive job identity, offline Seatbelt execution.
   std::optional<std::filesystem::path> macos_native_socket;
+  // Optional operator-pinned, readonly disk image for a native macOS runner.
+  std::optional<std::filesystem::path> macos_sdk_mount;
+  std::optional<std::filesystem::path> macos_sdk_image;
+  std::optional<std::string> macos_sdk_sha256;
   // A prepared macOS VM base and a separate disposable-work directory. Both
   // are operator supplied; the runner must never choose a system-disk fallback.
   std::optional<std::filesystem::path> macos_vm_base;

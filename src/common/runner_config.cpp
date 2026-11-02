@@ -93,6 +93,13 @@ RunnerConfig loadRunnerConfig(const std::filesystem::path& path) {
       config.cache_root = absolute(value);
     } else if (key == "ci_macos_native_socket") {
       config.macos_native_socket = absolute(value);
+    } else if (key == "ci_macos_sdk_mount") {
+      config.macos_sdk_mount = absolute(value);
+    } else if (key == "ci_macos_sdk_image") {
+      config.macos_sdk_image = absolute(value);
+    } else if (key == "ci_macos_sdk_sha256") {
+      if (!isValidSha256Hex(value)) configError(path, number, "invalid SDK image SHA-256");
+      config.macos_sdk_sha256 = value;
     } else if (key == "ci_macos_vm_base") {
       config.macos_vm_base = absolute(value);
     } else if (key == "ci_macos_vm_work_root") {
@@ -157,6 +164,10 @@ RunnerConfig loadRunnerConfig(const std::filesystem::path& path) {
   }
   if (config.macos_native_socket && (config.macos_vm_base || config.macos_vm_work_root || config.allow_network || config.allow_degraded || config.cache_root))
     throw std::runtime_error("native macOS requires offline execution, no degraded mode, no shared cache and no VM configuration");
+  if (config.macos_sdk_mount || config.macos_sdk_image || config.macos_sdk_sha256) {
+    if (!config.macos_native_socket || !config.macos_sdk_mount || !config.macos_sdk_image || !config.macos_sdk_sha256)
+      throw std::runtime_error("macOS SDK image guard requires native mode, mount, image and SHA-256");
+  }
   if (config.macos_vm_base.has_value() != config.macos_vm_work_root.has_value() ||
       (seen.count("ci_macos_vm_min_free_gib") && !config.macos_vm_base)) {
     throw std::runtime_error("macOS VM configuration requires both a base and a work root");
@@ -197,6 +208,9 @@ std::string renderRunnerConfig(const RunnerConfig& config) {
   if (config.windows_vm_profile) out += "ci_windows_vm_profile=" + pathText(*config.windows_vm_profile) + "\n";
   if (config.toolchain_root) out += "ci_toolchain_root=" + pathText(*config.toolchain_root) + "\n";
   if (config.macos_native_socket) out += "ci_macos_native_socket=" + pathText(*config.macos_native_socket) + "\n";
+  if (config.macos_sdk_mount) out += "ci_macos_sdk_mount=" + pathText(*config.macos_sdk_mount) + "\n";
+  if (config.macos_sdk_image) out += "ci_macos_sdk_image=" + pathText(*config.macos_sdk_image) + "\n";
+  if (config.macos_sdk_sha256) out += "ci_macos_sdk_sha256=" + *config.macos_sdk_sha256 + "\n";
   if (config.macos_vm_base) out += "ci_macos_vm_base=" + pathText(*config.macos_vm_base) + "\n";
   if (config.macos_vm_work_root) out += "ci_macos_vm_work_root=" + pathText(*config.macos_vm_work_root) + "\n";
   if (config.macos_vm_base && config.macos_vm_min_free_gib != 20)

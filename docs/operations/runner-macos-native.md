@@ -85,6 +85,18 @@ inside runner jobs for nested Swift sandbox compatibility; `CKGIT_CI` alone
 is insufficient. Like any environment variable, it is not independent proof
 of confinement when manually set outside this runner.
 
+An operator-managed read-only SDK disk image can additionally be bound to a
+native runner by setting all three fields in its root-owned installed
+`runner.ini`: `ci_macos_sdk_mount`, `ci_macos_sdk_image`, and
+`ci_macos_sdk_sha256`. The guard verifies the image digest at startup and
+checks the read-only, ownership-enforced mount, backing image identity, and
+device association before and after every claim poll. If any check fails,
+the broker stops. The image and mount must already have been provisioned and
+the mount path separately approved in the supervisor's root configuration;
+these settings do not provision dependencies or approve dependency-lock jobs.
+The broker and operator are trusted; the separate sandboxed build identity
+must not be able to modify the image or its mounted contents.
+
 Setup performs these actions:
 
 1. Validates the broker, private key, pinned-host file, scratch volume, empty

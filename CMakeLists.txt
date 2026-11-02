@@ -147,6 +147,8 @@ if(NOT WIN32)
     target_link_libraries(${name} PRIVATE ckgit_host)
   endforeach()
   if(APPLE)
+    find_library(CKGIT_COREFOUNDATION CoreFoundation REQUIRED)
+    target_link_libraries(ckgit_host PUBLIC ${CKGIT_COREFOUNDATION})
     add_executable(ckgit-macos-native src/ci-native-macos/main.cpp src/common/macos_native.cpp)
     target_link_libraries(ckgit-macos-native PRIVATE ckgit_process)
     install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-native

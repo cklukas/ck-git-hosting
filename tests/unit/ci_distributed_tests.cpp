@@ -42,6 +42,9 @@
 #include "ckgit/validation.hpp"
 #include "ckgit/macos_vm_storage.hpp"
 #include "ckgit/macos_vm_workspace.hpp"
+#ifdef __APPLE__
+#include "ckgit/macos_sdk_guard.hpp"
+#endif
 
 namespace {
 
@@ -1700,6 +1703,39 @@ void testRunnerConfig() {
   write(ckgit::renderRunnerConfig(native_config));
   require(ckgit::loadRunnerConfig(file).macos_native_socket == native_config.macos_native_socket,
           "native supervisor configuration round trips");
+  const auto sdk = native + "ci_macos_sdk_mount=/opt/orthomap\nci_macos_sdk_image=/sdk/image.dmg\n"
+                            "ci_macos_sdk_sha256=" + std::string(64, 'a') + "\n";
+  write(sdk);
+  const auto sdk_config = ckgit::loadRunnerConfig(file);
+  write(ckgit::renderRunnerConfig(sdk_config));
+  const auto sdk_roundtrip = ckgit::loadRunnerConfig(file);
+  require(sdk_roundtrip.macos_sdk_mount == "/opt/orthomap" && sdk_roundtrip.macos_sdk_image == "/sdk/image.dmg" &&
+              sdk_roundtrip.macos_sdk_sha256 == std::string(64, 'a'), "native SDK image guard configuration round trips");
+  require(rejected(native + "ci_macos_sdk_mount=/opt/orthomap\n"), "partial SDK image guard rejected");
+  require(rejected(native + "ci_macos_sdk_mount=/opt/orthomap\nci_macos_sdk_image=/sdk/image.dmg\nci_macos_sdk_sha256=BAD\n"),
+          "invalid SDK image digest rejected");
+  require(rejected(base + "name=x\nci_macos_sdk_mount=/opt/orthomap\nci_macos_sdk_image=/sdk/image.dmg\nci_macos_sdk_sha256=" +
+                   std::string(64, 'a') + "\n"), "SDK guard without native supervisor rejected");
+#ifdef __APPLE__
+  write(sdk);
+  require(throws([&] { ckgit::MacosSdkGuard guard(file, "/opt/orthomap", "/sdk/image.dmg", std::string(64, 'a')); }),
+          "SDK guard refuses a user-owned runner configuration");
+  const std::string entity = "<dict><key>image-path</key><string>/sdk/image.dmg</string>"
+      "<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9s1</string>"
+      "<key>mount-point</key><string>/opt/orthomap</string></dict></array></dict>";
+  const auto plist = [&](const std::string& entries) {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>images</key><array>" +
+           entries + "</array></dict></plist>";
+  };
+  require(ckgit::macosSdkDeviceFromPlist(plist(entity), "/sdk/image.dmg", "/opt/orthomap") == "/dev/disk9s1",
+          "SDK guard binds an exact image and mount to its device");
+  require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist(plist(entity + entity), "/sdk/image.dmg", "/opt/orthomap"); }),
+          "SDK guard rejects duplicate image and mount associations");
+  require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist(plist(entity), "/sdk/other.dmg", "/opt/orthomap"); }),
+          "SDK guard rejects another backing image");
+  require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist("not a plist", "/sdk/image.dmg", "/opt/orthomap"); }),
+          "SDK guard rejects malformed metadata");
+#endif
   require(rejected(base + "name=x\nci_macos_native_socket=/socket\n"), "native requires offline policy");
   require(rejected(native + "ci_allow_degraded=true\n"), "native refuses degraded execution");
   require(rejected(native + "ci_cache_root=/cache\n"), "native refuses shared caches");
