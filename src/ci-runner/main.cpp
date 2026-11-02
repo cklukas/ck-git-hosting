@@ -53,6 +53,28 @@
 namespace {
 
 #ifdef __APPLE__
+struct BrokerLock {
+  int fd = -1;
+  ~BrokerLock() { if (fd >= 0) ::close(fd); }
+};
+
+// Shared by serve and check: readiness and exclusive ownership must follow the
+// same path. The optional SDK guard is verified immediately before claims.
+void prepareNativeBroker(const ckgit::RunnerConfig& config, const std::filesystem::path& config_path,
+                         BrokerLock& lock, std::unique_ptr<ckgit::MacosSdkGuard>& sdk_guard) {
+  if (!config.macos_native_socket) throw std::runtime_error("native macOS supervisor is not configured");
+  if (config.macos_sdk_mount) {
+    sdk_guard = std::make_unique<ckgit::MacosSdkGuard>(config_path, *config.macos_sdk_mount,
+                                                      *config.macos_sdk_image, *config.macos_sdk_sha256);
+  }
+  ckgit::macNativeReady(*config.macos_native_socket, config.build_root);
+  lock.fd = ::open((config.macos_native_socket->string()+".broker-lock").c_str(), O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  struct stat info{};
+  if (lock.fd < 0 || ::fstat(lock.fd,&info)!=0 || !S_ISREG(info.st_mode) ||
+      info.st_uid!=::geteuid() || info.st_nlink!=1 || ::flock(lock.fd,LOCK_EX|LOCK_NB)!=0)
+    throw std::runtime_error("native runner is already active or its broker lock is unavailable");
+}
+
 std::filesystem::path validateVmBuildRoot(const std::filesystem::path& build,
                                           const std::filesystem::path& base,
                                           const std::filesystem::path& work) {
@@ -82,6 +104,7 @@ int usage(std::ostream& out, int code) {
          "  ck-ci-runnerd register --server USER@HOST --name NAME [--config RUNNER.INI]\n"
          "                         [--home DIR] [--account USER] [--force]\n"
 #ifdef __APPLE__
+         "  ck-ci-runnerd check --config RUNNER.INI\n"
          "  ck-ci-runnerd configure-macos-vm --config RUNNER.INI --base DIR --work-root DIR\n"
          "                                  [--min-free-gib N]\n"
          "  ck-ci-runnerd status-macos-vm --config RUNNER.INI\n"
@@ -439,21 +462,12 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
                  "(or explicitly set ci_allow_degraded=true)\n";
     return 1;
   }
-  struct BrokerLock { int fd = -1; ~BrokerLock() { if (fd >= 0) ::close(fd); } } broker_lock;
+  BrokerLock broker_lock;
   std::unique_ptr<ckgit::MacosVmRunnerLock> vm_lock;
   std::unique_ptr<ckgit::MacosSdkGuard> sdk_guard;
   std::filesystem::path vm_helper;
   if (config.macos_native_socket) {
-    if (config.macos_sdk_mount) {
-      sdk_guard = std::make_unique<ckgit::MacosSdkGuard>(config_path, *config.macos_sdk_mount,
-                                                        *config.macos_sdk_image, *config.macos_sdk_sha256);
-    }
-    ckgit::macNativeReady(*config.macos_native_socket, config.build_root);
-    broker_lock.fd = ::open((config.macos_native_socket->string()+".broker-lock").c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
-    struct stat lock_info{};
-    if (broker_lock.fd < 0 || ::fstat(broker_lock.fd,&lock_info)!=0 || !S_ISREG(lock_info.st_mode) ||
-        lock_info.st_uid!=::geteuid() || lock_info.st_nlink!=1 || ::flock(broker_lock.fd,LOCK_EX|LOCK_NB)!=0)
-      throw std::runtime_error("native runner is already active or its broker lock is unavailable");
+    prepareNativeBroker(config, config_path, broker_lock, sdk_guard);
   } else if (vm_active) {
     ckgit::validateMacosVmStorage(*config.macos_vm_base, *config.macos_vm_work_root, config.macos_vm_min_free_gib);
     validateVmBuildRoot(config.build_root, *config.macos_vm_base, *config.macos_vm_work_root);
@@ -762,6 +776,19 @@ int main(int argc, char** argv) {
     if (command == "-h" || command == "--help") return usage(std::cout, 0);
     if (command == "--version" || command == "-V") { std::cout << ckgit::versionLine("ck-ci-runnerd"); return 0; }
 #ifdef __APPLE__
+    if (command == "check") {
+      if (argc != 4 || std::string_view(argv[2]) != "--config")
+        throw std::runtime_error("check requires --config RUNNER.INI");
+      const auto config = ckgit::loadRunnerConfig(argv[3]);
+      if (!config.macos_native_socket || !config.macos_sdk_mount)
+        throw std::runtime_error("check requires native macOS supervisor and protected SDK configuration");
+      BrokerLock lock;
+      std::unique_ptr<ckgit::MacosSdkGuard> guard;
+      prepareNativeBroker(config, argv[3], lock, guard);
+      guard->verify();
+      std::cout << "native macOS runner and protected SDK ready\n";
+      return 0;
+    }
     if (command == "status-macos-vm") {
       if (argc != 4 || std::string_view(argv[2]) != "--config")
         throw std::runtime_error("status-macos-vm requires --config RUNNER.INI");
