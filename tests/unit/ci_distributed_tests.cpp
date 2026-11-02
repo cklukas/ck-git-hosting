@@ -1733,6 +1733,13 @@ void testRunnerConfig() {
           "SDK guard rejects duplicate image and mount associations");
   require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist(plist(entity), "/sdk/other.dmg", "/opt/orthomap"); }),
           "SDK guard rejects another backing image");
+  require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist(plist(entity), "/sdk/image.dmg", "/opt/other"); }),
+          "SDK guard rejects another mount point");
+  const std::string missing_device = "<dict><key>image-path</key><string>/sdk/image.dmg</string>"
+      "<key>system-entities</key><array><dict><key>mount-point</key><string>/opt/orthomap</string>"
+      "</dict></array></dict>";
+  require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist(plist(missing_device), "/sdk/image.dmg", "/opt/orthomap"); }),
+          "SDK guard rejects an association with no device");
   require(throws([&] { (void)ckgit::macosSdkDeviceFromPlist("not a plist", "/sdk/image.dmg", "/opt/orthomap"); }),
           "SDK guard rejects malformed metadata");
 #endif
