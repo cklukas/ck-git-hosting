@@ -39,6 +39,10 @@ parent directory on a local disk or mounted external APFS volume (for example
 empty. For paths under `/Volumes/<Name>`, setup verifies that the volume is
 mounted and refuses a stale mount-point directory. Keep the SSH key and broker
 home outside the job work directory.
+The selected filesystem must enforce file ownership. A macOS volume mounted
+with ownership ignored (`noowners`) cannot safely isolate the build account;
+setup and the supervisor reject it. Select an ownership-enabled volume or
+enable ownership on the selected volume before setup.
 
 ## Preview and install
 

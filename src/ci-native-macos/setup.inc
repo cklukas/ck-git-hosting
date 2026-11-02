@@ -63,6 +63,10 @@ int setup(int argc, char** argv) {
   struct stat volume_stat{}, parent_stat{};
   check(::stat(volume.c_str(),&volume_stat) == 0 && ::stat(volume.parent_path().c_str(),&parent_stat) == 0 &&
         volume_stat.st_dev != parent_stat.st_dev, "selected native scratch volume is not mounted");
+  struct statfs filesystem{};
+  const auto filesystem_path = fs::exists(work) ? work : work.parent_path();
+  check(::statfs(filesystem_path.c_str(), &filesystem) == 0 && !(filesystem.f_flags & MNT_IGNORE_OWNERSHIP),
+        "native work volume must enforce file ownership");
   check(work.lexically_normal() == work && fs::canonical(work.parent_path()) == work.parent_path(), "native work parent must exist and be canonical");
   check(!fs::exists(work.string()+".ckgit-owner"), "native work root is reserved by another installation");
   for (auto parent = work.parent_path(); !parent.empty();) {
@@ -132,6 +136,7 @@ int setup(int argc, char** argv) {
     for (const auto& arg : args) out += "<string>"+xml(arg)+"</string>";
     out += "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ExitTimeOut</key><integer>30</integer><key>Umask</key><integer>63</integer>";
     if (is_broker) out += "<key>UserName</key><string>"+xml(broker_name)+"</string>";
+    else out += "<key>StandardErrorPath</key><string>"+xml((state/"supervisor.stderr").string())+"</string>";
     out += "<key>EnvironmentVariables</key><dict><key>TMPDIR</key><string>"+xml((work.parent_path()/("ckgit-service-"+name)).string())+"</string></dict></dict></plist>\n";
     return out;
   };

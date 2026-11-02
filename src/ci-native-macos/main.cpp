@@ -20,6 +20,7 @@
 #include <sandbox.h>
 #include <sstream>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -105,6 +106,9 @@ Config configuration(const fs::path& state) {
   return c;
 }
 void validateWork(const Config& c) {
+  struct statfs filesystem{};
+  check(::statfs(c.work.c_str(), &filesystem) == 0 && !(filesystem.f_flags & MNT_IGNORE_OWNERSHIP),
+        "native work volume must enforce file ownership");
   rootFile(c.work.string()+".ckgit-owner",false);
   check(readFile(c.work.string()+".ckgit-owner",4096)==c.state.string(),"native work root belongs to another installation");
   check(c.work.is_absolute() && fs::canonical(c.work) == c.work, "native work root changed");
