@@ -194,7 +194,10 @@ int recoveryCommand(int argc, char* argv[]) {
   }
   if (dry_run) { std::cout << "Preview only; nothing changed.\n"; return 0; }
   if (!yes) {
-    if (!isatty(STDIN_FILENO)) { std::cout << "Preview only; use --yes to execute this plan.\n"; return 0; }
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+      std::cout << "Preview only; use --yes to execute this plan.\n";
+      return 0;
+    }
     std::cout << "Execute this plan? Type yes: " << std::flush;
     std::string answer;
     std::getline(std::cin, answer);
@@ -430,7 +433,10 @@ int removeProject(int argc, char* argv[]) {
             << " and clears its checkout registrations, derived metadata, and event-archive entries.\n"
                "The repository stays recoverable with ckgit-admin trash list / restore-project.\n";
   if (!yes) {
-    if (!isatty(STDIN_FILENO)) { std::cout << "Preview only; use --yes to execute this plan.\n"; return 0; }
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+      std::cout << "Preview only; use --yes to execute this plan.\n";
+      return 0;
+    }
     std::cout << "Execute this plan? Type yes: " << std::flush;
     std::string answer;
     std::getline(std::cin, answer);

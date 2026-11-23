@@ -1539,7 +1539,7 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
     printTransferPlan(config, audit, project, plan, true, default_branch, false, verbose, registered);
   }
   std::cout << candidates.size() << " project(s) to publish, " << skipped << " skipped.\n";
-  if (dry_run || (!confirmed && isatty(STDIN_FILENO) == 0)) {
+  if (dry_run || (!confirmed && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0))) {
     std::cout << "Preview only. Run again in a terminal to confirm, or use --yes to publish.\n";
     return attention ? kPartial : 0;
   }

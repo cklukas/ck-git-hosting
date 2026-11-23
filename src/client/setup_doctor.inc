@@ -121,7 +121,7 @@ int setupCommand(const std::vector<std::string>& arguments) {
       config.expose_full_paths = mode == "full";
     }
     if (!roots.empty()) config.scan_roots = roots;
-    const bool guided = !yes && !dry_run && isatty(STDIN_FILENO) != 0;
+    const bool guided = !yes && !dry_run && isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0;
     if (guided) {
       std::cout << "Connect this device to ck-git-hosting. Existing Git repositories and SSH keys are unchanged.\n"
                    "Git uses the restricted ckgit account; dashboard forwarding uses your ordinary SSH login.\n";

@@ -4,7 +4,7 @@
 
 bool confirmManagementPlan(bool yes, const std::string& question) {
   if (yes) return true;
-  if (!isatty(STDIN_FILENO)) {
+  if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
     std::cout << "Preview only. Run in a terminal to confirm, or pass --yes.\n";
     return false;
   }
