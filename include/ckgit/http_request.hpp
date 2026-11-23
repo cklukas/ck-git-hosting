@@ -37,4 +37,10 @@ struct HttpRequest {
 // CRLFCRLF.
 std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request);
 
+// True when `origin` is a strict loopback HTTP origin (http://127.0.0.1[:port],
+// http://localhost[:port], or http://[::1][:port] with no userinfo, path, or
+// trailing junk) whose host and port match the request's Host header. Prevents
+// cross-site and cross-port loopback CSRF (for example from ck-pagesd).
+bool isSameLoopbackOrigin(std::string_view origin, std::string_view host);
+
 }  // namespace ckgit

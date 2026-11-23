@@ -144,6 +144,29 @@ require_private_root_owned() {  # require_private_root_owned PATH KIND
     { log "$hook_check_kind must not be accessible to group or other, refusing: $hook_check_path"; return 1; }
 }
 
+# Refuses any tarball containing symlinks, hardlinks, device nodes, FIFOs,
+# absolute member paths, or '..' traversal components before root extraction.
+validate_tar_regular_only() {  # validate_tar_regular_only ARCHIVE
+  tar_archive=$1
+  tar_listing=$(tar -tvf "$tar_archive" 2>/dev/null) || return 1
+  [ -n "$tar_listing" ] || return 1
+  printf '%s\n' "$tar_listing" | while IFS= read -r tar_line; do
+    [ -n "$tar_line" ] || continue
+    case "$tar_line" in
+      -*|d*) ;;
+      *) return 1 ;;
+    esac
+  done || return 1
+  tar_names=$(tar -tf "$tar_archive" 2>/dev/null) || return 1
+  printf '%s\n' "$tar_names" | while IFS= read -r tar_member; do
+    [ -n "$tar_member" ] || continue
+    case "$tar_member" in
+      /*|..|../*|*/..|*/../*) return 1 ;;
+    esac
+  done || return 1
+  return 0
+}
+
 # Runs one release hook. Never fails the whole --all pass on its own: a
 # problem with one hook is logged and skipped so the rest still run.
 run_one_hook() {  # run_one_hook CONF_PATH
@@ -233,6 +256,11 @@ run_one_hook() {  # run_one_hook CONF_PATH
   hook_actual_sha256=$(sha256sum "$hook_blob" | cut -d' ' -f1)
   if [ "$hook_actual_sha256" != "$hook_expected_sha256" ]; then
     log "$hook_name: release $hook_tag: $hook_asset.tar sha256 mismatch -- refusing to run its command"
+    return 1
+  fi
+
+  if ! validate_tar_regular_only "$hook_blob"; then
+    log "$hook_name: release $hook_tag's $hook_asset.tar contains symlinks, special files, or unsafe paths -- refusing to extract"
     return 1
   fi
 
@@ -401,7 +429,10 @@ else
 fi
 
 # Extract as root's own identity, not whatever uid/mode the unprivileged
-# build recorded.
+# build recorded, and only after verifying the archive carries strictly
+# regular files and directories with safe relative paths.
+validate_tar_regular_only "$blob" ||
+  fail "release $tag's $asset asset contains symlinks, special files, or unsafe paths -- refusing to extract"
 extracted="$work/extracted"
 mkdir -p "$extracted"
 tar --no-same-owner --no-same-permissions -xf "$blob" -C "$extracted"

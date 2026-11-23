@@ -828,25 +828,6 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
     remaining -= static_cast<std::uint64_t>(count);
   }
 }
-// True for an Origin the dashboard will accept on its one mutating endpoint:
-// its own loopback origin. The server binds only to 127.0.0.1, so a legitimate
-// same-origin form POST carries http://127.0.0.1[:port], http://localhost[:port],
-// or http://[::1][:port]; anything else is a cross-site attempt and is refused.
-bool isLoopbackOrigin(std::string_view origin) {
-  constexpr std::string_view kScheme = "http://";
-  if (origin.rfind(kScheme, 0) != 0) return false;
-  std::string_view authority = origin.substr(kScheme.size());
-  const auto slash = authority.find('/');
-  if (slash != std::string_view::npos) authority = authority.substr(0, slash);
-  if (!authority.empty() && authority.front() == '[') {  // [IPv6]:port
-    const auto close = authority.find(']');
-    return close != std::string_view::npos && authority.substr(1, close - 1) == "::1";
-  }
-  const auto colon = authority.rfind(':');
-  const std::string_view host = colon == std::string_view::npos ? authority : authority.substr(0, colon);
-  return host == "127.0.0.1" || host == "localhost";
-}
-
 // Live log streams occupy a worker for their whole duration, so cap how many run
 // at once; the fixed worker pool always keeps headroom for ordinary requests.
 std::atomic<int> g_active_log_streams{0};
@@ -1110,7 +1091,8 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         // same-origin form post) Origin is allowed: this endpoint is loopback-
         // only and carries no credentials, so a run's unguessable id is the real
         // barrier to a cross-site cancel.
-        if (!parsed->origin.empty() && parsed->origin != "null" && !isLoopbackOrigin(parsed->origin)) {
+        if (!parsed->origin.empty() && parsed->origin != "null" &&
+            !ckgit::isSameLoopbackOrigin(parsed->origin, parsed->host)) {
           throw ckgit::WebError(403, "Cross-origin request refused.");
         }
         index.requestCiCancel(route.project, route.run_id);
@@ -1146,7 +1128,7 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
           // Scope the relaxation to this page only, matching the per-step log
           // page: a nonce'd follow script and a same-origin EventSource.
           response.csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +
-                         "'; connect-src 'self'";
+                         "'; connect-src 'self'; form-action 'self'";
         }
       } else if (route.kind == ckgit::RouteKind::kCiArtifact) {
         if (state_root) download = ckgit::openCiArtifact(*state_root, route.project, route.run_id, route.path);

@@ -50,6 +50,9 @@ struct ServerConfig {
   // in the file), matched against a workflow's `runs_on:`.
   std::vector<std::string> ci_runner_labels;
   bool ci_allow_network = false;
+  // Allow the primary runner to execute steps without Linux namespaces when
+  // namespaces are unavailable on the host (default: false, fail closed).
+  bool ci_allow_degraded = false;
 
   // Artifact retention, enforced by the runner's periodic sweep. Days default
   // and cap bound how long an ephemeral CI artifact is kept; the byte budgets

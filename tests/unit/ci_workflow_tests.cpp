@@ -1,6 +1,7 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
 
 #include <cstdlib>
@@ -442,6 +443,17 @@ void testCaches() {
   require(bound.caches[1].env[0] == "PIP_CACHE_DIR", "first bound variable");
   require(ckgit::parseCiWorkflow("version: 1" + base).caches.empty(), "no caches by default");
   require(rejected("version: 1\ncache: [ '../bad' ]" + base), "unsafe cache name rejected");
+  require(rejected("version: 1\ncache: [ '.' ]" + base), "dot cache name rejected");
+  require(rejected("version: 1\ncache: [ '..' ]" + base), "dot-dot cache name rejected");
+  require(rejected("version: 1\ncache: [ '.hidden' ]" + base), "leading-dot cache name rejected");
+  require(rejected("version: 1\njobs:\n  - name: '..'\n    steps:\n      - run: [x]\n"),
+          "dot-dot job name rejected");
+  require(rejected("version: 1\njobs:\n  - name: a\n    steps:\n      - run: [x]\n"
+                   "    artifacts:\n      name: '..'\n      paths: [dist]\n"),
+          "dot-dot artifact name rejected");
+  require(!ckgit::isValidCiArtifactName(".") && !ckgit::isValidCiArtifactName("..") &&
+              !ckgit::isValidCiArtifactName(".hidden"),
+          "isValidCiArtifactName rejects dot and leading-dot names");
   require(rejected("version: 1\ncache: [ ccache, ccache ]" + base), "duplicate cache rejected");
   require(rejected("version: 1\ncache:\n  - name: x\n    env: [ '1bad' ]\n" + base), "invalid env name rejected");
   require(rejected("version: 1\ncache:\n  - env: [X]\n" + base), "cache without a name rejected");

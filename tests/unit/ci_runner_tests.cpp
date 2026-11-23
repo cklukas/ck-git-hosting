@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -522,7 +523,7 @@ void testArtifactOverCap() {
 }
 
 void testOutputSymlinkBoundaries() {
-  for (const std::string attack : {"operand", "checkout", "staging", "pages"}) {
+  for (const std::string attack : {"operand", "nested", "checkout", "staging", "pages"}) {
     RunnerFixture fixture;
     const auto outside = fixture.root / "outside";
     std::filesystem::create_directory(outside);
@@ -531,12 +532,15 @@ void testOutputSymlinkBoundaries() {
     const std::string script = attack == "checkout"
         ? "mv \"$PWD\" ../original-src; ln -s \"$OUTSIDE\" ../src"
         : attack == "staging" ? "mkdir out; echo build > out/file; ln -s \"$OUTSIDE\" ../.outputs"
+        : attack == "nested" ? "mkdir -p out/sub; echo ok > out/file; ln -s \"$OUTSIDE/secret\" out/sub/link"
         : "ln -s \"$OUTSIDE\" out";
     const auto id = fixture.commit("version: 1\n" +
         std::string(attack == "pages" ? "pages: { path: out }\n" : "") +
         "jobs:\n  - name: build\n    steps:\n      - run: sh -ec '" + script + "'\n" +
         (attack == "pages" ? "" : "    artifacts:\n      name: leak\n      paths: [" +
-          std::string(attack == "checkout" ? "secret" : attack == "staging" ? "out" : "out/secret") + "]\n"));
+          std::string(attack == "checkout" ? "secret"
+                      : (attack == "staging" || attack == "nested") ? "out"
+                      : "out/secret") + "]\n"));
     auto options = fixture.options(id);
     options.extra_env.push_back("OUTSIDE="+outside.string());
     options.pages_root = fixture.root / "pages";
@@ -931,6 +935,55 @@ void testCancelDuringShutdownStaysCancelled() {
   require(!gave_back, "a cancelled run is not handed back");
 }
 
+void testUndeclaredCacheMasked() {
+  if (!ckgit::ciSandboxCompiledIn() || !ckgit::ciSandboxAvailable()) return;
+  RunnerFixture fixture;
+  const auto cache_root = fixture.root / "cache";
+  const auto secret_cache = cache_root / "demo" / "secret";
+  std::filesystem::create_directories(secret_cache);
+  std::ofstream(secret_cache / "token.txt") << "undeclared-cache-secret";
+  const std::string id = fixture.commit(
+      "version: 1\n"
+      "cache: [allowed]\n"
+      "jobs:\n"
+      "  - name: check\n"
+      "    steps:\n"
+      "      - run: sh -ec 'test ! -e \"$SECRET_FILE\"'\n");
+  ckgit::CiRunnerOptions opts = fixture.options(id);
+  opts.cache_root = cache_root;
+  opts.extra_env.push_back("SECRET_FILE=" + (secret_cache / "token.txt").string());
+  ckgit::CiSandboxReport sandbox;
+  const ckgit::CiRunRecord record = ckgit::runCiWorkflow(opts, &sandbox);
+  if (sandbox.filesystem_masked) {
+    require(record.status == ckgit::CiRunStatus::Success,
+            "an undeclared cache in the same project is masked inside the sandbox");
+  }
+}
+
+void testPidNamespaceKillsDetachedDescendant() {
+  if (!ckgit::ciSandboxCompiledIn() || !ckgit::ciSandboxAvailable()) return;
+  RunnerFixture fixture;
+  const auto cache_root = fixture.root / "cache";
+  const std::string id = fixture.commit(
+      "version: 1\n"
+      "cache: [probe]\n"
+      "jobs:\n"
+      "  - name: detach\n"
+      "    steps:\n"
+      "      - script: |\n"
+      "          if command -v setsid >/dev/null 2>&1; then\n"
+      "            setsid sh -c 'sleep 1; printf escaped > \"$CKGIT_CACHE_PROBE/escaped\"' </dev/null >/dev/null 2>&1 &\n"
+      "          fi\n");
+  ckgit::CiRunnerOptions opts = fixture.options(id);
+  opts.cache_root = cache_root;
+  ckgit::CiSandboxReport sandbox;
+  const ckgit::CiRunRecord record = ckgit::runCiWorkflow(opts, &sandbox);
+  require(record.status == ckgit::CiRunStatus::Success, "detached-descendant probe step completes");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  require(!std::filesystem::exists(cache_root / "demo" / "probe" / "escaped"),
+          "PID namespace kills detached setsid descendants when the step exits");
+}
+
 void testCiRunner() {
   testSuccess();
   testFailureStops();
@@ -939,6 +992,8 @@ void testCiRunner() {
   testLoopbackInsideSandbox();
   testServiceTreeMasked();
   testCacheStillPersists();
+  testUndeclaredCacheMasked();
+  testPidNamespaceKillsDetachedDescendant();
   testSkippedWithoutWorkflow();
   testRunIdReusedFromOptions();
   testCancelledBeforeStart();

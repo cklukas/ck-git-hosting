@@ -101,6 +101,32 @@ fi
 grep -qi 'sha256 mismatch' "$test_root/tamper.out" || fail "the refusal does not name a sha256 mismatch"
 cp "$test_root/packages.tar.good" "$release_dir/packages.tar"
 
+# SEC-06: a tarball carrying a symlink (even with a valid matching sha256)
+# must be refused before root extraction.
+symlink_src="$test_root/symlink-src"
+mkdir -p "$symlink_src"
+cp "$fixture_src/$deb_name" "$symlink_src/$deb_name"
+ln -s /etc/passwd "$symlink_src/escape.link"
+( cd "$symlink_src" && tar -cf "$release_dir/symlink.tar" "$deb_name" escape.link )
+sym_sha=$(sha256sum "$release_dir/symlink.tar" 2>/dev/null | cut -d' ' -f1)
+[ -n "$sym_sha" ] || sym_sha=$(shasum -a 256 "$release_dir/symlink.tar" | cut -d' ' -f1)
+sym_bytes=$(wc -c <"$release_dir/symlink.tar" | tr -d ' ')
+cat >"$release_dir/symlink.ini" <<INI
+schema_version=1
+name=symlink
+bytes=$sym_bytes
+sha256=$sym_sha
+created_epoch=2000000000
+expires_epoch=0
+note_hex=
+INI
+if "$deploy" --dry-run --config "$config" --project demo --asset symlink --deploy-dir "$deploy_dir" \
+    >"$test_root/symlink.out" 2>&1; then
+  fail "an archive containing a symlink was accepted"
+fi
+grep -qi 'symlink' "$test_root/symlink.out" || fail "the refusal does not mention symlinks"
+rm -f "$release_dir/symlink.tar" "$release_dir/symlink.ini"
+
 # An unknown asset name is refused with a clear reason, not a crash.
 if "$deploy" --dry-run --config "$config" --project demo --asset nonexistent --deploy-dir "$deploy_dir" \
     >"$test_root/missing-asset.out" 2>&1; then

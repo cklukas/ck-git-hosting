@@ -1589,8 +1589,10 @@ void testRunnerConfig() {
   auto percent_config = config;
   percent_config.build_root = "/short%path/build";
   const auto percent_argv = ckgit::CiRemoteTransport(percent_config, file).sshArguments();
-  require(std::find(percent_argv.begin(), percent_argv.end(), "ControlPath=\"/short%%path/.ssh-control-%C\"") !=
+  require(std::find(percent_argv.begin(), percent_argv.end(), "ControlPath=\"/short%%path/.ssh-control/%C\"") !=
               percent_argv.end(), "literal percent signs in the control directory are escaped");
+  require(ckgit::ciRemoteSshControlDirectory(config.build_root) == "/var/lib/ck-git-runner/.ssh-control",
+          "SSH control sockets live in their own maskable directory");
 #endif
   require(transport.fetchUrl("demo") == "ckgit@rpi4:demo.git", "a project is fetched from the server");
   const auto rejected = [&](const std::string& text) {

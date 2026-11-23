@@ -66,7 +66,19 @@ repo_root=$repos
 control_socket=$test_root/control.sock
 state_root=$state
 ci_build_root=$build
+ci_allow_degraded=true
 INI
+
+# SEC-05: without ci_allow_degraded=true, primary serve refuses to start on
+# hosts where Linux namespaces are unavailable (such as macOS or restricted
+# containers).
+if [ "$(uname -s)" != "Linux" ]; then
+  sed '/^ci_allow_degraded=/d' "$test_root/server.ini" > "$test_root/server-strict.ini"
+  if "$CK_CI_RUNNER" serve --config "$test_root/server-strict.ini" --once >"$test_root/strict.out" 2>&1; then
+    fail "primary serve ran without ci_allow_degraded=true on a host without Linux namespaces"
+  fi
+  grep -qi 'ci_allow_degraded=true' "$test_root/strict.out" || fail "fail-closed message did not mention ci_allow_degraded=true"
+fi
 
 # ckgit-admin names the service account its ci commands must run as.
 "$CKGIT_ADMIN" --help | grep -q 'sudo -u ckgit ckgit-admin ci enable NAME' ||
@@ -146,6 +158,19 @@ code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
 code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
   -X POST -H 'Origin: http://evil.example' "$base/project/demo/ci/$run_id/cancel")
 [ "$code" = 403 ] || fail "a cross-origin cancel POST should be refused (got $code)"
+code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
+  -X POST -H 'Origin: http://127.0.0.1:80@evil.com' "$base/project/demo/ci/$run_id/cancel")
+[ "$code" = 403 ] || fail "a userinfo-spoofed loopback cancel POST should be refused (got $code)"
+code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
+  -X POST -H 'Origin: http://[::1]evil.com' "$base/project/demo/ci/$run_id/cancel")
+[ "$code" = 403 ] || fail "a malformed IPv6 loopback cancel POST should be refused (got $code)"
+other_port=$((port + 1))
+code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
+  -X POST -H "Origin: http://127.0.0.1:$other_port" "$base/project/demo/ci/$run_id/cancel")
+[ "$code" = 403 ] || fail "a cross-port loopback cancel POST should be refused (got $code)"
+code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
+  -X POST -H "Origin: http://127.0.0.1:$port" "$base/project/demo/ci/$run_id/cancel")
+[ "$code" = 303 ] || fail "a matching-port loopback cancel POST should redirect (got $code)"
 code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
   -X POST "$base/project/demo/ci/$run_id/cancel")
 [ "$code" = 303 ] || fail "a same-origin cancel POST should redirect (got $code)"

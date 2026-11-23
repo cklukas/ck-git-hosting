@@ -182,11 +182,12 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         }
         config.ci_cleanup_interval_seconds = static_cast<unsigned>(number);
       }
-    } else if (key == "ci_allow_network" || key == "ci_artifact_keep_latest") {
+    } else if (key == "ci_allow_network" || key == "ci_allow_degraded" || key == "ci_artifact_keep_latest") {
       if (value != "true" && value != "false") {
         configError(path, line_number, std::string(key) + " must be true or false");
       }
       if (key == "ci_allow_network") config.ci_allow_network = value == "true";
+      else if (key == "ci_allow_degraded") config.ci_allow_degraded = value == "true";
       else config.ci_artifact_keep_latest = value == "true";
     } else if (key == "ci_runner_labels") {
       const auto labels = parseCiLabelList(value);
@@ -275,6 +276,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.ci_allow_network) {
     rendered += "ci_allow_network=true\n";
+  }
+  if (config.ci_allow_degraded) {
+    rendered += "ci_allow_degraded=true\n";
   }
   if (config.ci_artifact_retention_days.has_value()) {
     rendered += "ci_artifact_retention_days=" + std::to_string(*config.ci_artifact_retention_days) + "\n";

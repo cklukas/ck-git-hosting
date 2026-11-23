@@ -309,6 +309,24 @@ void testHttpRequestParser() {
       "GET / HTTP/1.1\r\nHost: example.test\r\n\r\nGET /second HTTP/1.1\r\nHost: example.test\r\n\r\n");
   expect(overread.has_value() && overread->target == "/",
          "socket chunk reads past the first header block still parse the first request");
+  expect(!ckgit::parseReadOnlyHttpRequest(
+              "POST /project/demo/ci/00000000000000000001-abcdabcd/cancel HTTP/1.1\r\nHost: 127.0.0.1:8420\r\n"
+              "Origin: http://127.0.0.1:8420\r\nOrigin: http://evil.example\r\nContent-Length: 0\r\n\r\n")
+              .has_value(),
+         "duplicate Origin headers are rejected");
+  expect(ckgit::isSameLoopbackOrigin("http://127.0.0.1:8420", "127.0.0.1:8420") &&
+             ckgit::isSameLoopbackOrigin("http://localhost:8420", "LOCALHOST:8420") &&
+             ckgit::isSameLoopbackOrigin("http://[::1]:8420", "[::1]:8420") &&
+             ckgit::isSameLoopbackOrigin("http://127.0.0.1", "127.0.0.1:80"),
+         "same-port loopback Origin values match Host");
+  expect(!ckgit::isSameLoopbackOrigin("http://127.0.0.1:8421", "127.0.0.1:8420") &&
+             !ckgit::isSameLoopbackOrigin("http://localhost:8420", "127.0.0.1:8420") &&
+             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:80@evil.com", "127.0.0.1:80") &&
+             !ckgit::isSameLoopbackOrigin("http://[::1]evil.com", "[::1]") &&
+             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:8420/path", "127.0.0.1:8420") &&
+             !ckgit::isSameLoopbackOrigin("https://127.0.0.1:8420", "127.0.0.1:8420") &&
+             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:0", "127.0.0.1:0"),
+         "cross-port, userinfo, trailing-junk, and scheme-mismatched Origin values are rejected");
 }
 
 void testCheckoutMetadata() {

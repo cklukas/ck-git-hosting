@@ -19,8 +19,8 @@ Run records and logs live under the private state root
 
 The runner unit runs as `ckgit`, the same account as the daemon, so it can read
 the job spool the receive hook writes. Unlike the daemon it is allowed to create
-the unprivileged user, mount, and network namespaces that confine each build
-step; that is why its unit carries `RestrictNamespaces=user mnt net` and, unlike
+the unprivileged user, mount, network, and PID namespaces that confine each build
+step; that is why its unit carries `RestrictNamespaces=user mnt net pid` and, unlike
 the daemon, sets no system-call allow-list (a build runs arbitrary tools whose
 syscall surface is open-ended).
 
@@ -39,6 +39,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_lease_seconds=90                # a claim lapses without renewal after this long (10..3600)
 # ci_max_attempts=2                  # attempts before a job whose runner keeps getting lost is an error (1..10)
 # ci_allow_network=false             # true skips network isolation: the step shares the host's real network
+# ci_allow_degraded=false            # true allows running steps unsandboxed when Linux namespaces are unavailable
 # ci_cache_root=/var/lib/ck-git-hosting/ci-cache   # persist `cache:` dirs (ccache, ...) across runs; unset = per-run
 # --- artifact retention (enforced by the runner's periodic sweep) ---
 # ci_artifact_retention_days=7       # default lifetime of an ephemeral artifact (1..3650)

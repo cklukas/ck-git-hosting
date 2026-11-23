@@ -127,6 +127,7 @@ repo_root=$repos
 control_socket=$test_root/control.sock
 state_root=$state
 ci_build_root=$test_root/primary-build
+ci_allow_degraded=true
 pages_root=$test_root/pages
 ci_lease_seconds=10
 ci_claim_delay_ms=1000

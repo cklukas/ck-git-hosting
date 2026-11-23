@@ -113,6 +113,11 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: serve requires ci_build_root in the configuration\n";
     return 2;
   }
+  if (!ckgit::ciSandboxAvailable() && !config.ci_allow_degraded) {
+    std::cerr << "ck-ci-runnerd: unprivileged namespaces are unavailable on this host; refusing to run jobs "
+                 "without the sandbox (set ci_allow_degraded=true in server.ini to accept that)\n";
+    return 1;
+  }
   const std::filesystem::path state_root = *config.state_root;
   ckgit::recordRuntimeComponent(state_root, "ck-ci-runnerd", ckgit::buildVersion());
   const std::filesystem::path repo_root = config.repo_root;
@@ -536,10 +541,12 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     execution.allow_network = job->policy.allow_network && config.allow_network;
     execution.artifact_max_bytes = static_cast<std::size_t>(job->policy.artifact_max_bytes);
     execution.cache_root = config.cache_root.value_or(std::filesystem::path{});
-    // The runner's own secrets: a step must never read the SSH key it could
-    // use to impersonate this runner.
+    // The runner's own secrets and OpenSSH ControlMaster sockets: a step must
+    // never read the SSH key or connect to a multiplexed control socket that
+    // could impersonate this runner.
     if (config.identity.has_value()) execution.hidden_paths.push_back(config.identity->parent_path());
     if (config.known_hosts.has_value()) execution.hidden_paths.push_back(config.known_hosts->parent_path());
+    execution.hidden_paths.push_back(ckgit::ciRemoteSshControlDirectory(config.build_root));
     ckgit::RemoteCiSource source(transport, run_id, job->token);
     ckgit::RemoteCiSink sink(transport, *job, config.build_root / (run_id + ".relay"), [] { return g_stop != 0; }, vm_active);
     try {

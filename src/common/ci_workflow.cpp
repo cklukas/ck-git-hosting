@@ -85,7 +85,8 @@ bool isValidSisterRef(std::string_view ref) {
 }
 
 bool isValidCiName(std::string_view name) {
-  return !name.empty() && name.size() <= kMaximumCiNameBytes &&
+  return !name.empty() && name.size() <= kMaximumCiNameBytes && name.front() != '.' &&
+         name != "." && name != ".." &&
          std::all_of(name.begin(), name.end(), [](unsigned char character) {
            return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
                   (character >= '0' && character <= '9') || character == '.' || character == '_' ||

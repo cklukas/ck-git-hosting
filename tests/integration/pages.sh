@@ -54,6 +54,7 @@ repo_root=$repos
 control_socket=$test_root/control.sock
 state_root=$state
 ci_build_root=$build
+ci_allow_degraded=true
 pages_root=$pages
 pages_http_port=0
 INI

@@ -111,7 +111,8 @@ std::string_view ciRunStatusIcon(CiRunStatus status) {
 }
 
 bool isValidCiArtifactName(std::string_view name) {
-  return !name.empty() && name.size() <= kMaximumCiArtifactNameBytes &&
+  return !name.empty() && name.size() <= kMaximumCiArtifactNameBytes && name.front() != '.' &&
+         name != "." && name != ".." &&
          std::all_of(name.begin(), name.end(), [](unsigned char character) {
            return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
                   (character >= '0' && character <= '9') || character == '.' || character == '_' ||

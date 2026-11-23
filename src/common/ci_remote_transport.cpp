@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/un.h>
 #endif
 #ifdef _WIN32
@@ -69,6 +70,31 @@ std::string quoteSshPath(const std::filesystem::path& path, bool literal_percent
   return out + "\"";
 }
 }  // namespace
+std::filesystem::path ciRemoteSshControlDirectory(const std::filesystem::path& build_root) {
+  return build_root.parent_path() / ".ssh-control";
+}
+
+namespace {
+void ensureSshControlDirectory(const std::filesystem::path& build_root) {
+#ifndef _WIN32
+  const auto control_dir = ciRemoteSshControlDirectory(build_root);
+  if (control_dir.empty()) return;
+  const auto control = control_dir / "%C";
+  constexpr std::size_t expansion_and_temporary_suffix = 38 + 1 + 16;
+  if (genericPath(control).size() + expansion_and_temporary_suffix >= sizeof(sockaddr_un::sun_path)) {
+    return;
+  }
+  std::error_code error;
+  const auto status = std::filesystem::symlink_status(control_dir, error);
+  if (!error && std::filesystem::is_symlink(status)) return;
+  std::filesystem::create_directories(control_dir, error);
+  if (!error) ::chmod(control_dir.c_str(), 0700);
+#else
+  (void)build_root;
+#endif
+}
+}  // namespace
+
 // --- transport -----------------------------------------------------------------
 
 CiRemoteTransport::CiRemoteTransport(RunnerConfig config, std::filesystem::path config_path, unsigned protocol_version)
@@ -106,16 +132,16 @@ std::vector<std::string> CiRemoteTransport::sshArguments() const {
                                    "-o", "ServerAliveInterval=15",
                                    "-o", "ServerAliveCountMax=4"};
 #ifndef _WIN32
-  const auto parent = config_.build_root.parent_path();
-  const auto control = parent / ".ssh-control-%C";
+  const auto control_dir = ciRemoteSshControlDirectory(config_.build_root);
+  const auto control = control_dir / "%C";
   // OpenSSH expands %C to 40 characters and appends a dot plus a random
   // 16-character suffix while creating its socket. A path that fits only
   // after expansion still fails during creation on macOS and other systems.
   constexpr std::size_t expansion_and_temporary_suffix = 38 + 1 + 16;
   if (genericPath(control).size() + expansion_and_temporary_suffix < sizeof(sockaddr_un::sun_path)) {
-    auto quoted = quoteSshPath(parent);
+    auto quoted = quoteSshPath(control_dir);
     quoted.pop_back();
-    quoted += "/.ssh-control-%C\"";
+    quoted += "/%C\"";
     argv.insert(argv.end(), {"-o", "ControlMaster=auto", "-o", "ControlPath=" + quoted,
                              "-o", "ControlPersist=120"});
   } else {
@@ -142,6 +168,7 @@ std::vector<std::string> CiRemoteTransport::sshArguments() const {
 CiRemoteTransport::Result CiRemoteTransport::run(const CiRunnerCommand& command, std::string_view input,
                                                  std::chrono::seconds timeout,
                                                  const std::function<bool()>& should_continue) const {
+  ensureSshControlDirectory(config_.build_root);
   std::vector<std::string> argv = sshArguments();
   auto negotiated = command;
   negotiated.protocol_version = protocol_version_;
@@ -170,6 +197,7 @@ CiRemoteTransport::Result CiRemoteTransport::run(const CiRunnerCommand& command,
 }
 
 CiRemoteTransport::Session CiRemoteTransport::open(const CiRunnerCommand& command) const {
+  ensureSshControlDirectory(config_.build_root);
   std::vector<std::string> argv = sshArguments();
   auto negotiated = command;
   negotiated.protocol_version = protocol_version_;
@@ -199,6 +227,7 @@ int runCiSshShim(const std::filesystem::path& config_path, const std::string& jo
   const std::optional<SshCommand> wanted = parseSshOriginalCommand(git_arguments.back());
   if (!wanted.has_value() || wanted->kind != SshCommandKind::kUploadPack) return 2;
   const CiRemoteTransport transport(loadRunnerConfig(config_path), config_path, protocol_version);
+  ensureSshControlDirectory(transport.config().build_root);
   CiRunnerCommand command;
   command.protocol_version = transport.protocolVersion();
   command.op = CiRunnerOp::kUploadPack;

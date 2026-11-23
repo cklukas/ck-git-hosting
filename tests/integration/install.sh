@@ -82,7 +82,7 @@ grep -q '^ProtectSystem=strict$' "$unit"
 grep -q '^ReadWritePaths=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos$' "$unit"
 grep -q '^ExecStart=/usr/bin/ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini$' "$runner_unit"
 grep -q '^User=ckgit$' "$runner_unit"
-grep -q '^RestrictNamespaces=user mnt net$' "$runner_unit"
+grep -q '^RestrictNamespaces=user mnt net pid$' "$runner_unit"
 # A stop must reach only the runner, which hands its job back to the queue;
 # the default control-group kill would fail the running step instead.
 grep -q '^KillMode=mixed$' "$runner_unit" || fail "the CI runner unit does not let the runner hand its job back"

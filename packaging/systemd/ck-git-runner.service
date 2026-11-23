@@ -51,7 +51,7 @@ ProtectProc=invisible
 # refuses the mount API a step's own sandbox (bubblewrap) needs;
 # NoNewPrivileges already makes set-user-ID files harmless.
 RestrictSUIDSGID=no
-RestrictNamespaces=user mnt net
+RestrictNamespaces=user mnt net pid
 RestrictRealtime=yes
 LockPersonality=yes
 CapabilityBoundingSet=

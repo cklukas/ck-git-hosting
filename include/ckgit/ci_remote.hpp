@@ -24,9 +24,14 @@ namespace ckgit {
 // source through the same SSH account, relays its progress live, uploads its
 // outputs, and keeps nothing once a job has ended.
 
+// Dedicated directory holding OpenSSH ControlMaster sockets for a remote runner.
+// Kept separate from build_root.parent_path() so the Linux step sandbox can
+// tmpfs-mask it completely without obscuring build_root.
+std::filesystem::path ciRemoteSshControlDirectory(const std::filesystem::path& build_root);
+
 // Runs runner protocol operations over SSH. Every operation is one `ssh` exec
 // of the runner key's forced command; when its socket path fits, a
-// ControlMaster connection near the build root avoids repeated handshakes.
+// ControlMaster connection in ciRemoteSshControlDirectory() avoids repeated handshakes.
 class CiRemoteTransport {
  public:
   CiRemoteTransport(RunnerConfig config, std::filesystem::path config_path, unsigned protocol_version = 1);

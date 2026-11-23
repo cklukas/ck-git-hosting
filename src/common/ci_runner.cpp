@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -29,9 +30,11 @@
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #endif
 
+#include "ckgit/archive.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
@@ -184,15 +187,52 @@ std::vector<std::string> buildEnv(const CiWorkflow& workflow, const CiJob& ci_jo
 struct SandboxEntry {
   bool namespaces = false;
   bool loopback = false;
+  bool pid_namespace = false;
+  bool setup_failed = false;
 };
 
+struct SandboxAck {
+  char mode = 0;        // 'H', 'U', 'L', 'D', or 'F' (sandbox setup failed)
+  pid_t inner_pid = 0;  // host PID of PID-1 inside CLONE_NEWPID, or 0
+};
+
+bool writeAllFd(int fd, const void* data, std::size_t size) {
+  const auto* bytes = static_cast<const unsigned char*>(data);
+  std::size_t written = 0;
+  while (written < size) {
+    const ssize_t n = ::write(fd, bytes + written, size - written);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    written += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool readAllFd(int fd, void* data, std::size_t size) {
+  auto* bytes = static_cast<unsigned char*>(data);
+  std::size_t total = 0;
+  while (total < size) {
+    const ssize_t n = ::read(fd, bytes + total, size - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    total += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
 #if defined(__linux__)
-void writeProcFile(const char* path, const std::string& content) {
+bool writeProcFile(const char* path, const std::string& content, bool allow_enoent = false) {
   const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0) return;
-  const ssize_t written = ::write(fd, content.data(), content.size());
-  ::close(fd);
-  (void)written;
+  if (fd < 0) return allow_enoent && errno == ENOENT;
+  const bool ok = writeAllFd(fd, content.data(), content.size());
+  const bool closed = ::close(fd) == 0;
+  return ok && closed;
 }
 
 // Brings the "lo" interface up in the calling process's current network
@@ -217,27 +257,34 @@ bool bringUpLoopback() {
   return up;
 }
 
-// In the freshly forked child: enter unprivileged user, mount, and (unless
-// allowed) network namespaces, so the step has no network and cannot see the
-// host mount table. Records the actual namespace and loopback setup results.
+// In the freshly forked child: enter unprivileged user, mount, PID (when
+// permitted), and (unless allowed) network namespaces, so the step has no
+// network, cannot see the host mount table, and cannot leak detached processes
+// past exit/timeout/cancel. Every required map and mount is checked; any
+// failure sets setup_failed=true so the caller aborts instead of running
+// unmasked while claiming isolation.
 SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_source,
-                  const SandboxMounts& mounts) {
+                          const SandboxMounts& mounts) {
   const uid_t uid = ::getuid();
   const gid_t gid = ::getgid();
-  int flags = CLONE_NEWUSER | CLONE_NEWNS;
-  if (!allow_network) flags |= CLONE_NEWNET;
-  if (::unshare(flags) != 0) return {};
-  writeProcFile("/proc/self/setgroups", "deny");
-  writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n");
-  writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n");
-  // A fresh network namespace has no interfaces up at all; bring loopback up so
-  // a step can still reach its own local server, database, or test fixture on
-  // 127.0.0.1/::1. Best-effort like the mounts below: a systemic failure here
-  // is caught early by probeLoopback() into CiSandboxReport, not discovered
-  // silently the first time a step's own loopback traffic fails.
+  int base_flags = CLONE_NEWUSER | CLONE_NEWNS;
+  if (!allow_network) base_flags |= CLONE_NEWNET;
+  bool pid_namespace = false;
+  if (::unshare(base_flags | CLONE_NEWPID) == 0) {
+    pid_namespace = true;
+  } else if ((errno != EPERM && errno != EINVAL) || ::unshare(base_flags) != 0) {
+    return {};
+  }
+  if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
+      !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+      !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
+    return {true, false, pid_namespace, true};
+  }
   const bool loopback = allow_network || bringUpLoopback();
   // Keep our mount changes from propagating back to the host namespace.
-  ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
+  if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+    return {true, loopback, pid_namespace, true};
+  }
   if (!bind_source.empty()) {
     // Bind each persistent cache into the scratch tree at its fixed relative
     // location first, so it is carried into kSandboxRoot by the whole-scratch
@@ -248,36 +295,45 @@ SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_
       // Already created by provisionCaches in the parent; defensive here.
       std::error_code error;
       std::filesystem::create_directories(target, error);
-      ::mount(real.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr);
+      if (error || ::mount(real.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
+        return {true, loopback, pid_namespace, true};
+      }
     }
     // Present the scratch tree at one fixed path (kSandboxRoot). The bind
     // lives only in this namespace: it never touches the host and is gone
-    // when the step exits. With the same privileges that carried the unshare
-    // it does not fail in practice; the caller runs the step with
-    // kSandboxRoot as its cwd.
-    ::mount(bind_source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr);
+    // when the step exits.
+    if (::mount(bind_source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
+      return {true, loopback, pid_namespace, true};
+    }
   }
-  // Cover the service tree — the state root, the CI scratch parent, the
-  // cache root, Pages, and the bare-repository root — with an empty, private
-  // tmpfs at each real absolute path, so a step cannot read or write any of
-  // it directly, only through the sanctioned channels above (its own
-  // checkout, sisters, its own cache). Longest path first, so a root nested
-  // under another configured root is covered before its parent; a bind
-  // established above (the scratch itself living under the CI build root, or
-  // a persistent cache living under the cache root) keeps working after its
-  // source is covered, because a bind mount is resolved once, at the point it
-  // is established, not by the path string afterward.
+  // Cover the service tree — the state root, sibling scratch/cache trees,
+  // Pages, SSH control sockets, and bare-repository root — with an empty,
+  // private tmpfs (or /dev/null bind for non-directory siblings) at each real
+  // absolute path, longest path first.
   std::vector<std::filesystem::path> hide = mounts.hide;
   std::sort(hide.begin(), hide.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
-    return a.native().size() > b.native().size();
+    if (a.native().size() != b.native().size()) return a.native().size() > b.native().size();
+    return a.native() < b.native();
   });
+  hide.erase(std::unique(hide.begin(), hide.end()), hide.end());
   for (const std::filesystem::path& path : hide) {
     if (path.empty()) continue;
-    std::error_code error;
-    if (!std::filesystem::exists(path, error)) continue;
-    ::mount("tmpfs", path.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536");
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) {
+      if (errno == ENOENT || errno == ENOTDIR) continue;
+      return {true, loopback, pid_namespace, true};
+    }
+    if (S_ISDIR(info.st_mode)) {
+      if (::mount("tmpfs", path.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536") != 0) {
+        return {true, loopback, pid_namespace, true};
+      }
+    } else if (!S_ISLNK(info.st_mode)) {
+      if (::mount("/dev/null", path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
+        return {true, loopback, pid_namespace, true};
+      }
+    }
   }
-  return {true, loopback};
+  return {true, loopback, pid_namespace, false};
 }
 
 bool probeUserNamespaces(bool allow_network) {
@@ -306,9 +362,11 @@ bool probeLoopback() {
   if (pid < 0) return false;
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) _exit(1);
-    writeProcFile("/proc/self/setgroups", "deny");
-    writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n");
-    writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n");
+    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+      _exit(1);
+    }
     _exit(bringUpLoopback() ? 0 : 1);
   }
   int status = 0;
@@ -344,9 +402,11 @@ bool probeFilesystemMask() {
   }
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
-    writeProcFile("/proc/self/setgroups", "deny");
-    writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n");
-    writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n");
+    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+      _exit(1);
+    }
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
     if (::mount("tmpfs", probe_dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536") != 0) {
       _exit(1);
@@ -378,9 +438,11 @@ bool probeSandboxWorkspace(const std::filesystem::path& source) {
   if (pid < 0) return false;
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
-    writeProcFile("/proc/self/setgroups", "deny");
-    writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n");
-    writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n");
+    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+      _exit(1);
+    }
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
     if (::mount(source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) _exit(1);
     struct stat info {};
@@ -492,6 +554,12 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     ::close(pipe_fd[0]);
     ::setpgid(0, 0);
     const auto applied = enterSandbox(options.allow_network, bind_source, mounts);
+    if (applied.setup_failed) {
+      const SandboxAck failed{'F', 0};
+      static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
+      ::close(setup_fd[1]);
+      _exit(126);
+    }
     applyRlimits();
     const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (devnull >= 0) {
@@ -501,7 +569,12 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     ::dup2(pipe_fd[1], STDOUT_FILENO);
     ::dup2(pipe_fd[1], STDERR_FILENO);
     ::close(pipe_fd[1]);
-    if (::chdir(cwd.c_str()) != 0) _exit(126);
+    if (::chdir(cwd.c_str()) != 0) {
+      const SandboxAck failed{'F', 0};
+      static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
+      ::close(setup_fd[1]);
+      _exit(126);
+    }
     std::vector<char*> raw_argv;
     for (const std::string& argument : argv) raw_argv.push_back(const_cast<char*>(argument.c_str()));
     raw_argv.push_back(nullptr);
@@ -514,10 +587,65 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     // Report the actual namespace/loopback calls, not the earlier host probes.
     // Close it before untrusted code can inherit or forge a report.
     const char mode = !applied.namespaces ? 'H' : options.allow_network ? 'U' : applied.loopback ? 'L' : 'D';
-    ssize_t acknowledged;
-    do { acknowledged = ::write(setup_fd[1], &mode, 1); } while (acknowledged < 0 && errno == EINTR);
+#if defined(__linux__)
+    if (applied.pid_namespace) {
+      int go_pipe[2];
+      if (::pipe(go_pipe) != 0 || ::fcntl(go_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
+          ::fcntl(go_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        const SandboxAck failed{'F', 0};
+        static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
+        ::close(setup_fd[1]);
+        _exit(126);
+      }
+      const pid_t inner = ::fork();
+      if (inner < 0) {
+        ::close(go_pipe[0]);
+        ::close(go_pipe[1]);
+        const SandboxAck failed{'F', 0};
+        static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
+        ::close(setup_fd[1]);
+        _exit(126);
+      }
+      if (inner == 0) {
+        ::close(setup_fd[1]);
+        ::close(go_pipe[1]);
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        char go = 0;
+        while (::read(go_pipe[0], &go, 1) < 0 && errno == EINTR) {
+        }
+        ::close(go_pipe[0]);
+        ::execvp(raw_argv[0], raw_argv.data());
+        _exit(127);
+      }
+      ::close(go_pipe[0]);
+      const SandboxAck ack{mode, inner};
+      const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
+      ::close(setup_fd[1]);
+      if (!ack_written) {
+        ::kill(inner, SIGKILL);
+        ::close(go_pipe[1]);
+        int ignored = 0;
+        while (::waitpid(inner, &ignored, 0) < 0 && errno == EINTR) {
+        }
+        _exit(126);
+      }
+      // Release PID 1 inside the namespace and drop our copies of the output
+      // pipe so the runner sees EOF as soon as the namespace exits.
+      ::close(go_pipe[1]);
+      ::close(STDOUT_FILENO);
+      ::close(STDERR_FILENO);
+      int inner_status = 0;
+      while (::waitpid(inner, &inner_status, 0) < 0 && errno == EINTR) {
+      }
+      if (WIFEXITED(inner_status)) _exit(WEXITSTATUS(inner_status));
+      if (WIFSIGNALED(inner_status)) _exit(128 + WTERMSIG(inner_status));
+      _exit(1);
+    }
+#endif
+    const SandboxAck ack{mode, 0};
+    const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
     ::close(setup_fd[1]);
-    if (acknowledged != 1) _exit(126);
+    if (!ack_written) _exit(126);
     ::execvp(raw_argv[0], raw_argv.data());
     _exit(127);
   }
@@ -529,6 +657,23 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
   } setup_read{setup_fd[0]};
   ::setpgid(pid, pid);
   ::close(pipe_fd[1]);
+  SandboxAck ack{};
+  const bool ack_ok = readAllFd(setup_fd[0], &ack, sizeof(ack));
+  ::close(setup_fd[0]);
+  setup_read.fd = -1;
+  const auto killStep = [&]() {
+    if (ack.inner_pid > 0) ::kill(ack.inner_pid, SIGKILL);
+    ::kill(-pid, SIGKILL);
+  };
+  if (!ack_ok || ack.mode == 'F') {
+    killStep();
+    ::close(pipe_fd[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    outcome.spawn_failed = true;
+    return outcome;
+  }
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(options.timeout_seconds);
   auto last_hook = std::chrono::steady_clock::now();
@@ -539,18 +684,19 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     if (!killed) {
       const auto remaining = deadline - std::chrono::steady_clock::now();
       if (remaining <= std::chrono::steady_clock::duration::zero()) {
-        ::kill(-pid, SIGKILL);
+        killStep();
         killed = true;
         outcome.timed_out = true;
       }
     }
     // Roughly once a second, report liveness and honour a cancel request. A
-    // cancel kills the whole step process group, exactly as a timeout does.
+    // cancel kills the whole step process tree (PID namespace + process group),
+    // exactly as a timeout does.
     if (!killed && std::chrono::steady_clock::now() - last_hook >= std::chrono::seconds(1)) {
       last_hook = std::chrono::steady_clock::now();
       if (hooks.heartbeat) hooks.heartbeat();
       if (hooks.cancel_requested && hooks.cancel_requested()) {
-        ::kill(-pid, SIGKILL);
+        killStep();
         killed = true;
         outcome.cancelled = true;
       }
@@ -585,11 +731,6 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
-  char mode = 0;
-  ssize_t acknowledged;
-  do { acknowledged = ::read(setup_fd[0], &mode, 1); } while (acknowledged < 0 && errno == EINTR);
-  ::close(setup_fd[0]);
-  setup_read.fd = -1;
   // Unknown architectures/platforms keep an absent report rather than guessing.
 #if defined(__linux__)
   const std::string platform = "linux";
@@ -607,10 +748,10 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
 #else
   const std::string architecture;
 #endif
-  if (acknowledged == 1 && !platform.empty() && !architecture.empty() &&
-      (mode == 'H' || mode == 'U' || mode == 'L' || mode == 'D')) {
-    outcome.execution = CiExecutionReport{platform, architecture, mode == 'H' ? "none" : "linux-namespaces",
-        mode == 'L' ? "loopback-only" : mode == 'D' ? "denied" : "unrestricted", 0, 0, options.timeout_seconds};
+  if (ack_ok && !platform.empty() && !architecture.empty() &&
+      (ack.mode == 'H' || ack.mode == 'U' || ack.mode == 'L' || ack.mode == 'D')) {
+    outcome.execution = CiExecutionReport{platform, architecture, ack.mode == 'H' ? "none" : "linux-namespaces",
+        ack.mode == 'L' ? "loopback-only" : ack.mode == 'D' ? "denied" : "unrestricted", 0, 0, options.timeout_seconds};
   }
   if (outcome.timed_out || outcome.cancelled) {
     outcome.exit_code = -1;  // the step was killed, not exited: its code is meaningless
@@ -619,111 +760,6 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
   } else if (WIFSIGNALED(status)) {
     outcome.exit_code = 128 + WTERMSIG(status);
   }
-  return outcome;
-}
-
-struct PackOutcome {
-  int exit_code = 0;
-  bool truncated = false;
-  bool spawn_failed = false;
-  std::uint64_t bytes = 0;
-};
-
-// Runs `argv` (a tar creating to stdout), streaming its output into out_path up
-// to `cap` bytes. Over the cap the child is killed and `truncated` is set. No
-// sandbox: this packs the runner's own scratch tree, not untrusted execution.
-PackOutcome packToFile(const std::vector<std::string>& argv, const std::filesystem::path& out_path,
-                       std::size_t cap, unsigned timeout_seconds) {
-  PackOutcome outcome;
-  int pipe_fd[2];
-  if (::pipe(pipe_fd) != 0) {
-    outcome.spawn_failed = true;
-    return outcome;
-  }
-  const int out = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (out < 0) {
-    ::close(pipe_fd[0]);
-    ::close(pipe_fd[1]);
-    outcome.spawn_failed = true;
-    return outcome;
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    ::close(pipe_fd[0]);
-    ::close(pipe_fd[1]);
-    ::close(out);
-    outcome.spawn_failed = true;
-    return outcome;
-  }
-  if (pid == 0) {
-    ::close(pipe_fd[0]);
-    ::close(out);
-    ::setpgid(0, 0);
-    ::dup2(pipe_fd[1], STDOUT_FILENO);
-    const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDERR_FILENO);
-      ::close(devnull);
-    }
-    ::close(pipe_fd[1]);
-    std::vector<char*> raw;
-    for (const std::string& argument : argv) raw.push_back(const_cast<char*>(argument.c_str()));
-    raw.push_back(nullptr);
-    ::execvp(raw[0], raw.data());
-    _exit(127);
-  }
-  ::setpgid(pid, pid);
-  ::close(pipe_fd[1]);
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
-  bool killed = false;
-  char buffer[65536];
-  for (;;) {
-    if (!killed && std::chrono::steady_clock::now() >= deadline) {
-      ::kill(-pid, SIGKILL);
-      killed = true;
-      outcome.truncated = true;
-    }
-    pollfd descriptor{pipe_fd[0], POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, 200);
-    if (ready < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (ready == 0) continue;
-    const ssize_t received = ::read(pipe_fd[0], buffer, sizeof(buffer));
-    if (received < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (received == 0) break;
-    if (killed) continue;
-    if (outcome.bytes + static_cast<std::size_t>(received) > cap) {
-      outcome.truncated = true;
-      ::kill(-pid, SIGKILL);
-      killed = true;
-      continue;
-    }
-    std::size_t offset = 0;
-    while (offset < static_cast<std::size_t>(received)) {
-      const ssize_t written = ::write(out, buffer + offset, static_cast<std::size_t>(received) - offset);
-      if (written < 0 && errno == EINTR) continue;
-      if (written <= 0) {
-        outcome.truncated = true;  // could not persist the bundle in full
-        ::kill(-pid, SIGKILL);
-        killed = true;
-        break;
-      }
-      offset += static_cast<std::size_t>(written);
-    }
-    outcome.bytes += static_cast<std::size_t>(received);
-  }
-  ::close(pipe_fd[0]);
-  ::close(out);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  if (WIFEXITED(status)) outcome.exit_code = WEXITSTATUS(status);
-  else if (WIFSIGNALED(status)) outcome.exit_code = 128 + WTERMSIG(status);
   return outcome;
 }
 
@@ -743,35 +779,54 @@ bool safeOutputPath(const std::filesystem::path& root, const std::filesystem::pa
   return true;
 }
 
-// Packs one job's declared artifact from the checkout into `bundle` (a tar).
-// Returns an empty string on success, or the short note recorded instead of
-// the bundle when it cannot be packed or is over the cap (and then removes any
-// partial bundle). Never fails the build.
-std::string packArtifact(const CiArtifact& artifact, const std::filesystem::path& work,
-                         const std::filesystem::path& bundle, std::size_t max_bytes) {
-  for (const auto& path : artifact.paths)
-    if (!safeOutputPath(work,path)) return "artifact path is missing or traverses a symlink";
-  std::vector<std::string> argv = {"tar", "-cf", "-", "-C", work.string(), "--"};
-  for (const std::string& path : artifact.paths) argv.push_back(path);
-  const PackOutcome outcome = packToFile(argv, bundle, max_bytes, 300);
-  std::error_code error;
-  if (outcome.spawn_failed) return "could not start packing the artifact";
-  if (outcome.truncated) {
-    std::filesystem::remove(bundle, error);
-    return "artifact exceeds the size cap";
-  }
-  if (outcome.exit_code != 0) {
-    std::filesystem::remove(bundle, error);
-    return "packing failed (a path may be missing)";
-  }
-  return {};
-}
-
 std::string firstLine(const std::string& text) {
   const std::size_t newline = text.find('\n');
   std::string line = newline == std::string::npos ? text : text.substr(0, newline);
   if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
   return line;
+}
+
+// Packs one job's declared artifact from the checkout into `bundle` (an
+// uncompressed PAX tar containing strictly regular files and directories —
+// rejecting symlinks and special nodes everywhere inside declared paths, matching
+// Windows runners and protecting root deploy extraction). Returns an empty string
+// on success, or a short note on error (removing any partial bundle).
+std::string packArtifact(const CiArtifact& artifact, const std::filesystem::path& work,
+                         const std::filesystem::path& bundle, std::size_t max_bytes,
+                         const StepHooks& hooks) {
+  for (const auto& path : artifact.paths)
+    if (!safeOutputPath(work, path)) return "artifact path is missing or traverses a symlink";
+  TarPackOptions pack;
+  pack.max_bytes = max_bytes;
+  pack.timeout = std::chrono::seconds(300);
+  pack.skip_non_regular = false;
+  auto last_heartbeat = std::chrono::steady_clock::now();
+  pack.should_continue = [&]() {
+    if (hooks.tick) hooks.tick();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_heartbeat >= std::chrono::seconds(1)) {
+      last_heartbeat = now;
+      if (hooks.heartbeat) hooks.heartbeat();
+    }
+    return !(hooks.cancel_requested && hooks.cancel_requested());
+  };
+  try {
+    packRegularTreeTar(work, artifact.paths, bundle, pack);
+    return {};
+  } catch (const std::exception& error) {
+    std::error_code ignored;
+    std::filesystem::remove(bundle, ignored);
+    const std::string msg = error.what();
+    if (msg.find("size") != std::string::npos || msg.find("cap") != std::string::npos ||
+        msg.find("limit") != std::string::npos) {
+      return "artifact exceeds the size cap";
+    }
+    if (msg.find("symlink") != std::string::npos || msg.find("regular") != std::string::npos ||
+        msg.find("link") != std::string::npos) {
+      return "artifact path traverses a symlink or non-regular file";
+    }
+    return firstLine(msg.empty() ? std::string("packing failed") : msg);
+  }
 }
 
 // The suffix of a sister's CKGIT_SISTER_<NAME> variable: the project name
@@ -832,11 +887,18 @@ CacheProvision provisionCaches(const CiWorkflow& workflow, const std::string& pr
   const bool sandboxed = visible_root != scratch;
   CacheProvision result;
   for (const CiCache& cache : workflow.caches) {
+    if (!isValidCiArtifactName(cache.name)) {
+      throw std::runtime_error("invalid cache name '" + cache.name + "'");
+    }
     const std::filesystem::path relative = std::filesystem::path(".cache") / cache.name;
     std::filesystem::path visible;
     std::error_code error;
     if (!cache_root.empty()) {
-      const std::filesystem::path real = cache_root / project / cache.name;
+      const std::filesystem::path project_cache_root = (cache_root / project).lexically_normal();
+      const std::filesystem::path real = (project_cache_root / cache.name).lexically_normal();
+      if (real.parent_path() != project_cache_root) {
+        throw std::runtime_error("cache path escapes project cache root: '" + cache.name + "'");
+      }
       std::filesystem::create_directories(real, error);
       if (error) throw std::runtime_error("could not create the cache '" + cache.name + "'");
       if (sandboxed) {
@@ -1121,44 +1183,48 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     return finish(CiRunStatus::Error, std::string("cache: ") + error.what());
   }
 
-  // D6/WP3: the service tree a step must never see or write directly,
-  // regardless of where the scratch physically lives — this is what makes the
-  // checkout and a declared cache "the only places a step can write" actually
-  // true, not just documented. Built once per run (not per step, though
-  // enterSandbox applies it fresh in every step's own namespace): the caller's
-  // service paths (on the primary: the private state root, Pages, and the
-  // bare-repository root), the CI build root (sibling runs' scratch), and the
-  // cache root (other projects' caches — this project's own is exempted via
-  // the bind above). Only non-empty, existing paths matter; enterSandbox
-  // silently skips the rest.
-  SandboxMounts sandbox_mounts;
-  sandbox_mounts.cache_binds = cache_provision.mounts;
-  for (const std::filesystem::path& hidden : options.hidden_paths) {
-    if (!hidden.empty()) sandbox_mounts.hide.push_back(hidden);
-  }
-
-  // Do not mount over the whole build root: the active scratch lives beneath
-  // it and is already bound at /mnt for the step.  On GitHub-hosted Linux
-  // runners, covering that parent invalidates the descendant bind, leaving
-  // /mnt/src unreachable (and every otherwise-valid step exits 126).  Cover
-  // each sibling run instead.  They remain inaccessible while the current
-  // run's source, HOME, and TMPDIR stay available through the sanctioned bind.
-  const auto hideSiblings = [&](const std::filesystem::path& root, const std::filesystem::path& keep) {
-    if (root.empty()) return;
-    std::error_code error;
-    std::filesystem::directory_iterator iterator(root, error);
-    const std::filesystem::directory_iterator end;
-    while (!error && iterator != end) {
-      const std::filesystem::path child = iterator->path();
-      if (child != keep) sandbox_mounts.hide.push_back(child);
-      iterator.increment(error);
+  // D6/WP3 + SEC-05: the service tree a step must never see or write directly,
+  // recomputed right before every step so concurrent sibling runs or caches
+  // created mid-job are masked too. Undeclared caches of this same project are
+  // masked as well (and the whole cache_root is masked when the workflow
+  // declares no persistent caches).
+  std::set<std::filesystem::path> declared_caches;
+  if (!options.cache_root.empty()) {
+    const std::filesystem::path project_cache = (options.cache_root / job.project_name).lexically_normal();
+    for (const CiCache& cache : workflow.caches) {
+      declared_caches.insert((project_cache / cache.name).lexically_normal());
     }
+  }
+  const auto buildSandboxMounts = [&]() {
+    SandboxMounts mounts;
+    mounts.cache_binds = cache_provision.mounts;
+    for (const std::filesystem::path& hidden : options.hidden_paths) {
+      if (!hidden.empty()) mounts.hide.push_back(hidden);
+    }
+    const auto hideSiblings = [&](const std::filesystem::path& root,
+                                  const std::set<std::filesystem::path>& keep) {
+      if (root.empty()) return;
+      std::error_code error;
+      std::filesystem::directory_iterator iterator(root, error);
+      const std::filesystem::directory_iterator end;
+      while (!error && iterator != end) {
+        const std::filesystem::path child = iterator->path().lexically_normal();
+        if (keep.find(child) == keep.end()) mounts.hide.push_back(child);
+        iterator.increment(error);
+      }
+    };
+    hideSiblings(options.build_root, {scratch.lexically_normal()});
+    if (!options.cache_root.empty()) {
+      if (declared_caches.empty()) {
+        mounts.hide.push_back(options.cache_root);
+      } else {
+        const std::filesystem::path project_cache = (options.cache_root / job.project_name).lexically_normal();
+        hideSiblings(options.cache_root, {project_cache});
+        hideSiblings(project_cache, declared_caches);
+      }
+    }
+    return mounts;
   };
-  hideSiblings(options.build_root, scratch);
-  // A project can use only the caches it declares, but it must never access
-  // another project's cache tree.  Leave its own parent reachable so a
-  // declared cache bind is not obscured by the sibling masking.
-  hideSiblings(options.cache_root, options.cache_root / job.project_name);
 
   const StepHooks hooks{[&]() { sink.heartbeat(record); },
                         [&]() { return sink.leaseLost() || sink.cancelRequested(); },
@@ -1198,8 +1264,9 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         argv = step.argv;
       }
       sink.stepStarted(record, step_index);
+      const SandboxMounts step_mounts = buildSandboxMounts();
       const StepOutcome outcome =
-          executeStep(argv, work_visible, env, options, sink, step_index, bind_source, sandbox_mounts, hooks);
+          executeStep(argv, work_visible, env, options, sink, step_index, bind_source, step_mounts, hooks);
       if (outcome.execution && consistent_execution) {
         if (record.execution && record.execution != outcome.execution) {
           record.execution.reset();
@@ -1248,7 +1315,7 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         error.clear();
         std::filesystem::create_directories(outputs, error);
         const std::filesystem::path bundle = outputs / (ci_job.artifact->name + ".tar");
-        const std::string note = packArtifact(*ci_job.artifact, work, bundle, options.artifact_max_bytes);
+        const std::string note = packArtifact(*ci_job.artifact, work, bundle, options.artifact_max_bytes, hooks);
         record.artifacts.push_back(sink.putArtifact(*ci_job.artifact, bundle, note, prepared.is_release));
         std::filesystem::remove(bundle, error);
       } catch (const std::exception&) {
