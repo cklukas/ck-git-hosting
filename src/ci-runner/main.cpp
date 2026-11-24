@@ -145,6 +145,7 @@ int serve(const std::filesystem::path& config_path, bool once) {
         config.ci_artifact_max_project_bytes.value_or(static_cast<unsigned long long>(2) << 30);
     sweep.runs_keep = config.ci_runs_keep.value_or(200);
     sweep.keep_latest = config.ci_artifact_keep_latest.value_or(true);
+    if (config.ci_cache_root) sweep.cache_root = *config.ci_cache_root;
     try {
       ckgit::sweepCiArtifacts(state_root, sweep);
     } catch (const std::exception& error) {

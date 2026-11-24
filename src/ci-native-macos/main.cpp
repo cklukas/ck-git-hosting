@@ -15,6 +15,7 @@
 #include <grp.h>
 #include <iostream>
 #include <libproc.h>
+#include <map>
 #include <pwd.h>
 #include <sandbox.h>
 #include <sstream>
@@ -223,6 +224,40 @@ std::string quoted(const fs::path& path) {
   }
   return out + "\"";
 }
+struct CachedSetuidScan {
+  std::uint64_t dir_mtime = 0;
+  std::uint64_t dir_ctime = 0;
+  std::uint64_t plist_mtime = 0;
+  std::vector<fs::path> denied;
+};
+const std::vector<fs::path>& cachedSetuidExecutables(const fs::path& root) {
+  static std::map<fs::path, CachedSetuidScan> cache;
+  struct stat st{};
+  check(::lstat(root.c_str(), &st) == 0, "cannot stat native executable tree");
+  const auto mtime = static_cast<std::uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ull +
+                     static_cast<std::uint64_t>(st.st_mtimespec.tv_nsec);
+  const auto ctime = static_cast<std::uint64_t>(st.st_ctimespec.tv_sec) * 1000000000ull +
+                     static_cast<std::uint64_t>(st.st_ctimespec.tv_nsec);
+  std::uint64_t plist_mtime = 0;
+  struct stat plist_st{};
+  if (::lstat((root / "Contents" / "version.plist").c_str(), &plist_st) == 0) {
+    plist_mtime = static_cast<std::uint64_t>(plist_st.st_mtimespec.tv_sec) * 1000000000ull +
+                  static_cast<std::uint64_t>(plist_st.st_mtimespec.tv_nsec);
+  }
+  const auto it = cache.find(root);
+  if (it != cache.end() && it->second.dir_mtime == mtime && it->second.dir_ctime == ctime &&
+      it->second.plist_mtime == plist_mtime) {
+    return it->second.denied;
+  }
+  CachedSetuidScan scan{mtime, ctime, plist_mtime, {}};
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    struct stat entry_st{};
+    check(::lstat(entry.path().c_str(), &entry_st) == 0, "cannot audit native executable tree");
+    if (S_ISREG(entry_st.st_mode) && (entry_st.st_mode & (S_ISUID | S_ISGID)))
+      scan.denied.push_back(entry.path());
+  }
+  return cache.insert_or_assign(root, std::move(scan)).first->second.denied;
+}
 std::string policy(const fs::path& workspace, const std::vector<fs::path>& tools) {
   std::string p = "(version 1)\n(deny default)\n(allow process-fork)\n(allow sysctl-read)\n(allow signal (target children))\n";
   const std::vector<fs::path> reads{"/System", "/usr/bin", "/usr/lib", "/usr/libexec", "/usr/share", "/bin", "/sbin", "/private/var/db/dyld"};
@@ -236,14 +271,10 @@ std::string policy(const fs::path& workspace, const std::vector<fs::path>& tools
   for (const auto& path : executable) {
     check(fs::canonical(path) == path, "toolchain path must be canonical");
     p += "(allow file-read* process-exec (subpath " + quoted(path) + "))\n";
-    // Never let a set-ID executable change membership. Toolchains are trusted,
-    // operator-managed inputs; scan at each step so updates are revalidated.
-    for (const auto& entry : fs::recursive_directory_iterator(path)) {
-      struct stat st{};
-      check(::lstat(entry.path().c_str(), &st) == 0, "cannot audit native executable tree");
-      if (S_ISREG(st.st_mode) && (st.st_mode & (S_ISUID | S_ISGID)))
-        p += "(deny process-exec (literal " + quoted(entry.path()) + "))\n";
-    }
+    // Never let a set-ID executable change membership. Cache the scan per
+    // canonical toolchain root and invalidate when its metadata changes.
+    for (const auto& denied : cachedSetuidExecutables(path))
+      p += "(deny process-exec (literal " + quoted(denied) + "))\n";
   }
   p += "(allow process-exec (subpath " + quoted(workspace) + "))\n";
   for (auto path : tools) {

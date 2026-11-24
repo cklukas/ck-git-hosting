@@ -397,6 +397,14 @@ struct CiArtifactSweepOptions {
   std::uint64_t max_project_bytes = 0;  // 0 = no per-project budget
   std::size_t runs_keep = 0;            // 0 = keep every run directory
   bool keep_latest = true;
+  // Diagnostic attempt-<n>/ directories kept per run (newest first).
+  std::size_t attempts_keep = 3;
+  // Age threshold for removing stale .rejected files from spool/working (0 = off).
+  std::uint64_t rejected_max_age_seconds = 7ULL * 24 * 3600;
+  // Optional CI cache root to sweep for expired/over-budget caches.
+  std::filesystem::path cache_root;
+  std::uint64_t cache_max_age_seconds = 30ULL * 24 * 3600;  // 0 = off
+  std::uint64_t cache_max_total_bytes = 0;                  // 0 = unlimited
 };
 std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
                              const CiArtifactSweepOptions& options);

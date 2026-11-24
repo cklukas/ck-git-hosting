@@ -13,7 +13,7 @@ namespace fs=std::filesystem;
 void require(bool yes,const char* message){if(!yes)throw std::runtime_error(message);}
 template<class F>bool rejects(F f){try{f();return false;}catch(const std::exception&){return true;}}
 int main(){try{
- const char* temp=std::getenv("TMPDIR");require(temp && fs::path(temp).root_name()==L"V:","Select explicit V: TMPDIR");auto root=ckgit::createTempDirectory(temp,"vm-config-");struct Cleanup{fs::path p;~Cleanup(){std::error_code e;fs::remove_all(p,e);}}cleanup{root};auto file=root/L"runner.ini";
+ const char* temp=std::getenv("TMPDIR");require(temp && fs::path(temp).is_absolute() && !fs::path(temp).root_name().empty(),"Select explicit TMPDIR");auto root=ckgit::createTempDirectory(temp,"vm-config-");struct Cleanup{fs::path p;~Cleanup(){std::error_code e;fs::remove_all(p,e);}}cleanup{root};auto file=root/L"runner.ini";
  const auto id=ckgit::HcsCiVm::freshId();require(id.size()==36 && id.find_first_not_of("0123456789abcdef-")==std::string::npos,"fresh VM GUID is not canonical");
  require(rejects([&]{ckgit::HcsCiVm::confirmedAbsent("not-a-guid");}),"invalid recovery identity accepted");
  const std::string base="schema_version=1\nserver=ckgit@example.invalid\nname=test-runner\nci_build_root=V:/tmp/test-runner\n";

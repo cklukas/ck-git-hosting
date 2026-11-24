@@ -40,11 +40,22 @@ CiRunRecord executeWindowsHcsJob(const CiPreparedJob& prepared,const CiExecution
  if(options.allow_network || !options.cache_root.empty() || options.keep_scratch)throw std::runtime_error("HCS jobs require offline disposable storage with no shared cache");
  auto disks=images.createWorkspace(options.build_root);const auto root=disks.os_disk.parent_path();
  CiRunRecord record;record.run_id=prepared.job.job_id;record.parent_run_id=prepared.job.parent_run_id;record.workflow_job=prepared.job.workflow_job;record.project_name=prepared.job.project_name;record.ref=prepared.job.ref;record.commit_id=prepared.job.commit_id;record.attempt=prepared.job.attempt;record.runner=options.runner;record.status=CiRunStatus::Running;record.started_epoch_seconds=epoch();
- const CiExecutionReport execution{"windows","x64","hyperv-hcs","denied",static_cast<std::uint64_t>(disks.memory_mb)*1024*1024,0,options.timeout_seconds};
+#if defined(_M_ARM64) || defined(__aarch64__)
+ const std::string architecture="arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+ const std::string architecture="x64";
+#else
+ const std::string architecture="x86";
+#endif
+ const CiExecutionReport execution{"windows",architecture,"hyperv-hcs","denied",static_cast<std::uint64_t>(disks.memory_mb)*1024*1024,0,options.timeout_seconds};
  std::string phase="source preparation";
- // The host owns the wall clock. A compromised guest may keep emitting valid
- // heartbeats or ignore cancellation, so guest-side step timeouts are insufficient.
- const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(options.timeout_seconds);
+ // The host owns the outer wall clock (separate boot/setup budget plus per-step
+ // execution budget, matching Linux/macOS/LPAC per-step semantics) while the
+ // guest enforces the per-step timeout_seconds limit on each individual step.
+ std::size_t total_steps=0;
+ for(const auto& j:prepared.workflow.jobs)total_steps+=j.steps.size();
+ const auto wall_budget=std::chrono::minutes(12)+std::chrono::seconds(static_cast<std::uint64_t>(options.timeout_seconds)*std::max<std::size_t>(1,total_steps));
+ const auto deadline=std::chrono::steady_clock::now()+wall_budget;
  bool timed_out=false,tearing_down=false;
  const auto check_budget=[&]{if(!tearing_down && std::chrono::steady_clock::now()>=deadline){timed_out=true;throw std::runtime_error("host VM job wall deadline exceeded");}};
  const auto host_started=record.started_epoch_seconds;record.execution=execution;ReportingSink reporting(sink,options.runner,execution,host_started,check_budget);std::unique_ptr<HcsCiVm> vm;
@@ -61,6 +72,7 @@ CiRunRecord executeWindowsHcsJob(const CiPreparedJob& prepared,const CiExecution
    else{const auto& sister=prepared.sisters.at(i-1);request={sister.name,sister.commit,sister.checkout,{}};}
    source.checkout(request,destination,keep);
    std::vector<std::string> paths;for(const auto& child:fs::directory_iterator(destination))paths.push_back(pathToUtf8(child.path().filename()));
+   if(paths.empty())paths.push_back(".");
    auto archive=inputs/pathFromUtf8("source-"+std::to_string(i)+".tar");TarPackOptions pack;pack.max_bytes=kWindowsVmSourceBytes;pack.should_continue=keep;packRegularTreeTar(destination,paths,archive,pack);archives.push_back(archive);
   }
   phase="VM startup";vm=std::make_unique<HcsCiVm>(disks,keep);

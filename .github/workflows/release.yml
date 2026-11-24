@@ -73,15 +73,17 @@ jobs:
           chmod 1777 "$RUNNER_TEMP"
           su ci -c "make BUILD_ROOT=\"$RUNNER_TEMP\" BUILD_DIR=\"$RUNNER_TEMP/build\" all check"
       - name: Package
+        id: package
         run: |
           version=${{ needs.verify-version.outputs.version }}
           sh packaging/build-deb.sh --build-dir "$RUNNER_TEMP/build" --output "$RUNNER_TEMP/dist" --version "$version"
           sh packaging/build-tarball.sh --build-dir "$RUNNER_TEMP/build" --output "$RUNNER_TEMP/dist" --platform linux-${{ matrix.arch }} --version "$version"
           ls -l "$RUNNER_TEMP/dist"
+          echo "dist=$RUNNER_TEMP/dist" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/dist/*
+          path: ${{ steps.package.outputs.dist }}/*
           if-no-files-found: error
 
   macos:
@@ -187,7 +189,7 @@ jobs:
             echo "- Linux tarballs for amd64 and arm64: \`ck-git-hosting-$version-linux-*.tar.gz\`."
             echo "- macOS client tarballs for Apple Silicon and Intel: \`ckgit-$version-macos-*.tar.gz\`."
             echo "- Source archive: \`ck-git-hosting-$version-source.tar.gz\`."
-            echo "- Windows x64 ckgit and ckdocs: portable ZIP and installers (per-user or all-users; unsigned)."
+            echo "- Windows x64 ckgit, ckdocs, and ck-git-runner: portable ZIP and installers (per-user or all-users; unsigned)."
             echo "- \`SHA256SUMS\` with checksums for every published artifact."
             echo
             echo "## Install"

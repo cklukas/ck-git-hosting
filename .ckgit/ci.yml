@@ -31,7 +31,7 @@
 # depending on anything built here.
 version: 2
 on:
-  branches: [master, windows-port-ci]
+  branches: [master]
   tags: [v*]
 jobs:
   - name: build-test-package

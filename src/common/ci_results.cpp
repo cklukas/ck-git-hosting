@@ -546,6 +546,7 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
   writeFileAtomic(directory / "outputs-committed", parent.job.commit_id + "\n");
   std::error_code error;
   std::filesystem::remove(directory / "outputs-pending", error);
+  std::filesystem::remove(policy.state_root / "ci" / "groups" / (id + ".unpublished"), error);
   for (const auto& child : children) discardCiStagedUploads(policy.state_root, project, child.job_id);
   return stored;
 }

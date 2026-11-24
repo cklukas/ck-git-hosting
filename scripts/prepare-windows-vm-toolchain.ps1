@@ -10,15 +10,16 @@ param(
  [string]$GuestSettings
 )
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
-if(!(Test-Path V:\ -PathType Container)){throw 'Development drive V: unavailable'}
 $selectedPaths=@($Source,$Destination,$Scratch)
 if($GuestSettings){$selectedPaths+= $GuestSettings}
 foreach($path in $selectedPaths) {
- if(![IO.Path]::IsPathRooted($path) -or [IO.Path]::GetPathRoot($path) -ne 'V:\'){throw 'Select explicit V: source, destination and scratch paths'}
+ $root=[IO.Path]::GetPathRoot($path)
+ if(![IO.Path]::IsPathRooted($path) -or $root -notmatch '^[A-Za-z]:\\$'){throw 'Select explicit local drive source, destination and scratch paths'}
  $parent=$path
  while($parent -and !(Test-Path -LiteralPath $parent)){$parent=[IO.Path]::GetDirectoryName($parent)}
  while($parent){if((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected preparation path'};$parent=[IO.Path]::GetDirectoryName($parent)}
 }
+$destDrive=[IO.Path]::GetPathRoot($Destination).Substring(0,1)
 if(!(Test-Path -LiteralPath $Source -PathType Container) -or !(Test-Path -LiteralPath $Scratch -PathType Container)){throw 'Source and private scratch must exist'}
 $guestLines=$null
 if($GuestSettings){
@@ -52,7 +53,7 @@ New-Item -ItemType Directory -Path $mount|Out-Null
 @{schema=1;owner='ckgit-windows-vm-toolchain';nonce=$nonce;created_utc=[DateTime]::UtcNow.ToString('o')}|ConvertTo-Json|Set-Content (Join-Path $Destination 'owner.json')
 $started=[DateTime]::UtcNow;$timer=[Diagnostics.Stopwatch]::StartNew();$mounted=$false;$status='failed';$failure=''
 try {
- if((Get-Volume -DriveLetter V).SizeRemaining -lt 80GB){throw 'Insufficient V: space for one reviewed SDK disk plus reserve'}
+ if((Get-Volume -DriveLetter $destDrive).SizeRemaining -lt 80GB){throw "Insufficient ${destDrive}: space for one reviewed SDK disk plus reserve"}
  New-VHD -Path $vhd -Dynamic -SizeBytes 40GB -BlockSizeBytes 2MB|Out-Null
  $disk=Mount-VHD -Path $vhd -NoDriveLetter -PassThru|Get-Disk;$mounted=$true
  if($disk.PartitionStyle -ne 'RAW'){throw 'New SDK disk is not blank'}
@@ -85,7 +86,7 @@ public static class VmSdkCopy {
   Parallel.ForEach(files,new ParallelOptions{MaxDegreeOfParallelism=6},file=>{
    var relative=file.Substring(source.TrimEnd('\\').Length+1);var output=Path.Combine(destination,relative);
    var inputHash=Hash(file);File.Copy(file,output,false);if(Hash(output)!=inputHash)throw new Exception("SDK copy identity mismatch");
-   if(relative!="toolchain.sha256" && relative!="toolchain-build.json" && relative!=".orthomap-owner.json")records.Add(inputHash+"  "+relative.Replace('\\','/'));
+   if(relative!="toolchain.sha256" && relative!="toolchain-build.json")records.Add(inputHash+"  "+relative.Replace('\\','/'));
    int count=Interlocked.Increment(ref completed);if(count%2000==0)Console.WriteLine("Verified SDK files="+count);
   });
   // The admitted inventory is PowerShell WriteAllLines: Windows CRLF and UTF-8 without BOM.

@@ -164,12 +164,12 @@
 - **Details:** Installer and registration script allow `_` in service names, while `ck-ci-runner-windows` rejects `_` at startup.
 - **Fix:** Align both validators to the exact same character set.
 
-### `CI-12` `[ ]` `[P2]` Global spool-lock scalability cliff (`O(N_children × N_projects × N_runs)` under `LOCK_EX`)
+### `CI-12` `[x]` `[P2]` Global spool-lock scalability cliff (`O(N_children × N_projects × N_runs)` under `LOCK_EX`)
 - **Location:** `src/common/ci_store.cpp:654, 841, 1695, 1743, 1783-1814` (`listCiUnpublishedWorkflows`), `src/common/ci_gateway.cpp:178`
 - **Details:** `listCiUnpublishedWorkflows` walks every project and every historical run directory under `ci/runs/` while holding `LOCK_EX(spool_fd)`, called from `claimCiJob`, `supersedeCiJobs`, and inside per-child loops in `reconcileWorkflowGroups` and `enqueueCiWorkflowJobs`.
 - **Fix:** Track active/unpublished multi-job workflows via `ci/groups/*.ini` directly (removing the full `ci/runs/` directory walk).
 
-### `CI-13` `[ ]` `[P2]` Timeout scope, execution report, and cache discrepancies across OS runners
+### `CI-13` `[x]` `[P2]` Timeout scope, execution report, and cache discrepancies across OS runners
 - **Location:** `src/ci-vm-windows/executor.cpp:42, 46`, `src/ci-vm-host-macos/result_relay.cpp:97, 149`, `src/common/ci_types.cpp:24`, `src/common/ci_runner.cpp:460`, `src/common/windows_ci_executor.cpp:104-112, 318-322`
 - **Details:**
   - Windows HCS enforces `timeout_seconds` as a whole-job wall clock (including up to 10-min VM boot) instead of per-step like Linux/macOS/LPAC; hardcodes arch `"x64"`.
@@ -178,17 +178,17 @@
   - Windows LPAC cache writeback (`remove_all` + `copyTree`) is non-atomic (cancel mid-writeback destroys cache) and hardcodes `"windows-x64-v2"`.
 - **Fix:** Align timeout semantics (separate boot budget from per-step timeout), populate full execution reports on all backends, fix `max_file_bytes`, and stage LPAC cache writeback atomically.
 
-### `CI-14` `[ ]` `[P2]` Windows LPAC/HCS fail on Git symlinks and empty `mode: archive` trees
+### `CI-14` `[x]` `[P2]` Windows LPAC/HCS fail on Git symlinks and empty `mode: archive` trees
 - **Location:** `src/common/windows_ci_executor.cpp:168, 302`, `src/ci-vm-windows/executor.cpp:62-63`, `src/ci-vm-windows/guest_executor.cpp:23, 71`, `src/archive/tar.cpp:173`
 - **Details:** Repositories containing symlinks or an empty archive tree hard-fail on Windows LPAC/HCS (while succeeding on Linux/macOS).
 - **Fix:** Handle empty archive trees cleanly and provide clear diagnostics (or documented policy) for symlink entries.
 
-### `CI-15` `[ ]` `[P2]` macOS native runner recursively scans `/bin`, `/usr/bin`, and `Xcode.app` on every step
+### `CI-15` `[x]` `[P2]` macOS native runner recursively scans `/bin`, `/usr/bin`, and `Xcode.app` on every step
 - **Location:** `src/ci-native-macos/main.cpp:241, 324` (`policy`)
 - **Details:** Walks the entire `--toolchain` tree via `recursive_directory_iterator` on every step invocation to emit per-file setuid Seatbelt denials.
 - **Fix:** Cache the setuid scan per daemon startup (or per toolchain mtime/fingerprint) instead of re-walking tens of thousands of Xcode files per step.
 
-### `CI-16` `[ ]` `[P2]` Hardcoded personal workstation drives/volumes and project names in runner code & scripts
+### `CI-16` `[x]` `[P2]` Hardcoded personal workstation drives/volumes and project names in runner code & scripts
 - **Location:** `src/ci-native-macos/setup.inc:55-59`, `src/ci-vm-windows/storage.cpp:20`, `scripts/prepare-windows-vm-base.ps1:13-15`, `scripts/prepare-windows-vm-toolchain.ps1:13-17, 88`, `scripts/register-windows-vm-socket.ps1:8`, `scripts/setup-windows-hcs.ps1:19-23, 61`, `scripts/docs-web-screenshots.sh:43-52`, `.github/workflows/windows.yml:38-50`
 - **Details:**
   - `/Volumes/S8T/tmp` and `/Volumes/PRO-BLADE/tmp` hardcoded in `setup.inc` and `docs-web-screenshots.sh`.
@@ -197,12 +197,12 @@
   - Single hardcoded Windows Enterprise Evaluation `license.rtf` SHA-256 (`6b5d4b32...`) and WIM index 1 in `setup-windows-hcs.ps1:61`.
 - **Fix:** Make work/image roots configurable via CLI/config with safe defaults, parameterize `-ImageIndex` and `-ExpectedLicenseSha256`, and remove unrelated project filenames.
 
-### `CI-17` `[ ]` `[P2]` Distro-neutral installer & tarball script rough edges
+### `CI-17` `[x]` `[P2]` Distro-neutral installer & tarball script rough edges
 - **Location:** `packaging/install.sh:296`, `packaging/uninstall.sh:89`, `packaging/build-tarball.sh:20, 72-90`, `packaging/update-cli.sh:27-29, 62-75`
 - **Details:** `install.sh` and `uninstall.sh` hardcode `ssh.service` without `sshd.service` fallback (breaking Fedora/RHEL/Arch); `build-tarball.sh` omits `ck-git-runner.service` and misstates `--client-only` contents; `update-cli.sh` builds `ckdocs` without installing it and lacks `$# -ge 2` guards before `shift 2`.
 - **Fix:** Add `ssh.service` / `sshd.service` fallback, include `ck-git-runner.service`, install `ckdocs` alongside `ckgit` in `update-cli.sh`, and guard option shifts.
 
-### `CI-18` `[ ]` `[P2]` `Makefile` vs. `CMakeLists.txt` target/test/version divergence & workflow cleanups
+### `CI-18` `[x]` `[P2]` `Makefile` vs. `CMakeLists.txt` target/test/version divergence & workflow cleanups
 - **Location:** `Makefile:192, 257-272`, `CMakeLists.txt:70, 131`, `.github/workflows/release.yml:84, 190`, `.ckgit/ci.yml:34`
 - **Details:**
   - `Makefile` does not build `ckgit-macos-native` / `ckgit-macos-vm`; `CMakeLists.txt` omits 15/16 integration scripts, Linux `install()` rules, macOS `ckgit-macos-native` install, and git/`.ckgit/build-commit` version derivation.
@@ -210,7 +210,7 @@
   - `.ckgit/ci.yml:34` still includes stale branch `windows-port-ci`.
 - **Fix:** Align `CMakeLists.txt` version derivation and install targets, fix `release.yml` artifact upload path and release notes, and drop `windows-port-ci` from `.ckgit/ci.yml`.
 
-### `CI-19` `[ ]` `[P2]` `sweepCiArtifacts` leaves caches, attempt retries, and `.rejected` files unbounded
+### `CI-19` `[x]` `[P2]` `sweepCiArtifacts` leaves caches, attempt retries, and `.rejected` files unbounded
 - **Location:** `src/common/ci_store.cpp:696, 725, 919, 1975-2163` (`sweepCiArtifacts`)
 - **Details:** Persistent `ci_cache_root` directories, `ci/runs/.../attempt-<n>/` retry logs, `.rejected` spool/working files, and old releases are never pruned.
 - **Fix:** Add bounded retention/pruning for attempt dirs, `.rejected` files, and optional cache TTL/quota (`WP6`).

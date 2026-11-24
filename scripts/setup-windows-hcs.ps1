@@ -10,30 +10,32 @@ param(
  [ValidatePattern('^[a-f0-9]{64}$')][string]$IsoSha256,
  [string]$SdkDisk,
  [ValidatePattern('^[a-f0-9]{64}$')][string]$AcceptedLicenseSha256,
+ [ValidatePattern('^(|[a-f0-9]{64})$')][string]$ExpectedLicenseSha256='',
+ [ValidateRange(1,64)][int]$ImageIndex=1,
  [ValidateRange(2048,32768)][int]$MemoryMB=8192,
  [ValidateRange(1,16)][int]$Processors=4,
  [ValidateRange(10,2048)][int]$WorkDiskGiB=120,
  [ValidateRange(1,4096)][int]$MinimumFreeGiB=20
 )
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
-if(!(Test-Path -LiteralPath 'V:\' -PathType Container)){throw 'The Windows HCS backend currently requires V:'}
 $admin=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if(!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Image provisioning requires an elevated administrator PowerShell'}
-function Check-VPath([string]$Path,[bool]$MustExist) {
- if(!$Path -or ![IO.Path]::IsPathRooted($Path) -or [IO.Path]::GetPathRoot($Path) -ne 'V:\'){throw 'Choose absolute V: paths for image inputs, destination and scratch'}
+function Check-LocalPath([string]$Path,[bool]$MustExist) {
+ if(!$Path -or ![IO.Path]::IsPathRooted($Path) -or [IO.Path]::GetPathRoot($Path) -notmatch '^[A-Za-z]:\\$'){throw 'Choose absolute local drive paths for image inputs, destination and scratch'}
  if($MustExist -and !(Test-Path -LiteralPath $Path)){throw 'A selected path does not exist'}
  $p=[IO.Path]::GetFullPath($Path); while($p -and !(Test-Path -LiteralPath $p)){$p=[IO.Path]::GetDirectoryName($p)}
  while($p){if((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'A selected path has a reparse-point ancestor'};$p=[IO.Path]::GetDirectoryName($p)}
 }
-Check-VPath $Destination ($Phase -eq 'Complete'); Check-VPath $Scratch $true
+Check-LocalPath $Destination ($Phase -eq 'Complete'); Check-LocalPath $Scratch $true
 if(!(Test-Path -LiteralPath $Scratch -PathType Container)){throw 'Scratch must be an existing private directory'}
 $env:TEMP=$Scratch; $env:TMP=$Scratch; $env:TMPDIR=$Scratch
 $Destination=[IO.Path]::GetFullPath($Destination)
+$destDrive=[IO.Path]::GetPathRoot($Destination).Substring(0,1)
 if($Phase -eq 'Prepare') {
  if(!$Iso -or !$IsoSha256){throw 'Prepare requires -Iso and -IsoSha256'}
- Check-VPath $Iso $true
+ Check-LocalPath $Iso $true
  if(Test-Path -LiteralPath $Destination){throw 'Choose a new destination; existing images are never modified'}
- & (Join-Path $PSScriptRoot 'prepare-windows-vm-base.ps1') -Iso $Iso -IsoSha256 $IsoSha256 -Destination $Destination -Scratch $Scratch
+ & (Join-Path $PSScriptRoot 'prepare-windows-vm-base.ps1') -Iso $Iso -IsoSha256 $IsoSha256 -Destination $Destination -Scratch $Scratch -ImageIndex $ImageIndex
  $record=Get-Content -LiteralPath (Join-Path $Destination 'base-expansion.json') -Raw | ConvertFrom-Json
  if($record.status -cne 'expanded-unbooted-awaiting-license-and-guest-agent'){throw 'Offline image preparation did not complete'}
  $preparedHash=(Get-FileHash -LiteralPath (Join-Path $Destination 'os.vhdx') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -44,7 +46,7 @@ if($Phase -eq 'Prepare') {
  return
 }
 if(!$SdkDisk -or !$AcceptedLicenseSha256){throw 'Complete requires -SdkDisk and the reviewed -AcceptedLicenseSha256'}
-Check-VPath $SdkDisk $true
+Check-LocalPath $SdkDisk $true
 $record=Get-Content -LiteralPath (Join-Path $Destination 'base-expansion.json') -Raw | ConvertFrom-Json
 $owner=Get-Content -LiteralPath (Join-Path $Destination 'owner.json') -Raw | ConvertFrom-Json
 if($owner.owner -cne 'ckgit-windows-vm-base' -or $owner.nonce -cnotmatch '^[a-f0-9]{32}$'){throw 'Destination is not an owned HCS image preparation'}
@@ -56,9 +58,7 @@ $preparedHashPath=Join-Path $Destination 'prepared-os.sha256'
 if(!(Test-Path -LiteralPath $preparedHashPath -PathType Leaf)){throw 'Prepared OS hash record is absent'}
 $preparedHash=[IO.File]::ReadAllText($preparedHashPath).Trim()
 if($preparedHash -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $os -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preparedHash){throw 'Prepared OS image differs from the verified expansion'}
-# The current host-check binary admits this specific, previously qualified
-# evaluation image. Do not claim support for other Windows licenses/images.
-if($actualLicense -cne '6b5d4b32236a921bacdefe19852ec0699ca2eacd72d4e57f50a2de06ede21c8e'){throw 'This HCS preview supports only the qualified Windows Enterprise Evaluation license'}
+if($ExpectedLicenseSha256 -and $actualLicense -cne $ExpectedLicenseSha256){throw 'Reviewed license hash differs from -ExpectedLicenseSha256'}
 $installRoot=Split-Path -Parent $PSScriptRoot
 $binaryRoot=$installRoot
 # The installer keeps executables beside hcs/; the portable ZIP uses bin/.
@@ -68,7 +68,7 @@ $hostCheck=Join-Path $binaryRoot 'ckgit-windows-vm-host-check.exe'
 foreach($p in @($guest,$hostCheck,$SdkDisk)){if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Installed HCS binaries and SDK disk must exist'}}
 $work=Join-Path $Destination 'work-template.vhdx'; $profile=Join-Path $Destination 'images.ini'; $accept=Join-Path $Destination 'windows-license-acceptance.json'
 foreach($p in @($work,$profile,$accept,(Join-Path $Destination 'guest-installed.json'))){if(Test-Path -LiteralPath $p){throw 'Preparation already started; inspect the destination instead of overwriting it'}}
-if((Get-Volume -DriveLetter V).SizeRemaining -lt ([long]$MinimumFreeGiB * 1GB)){throw 'Insufficient free space for the selected reserve; image is not admitted'}
+if((Get-Volume -DriveLetter $destDrive).SizeRemaining -lt ([long]$MinimumFreeGiB * 1GB)){throw 'Insufficient free space for the selected reserve; image is not admitted'}
 # Never attach or detach an image that is already in use by any VM or task.
 if((Get-VHD -Path $os).Attached -or (Get-VHD -Path $SdkDisk).Attached){throw 'Selected OS or SDK disk is already attached; no disk was modified'}
 # Validate the operator-prepared SDK disk before touching the new OS disk.

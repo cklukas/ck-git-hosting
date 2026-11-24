@@ -18,12 +18,10 @@ if(!(Get-Command Get-FileHash -ErrorAction SilentlyContinue)){
   [PSCustomObject]@{Algorithm=$Algorithm;Hash=$hash;Path=$full}
  }
 }
-if(!(Test-Path -LiteralPath 'V:\' -PathType Container)){throw 'V: is required'}
 $ScriptsDir=(Resolve-Path -LiteralPath $ScriptsDir).Path
-if([IO.Path]::GetPathRoot($TestRoot) -ne 'V:\' -and $env:TMPDIR -and [IO.Path]::GetPathRoot($env:TMPDIR) -eq 'V:\'){$TestRoot=$env:TMPDIR}
 New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
 $TestRoot=(Resolve-Path -LiteralPath $TestRoot).Path
-if([IO.Path]::GetPathRoot($TestRoot) -ne 'V:\'){throw 'Select a V: test root'}
+if([IO.Path]::GetPathRoot($TestRoot) -notmatch '^[A-Za-z]:\\$'){throw 'Select a local drive test root'}
 $fixture=Join-Path $TestRoot ('hcs-setup-test-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $oldTemp=$env:TEMP; $oldTmp=$env:TMP; $oldTmpdir=$env:TMPDIR

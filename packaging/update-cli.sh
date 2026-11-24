@@ -24,9 +24,9 @@ want_tag=''
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --tag) want_tag=$2; shift 2 ;;
-    --prefix) prefix=$2; shift 2 ;;
-    --build-root) build_root=$2; shift 2 ;;
+    --tag) [ $# -ge 2 ] || { echo "update-cli.sh: --tag requires a value" >&2; exit 2; }; want_tag=$2; shift 2 ;;
+    --prefix) [ $# -ge 2 ] || { echo "update-cli.sh: --prefix requires a value" >&2; exit 2; }; prefix=$2; shift 2 ;;
+    --build-root) [ $# -ge 2 ] || { echo "update-cli.sh: --build-root requires a value" >&2; exit 2; }; build_root=$2; shift 2 ;;
     -h|--help) echo "usage: update-cli.sh [--tag TAG] [--prefix DIR] [--build-root DIR]"; exit 0 ;;
     *) echo "update-cli.sh: unknown option $1" >&2; exit 2 ;;
   esac
@@ -63,14 +63,23 @@ build_version=$(cat "$(find "$work" -name build-version | head -1)" 2>/dev/null 
     ${build_version:+CKGIT_BUILD_VERSION="$build_version"} client ) \
   || fail "building ckgit from the release source failed"
 bin="$build_root/build/bin/ckgit"
+docs_bin="$build_root/build/bin/ckdocs"
 [ -x "$bin" ] || fail "client build produced no ckgit binary"
 
-# 3. Install.
-if install -m 0755 "$bin" "$prefix/ckgit" 2>/dev/null; then
-  :
-else
-  printf 'update-cli: %s is not writable; installing with sudo\n' "$prefix"
-  sudo install -m 0755 "$bin" "$prefix/ckgit"
+# 3. Install ckgit (and ckdocs when produced by the client target).
+install_bin() {
+  src=$1
+  name=$2
+  if install -m 0755 "$src" "$prefix/$name" 2>/dev/null; then
+    :
+  else
+    printf 'update-cli: %s is not writable; installing %s with sudo\n' "$prefix" "$name"
+    sudo install -m 0755 "$src" "$prefix/$name"
+  fi
+  printf 'update-cli: installed %s to %s/%s\n' "$name" "$prefix" "$name"
+}
+install_bin "$bin" ckgit
+if [ -x "$docs_bin" ]; then
+  install_bin "$docs_bin" ckdocs
 fi
-printf 'update-cli: installed ckgit to %s/ckgit\n' "$prefix"
 "$prefix/ckgit" --version 2>/dev/null | head -1 || true

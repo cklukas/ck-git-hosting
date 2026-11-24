@@ -39,23 +39,13 @@ fi
   exit 1
 }
 
-case "$(uname -s)" in
-  Darwin)
-    # Prefer /Volumes/S8T/tmp on the development Mac; fall back to /Volumes/PRO-BLADE/tmp.
-    if [ -d /Volumes/S8T/tmp ] && mount | grep -q '^/dev/.* on /Volumes/S8T '; then
-      temporary_parent=/Volumes/S8T/tmp
-    elif [ -d /Volumes/PRO-BLADE/tmp ] && mount | grep -q '^/dev/.* on /Volumes/PRO-BLADE '; then
-      temporary_parent=/Volumes/PRO-BLADE/tmp
-    else
-      echo "Neither /Volumes/S8T/tmp nor /Volumes/PRO-BLADE/tmp is mounted." >&2
-      exit 1
-    fi
-    ;;
-  *)
-    temporary_parent=${TMPDIR:-/tmp}
-    [ -d "$temporary_parent" ] || { echo "Temporary directory does not exist: $temporary_parent" >&2; exit 1; }
-    ;;
-esac
+if [ -n "${TMPDIR:-}" ]; then
+  temporary_parent=$TMPDIR
+  [ -d "$temporary_parent" ] || { echo "Temporary directory does not exist: $temporary_parent" >&2; exit 1; }
+else
+  temporary_parent=/tmp
+  [ -d "$temporary_parent" ] || { echo "Temporary directory does not exist: $temporary_parent" >&2; exit 1; }
+fi
 
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 started_epoch=$(date +%s)

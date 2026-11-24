@@ -18,7 +18,7 @@ namespace {
 std::uint64_t now(){return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());}
 std::string upper(std::string s){for(auto& c:s)if(c>='a'&&c<='z')c=static_cast<char>(c-'a'+'A');return s;}
 std::string variable(std::string prefix,std::string s){s=upper(s);for(auto& c:s)if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')))c='_';return prefix+s;}
-void ordinary(const fs::path& p){auto attributes=GetFileAttributesW(p.c_str());if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))throw std::runtime_error("missing or redirected guest job operand");}
+void ordinary(const fs::path& p){auto attributes=GetFileAttributesW(p.c_str());if(attributes==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("missing guest job operand: "+pathToUtf8(p));if(attributes&FILE_ATTRIBUTE_REPARSE_POINT)throw std::runtime_error("symbolic links / reparse points are not permitted in Windows CI workspaces: "+pathToUtf8(p));}
 fs::path below(const fs::path& root,const fs::path& relative){if(relative.is_absolute() || relative.has_root_path())throw std::runtime_error("guest job path must be relative");auto p=root;for(const auto& part:relative){if(part=="..")throw std::runtime_error("guest job operand escapes checkout");p/=part;ordinary(p);}return p;}
 void tree(const fs::path& root){ordinary(root);for(const auto& entry:fs::recursive_directory_iterator(root))ordinary(entry.path());}
 std::string substitute(std::string value,const fs::path& tools){std::size_t offset=0;auto replacement=pathToUtf8(tools);while((offset=value.find("${TOOLS}",offset))!=std::string::npos){value.replace(offset,8,replacement);offset+=replacement.size();}return value;}

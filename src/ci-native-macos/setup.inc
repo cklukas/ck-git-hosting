@@ -50,13 +50,16 @@ int setup(int argc, char** argv) {
   check(::lstat(runner.identity->c_str(), &key) == 0 && S_ISREG(key.st_mode) && key.st_uid == broker_uid && !(key.st_mode & 0077),
         "runner key must be private and owned by the broker account");
   check(!runner.cache_root, "native runner does not support shared caches");
-  // Require an explicitly selected scratch volume. Never silently use the system disk.
+  // Require an explicitly selected mounted volume under /Volumes/ so CI scratch
+  // stays off the system disk without hardcoding specific volume names.
   fs::path volume;
-  for (const fs::path& candidate : {fs::path("/Volumes/S8T"),fs::path("/Volumes/PRO-BLADE")}) {
-    const auto prefix = (candidate / "tmp").string()+"/";
-    if (work.string().starts_with(prefix)) volume = candidate;
+  const std::string work_str = work.string();
+  if (work_str.starts_with("/Volumes/")) {
+    const auto slash = work_str.find('/', 9);
+    if (slash != std::string::npos && slash > 9) volume = work_str.substr(0, slash);
   }
-  check(!volume.empty() && fs::canonical(volume) == volume && fs::exists(volume), "native work root must be on mounted S8T/tmp or PRO-BLADE/tmp");
+  check(!volume.empty() && fs::canonical(volume) == volume && fs::exists(volume),
+        "native work root must be beneath a mounted volume under /Volumes/<volume>/...");
   struct stat volume_stat{}, parent_stat{};
   check(::stat(volume.c_str(),&volume_stat) == 0 && ::stat(volume.parent_path().c_str(),&parent_stat) == 0 &&
         volume_stat.st_dev != parent_stat.st_dev, "selected native scratch volume is not mounted");

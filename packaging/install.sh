@@ -293,7 +293,7 @@ steps() {
     elif [ -d /etc/ssh/sshd_config.d ] && grep -q 'sshd_config\.d' /etc/ssh/sshd_config 2>/dev/null; then
       act "write $sshd_dropin (Match User ckgit: root-owned AuthorizedKeysFile, no forwarding, no PTY)" write_sshd_dropin
       act 'validate the complete sshd configuration with sshd -t' validate_sshd
-      act 'systemctl reload ssh.service' systemctl reload ssh.service
+      act 'reload ssh/sshd systemd service' sh -c 'systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service'
     else
       printf '  ! /etc/ssh/sshd_config does not include sshd_config.d; add the Match User ckgit block manually (see docs/operations)\n'
     fi

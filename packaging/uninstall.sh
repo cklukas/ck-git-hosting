@@ -86,7 +86,7 @@ remove_path() {
 
 reload_sshd() {
   if sshd -t; then
-    systemctl reload ssh.service
+    systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service
   else
     fail "sshd -t failed after removing the drop-in; review /etc/ssh before reloading"
   fi

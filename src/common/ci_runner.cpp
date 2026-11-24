@@ -529,7 +529,8 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
       const std::string architecture = "x64";
 #endif
       if (result.exit_code != 126)
-        outcome.execution = CiExecutionReport{"macos", architecture, "seatbelt", "denied", 0, 0, options.timeout_seconds};
+        outcome.execution = CiExecutionReport{"macos", architecture, "seatbelt", "denied",
+                                              16ull * 1024 * 1024 * 1024, 256, options.timeout_seconds};
       return outcome;
     } catch (const std::exception& error) {
       // Resource limits (e.g. 256 processes / 16 GiB RAM) and supervisor errors

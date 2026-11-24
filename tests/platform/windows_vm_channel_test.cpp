@@ -17,7 +17,7 @@ template<class F>bool rejects(F f){try{f();return false;}catch(const std::except
 struct Pair{SOCKET fd[2];Pair(){require(vmTestSocketPair(fd)==0,"cannot create local test pair");}~Pair(){for(auto value:fd)if(value!=INVALID_SOCKET)closesocket(value);}};
 }
 int main(){try{
- VmTestWinsock winsock;const char* tmp=std::getenv("TMPDIR");require(tmp && fs::path(tmp).root_name()==L"V:","Select private V: TMPDIR");
+ VmTestWinsock winsock;const char* tmp=std::getenv("TMPDIR");require(tmp && fs::path(tmp).is_absolute() && !fs::path(tmp).root_name().empty(),"Select explicit TMPDIR");
  auto root=createTempDirectory(tmp,"windows-vm-channel-");struct Cleanup{fs::path p;~Cleanup(){std::error_code e;fs::remove_all(p,e);}}cleanup{root};
  CiPreparedJob job;job.job.job_id="00000000000000000001-abcdabcd";job.job.project_name="project";job.job.commit_id=std::string(40,'a');job.job.ref="refs/heads/main";job.workflow_text="version: 1\njobs:\n  - name: build\n    steps:\n      - run: [true]\n";job.workflow=parseCiWorkflow(job.workflow_text);CiRemotePolicy policy;policy.allow_network=true;
  {Pair p;CiVmChannel host(p.fd[0]),guest(p.fd[1]);std::exception_ptr error;CiVmAssignment assigned;

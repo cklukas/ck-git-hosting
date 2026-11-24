@@ -67,7 +67,31 @@ set(PORTABLE_SOURCES
 add_library(ckgit_portable STATIC ${PORTABLE_SOURCES})
 target_link_libraries(ckgit_portable PUBLIC ckgit_options)
 file(STRINGS VERSION CKGIT_RELEASE_VERSION LIMIT_COUNT 1)
-set(CKGIT_BUILD_VERSION "${CKGIT_RELEASE_VERSION}+source" CACHE STRING "Exact version stamped into the binaries")
+set(_ckgit_default_version "${CKGIT_RELEASE_VERSION}+source")
+find_package(Git QUIET)
+if(Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE _ckgit_git_short OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(_ckgit_git_short)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      OUTPUT_VARIABLE _ckgit_git_dirty OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_ckgit_git_dirty)
+      set(_ckgit_default_version "${CKGIT_RELEASE_VERSION}+g${_ckgit_git_short}-dirty")
+    else()
+      set(_ckgit_default_version "${CKGIT_RELEASE_VERSION}+g${_ckgit_git_short}")
+    endif()
+  endif()
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.ckgit/build-commit")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/.ckgit/build-commit" _ckgit_embedded_commit)
+  string(STRIP "${_ckgit_embedded_commit}" _ckgit_embedded_commit)
+  if(_ckgit_embedded_commit MATCHES "^[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]")
+    string(SUBSTRING "${_ckgit_embedded_commit}" 0 12 _ckgit_short_commit)
+    set(_ckgit_default_version "${CKGIT_RELEASE_VERSION}+g${_ckgit_short_commit}")
+  endif()
+endif()
+set(CKGIT_BUILD_VERSION "${_ckgit_default_version}" CACHE STRING "Exact version stamped into the binaries")
 target_compile_definitions(ckgit_portable PRIVATE CKGIT_BUILD_VERSION="${CKGIT_BUILD_VERSION}")
 add_subdirectory(third_party/libarchive)
 add_library(ckgit_archive STATIC src/archive/tar.cpp)
@@ -128,7 +152,7 @@ if(NOT WIN32)
     target_sources(ck-ci-runnerd PRIVATE src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp)
     # Keep the helper adjacent to the administrator and runner executables:
     # both resolve it from their own installed executable directory.
-    install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-vm ckgit-macos-vm-guest
+    install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-native ckgit-macos-vm ckgit-macos-vm-guest
       RUNTIME DESTINATION bin COMPONENT macos-vm-runner)
     install(PROGRAMS packaging/macos/install-vm-guest.sh
       DESTINATION share/ck-git-hosting/macos COMPONENT macos-vm-runner)
@@ -173,6 +197,9 @@ if(NOT WIN32)
     endif()
   endif()
   set_target_properties(post-receive PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/hooks")
+  install(TARGETS ckgit ckgit-admin ck-git-shell ck-git-hostingd ck-ci-runnerd ck-pagesd
+    RUNTIME DESTINATION bin)
+  install(TARGETS post-receive RUNTIME DESTINATION libexec/ck-git-hosting/hooks)
   if(BUILD_TESTING)
     file(GLOB UNIT_SOURCES CONFIGURE_DEPENDS tests/unit/*.cpp)
     add_executable(ckgit-unit-tests ${UNIT_SOURCES})
@@ -219,6 +246,9 @@ target_link_libraries(ckgit_docs PUBLIC ckgit_process ckgit_archive)
     src/ckdocs/mermaid/cplot/include src/ckdocs/mermaid/libcworks/include)
   add_executable(ckdocs src/ckdocs/main.cpp)
   target_link_libraries(ckdocs PRIVATE ckgit_docs ckdocs_mermaid)
+  if(NOT WIN32)
+    install(TARGETS ckdocs RUNTIME DESTINATION bin)
+  endif()
 
 if(BUILD_TESTING)
   if(WIN32)

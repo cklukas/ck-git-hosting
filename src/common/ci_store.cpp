@@ -652,35 +652,40 @@ void cancelQueuedJob(const std::filesystem::path& root, int spool, const CiJobRe
   if (::fsync(spool) != 0) fail("could not commit CI cancellation");
 }
 
-void supersedeCiJobs(const std::filesystem::path& root, int spool, int working,
-                     const CiJobRequest& request) {
-  if (request.ref.rfind("refs/heads/", 0) != 0) return;
-  if (request.auto_cancel) {
-    const auto& group = request.parent_run_id.empty() ? request.job_id : request.parent_run_id;
+void supersedeCiJobsBatch(const std::filesystem::path& root, int spool, int working,
+                          const std::vector<CiJobRequest>& requests) {
+  if (requests.empty()) return;
+  const auto& first = requests.front();
+  if (first.ref.rfind("refs/heads/", 0) != 0) return;
+  const std::string new_group = first.parent_run_id.empty() ? first.job_id : first.parent_run_id;
+  if (first.auto_cancel) {
     for (const auto& parent : listCiUnpublishedWorkflows(root)) {
-      if (parent.project_name == request.project_name && parent.ref == request.ref && parent.job_id < group)
+      if (parent.project_name == first.project_name && parent.ref == first.ref && parent.job_id < new_group)
         requestCiCancel(root, parent.project_name, parent.job_id);
     }
   }
+  bool superseded_by_newer = false;
+  std::string newer_id;
   for (const int directory : {spool, working}) {
     for (const auto& name : listNames(directory)) {
       if (!endsWith(name, ".ini")) continue;
       const auto old = readJobAt(directory, name);
-      if (!old || old->project_name != request.project_name || old->ref != request.ref ||
-          old->job_id == request.job_id) continue;
+      if (!old || old->project_name != first.project_name || old->ref != first.ref) continue;
       // A slower receive hook may enqueue an older id after a newer hook.
       const auto& old_group = old->parent_run_id.empty() ? old->job_id : old->parent_run_id;
-      const auto& new_group = request.parent_run_id.empty() ? request.job_id : request.parent_run_id;
       if (old_group == new_group) continue;
-      if (request.auto_cancel && old_group < new_group && !old->parent_run_id.empty())
+      if (first.auto_cancel && old_group < new_group && !old->parent_run_id.empty())
         requestCiCancel(root, old->project_name, old->parent_run_id);
       if (old_group > new_group) {
-        if (old->auto_cancel) cancelQueuedJob(root, spool, request, "superseded by run " + old->job_id);
+        if (old->auto_cancel && !superseded_by_newer) {
+          superseded_by_newer = true;
+          newer_id = old->job_id;
+        }
         continue;
       }
-      if (!request.auto_cancel) continue;
+      if (!first.auto_cancel) continue;
       if (directory == spool) {
-        cancelQueuedJob(root, spool, *old, "superseded by run " + request.job_id);
+        cancelQueuedJob(root, spool, *old, "superseded by run " + first.job_id);
       } else {
         const auto record = loadCiRun(root, old->project_name, old->job_id);
         if (!record || record->status == CiRunStatus::Pending || record->status == CiRunStatus::Running)
@@ -688,6 +693,17 @@ void supersedeCiJobs(const std::filesystem::path& root, int spool, int working,
       }
     }
   }
+  if (superseded_by_newer) {
+    for (const auto& request : requests) {
+      if (readJobAt(spool, request.job_id + ".ini"))
+        cancelQueuedJob(root, spool, request, "superseded by run " + newer_id);
+    }
+  }
+}
+
+void supersedeCiJobs(const std::filesystem::path& root, int spool, int working,
+                     const CiJobRequest& request) {
+  supersedeCiJobsBatch(root, spool, working, {request});
 }
 
 // Returns a lost attempt's run to Pending so the dashboard shows it waiting
@@ -1701,13 +1717,16 @@ void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spoo
       summary.heartbeat_epoch_seconds = std::max(summary.heartbeat_epoch_seconds, record->heartbeat_epoch_seconds);
       summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, record->finished_epoch_seconds);
     }
-    for (const auto& child : group.children) supersedeCiJobs(root, spool, working, child);
+    supersedeCiJobsBatch(root, spool, working, group.children);
     summary.status = done == group.children.size() ? terminal : (running ? CiRunStatus::Running : CiRunStatus::Pending);
     if (ciRunStatusIsActive(summary.status)) summary.finished_epoch_seconds = 0;
     else if (!summary.finished_epoch_seconds) summary.finished_epoch_seconds = currentEpoch();
     summary.detail = std::to_string(done) + "/" + std::to_string(group.children.size()) + " jobs completed";
     writeCiRunRecord(root, summary);
     if (!ciRunStatusIsActive(summary.status)) {
+      bool committed_missing = false;
+      (void)readCappedAt(parent_dir, "outputs-committed", 128, &committed_missing);
+      if (committed_missing) atomicWriteAt(groups, parent.job_id + ".unpublished", serializeJob(parent));
       if (::unlinkat(groups, file.c_str(), 0) != 0 && errno != ENOENT) fail("could not retire workflow journal");
       if (::fsync(groups) != 0) fail("could not commit workflow completion");
     }
@@ -1749,7 +1768,6 @@ void enqueueCiWorkflowJobs(const std::filesystem::path& state_root, const CiJobR
     atomicWriteAt(groups, parent.job_id + ".ini", bytes);
   }
   reconcileWorkflowGroups(root, ci, spool, working);
-  for (const auto& child : children) supersedeCiJobs(root, spool, working, child);
 }
 
 std::vector<CiJobRequest> loadCiWorkflowJobs(const std::filesystem::path& state_root,
@@ -1796,28 +1814,42 @@ std::vector<CiJobRequest> listCiUnpublishedWorkflows(const std::filesystem::path
   bool missing = false;
   Descriptor ci(openDirAt(root_fd, "ci", &missing));
   if (missing) return pending;
-  Descriptor runs(openDirAt(ci, "runs", &missing));
+  Descriptor groups(openDirAt(ci, "groups", &missing));
   if (missing) return pending;
-  for (const auto& project : listNames(runs)) {
-    if (!isValidProjectName(project)) continue;
-    Descriptor project_fd(openDirAt(runs, project, &missing));
-    if (missing) continue;
-    for (const auto& id : listNames(project_fd)) {
-      if (!isValidCiId(id)) continue;
-      const auto record = loadCiRun(root, project, id);
-      if (!record || !record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) continue;
-      Descriptor run(openDirAt(project_fd, id, &missing));
-      if (missing) continue;
-      (void)readCappedAt(run, "outputs-committed", 128, &missing);
-      if (!missing) continue;
-      const auto bytes = readCappedAt(run, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
-      if (missing) continue;
-      auto group = parseWorkflowGroup(bytes);
-      if (group.parent.job_id != id || group.parent.project_name != project ||
-          group.parent.commit_id != record->commit_id || group.parent.ref != record->ref)
-        fail("unpublished workflow identity mismatch");
-      pending.push_back(std::move(group.parent));
+  constexpr std::string_view kSuffix = ".unpublished";
+  for (const auto& file : listNames(groups)) {
+    if (!endsWith(file, kSuffix)) continue;
+    const std::string id = file.substr(0, file.size() - kSuffix.size());
+    if (!isValidCiId(id)) continue;
+    const auto marker = readJobAt(groups, file);
+    if (!marker || marker->job_id != id) continue;
+    const std::string& project = marker->project_name;
+    const auto record = loadCiRun(root, project, id);
+    if (!record) {
+      ::unlinkat(groups, file.c_str(), 0);
+      continue;
     }
+    if (!record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) continue;
+    Descriptor run(openRunDir(root, project, id, &missing));
+    if (missing) {
+      ::unlinkat(groups, file.c_str(), 0);
+      continue;
+    }
+    (void)readCappedAt(run, "outputs-committed", 128, &missing);
+    if (!missing) {
+      ::unlinkat(groups, file.c_str(), 0);
+      continue;
+    }
+    const auto bytes = readCappedAt(run, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
+    if (missing) {
+      ::unlinkat(groups, file.c_str(), 0);
+      continue;
+    }
+    auto group = parseWorkflowGroup(bytes);
+    if (group.parent.job_id != id || group.parent.project_name != project ||
+        group.parent.commit_id != record->commit_id || group.parent.ref != record->ref)
+      fail("unpublished workflow identity mismatch");
+    pending.push_back(std::move(group.parent));
   }
   return pending;
 }
@@ -2038,6 +2070,100 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
   Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
   lockExclusive(spool_fd);  // do not prune a graph while its children are materialized
+
+  // Prune stale .rejected queue files in spool/ and working/.
+  if (options.now_epoch_seconds != 0 && options.rejected_max_age_seconds != 0) {
+    const auto pruneRejected = [&](int dir_fd) {
+      for (const auto& name : listNames(dir_fd)) {
+        if (!endsWith(name, ".rejected")) continue;
+        struct stat st {};
+        if (::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        const auto mtime = st.st_mtime > 0 ? static_cast<std::uint64_t>(st.st_mtime) : 0;
+        if (mtime + options.rejected_max_age_seconds <= options.now_epoch_seconds) {
+          ::unlinkat(dir_fd, name.c_str(), 0);
+        }
+      }
+    };
+    pruneRejected(spool_fd);
+    bool working_missing = false;
+    Descriptor working_fd(openDirAt(ci_fd, "working", &working_missing));
+    if (!working_missing) pruneRejected(working_fd);
+  }
+
+  // Optional CI cache pruning (TTL and/or total byte budget).
+  if (!options.cache_root.empty() &&
+      (options.cache_max_total_bytes != 0 ||
+       (options.now_epoch_seconds != 0 && options.cache_max_age_seconds != 0))) {
+    std::error_code cache_ec;
+    if (std::filesystem::is_directory(options.cache_root, cache_ec) &&
+        !std::filesystem::is_symlink(options.cache_root, cache_ec)) {
+      struct CacheEntry {
+        std::filesystem::path path;
+        std::uint64_t bytes = 0;
+        std::uint64_t mtime = 0;
+        bool evicted = false;
+      };
+      std::vector<CacheEntry> caches;
+      const auto statEpoch = [](const std::filesystem::path& p) -> std::uint64_t {
+        struct stat st {};
+        if (::lstat(p.c_str(), &st) != 0 || st.st_mtime <= 0) return 0;
+        return static_cast<std::uint64_t>(st.st_mtime);
+      };
+      for (const auto& proj_entry : std::filesystem::directory_iterator(options.cache_root, cache_ec)) {
+        std::error_code entry_ec;
+        if (proj_entry.is_symlink(entry_ec) || !proj_entry.is_directory(entry_ec)) continue;
+        for (const auto& cache_entry : std::filesystem::directory_iterator(proj_entry.path(), entry_ec)) {
+          std::error_code item_ec;
+          if (cache_entry.is_symlink(item_ec) || !cache_entry.is_directory(item_ec)) continue;
+          CacheEntry ce;
+          ce.path = cache_entry.path();
+          ce.mtime = statEpoch(ce.path);
+          std::error_code walk_ec;
+          for (std::filesystem::recursive_directory_iterator it(
+                   ce.path, std::filesystem::directory_options::skip_permission_denied, walk_ec),
+               end;
+               it != end && !walk_ec; it.increment(walk_ec)) {
+            std::error_code file_ec;
+            ce.mtime = std::max(ce.mtime, statEpoch(it->path()));
+            if (!it->is_symlink(file_ec) && it->is_regular_file(file_ec)) {
+              const auto sz = it->file_size(file_ec);
+              if (!file_ec) ce.bytes += sz;
+            }
+          }
+          caches.push_back(std::move(ce));
+        }
+      }
+      if (options.now_epoch_seconds != 0 && options.cache_max_age_seconds != 0) {
+        for (auto& ce : caches) {
+          if (ce.mtime + options.cache_max_age_seconds <= options.now_epoch_seconds) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(ce.path, rm_ec);
+            if (!rm_ec) ce.evicted = true;
+          }
+        }
+      }
+      if (options.cache_max_total_bytes != 0) {
+        std::sort(caches.begin(), caches.end(), [](const CacheEntry& a, const CacheEntry& b) {
+          return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
+        });
+        std::uint64_t total = 0;
+        for (const auto& ce : caches) {
+          if (!ce.evicted) total += ce.bytes;
+        }
+        for (auto& ce : caches) {
+          if (total <= options.cache_max_total_bytes) break;
+          if (ce.evicted) continue;
+          std::error_code rm_ec;
+          std::filesystem::remove_all(ce.path, rm_ec);
+          if (!rm_ec) {
+            ce.evicted = true;
+            total = total >= ce.bytes ? total - ce.bytes : 0;
+          }
+        }
+      }
+    }
+  }
+
   const std::filesystem::path runs_root = root / "ci" / "runs";
   std::error_code ec;
   if (!std::filesystem::is_directory(runs_root, ec)) return 0;
@@ -2118,6 +2244,34 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
         }
         if ((!run.has_value() || !ciRunStatusIsActive(run->status)) && !parent_needs_results) {
           std::filesystem::remove_all(incoming, incoming_ec);
+        }
+      }
+      // Prune old retry diagnostic directories (attempt-<n>/), keeping newest attempts_keep.
+      {
+        std::vector<std::pair<unsigned long long, std::filesystem::path>> attempts;
+        std::error_code att_ec;
+        for (const auto& sub : std::filesystem::directory_iterator(project_entry.path() / id, att_ec)) {
+          std::error_code sub_ec;
+          if (sub.is_symlink(sub_ec) || !sub.is_directory(sub_ec)) continue;
+          const std::string name = sub.path().filename().string();
+          if (name.rfind("attempt-", 0) != 0 || name.size() <= 8) continue;
+          const std::string num_str = name.substr(8);
+          if (!std::all_of(num_str.begin(), num_str.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+            continue;
+          try {
+            attempts.emplace_back(std::stoull(num_str), sub.path());
+          } catch (const std::exception&) {
+          }
+        }
+        if (attempts.size() > options.attempts_keep) {
+          std::sort(attempts.begin(), attempts.end(),
+                    [](const auto& a, const auto& b) { return a.first > b.first; });
+          const bool active = active_groups.count(group_of.at(id)) != 0;
+          const std::size_t keep = active && options.attempts_keep == 0 ? 1 : options.attempts_keep;
+          for (std::size_t i = keep; i < attempts.size(); ++i) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(attempts[i].second, rm_ec);
+          }
         }
       }
       const std::filesystem::path art_dir = project_entry.path() / id / "artifacts";
@@ -2377,6 +2531,14 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
   Descriptor groups(openDirAt(ci_fd, "groups", &missing));
   if (!missing) {
     for (const auto& file : listNames(groups)) {
+      if (endsWith(file, ".unpublished")) {
+        const auto job = readJobAt(groups, file);
+        if (job && job->project_name == project_name) {
+          if (::unlinkat(groups, file.c_str(), 0) != 0 && errno != ENOENT)
+            fail("could not remove deleted project's unpublished workflow marker");
+        }
+        continue;
+      }
       if (!endsWith(file, ".ini")) continue;
       const auto bytes = readCappedAt(groups, file, kMaximumWorkflowGroupBytes, &missing);
       if (missing) continue;

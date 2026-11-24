@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Scratch,[switch]$Register)
 $ErrorActionPreference='Stop'
-if(!(Test-Path V:\ -PathType Container) -or ![IO.Path]::IsPathRooted($Scratch) -or [IO.Path]::GetPathRoot($Scratch) -ne 'V:\' -or !(Test-Path -LiteralPath $Scratch -PathType Container)){throw 'Select an existing private scratch directory on V:'}
+if(![IO.Path]::IsPathRooted($Scratch) -or [IO.Path]::GetPathRoot($Scratch) -notmatch '^[A-Za-z]:\\$' -or !(Test-Path -LiteralPath $Scratch -PathType Container)){throw 'Select an existing private scratch directory on a local drive'}
 $env:TEMP=$Scratch;$env:TMP=$Scratch;$env:TMPDIR=$Scratch
 $p='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\8f22bd55-d776-43ea-bd82-93b2ee39f6da'
 if(Test-Path -LiteralPath $p){$item=Get-ItemProperty -LiteralPath $p;if($item.Owner -cne 'ckgit-windows-ci' -or $item.ElementName -cne 'ck-git offline CI'){throw 'Reserved socket GUID already belongs to another application'}}elseif($Register){$key=New-Item -Path $p -ErrorAction Stop;try{$key.SetValue('ElementName','ck-git offline CI');$key.SetValue('Owner','ckgit-windows-ci')}finally{$key.Close()}}else{throw 'Socket application absent; an administrator must run this script with -Register'}

@@ -146,7 +146,7 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
             TarExtractOptions options;
             options.max_archive_bytes = max_archive;
             options.max_bytes = kMaximumPagesSiteBytes;
-            options.max_file_bytes = kMaximumPagesSiteBytes;
+            options.max_file_bytes = kMaximumPagesFileBytes;
             options.max_entries = kMaximumPagesEntries + 1;
             options.skip_non_regular = true;
             options.should_continue = [&] { return keep() && !sink.cancelRequested(); };

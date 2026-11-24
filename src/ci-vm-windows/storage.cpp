@@ -17,7 +17,9 @@ namespace ckgit {
 namespace fs=std::filesystem;
 namespace {
 void ordinary(const fs::path& path,bool directory){
- if(!path.is_absolute() || path.root_name()!=L"V:")throw std::runtime_error("Windows VM development paths must be on V:");
+ const auto root_name=path.root_name().wstring();
+ if(!path.is_absolute() || root_name.size()!=2 || root_name[1]!=L':' || !((root_name[0]>=L'A' && root_name[0]<=L'Z') || (root_name[0]>=L'a' && root_name[0]<=L'z')))
+  throw std::runtime_error("Windows VM storage paths must use an absolute local drive letter");
  for(auto p=path;!p.empty();p=p.parent_path()){
   auto a=GetFileAttributesW(p.c_str());if(a==INVALID_FILE_ATTRIBUTES || (a&FILE_ATTRIBUTE_REPARSE_POINT))throw std::runtime_error("missing or redirected Windows VM storage path");if(p==p.root_path())break;
  }

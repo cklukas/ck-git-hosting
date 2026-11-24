@@ -382,6 +382,41 @@ void testArtifactSweep() {
     require(runs.size() == 2, "runs_keep prunes to the newest run directories");
     require(runs[0].run_id == "00000000000000000005-aaaaaaaa", "the newest run is kept");
   }
+  // CI-19: sweep prunes old attempt-<n>/ dirs, stale .rejected files, and expired caches.
+  {
+    StoreFixture fixture;
+    const std::string id = "00000000000000000001-aaaaaaaa";
+    writeRunWithArtifact(fixture.state, id, "x", 10, 100, future);
+    const auto run_dir = fixture.state / "ci/runs/demo" / id;
+    for (int a = 1; a <= 5; ++a) {
+      std::filesystem::create_directories(run_dir / ("attempt-" + std::to_string(a)));
+    }
+    const auto queue = ckgit::ensureCiQueueDirectories(fixture.state);
+    { std::ofstream(queue.working / "stale.ini.rejected") << "bad\n"; }
+    const auto cache_root = fixture.root / "caches";
+    std::filesystem::create_directories(cache_root / "demo" / "build");
+    { std::ofstream(cache_root / "demo" / "build" / "obj.o") << "1234567890"; }
+    ckgit::CiArtifactSweepOptions options;
+    options.now_epoch_seconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()) + 1000000;
+    options.attempts_keep = 2;
+    options.rejected_max_age_seconds = 60;
+    options.cache_root = cache_root;
+    options.cache_max_age_seconds = 60;
+    ckgit::sweepCiArtifacts(fixture.state, options);
+    require(!std::filesystem::exists(run_dir / "attempt-1") && !std::filesystem::exists(run_dir / "attempt-3"),
+            "CI-19: older attempt directories pruned");
+    require(std::filesystem::exists(run_dir / "attempt-4") && std::filesystem::exists(run_dir / "attempt-5"),
+            "CI-19: newest attempt directories retained");
+    require(!std::filesystem::exists(queue.working / "stale.ini.rejected"),
+            "CI-19: stale .rejected file pruned");
+    require(!std::filesystem::exists(cache_root / "demo" / "build"),
+            "CI-19: expired CI cache pruned");
+    // CI-13: Apple VZ execution report token accepted for macOS and rejected elsewhere.
+    const auto vz = ckgit::parseCiExecutionReport("1,macos,arm64,apple-vz,denied,0,0,900");
+    require(vz.isolation == "apple-vz" && ckgit::formatCiExecutionReport(vz) == "1,macos,arm64,apple-vz,denied,0,0,900",
+            "CI-13: apple-vz execution report round-trips");
+  }
 }
 
 void writeReleaseWithAsset(const std::filesystem::path& state, const std::string& tag,

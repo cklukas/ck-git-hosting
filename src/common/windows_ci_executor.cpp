@@ -23,8 +23,10 @@ std::uint64_t now() {
 }
 void ordinary(const fs::path& path) {
   const auto attributes = GetFileAttributesW(path.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
-    throw std::runtime_error("missing path or reparse point in job data: " + pathToUtf8(path));
+  if (attributes == INVALID_FILE_ATTRIBUTES)
+    throw std::runtime_error("missing path in Windows CI job data: " + pathToUtf8(path));
+  if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    throw std::runtime_error("symbolic links / reparse points are not permitted in Windows CI workspaces: " + pathToUtf8(path));
 }
 void inspectTree(const fs::path& path) {
   ordinary(path);
@@ -108,7 +110,14 @@ fs::path windowsCiCacheDirectory(const fs::path& root, std::string_view project,
   for (const auto value : {project, job, toolchain}) {
     scope.add(std::to_string(value.size())); scope.add(":"); scope.add(value);
   }
-  return root / "windows-x64-v2" / scope.finish() / sha256Hex(cache);
+#if defined(_M_ARM64) || defined(__aarch64__)
+  constexpr std::string_view kCachePrefix = "windows-arm64-v2";
+#elif defined(_M_X64) || defined(__x86_64__)
+  constexpr std::string_view kCachePrefix = "windows-x64-v2";
+#else
+  constexpr std::string_view kCachePrefix = "windows-x86-v2";
+#endif
+  return root / kCachePrefix / scope.finish() / sha256Hex(cache);
 }
 CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecutionOptions& options,
     const WindowsCiToolchain& toolchain, CiSourceProvider& source, CiResultSink& sink, CiSandboxReport* report) {
@@ -317,8 +326,30 @@ CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecution
     }
     for (const auto& cache : caches) if (!cache->stored.empty()) {
       inspectTree(cache->work);
-      fs::remove_all(cache->stored);
-      copyTree(cache->work, cache->stored, continuing);
+      // Stage into a sibling directory first so cancellation or I/O failure
+      // mid-copy cannot destroy the previous valid cache directory.
+      auto staging = cache->stored;
+      staging += L".staging";
+      auto backup = cache->stored;
+      backup += L".old";
+      std::error_code cleanup_ec;
+      fs::remove_all(staging, cleanup_ec);
+      fs::remove_all(backup, cleanup_ec);
+      try {
+        copyTree(cache->work, staging, continuing);
+        const bool had_previous = fs::exists(cache->stored);
+        if (had_previous) fs::rename(cache->stored, backup);
+        try {
+          fs::rename(staging, cache->stored);
+        } catch (...) {
+          if (had_previous) { std::error_code restore_ec; fs::rename(backup, cache->stored, restore_ec); }
+          throw;
+        }
+        if (had_previous) fs::remove_all(backup, cleanup_ec);
+      } catch (...) {
+        fs::remove_all(staging, cleanup_ec);
+        throw;
+      }
     }
     return finish(CiRunStatus::Success, "all steps passed");
   } catch (const std::exception& error) {

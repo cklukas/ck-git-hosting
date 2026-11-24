@@ -17,7 +17,7 @@ usage() {
 Usage: build-tarball.sh --build-dir DIR --output DIR --platform NAME [--version V] [--client-only]
 
   --platform NAME  archive suffix such as linux-arm64, linux-amd64, macos-arm64
-  --client-only    package only bin/ckgit (for macOS and other client hosts)
+  --client-only    package only bin/ckgit and bin/ckdocs (for macOS and other client hosts)
 USAGE
 }
 
@@ -83,6 +83,7 @@ if [ "$client_only" -eq 0 ]; then
   install -m 0755 "$script_dir/ck-git-hosting-deploy" "$stage/packaging/ck-git-hosting-deploy"
   install -m 0644 "$script_dir/systemd/ck-git-hosting.service" "$stage/packaging/systemd/ck-git-hosting.service"
   install -m 0644 "$script_dir/systemd/ck-ci-runner.service" "$stage/packaging/systemd/ck-ci-runner.service"
+  install -m 0644 "$script_dir/systemd/ck-git-runner.service" "$stage/packaging/systemd/ck-git-runner.service"
   install -m 0644 "$script_dir/systemd/ck-pages.service" "$stage/packaging/systemd/ck-pages.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.service" "$stage/packaging/systemd/ck-git-hosting-deploy.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.timer" "$stage/packaging/systemd/ck-git-hosting-deploy.timer"

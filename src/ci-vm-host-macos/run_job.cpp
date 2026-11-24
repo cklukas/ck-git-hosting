@@ -36,6 +36,12 @@ CiRunRecord runCiMacosVmJob(const CiPreparedJob& assignment, const CiRemotePolic
     ciVmHostHandshake(channel, assignment, policy, std::chrono::minutes(4), keep);
     guest_ready = true;
     record = relayCiVmResults(channel, assignment, policy, sink, options.relay_root);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const std::string architecture = "arm64";
+#else
+    const std::string architecture = "x64";
+#endif
+    record.execution = CiExecutionReport{"macos", architecture, "apple-vz", "denied", 0, 0, policy.timeout_seconds};
   } catch (...) {
     const auto failure = std::current_exception();
     // Without a started helper no VM can be running. Otherwise only a clean

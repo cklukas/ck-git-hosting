@@ -7,15 +7,17 @@ param(
  [Parameter(Mandatory=$true)][string]$Iso,
  [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{64}$')][string]$IsoSha256,
  [Parameter(Mandatory=$true)][string]$Destination,
- [Parameter(Mandatory=$true)][string]$Scratch
+ [Parameter(Mandatory=$true)][string]$Scratch,
+ [ValidateRange(1,64)][int]$ImageIndex=1
 )
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
-if(!(Test-Path V:\ -PathType Container)){throw 'Development drive V: unavailable'}
 foreach($path in @($Iso,$Destination,$Scratch)){
- if(![IO.Path]::IsPathRooted($path) -or [IO.Path]::GetPathRoot($path) -ne 'V:\'){throw 'Select explicit V: image and scratch locations'}
+ $root=[IO.Path]::GetPathRoot($path)
+ if(![IO.Path]::IsPathRooted($path) -or $root -notmatch '^[A-Za-z]:\\$'){throw 'Select explicit local drive image and scratch locations'}
  $parent=$path;while($parent -and !(Test-Path -LiteralPath $parent)){$parent=[IO.Path]::GetDirectoryName($parent)}
  while($parent){if((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected image preparation path'};$parent=[IO.Path]::GetDirectoryName($parent)}
 }
+$destDrive=[IO.Path]::GetPathRoot($Destination).Substring(0,1)
 if(!(Test-Path $Iso -PathType Leaf) -or !(Test-Path $Scratch -PathType Container) -or (Test-Path $Destination)){throw 'Require existing ISO/private scratch and a new destination'}
 $env:TEMP=$Scratch;$env:TMP=$Scratch;$env:TMPDIR=$Scratch;$env:VSCMD_SKIP_SENDTELEMETRY='1';$env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 Get-Command Expand-WindowsImage,New-VHD,Mount-VHD,Format-Volume -ErrorAction Stop|Out-Null
@@ -28,11 +30,11 @@ $isoLock=[IO.File]::Open($Iso,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.File
 try {
  $sha=[Security.Cryptography.SHA256]::Create();try{$actual=[BitConverter]::ToString($sha.ComputeHash($isoLock)).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
  if($actual -ne $IsoSha256){throw 'Windows ISO differs from selected Microsoft image identity'}
- if((Get-Volume -DriveLetter V).SizeRemaining -lt 160GB){throw 'Insufficient V: space for base image and reserve'}
+ if((Get-Volume -DriveLetter $destDrive).SizeRemaining -lt 160GB){throw "Insufficient ${destDrive}: space for base image and reserve"}
  $already=(Get-DiskImage -ImagePath $Iso).Attached
  if(!$already){Mount-DiskImage -ImagePath $Iso -NoDriveLetter -Access ReadOnly|Out-Null;$isoMounted=$true}
  $volume=Get-DiskImage -ImagePath $Iso|Get-Volume;$root=$volume.Path;if(!$root){$root=$volume.UniqueId}
- $wim=Join-Path $root 'sources\install.wim';$image=Get-WindowsImage -ImagePath $wim -Index 1 -ScratchDirectory $Scratch -LogPath (Join-Path $Destination 'inspect.log')
+ $wim=Join-Path $root 'sources\install.wim';$image=Get-WindowsImage -ImagePath $wim -Index $ImageIndex -ScratchDirectory $Scratch -LogPath (Join-Path $Destination 'inspect.log')
  if($image.Architecture -ne 9 -or $image.EditionId -ne 'EnterpriseEval'){throw 'Expected inspected Windows x64 Enterprise Evaluation image index1'}
  New-VHD -Path $vhd -Dynamic -SizeBytes 80GB -BlockSizeBytes 2MB|Out-Null
  $disk=Mount-VHD -Path $vhd -NoDriveLetter -PassThru|Get-Disk;$diskMounted=$true

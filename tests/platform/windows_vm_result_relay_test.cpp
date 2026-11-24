@@ -52,9 +52,9 @@ struct Sink : ckgit::CiResultSink {
 int main() {
   SOCKET pair[2]{INVALID_SOCKET, INVALID_SOCKET};
   try {
-    const char* tmp = std::getenv("TMPDIR"); if (!tmp) throw std::runtime_error("Select private V: TMPDIR");
+    const char* tmp = std::getenv("TMPDIR"); if (!tmp) throw std::runtime_error("Select explicit TMPDIR");
     VmTestWinsock winsock;
-    if(fs::path(tmp).root_name()!=L"V:")throw std::runtime_error("Select private V: TMPDIR");
+    if(!fs::path(tmp).is_absolute() || fs::path(tmp).root_name().empty())throw std::runtime_error("Select absolute TMPDIR");
     const fs::path root=ckgit::createTempDirectory(tmp,"windows-vm-relay-");
     struct Cleanup { fs::path path; ~Cleanup() { std::error_code e; fs::remove_all(path, e); } } cleanup{root};
     if (vmTestSocketPair(pair) != 0) return 1;
