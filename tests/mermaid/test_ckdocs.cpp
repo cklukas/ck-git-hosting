@@ -51,6 +51,7 @@ TEST_CASE("ckdocs escapes labels and titles without introducing active markup") 
     CHECK(result.light_svg.find("<img ") == std::string::npos);
     CHECK(result.light_svg.find("&lt;script&gt;") != std::string::npos);
     CHECK_THROWS_AS(ckgit::renderMermaid("flowchart LR\nA --> B\nclick A \"javascript:alert(1)\"\n"), std::exception);
+    CHECK_THROWS_AS(ckgit::renderMermaid("flowchart LR\nA --> B\nclick A \"//evil.example/x\"\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("---\nlink: 'data:text/html,hello'\n---\nflowchart LR\nA --> B\n"), std::exception);
 }
 

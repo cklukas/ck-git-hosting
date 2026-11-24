@@ -13,7 +13,10 @@ namespace ckgit {
 namespace {
 
 bool safeDiagramLink(std::string_view href) {
-  if (std::any_of(href.begin(), href.end(), [](unsigned char c) { return c <= 32 || c == 127 || c == '\\'; })) return false;
+  if (href.starts_with("//") ||
+      std::any_of(href.begin(), href.end(), [](unsigned char c) { return c <= 32 || c == 127 || c == '\\'; })) {
+    return false;
+  }
   const auto colon = href.find(':');
   const auto slash = href.find_first_of("/?#");
   if (colon == std::string_view::npos || (slash != std::string_view::npos && slash < colon)) return true;

@@ -525,6 +525,74 @@ void testDocsP1Regressions() {
   }
 }
 
+void testDocsP2Regressions() {
+  // CKD-08: slug: /site-index collision is rejected; duplicate nav entries warn and do not duplicate reading_order.
+  {
+    Scratch scratch;
+    const auto& root = scratch.root;
+    write(root / "docs/README.md", "# Home\n");
+    write(root / "docs/conflict.md", "---\nslug: /site-index\n---\n# Conflict\n");
+    const auto cfg = ckgit::parseDocsConfig("version: 1\nsite:\n  title: Test\nsource: docs\n");
+    const auto model = ckgit::loadDocsSite(root, cfg, nullptr);
+    bool threw = false;
+    try {
+      (void)ckgit::buildDocsSite(model, root / "site", ckgit::DocsBuildOptions{}, nullptr);
+    } catch (const std::exception& failure) {
+      threw = std::string(failure.what()).find("site-index.html") != std::string::npos;
+    }
+    require(threw, "CKD-08: slug /site-index must fail rather than silently colliding");
+  }
+  {
+    Scratch scratch;
+    const auto& root = scratch.root;
+    write(root / "docs/README.md", "# Home\n");
+    write(root / "docs/a.md", "# A\n");
+    const auto cfg = ckgit::parseDocsConfig(
+        "version: 1\nsite:\n  title: Test\nsource: docs\nnav:\n"
+        "  - title: Home\n    page: docs/README.md\n"
+        "  - title: One\n    pages:\n      - docs/a.md\n"
+        "  - title: Two\n    pages:\n      - docs/a.md\n");
+    std::vector<std::string> warnings;
+    const auto model = ckgit::loadDocsSite(root, cfg, &warnings);
+    require(std::any_of(warnings.begin(), warnings.end(),
+                        [](const std::string& w) { return contains(w, "named more than once in nav"); }),
+            "CKD-08: duplicate nav entry emits a warning");
+    require(model.reading_order.size() == 2, "CKD-08: duplicate nav entry does not duplicate reading order");
+  }
+  // CKD-11: llms markdownPageLinks rewrites tag links and translation links without double-rendering non-mermaid pages.
+  {
+    Scratch scratch;
+    const auto& root = scratch.root;
+    write(root / "docs/README.md", "---\ntags: [guide]\n---\n# Home\n\nSee [A](a.md).\n");
+    write(root / "docs/a.md", "# A\n");
+    write(root / "docs/de/README.md", "# Start\n");
+    write(root / "docs/de/a.md", "# A DE\n");
+    const auto cfg = ckgit::parseDocsConfig(
+        "version: 1\nsite:\n  title: Test\nsource: docs\nllms: true\n"
+        "i18n:\n  locales:\n    - lang: de\n");
+    const auto model = ckgit::loadDocsSite(root, cfg, nullptr);
+    ckgit::DocsBuildReport build;
+    ckgit::buildDocsSite(model, root / "site", ckgit::DocsBuildOptions{}, &build);
+    require(build.pages_written > 0, "CKD-11: build succeeded");
+    const auto tags_md = slurp(root / "site/tags/index.html.md");
+    require(contains(tags_md, "guide.html.md"), "CKD-11: tag links rewritten to .html.md");
+    const auto home_md = slurp(root / "site/index.html.md");
+    require(contains(home_md, "a.html.md"), "CKD-11: non-mermaid page still writes .html.md cleanly");
+  }
+  // CKD-12 & CKD-13: theme CSS/JS invariants.
+  require(contains(ckgit::kDocsUiScript, "document.querySelectorAll('header.site details')"),
+          "CKD-12: header popups all participate in Escape and outside-click dismissal");
+  require(contains(ckgit::kDocsStyles, "[dir=rtl] .diagram-tools") &&
+              contains(ckgit::kDocsStyles, "[dir=rtl] .page.has-outline>.outline"),
+          "CKD-12: RTL rules cover 0.11.0 outline and diagram tools");
+  require(!contains(ckgit::kDocsStyles, "images/web-"),
+          "CKD-13: repo-specific images/web- selector removed from generic ckdocs theme");
+  require(contains(ckgit::kDocsUiScript, "aria-current") &&
+              contains(ckgit::kDocsUiScript, "article h5[id],article h6[id]") &&
+              contains(ckgit::kDocsUiScript, "'Permalink: '"),
+          "CKD-13: scrollspy aria-current, h5/h6 anchors, and Permalink label present");
+}
+
 }  // namespace
 
 void testDocsFeatures() {
@@ -537,4 +605,5 @@ void testDocsFeatures() {
   testPortalSites();
   testTreeConfinement();
   testDocsP1Regressions();
+  testDocsP2Regressions();
 }

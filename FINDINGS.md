@@ -501,32 +501,32 @@
 - **Details:** `renderAlternates()` reads `root.config.url` instead of `portal->portal->config.url` (degrading to relative URLs or double-prefixing `<id>/`). Locales with `fallback: false` inheriting explicit default `nav:` throw a fatal `siteError` on untranslated entries instead of pruning them.
 - **Fix:** Resolve canonical base URL from the portal config when inside a portal, and skip untranslated nav entries cleanly when `fallback: false`.
 
-### `CKD-08` `[ ]` `[P2]` Output path collision gaps & duplicate `nav:` entries silently corrupt reading order
+### `CKD-08` `[x]` `[P2]` Output path collision gaps & duplicate `nav:` entries silently corrupt reading order
 - **Location:** `src/common/docs_site.cpp:806-825, 2569, 3128-3130, 3488, 3568-3574`
 - **Details:** `slug: /site-index` is silently overwritten by the generated `site-index.html`; `placeAsset()` skips `search-index.json`/`site-index.html` collision checks inside portals (`!prefix.empty()`); duplicate pages in `nav:` break `findTrail()`, prev/next links, and duplicate `llms.txt` entries.
 - **Fix:** Reserve `site-index.html`/`search-index.json` regardless of `prefix`, and emit a warning/error on duplicate `nav:` page references.
 
-### `CKD-09` `[ ]` `[P2]` `ckdocs` CLI accepts `--strict` on `serve` and `check` despite usage docs
+### `CKD-09` `[x]` `[P2]` `ckdocs` CLI accepts `--strict` on `serve` and `check` despite usage docs
 - **Location:** `src/ckdocs/main.cpp:138-139, 247-248`
 - **Details:** `parseOptions()` never rejects `--strict` for `serve`/`check`, causing warnings to crash `ckdocs serve`.
 - **Fix:** Restrict `--strict` to `build` (or explicitly document and handle it on `check` while rejecting it on `serve`).
 
-### `CKD-10` `[ ]` `[P2]` Protocol-relative URLs (`//evil.example`) allowed in Mermaid links
+### `CKD-10` `[x]` `[P2]` Protocol-relative URLs (`//evil.example`) allowed in Mermaid links
 - **Location:** `src/ckdocs/mermaid.cpp:15-23` (`safeDiagramLink`)
 - **Details:** Returns `true` when `colon == npos` without checking `!target.starts_with("//")` (unlike `renderHome()` at `docs_site.cpp:2212`).
 - **Fix:** Reject targets starting with `//` in `safeDiagramLink`.
 
-### `CKD-11` `[ ]` `[P2]` `llms.txt` / `.html.md` omits tag/translation links and double-renders every page
+### `CKD-11` `[x]` `[P2]` `llms.txt` / `.html.md` omits tag/translation links and double-renders every page
 - **Location:** `src/common/docs_site.cpp:2269-2284, 3387-3401, 3509-3524`
 - **Details:** `markdownPageLinks()` omits `tags/*.html` and portal translation pages; `renderSite()` parses and renders every page's Markdown twice when `llms: true` even when the page has no Mermaid diagrams.
 - **Fix:** Include tag/translation pages in `markdownPageLinks()` and skip the second render pass when a page contains zero Mermaid blocks.
 
-### `CKD-12` `[ ]` `[P2]` Header popups ignore Escape/outside-click; RTL CSS missing for 0.11.0 layout
+### `CKD-12` `[x]` `[P2]` Header popups ignore Escape/outside-click; RTL CSS missing for 0.11.0 layout
 - **Location:** `include/ckgit/docs_theme.hpp:117, 142`
 - **Details:** `kDocsUiScript` only closes `.tab-menu` on Escape/outside-click, leaving `.site-select`, `.lang-select`, and `.theme-picker` open. `[dir=rtl]` lacks rules for `.page.has-outline>.outline`, `.heading-anchor`, `.diagram-tools`, `.theme-options`, and `.site-select ul`.
 - **Fix:** Close all header `<details>` menus on Escape/outside-click and add logical/RTL CSS properties.
 
-### `CKD-13` `[ ]` `[P2]` Scrollspy bottom-section edge case, heading anchors on `h5`/`h6` & touch, and site-specific CSS leak
+### `CKD-13` `[x]` `[P2]` Scrollspy bottom-section edge case, heading anchors on `h5`/`h6` & touch, and site-specific CSS leak
 - **Location:** `include/ckgit/docs_theme.hpp:57, 126-128, 180-193`
 - **Details:**
   - `spy()` cannot highlight short final sections at page bottom and omits `aria-current="location"`.
@@ -534,7 +534,7 @@
   - Line 57 hardcodes `article img[src*="images/web-"]` (specific to `ck-git-hosting`'s own docs) inside the generic `ckdocs` theme.
 - **Fix:** Highlight last heading when scrolled to bottom, set `aria-current="location"`, support `h5`/`h6` and `@media (hover: none)` visibility, prefix `aria-label` with `"Permalink: "`, and move the `images/web-` rule into `ck-git-hosting`'s custom stylesheet.
 
-### `CKD-14` `[ ]` `[P2]` This repo's `ckdocs.yml` icon & `docs/ck-git-hosting.yml` duplicate `nav:` entries
+### `CKD-14` `[x]` `[P2]` This repo's `ckdocs.yml` icon & `docs/ck-git-hosting.yml` duplicate `nav:` entries
 - **Location:** `ckdocs.yml:31`, `docs/ck-git-hosting.yml:31-32, 40-41`
 - **Details:** `ckdocs.yml` sets `ck-git-hosting.svg` as the `ckdocs` site icon instead of `docs/ckdocs/images/ckdocs.svg`. `docs/ck-git-hosting.yml` lists `runner-setup.md` and `runner-windows.md` under both `Server` and `CI`, breaking prev/next navigation and duplicating `llms.txt` entries.
 - **Fix:** Point `ckdocs.yml:31` at `docs/ckdocs/images/ckdocs.svg` and list each runner doc once in `docs/ck-git-hosting.yml`.

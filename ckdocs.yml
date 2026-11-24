@@ -28,4 +28,4 @@ sites:
     title: ckdocs
     description: Documentation sites from Markdown — one binary, no dependencies.
     config: docs/ckdocs/ckdocs.yml
-    icon: docs/images/ck-git-hosting.svg
+    icon: docs/ckdocs/images/ckdocs.svg

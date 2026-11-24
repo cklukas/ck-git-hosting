@@ -245,6 +245,7 @@ bool parseOptions(int argc, char** argv, int start, Command command, Options& op
     } else if (argument == "--drafts") {
       options.drafts = true;
     } else if (argument == "--strict") {
+      if (command != Command::kBuild) { error = "--strict is only valid for build"; return false; }
       options.strict = true;
     } else if (argument == "--quiet") {
       options.quiet = true;

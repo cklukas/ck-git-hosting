@@ -805,19 +805,24 @@ void collectReadingOrder(const DocsNavItem& item, std::vector<std::size_t>& out)
 
 void resolveNav(const std::vector<DocsNavEntry>& entries, std::vector<DocsNavItem>& out,
                 const std::map<std::string, std::size_t>& by_source, const std::vector<DocsPage>& pages,
-                const std::map<std::string, std::string>& skipped, std::vector<bool>& mentioned) {
+                const std::map<std::string, std::string>& skipped, std::vector<bool>& mentioned,
+                const std::function<void(std::string)>& warn) {
   for (const auto& entry : entries) {
     DocsNavItem item;
     if (!entry.page.empty()) {
       if (skipped.count(entry.page) != 0) continue;  // already reported as left out
       const auto found = by_source.find(entry.page);
       if (found == by_source.end()) siteError("nav names '" + entry.page + "', which is not a page of the site");
+      if (mentioned[found->second]) {
+        if (warn) warn(entry.page + ": named more than once in nav; ignoring duplicate entry");
+        continue;
+      }
       item.page = found->second;
       item.title = entry.title.empty() ? navTitle(pages[found->second]) : entry.title;
       mentioned[found->second] = true;
     } else {
       item.title = entry.title;
-      resolveNav(entry.pages, item.children, by_source, pages, skipped, mentioned);
+      resolveNav(entry.pages, item.children, by_source, pages, skipped, mentioned, warn);
       if (item.children.empty() && !entry.pages.empty()) continue;  // every page in it was left out
     }
     out.push_back(std::move(item));
@@ -1530,7 +1535,7 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, std::vect
   if (!nav.empty()) {
     std::map<std::string, std::size_t> nav_sources;
     for (std::size_t index = 0; index < model.pages.size(); ++index) nav_sources.emplace(model.pages[index].source, index);
-    resolveNav(nav, model.nav, nav_sources, model.pages, model.skipped, listed);
+    resolveNav(nav, model.nav, nav_sources, model.pages, model.skipped, listed, warn);
   } else {
     model.nav.push_back(DocsNavItem{model.ui.home, model.home, {}});
     listed[model.home] = true;
@@ -2279,19 +2284,36 @@ std::string llmsDiscovery(std::string_view from, std::string_view page) {
          escapeHtml(relativeUrl(directoryOf(page), std::string(page) + ".md")) + "\">";
 }
 
+std::string tagSlug(std::string_view tag);
+
 std::map<std::string, std::string> markdownPageLinks(const DocsSiteModel& model, const std::string& prefix,
                                                    const PortalShell* portal, std::string_view from) {
   std::map<std::string, std::string> links;
   const auto add = [&](const std::string& path) { links.emplace(relativeUrl(from, path), relativeUrl(from, path + ".md")); };
+  const std::function<void(const DocsSiteModel&, const std::string&)> addSite =
+      [&](const DocsSiteModel& site_model, const std::string& site_prefix) {
+        for (const auto& page : site_model.pages) add(site_prefix + page.output);
+        add(site_prefix + std::string(kDocsSiteIndexPage));
+        if (!site_model.tags.empty()) {
+          add(site_prefix + "tags/index.html");
+          std::set<std::string> slugs;
+          for (const auto& [tag, pages] : site_model.tags) {
+            (void)pages;
+            const std::string base = tagSlug(tag);
+            std::string slug = base;
+            for (std::size_t number = 2; !slugs.insert(slug).second; ++number) slug = base + "-" + std::to_string(number);
+            add(site_prefix + "tags/" + slug + ".html");
+          }
+        }
+        for (const auto& translation : site_model.translations) {
+          addSite(translation, site_prefix + translation.lang + "/");
+        }
+      };
   if (portal != nullptr) {
     add("index.html");
-    for (const auto& site : portal->portal->sites) {
-      for (const auto& page : site.model.pages) add(site.entry.id + "/" + page.output);
-      add(site.entry.id + "/" + std::string(kDocsSiteIndexPage));
-    }
+    for (const auto& site : portal->portal->sites) addSite(site.model, site.entry.id + "/");
   } else {
-    for (const auto& page : model.pages) add(prefix + page.output);
-    add(prefix + std::string(kDocsSiteIndexPage));
+    addSite(model, prefix);
   }
   return links;
 }
@@ -3114,6 +3136,10 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
   for (std::size_t index = 0; index < model.pages.size(); ++index) {
     if (!model.pages[index].alias.empty()) page_by_source.emplace(model.pages[index].alias, index);
   }
+  if (const auto collision = page_by_output.find(std::string(kDocsSiteIndexPage)); collision != page_by_output.end()) {
+    siteError("page '" + model.pages[collision->second].source + "' is written to '" + std::string(kDocsSiteIndexPage) +
+              "', which is reserved for the generated site index");
+  }
   // Tag pages: one per tag under tags/, plus tags/index.html.
   if (!model.tags.empty()) {
     for (const auto& [output, index] : page_by_output) {
@@ -3149,8 +3175,8 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
     if (options.mermaid_renderer && diagramPath(path)) return "uses the reserved _ckdocs-mermaid output directory";
     if (page_by_output.count(path) != 0) return "would overwrite the page '" + path + "'";
     if (markdown_outputs.count(path) != 0) return "would overwrite the generated Markdown page '" + path + "'";
-    if (prefix.empty() && (path == kDocsSitemapFile || (llms_enabled && path == kDocsLlmsFile) || path == kDocsSearchIndexPage ||
-                           path == kDocsSiteIndexPage)) {
+    if (path == kDocsSearchIndexPage || path == kDocsSiteIndexPage ||
+        (prefix.empty() && (path == kDocsSitemapFile || (llms_enabled && path == kDocsLlmsFile)))) {
       return "would overwrite the generated '" + path + "'";
     }
     if (!model.tags.empty() && path.starts_with("tags/")) return "would be written among the tag pages under tags/";
@@ -3326,6 +3352,7 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
       return MarkdownInclude{std::move(file.content), relativeDirectory(page_dir, directoryOf(*normalized))};
     };
     std::size_t diagram_number = 0;
+    bool page_had_mermaid = false;
     const MarkdownCodeRenderer code_renderer = [&](std::string_view language, std::string_view source) -> std::optional<std::string> {
       if (!options.mermaid_renderer || language != "mermaid") return std::nullopt;
       const std::string location = page.source + ": Mermaid diagram " + std::to_string(++diagram_number) + ": ";
@@ -3375,6 +3402,7 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
       }
       for (const auto& warning : rendered.warnings) result.warnings.push_back(location + warning);
       ++result.diagrams_rendered;
+      page_had_mermaid = true;
       const std::string light = escapeHtml(relativeUrl(out_dir, rendered.light_path));
       const std::string dark = escapeHtml(relativeUrl(out_dir, rendered.dark_path));
       return "<figure class=\"mermaid\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"" + dark +
@@ -3417,15 +3445,20 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
     input.page = index;
     if (llms_enabled) {
       try {
-        // The same page again, without diagrams; what it reports was
-        // reported by the render above already.
-        LinkContext quiet = link_context;
-        quiet.reporter = {};
-        std::string clean = renderMarkdown(markdownBody(*content), quiet);
-        if (page.hide_title) clean = withoutTitle(std::move(clean));
-        if (page.landing) clean = renderHome(*page.landing, link_context.resolver, [](const std::string&) {}, model.ui.features) + clean;
-        writeFile(page.output + ".md", markdownPage(withByline(std::move(clean), page),
-            markdownPageLinks(model, prefix, portal, prefix + out_dir)));
+        if (!page_had_mermaid) {
+          writeFile(page.output + ".md",
+                    markdownPage(input.article, markdownPageLinks(model, prefix, portal, prefix + out_dir)));
+        } else {
+          // The same page again, without diagrams; what it reports was
+          // reported by the render above already.
+          LinkContext quiet = link_context;
+          quiet.reporter = {};
+          std::string clean = renderMarkdown(markdownBody(*content), quiet);
+          if (page.hide_title) clean = withoutTitle(std::move(clean));
+          if (page.landing) clean = renderHome(*page.landing, link_context.resolver, [](const std::string&) {}, model.ui.features) + clean;
+          writeFile(page.output + ".md", markdownPage(withByline(std::move(clean), page),
+              markdownPageLinks(model, prefix, portal, prefix + out_dir)));
+        }
       } catch (const std::length_error& bound) {
         siteError("'" + page.source + "' exceeds a Markdown rendering bound: " + bound.what());
       }

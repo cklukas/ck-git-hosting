@@ -1,0 +1,8 @@
+/* Site-specific styles for ck-git-hosting documentation screenshots. */
+article img[src*="images/web-"] {
+  display: block;
+  margin: 1.25rem 0;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  box-shadow: 0 .25rem .9rem #0002;
+}
