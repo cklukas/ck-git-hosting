@@ -187,8 +187,8 @@ run_one_hook() {  # run_one_hook CONF_PATH
   # project=/asset= become filesystem path components below; reject anything
   # that could be a traversal or is simply missing, the same shape rule
   # hosted project and CI artifact names already follow elsewhere.
-  case "$hook_project" in ''|.*|*/*) log "$hook_name: project= is missing or unsafe"; return 1 ;; esac
-  case "$hook_asset" in ''|.*|*/*) log "$hook_name: asset= is missing or unsafe"; return 1 ;; esac
+  case "$hook_project" in ''|.*|*/*|*..*) log "$hook_name: project= is missing or unsafe"; return 1 ;; esac
+  case "$hook_asset" in ''|.*|*/*|*..*) log "$hook_name: asset= is missing or unsafe"; return 1 ;; esac
   [ -n "$hook_tags" ] || { log "$hook_name: tags= is required"; return 1; }
   case "$hook_command" in
     /*) ;;
@@ -215,12 +215,14 @@ run_one_hook() {  # run_one_hook CONF_PATH
     [ -f "${hook_dir}release.ini" ] || continue
     this_tag=$(basename "$hook_dir")
     tag_matches=0
+    set -f
     for pattern in $hook_tags; do
       case "$pattern" in
         *'*') prefix=${pattern%\*}; case "$this_tag" in "$prefix"*) tag_matches=1 ;; esac ;;
         *) [ "$this_tag" = "$pattern" ] && tag_matches=1 ;;
       esac
     done
+    set +f
     [ "$tag_matches" -eq 1 ] || continue
     this_epoch=$(sed -n 's/^created_epoch=//p' "${hook_dir}release.ini" | head -n1)
     case "$this_epoch" in ''|*[!0-9]*) continue ;; esac
@@ -350,6 +352,12 @@ run_all_mode() {
 if [ "$all_mode" -eq 1 ]; then
   run_all_mode
   exit $?
+fi
+
+case "$project" in ''|.*|*/*|*..*) fail "--project '$project' is invalid" ;; esac
+case "$asset" in ''|.*|*/*|*..*) fail "--asset '$asset' is invalid" ;; esac
+if [ -n "$want_tag" ]; then
+  case "$want_tag" in .*|*/*|*..*) fail "--tag '$want_tag' is invalid" ;; esac
 fi
 
 if [ "$services_explicit" -eq 0 ]; then
@@ -487,7 +495,13 @@ install_deb() {  # $1 = .deb
   # (a dpkg conffile) instead of stopping at an interactive prompt with no
   # stdin, which would leave the package half-configured and the services
   # un-restarted.
-  DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$1" >/dev/null 2>&1 || return 1
+  dpkg_err="$work/dpkg.err"
+  if ! DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$1" >/dev/null 2>"$dpkg_err"; then
+    if [ -s "$dpkg_err" ]; then
+      log "dpkg -i failed for $1: $(tr '\n' ' ' <"$dpkg_err" | cut -c1-400)"
+    fi
+    return 1
+  fi
   systemctl daemon-reload 2>/dev/null || true
   for service in $services; do
     # A unit that crash-looped enough to hit systemd's StartLimitBurst
@@ -505,11 +519,7 @@ runtime_component_for() {  # the binary name recordRuntimeComponent() used, for 
   case "$1" in
     ck-git-hosting) echo ck-git-hostingd ;;
     ck-ci-runner) echo ck-ci-runnerd ;;
-    # ck-pages.service runs under ProtectSystem=strict with no ReadWritePaths
-    # (see that unit): by design it has no write access anywhere, including
-    # to state_root, so it can never record a runtime version to compare --
-    # active-and-answering (checked above) is this service's health signal.
-    ck-pages) echo "" ;;
+    ck-pages) echo ck-pagesd ;;
     *) echo "" ;;  # an unrecognised service: skip its version check
   esac
 }
@@ -521,6 +531,17 @@ healthy() {
   if [ -n "$http_port" ]; then
     [ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$http_port/" 2>/dev/null || echo 000)" = 200 ] ||
       return 1
+  fi
+  if [ -n "$pages_http_port" ]; then
+    case " $services " in
+      *' ck-pages '*)
+        pages_code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$pages_http_port/" 2>/dev/null || echo 000)
+        case "$pages_code" in
+          200|404) ;;
+          *) return 1 ;;
+        esac
+        ;;
+    esac
   fi
   for service in $services; do
     component=$(runtime_component_for "$service")
@@ -544,8 +565,12 @@ settle() { i=0; while [ "$i" -lt 45 ] && ! healthy; do sleep 1; i=$((i + 1)); do
 log "deploying release $tag ($commit)"
 install_deb "$deb" || log "dpkg -i reported an error for $tag"
 if [ -n "$ckdocs_deb" ]; then
-  DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$ckdocs_deb" >/dev/null 2>&1 ||
-    log "WARNING: ckdocs package failed to install; leaving the previous ckdocs (if any) in place"
+  ckdocs_err="$work/ckdocs-dpkg.err"
+  if ! DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$ckdocs_deb" >/dev/null 2>"$ckdocs_err"; then
+    ckdocs_detail=''
+    [ -s "$ckdocs_err" ] && ckdocs_detail=": $(tr '\n' ' ' <"$ckdocs_err" | cut -c1-400)"
+    log "WARNING: ckdocs package failed to install$ckdocs_detail; leaving the previous ckdocs (if any) in place"
+  fi
 fi
 settle
 

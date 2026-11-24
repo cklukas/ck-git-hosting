@@ -435,8 +435,12 @@ void WINAPI serviceMain(DWORD, wchar_t**) {
   catch (...) { service.result = 1; }
 }
 int runService(const fs::path& config, const fs::path& log, const std::string& name) {
-  if (name.empty() || name.size() > 80 || !std::all_of(name.begin(), name.end(), [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+  const auto isAlnum = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+  };
+  if (name.empty() || name.size() > 80 || !isAlnum(static_cast<unsigned char>(name.front())) ||
+      !std::all_of(name.begin(), name.end(), [&](unsigned char c) {
+        return isAlnum(c) || c == '-' || c == '_';
       })) throw std::runtime_error("invalid service name");
   if (log.empty() || !log.is_absolute()) throw std::runtime_error("service requires an absolute --log path");
   service.name = ckgit::utf8ToWide(name);

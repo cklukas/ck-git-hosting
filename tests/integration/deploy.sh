@@ -200,4 +200,23 @@ grep -qi 'not root-owned' "$test_root/hooks-insecure.out" ||
 out=$("$deploy" --all --dry-run --config "$config" --deploy-config-dir "$test_root/no-such-deploy.d")
 printf '%s\n' "$out" | grep -qi 'nothing to do' || fail "--all did not report an absent deploy.d as nothing to do"
 
+# CI-10: single-project --project, --asset, and --tag reject path traversal,
+# slash, and leading-dot values before touching the release store.
+for bad_opt in '--project ../demo' '--project a/b' '--project .demo' \
+               '--asset ../packages' '--asset a/b' '--asset .pkg' \
+               '--tag ../v1' '--tag v1/x' '--tag .v1'; do
+  # shellcheck disable=SC2086
+  if "$deploy" --dry-run --config "$config" --deploy-dir "$deploy_dir" $bad_opt \
+      >"$test_root/bad-opt.out" 2>&1; then
+    fail "unsafe single-project option was accepted: $bad_opt"
+  fi
+  grep -qi 'invalid' "$test_root/bad-opt.out" || fail "refusal for '$bad_opt' did not explain invalid option"
+done
+# CI-10: ck-pages runtime component, pages_http_port health probe, set -f glob
+# guard, and dpkg stderr logging are present in ck-git-hosting-deploy.
+grep -q 'ck-pages) echo ck-pagesd ;;' "$deploy" || fail "ck-pages runtime component check missing"
+grep -q '127.0.0.1:\$pages_http_port/' "$deploy" || fail "ck-pages HTTP health probe missing"
+grep -q 'set -f' "$deploy" || fail "glob-expansion guard missing in ck-git-hosting-deploy"
+grep -q 'dpkg -i failed for' "$deploy" || fail "dpkg stderr logging missing in ck-git-hosting-deploy"
+
 echo "deploy command integration OK"

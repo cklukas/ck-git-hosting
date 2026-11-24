@@ -150,7 +150,7 @@
 - **Details:** When `runs_on` is empty, `ciRunnerMatches` excludes runners with label `"windows"` or name/label `"macos-vm"`, but fails to exclude a runner named `"windows"` without an explicit `"windows"` label, a Windows runner labelled only `"lpac"`, or a macOS native runner labelled `"macos"`.
 - **Fix:** Exclude any runner whose name or labels include `"windows"`, `"lpac"`, `"hyperv-hcs"`, `"macos"`, `"macos-native"`, or `"macos-vm"` from unlabelled POSIX v1 jobs.
 
-### `CI-10` `[ ]` `[P1]` `packaging/ck-git-hosting-deploy` glob expansion, missing path checks, and stale health checks
+### `CI-10` `[x]` `[P1]` `packaging/ck-git-hosting-deploy` glob expansion, missing path checks, and stale health checks
 - **Location:** `packaging/ck-git-hosting-deploy:91-93, 195, 334, 357, 384, 459, 477-493`
 - **Details:**
   - `for pattern in $hook_tags;` runs without `set -f`, expanding `v*` against CWD filenames.
@@ -159,7 +159,7 @@
   - `dpkg -i ... >/dev/null 2>&1` discards dpkg failure output.
 - **Fix:** Guard glob matching with `set -f`/`set +f`, validate all CLI parameters against `/` and `..`, enable `ck-pages` runtime/HTTP health checks, and capture dpkg stderr on failure.
 
-### `CI-11` `[ ]` `[P1]` Windows service name validation mismatch allows unstartable `_` names
+### `CI-11` `[x]` `[P1]` Windows service name validation mismatch allows unstartable `_` names
 - **Location:** `packaging/windows/register-service.ps1:15`, `packaging/windows/ckdocs.iss:107` vs. `src/ci-runner-windows/main.cpp:436-438`
 - **Details:** Installer and registration script allow `_` in service names, while `ck-ci-runner-windows` rejects `_` at startup.
 - **Fix:** Align both validators to the exact same character set.

@@ -99,8 +99,12 @@ var
 function SafeServiceName(const Name: String): Boolean;
 var I: Integer;
 begin
-  Result := Length(Name) > 0;
-  for I := 1 to Length(Name) do
+  Result := (Length(Name) >= 1) and (Length(Name) <= 80);
+  if Result then
+    if not (((Name[1] >= 'a') and (Name[1] <= 'z')) or
+            ((Name[1] >= 'A') and (Name[1] <= 'Z')) or
+            ((Name[1] >= '0') and (Name[1] <= '9'))) then Result := False;
+  for I := 2 to Length(Name) do
     if not (((Name[I] >= 'a') and (Name[I] <= 'z')) or
             ((Name[I] >= 'A') and (Name[I] <= 'Z')) or
             ((Name[I] >= '0') and (Name[I] <= '9')) or
