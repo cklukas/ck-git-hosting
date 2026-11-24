@@ -122,7 +122,8 @@ void testRouterMarkdown() {
                                   std::string("heads/release/20ab/11")}) {
     const auto url = sourceUrl("example", "calendar", ref);
     const auto current = parseHttpRoute(url);
-    check(url.ends_with(':') && current.kind == RouteKind::kCalendar && current.ref == ref && current.year == 0,
+    const bool numeric_tail = ref.find("20ab") == std::string::npos;
+    check((!numeric_tail || url.ends_with(':')) && current.kind == RouteKind::kCalendar && current.ref == ref && current.year == 0,
           "calendar preserves a complete date-shaped ref with an explicit boundary");
     const auto selected_month = parseHttpRoute(url + "/2024/02");
     check(selected_month.kind == RouteKind::kCalendar && selected_month.ref == ref &&
@@ -544,4 +545,24 @@ void testMarkdownExtensions() {
   locating.first_line = 4;
   static_cast<void>(renderMarkdown("a\n[l](l.md)\n", locating));
   check(lines_seen.size() == 1 && lines_seen[0].second == 5, "lines count from first_line");
+
+  // WEB-14, WEB-20, WEB-21 regressions.
+  const auto non_numeric_cal = parseHttpRoute("/project/example/calendar/feature/docs/en");
+  check(non_numeric_cal.kind == RouteKind::kCalendar && non_numeric_cal.ref == "feature/docs/en" &&
+            non_numeric_cal.year == 0 && non_numeric_cal.month == 0,
+        "WEB-14: non-numeric /XXXX/YY branch works in calendar route");
+  check(renderMarkdown("`foo\\` and *a `*` b* and ~~c `~~` d~~", standalone) ==
+            "<p><code>foo\\</code> and <em>a <code>*</code> b</em> and <del>c <code>~~</code> d</del></p>\n",
+        "WEB-20: CommonMark verbatim code spans and delimiter skipping");
+  check(contains(renderMarkdown("[`a]` b](guide.md)", standalone), "<a href=\"guide.md.html\"><code>a]</code> b</a>"),
+        "WEB-20: link label skips ] inside code span");
+  const auto nested_container = renderMarkdown(":::: note Outer\n::: tip Inner\nInside\n:::\nStill outer\n::::\n", standalone);
+  check(contains(nested_container, "Still outer") && contains(nested_container, "alert-tip"),
+        "WEB-21: inner ::: does not prematurely close outer ::::");
+  const auto tab_no_link = renderMarkdown("::: tabs\n== [click](guide.md)\nBody\n:::\n", standalone);
+  check(contains(tab_no_link, "<label class=\"tab-label\"") && !contains(tab_no_link, "<a href="),
+        "WEB-21: ::: tabs label does not nest <a> inside <label>");
+  const auto unclosed_title = renderMarkdown("::: note Title <!-- unclosed\nBody stays visible\n:::\n", standalone);
+  check(contains(unclosed_title, "Body stays visible"),
+        "WEB-20: unclosed comment in container title does not swallow body");
 }

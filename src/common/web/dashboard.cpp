@@ -114,6 +114,28 @@ std::string renderDiff(const ProcessResult& diff) {
          "<div class=\"diff-wrap\"><table class=\"diff\"><tbody>";
   auto text = std::string_view(diff.output);
   if (diff.output_truncated) { auto newline = text.rfind('\n'); text = text.substr(0, newline == std::string_view::npos ? 0 : newline + 1); }
+  // Split lines per file/hunk so contiguous old/new lines can be highlighted
+  // together (preserving multi-line comments and strings across diff lines).
+  struct DiffLine {
+    std::string_view raw;
+    char prefix = '\0';  // '+', '-', ' ', or '\0' for header/meta
+    std::size_t old_num = 0;
+    std::size_t new_num = 0;
+  };
+  const auto splitHtmlLines = [](const std::string& html) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start <= html.size()) {
+      const auto nl = html.find('\n', start);
+      if (nl == std::string::npos) {
+        lines.emplace_back(html.substr(start));
+        break;
+      }
+      lines.emplace_back(html.substr(start, nl - start));
+      start = nl + 1;
+    }
+    return lines;
+  };
   std::size_t file_index = 0, old_line = 0, new_line = 0;
   bool in_hunk = false;
   enum class GroupState { Normal, DeltaRemove, DeltaAdd };
@@ -128,10 +150,58 @@ std::string renderDiff(const ProcessResult& diff) {
     group = next;
   };
   Language lang = Language::None;
+  std::vector<DiffLine> hunk_lines;
+  const auto flushHunk = [&]() {
+    if (hunk_lines.empty()) return;
+    std::vector<std::string> old_hl, new_hl;
+    if (lang != Language::None) {
+      std::string old_src, new_src;
+      for (const auto& dl : hunk_lines) {
+        if (dl.prefix == ' ' || dl.prefix == '-') { old_src.append(dl.raw.substr(1)); old_src.push_back('\n'); }
+        if (dl.prefix == ' ' || dl.prefix == '+') { new_src.append(dl.raw.substr(1)); new_src.push_back('\n'); }
+      }
+      if (!old_src.empty()) { old_src.pop_back(); old_hl = splitHtmlLines(highlightHtml(old_src, lang)); }
+      if (!new_src.empty()) { new_src.pop_back(); new_hl = splitHtmlLines(highlightHtml(new_src, lang)); }
+    }
+    std::size_t oi = 0, ni = 0;
+    for (const auto& dl : hunk_lines) {
+      std::string old_col, new_col, code_cell;
+      const char* kind = "context";
+      if (dl.prefix == '+') {
+        setGroup(GroupState::DeltaAdd);
+        kind = "add";
+        new_col = std::to_string(dl.new_num);
+        code_cell = "+" + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
+        ++ni;
+      } else if (dl.prefix == '-') {
+        setGroup(GroupState::DeltaRemove);
+        kind = "remove";
+        old_col = std::to_string(dl.old_num);
+        code_cell = "-" + (lang != Language::None && oi < old_hl.size() ? old_hl[oi] : escapePre(dl.raw.substr(1)));
+        ++oi;
+      } else if (dl.prefix == ' ') {
+        setGroup(GroupState::Normal);
+        old_col = std::to_string(dl.old_num);
+        new_col = std::to_string(dl.new_num);
+        code_cell = " " + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
+        ++oi;
+        ++ni;
+      } else {
+        setGroup(GroupState::Normal);
+        kind = dl.raw.starts_with("+") ? "add" : dl.raw.starts_with("-") ? "remove" : "context";
+        code_cell = escapePre(dl.raw);
+      }
+      out += "<tr class=\"" + std::string(kind) + "\"><td class=\"diff-num\">" + old_col + "</td><td class=\"diff-num\">" + new_col +
+             "</td><td class=\"diff-code\">" + code_cell + "</td></tr>";
+      bounded(out);
+    }
+    hunk_lines.clear();
+  };
   while (!text.empty()) {
     auto end = text.find('\n'); if (end == std::string_view::npos) end = text.size();
     const auto line = text.substr(0, end);
     if (line.starts_with("diff --git ")) {
+      flushHunk();
       setGroup(GroupState::Normal);
       in_hunk = false;
       old_line = 0;
@@ -140,42 +210,33 @@ std::string renderDiff(const ProcessResult& diff) {
       lang = b_pos != std::string_view::npos ? detectLanguage(std::string(line.substr(b_pos + 3)), "") : Language::None;
       out += "<tr class=\"diff-file-header\" id=\"diff-file-" + std::to_string(file_index++) +
              "\"><td class=\"diff-num\" colspan=\"2\"></td><td class=\"diff-code\">" + escapePre(line) + "</td></tr>";
+      bounded(out);
     } else if (line.starts_with("@@")) {
+      flushHunk();
       setGroup(GroupState::Normal);
       const auto [o, n] = parseHunkStart(line);
       old_line = o;
       new_line = n;
       in_hunk = true;
       out += "<tr class=\"hunk\"><td class=\"diff-num\">…</td><td class=\"diff-num\">…</td><td class=\"diff-code\">" + escapePre(line) + "</td></tr>";
+      bounded(out);
+    } else if (in_hunk && line.starts_with("+")) {
+      hunk_lines.push_back({line, '+', 0, new_line++});
+    } else if (in_hunk && line.starts_with("-")) {
+      hunk_lines.push_back({line, '-', old_line++, 0});
+    } else if (in_hunk && line.starts_with(" ")) {
+      hunk_lines.push_back({line, ' ', old_line++, new_line++});
     } else {
-      std::string old_col, new_col, code_cell;
-      const char* kind = "context";
-      if (in_hunk && line.starts_with("+")) {
-        setGroup(GroupState::DeltaAdd);
-        kind = "add";
-        new_col = std::to_string(new_line++);
-        code_cell = "+" + (lang != Language::None ? highlightHtml(line.substr(1), lang) : escapePre(line.substr(1)));
-      } else if (in_hunk && line.starts_with("-")) {
-        setGroup(GroupState::DeltaRemove);
-        kind = "remove";
-        old_col = std::to_string(old_line++);
-        code_cell = "-" + (lang != Language::None ? highlightHtml(line.substr(1), lang) : escapePre(line.substr(1)));
-      } else if (in_hunk && line.starts_with(" ")) {
-        setGroup(GroupState::Normal);
-        old_col = std::to_string(old_line++);
-        new_col = std::to_string(new_line++);
-        code_cell = " " + (lang != Language::None ? highlightHtml(line.substr(1), lang) : escapePre(line.substr(1)));
-      } else {
-        setGroup(GroupState::Normal);
-        kind = line.starts_with("+") ? "add" : line.starts_with("-") ? "remove" : "context";
-        code_cell = escapePre(line);
-      }
-      out += "<tr class=\"" + std::string(kind) + "\"><td class=\"diff-num\">" + old_col + "</td><td class=\"diff-num\">" + new_col +
-             "</td><td class=\"diff-code\">" + code_cell + "</td></tr>";
+      flushHunk();
+      setGroup(GroupState::Normal);
+      const char* kind = line.starts_with("+") ? "add" : line.starts_with("-") ? "remove" : "context";
+      out += "<tr class=\"" + std::string(kind) + "\"><td class=\"diff-num\"></td><td class=\"diff-num\"></td><td class=\"diff-code\">" +
+             escapePre(line) + "</td></tr>";
+      bounded(out);
     }
-    bounded(out);
     text.remove_prefix(std::min(end + 1, text.size()));
   }
+  flushHunk();
   return out + "</tbody></table></div>";
 }
 // Stat and patch output list files in the same tree order, so each stat line
@@ -189,7 +250,7 @@ std::string renderChangedFiles(const ProcessResult& stat) {
   while (!text.empty()) {
     auto end = text.find('\n'); if (end == std::string_view::npos) end = text.size();
     const auto line = text.substr(0, end);
-    const auto separator = line.find(" | ");
+    const auto separator = line.rfind(" | ");
     if (separator != std::string_view::npos)
       out += link("#diff-file-" + std::to_string(file_index++), std::string(line.substr(0, separator))) + escapePre(line.substr(separator));
     else out += escapePre(line);
@@ -240,9 +301,13 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
   }
   const bool empty = !project.indexing && project.index_error.empty() && !project.valid_head &&
       !project.branch_count && !project.tag_count;
-  if ((route.kind == RouteKind::kOverview && route.ref.empty()) ||
-      (route.kind != RouteKind::kRaw && (empty || (project.indexing && project.head_id.empty())))) {
+  if (route.kind == RouteKind::kOverview && route.ref.empty()) {
     response.body = renderProjectDetail(project); return response;
+  }
+  if (route.kind != RouteKind::kRaw && (empty || (project.indexing && project.head_id.empty()))) {
+    response.status = empty ? 404 : 503;
+    response.body = renderProjectDetail(project);
+    return response;
   }
   WebRepository repo(repository, deadline);
   const bool indexed_calendar = route.kind == RouteKind::kCalendar && !project.indexing && project.index_error.empty() &&
@@ -292,6 +357,15 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
   if (route.kind == RouteKind::kTree || route.kind == RouteKind::kBlob || route.kind == RouteKind::kSource) {
     const bool is_tree = route.kind == RouteKind::kTree;
     TreeEntry entry;
+    if (is_tree && !route.path.empty()) {
+      const auto target_entry = repo.entry(id, route.path);
+      if (target_entry.type != "tree") {
+        response.status = 302;
+        response.location = sourceUrl(project.name, "blob", ref, route.path);
+        response.body = pageLayout(project.name, "<p>" + link(response.location, "Open file") + "</p>", &project, &context);
+        return response;
+      }
+    }
     if (!is_tree) {
       entry = repo.entry(id, route.path);
       if (entry.type == "tree") {
@@ -369,8 +443,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     const auto c = repo.commit(id);
     body += "<h1>" + htmlEscape(c.subject) + "</h1><p class=\"ref-context\">" + htmlEscape(refLabel(ref)) + "</p><p><code class=\"full-object-id\">" + htmlEscape(id) + "</code> · " +
         link(sourceUrl(project.name, "tree", id), "Browse files") + "</p><dl><dt>Author</dt><dd>" + htmlEscape(c.author) +
-        " · " + formatUtcTimestamp(c.author_epoch) + "</dd><dt>Committer</dt><dd>" + htmlEscape(c.committer) + " · " +
-        formatUtcTimestamp(c.epoch) + "</dd><dt>Parents</dt><dd>";
+        " · " + formatUtcTimestamp(static_cast<std::uint64_t>(std::max<std::int64_t>(0, c.author_epoch))) + "</dd><dt>Committer</dt><dd>" + htmlEscape(c.committer) + " · " +
+        formatUtcTimestamp(static_cast<std::uint64_t>(std::max<std::int64_t>(0, c.epoch))) + "</dd><dt>Parents</dt><dd>";
     if (c.parents.empty()) body += "Root commit";
     for (const auto& parent : c.parents) body += link(sourceUrl(project.name, "commit", parent), parent.substr(0, 8)) + " ";
     body += "</dd></dl><pre>" + escapePre(c.message) + "</pre><h2>Changed files</h2>" + renderChangedFiles(repo.diff(c, true)) + "<h2>Diff</h2>";
@@ -436,7 +510,13 @@ DashboardResponse renderDashboardError(const Route& route, const ProjectSummary&
       ? (!project.default_branch.empty() ? "heads/" + project.default_branch : project.head_id)
       : std::string{};
   const auto ref = route.ref.empty() ? fallback_ref : route.ref;
-  std::string body = "<h1>" + std::string(status == 503 ? "Temporarily unavailable" : "Content not found") + "</h1>";
+  const char* heading = "Content not found";
+  if (status == 403) heading = "Forbidden";
+  else if (status == 405) heading = "Method not allowed";
+  else if (status == 409) heading = "Conflict";
+  else if (status == 413) heading = "Content too large";
+  else if (status == 503) heading = "Temporarily unavailable";
+  std::string body = "<h1>" + std::string(heading) + "</h1>";
   body += "<p class=\"notice\">" + htmlEscape(message) + "</p>";
   if (!route.path.empty()) body += "<p>Requested file or directory: <code>" + htmlEscape(route.path) + "</code></p>";
   body += refPicker(project, ref, route.path.empty() ? "tree" : "blob", route.path);
@@ -448,7 +528,7 @@ DashboardResponse renderDashboardError(const Route& route, const ProjectSummary&
   body += "</p><p>" + std::string(status == 503 ? "Reload this page to retry, or choose another branch or tag." :
       "Choose another branch or tag, or return to a parent directory to find the file.") + "</p>";
   body += latestLink(project, ref);
-  response.body = pageLayout(project.name + " · " + (status == 503 ? "Temporarily unavailable" : "Content not found"), body, &project, &context);
+  response.body = pageLayout(project.name + " · " + heading, body, &project, &context);
   return response;
 }
 }  // namespace ckgit

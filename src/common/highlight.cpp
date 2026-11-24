@@ -329,7 +329,22 @@ void tokenizeCFamily(std::string_view s, Tokens& out, const CFamily& family) {
       std::size_t j = i;
       while (true) {
         const auto end = lineEnd(s, j);
-        const auto comment = s.substr(0, end).find("//", j);
+        // Find a // comment on this directive line outside string/char literals
+        // so `#include "http://..."` or `#define URL "https://..."` is not split.
+        std::size_t comment = npos;
+        char quote = '\0';
+        for (std::size_t k = j; k < end; ++k) {
+          const char ch = s[k];
+          if (quote != '\0') {
+            if (ch == '\\' && k + 1 < end) { ++k; continue; }
+            if (ch == quote) quote = '\0';
+          } else if (ch == '"' || ch == '\'') {
+            quote = ch;
+          } else if (ch == '/' && k + 1 < end && s[k + 1] == '/') {
+            comment = k;
+            break;
+          }
+        }
         if (comment != npos) {
           add(out, i, comment, TokenKind::Preprocessor);
           i = comment;
@@ -1124,6 +1139,7 @@ class Generic {
   struct Frame {
     Form form;
     int depth = 0;
+    char close = '}';
   };
   enum class Pending { None, Function, Type };
   static constexpr std::size_t kMaximumFrames = 16;
@@ -1351,7 +1367,7 @@ class Generic {
       case ')':
       case ']':
       case '}':
-        if (!frames_.empty() && frames_.back().depth == depth_) {
+        if (!frames_.empty() && frames_.back().depth == depth_ && frames_.back().close == c) {
           // The bracket that closes an interpolation: the string resumes.
           const auto frame = frames_.back();
           frames_.pop_back();
@@ -1508,7 +1524,9 @@ class Generic {
             emit(begin, j, TokenKind::String);
             const auto open_end = j + x_.interpolation.size();
             emit(j, open_end, TokenKind::Variable);
-            frames_.push_back({form, depth_});
+            const char opener = x_.interpolation.back();
+            const char closer = opener == '(' ? ')' : (opener == '[' ? ']' : '}');
+            frames_.push_back({form, depth_, closer});
             expect_operand_ = true;
             return open_end;
           }

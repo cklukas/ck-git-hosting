@@ -566,6 +566,16 @@ void testHighlight() {
   testBuildFiles();
   testDocumentsAndScripts();
   testGenericLanguages();
+  // WEB-22 regressions: preprocessor string literals with // and interpolation closer matching.
+  require(ckgit::highlightHtml("#define URL \"https://example.com\" // note\n", Language::Cpp) ==
+              "<span class=\"hl-p\">#define URL &quot;https://example.com&quot; </span>"
+              "<span class=\"hl-c\">// note</span>\n",
+          "WEB-22: C-family preprocessor does not split at // inside quoted strings");
+  require(ckgit::highlightHtml("let s = \"a \\(x) b\"\n", Language::Swift).find("<span class=\"hl-s\">&quot;a </span>") !=
+                  std::string::npos &&
+              ckgit::highlightHtml("let s = \"a \\(f()} still)\"\n", Language::Swift).find("still") !=
+                  std::string::npos,
+          "WEB-22: Swift interpolation matches its own closing delimiter");
   testBounds();
   testLinearTime();
 }

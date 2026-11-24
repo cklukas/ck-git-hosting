@@ -103,7 +103,8 @@ std::string renderCiRuns(const ProjectSummary& project) {
     const CiRunDisplay display = ciRunDisplay(run);
     out += "<tr><td>" + statusBadge(project.name, run, display) + runnerNote(run) + "</td>";
     out += "<td>" + htmlEscape(branchLabel(run.ref)) + "</td>";
-    out += "<td><code>" + htmlEscape(shortId(run.commit_id)) + "</code></td>";
+    out += "<td><a href=\"/project/" + htmlEscape(project.name) + "/commit/" + htmlEscape(run.commit_id) +
+           "\"><code>" + htmlEscape(shortId(run.commit_id)) + "</code></a></td>";
     const std::string timing = ciRunTiming(display);
     const std::string when = run.started_epoch_seconds
         ? "<span title=\"" + htmlEscape(formatUtcTimestamp(run.started_epoch_seconds)) + "\">" +
@@ -152,7 +153,8 @@ std::string renderCiRuns(const ProjectSummary& project) {
 
 std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& run,
                               const std::optional<std::string>& live_log, std::size_t live_step,
-                              const std::string& nonce, const std::vector<CiWorkflowJobSummary>& jobs) {
+                              const std::string& nonce, const std::vector<CiWorkflowJobSummary>& jobs,
+                              bool cancel_requested) {
   const CiRunDisplay display = ciRunDisplay(run);
   const std::string project_url = "/project/" + htmlEscape(project.name);
   std::string out = "<p><a href=\"" + project_url + "/ci\">\xe2\x86\x90 Back to CI</a></p>";
@@ -199,12 +201,15 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
   // The marker is honored by the runner even before it claims the job (see
   // runCiWorkflow), so this same button also cancels a run still Pending.
   if (display.active) {
-    if (display.name == "pending") {
+    if (cancel_requested) {
+      out += "<p class=\"notice\">Cancellation requested \xe2\x80\x94 waiting for the runner to stop.</p>";
+    } else if (display.name == "pending") {
       out += "<p class=\"notice\">Queued \xe2\x80\x94 waiting for a runner.</p>";
     }
     out += "<div class=\"ci-cancel\"><form method=\"post\" action=\"" + project_url + "/ci/" +
-           htmlEscape(run.run_id) + "/cancel\"><button type=\"submit\" class=\"ci-cancel-button\">\xe2\x9b\x94 "
-           "Cancel run</button></form>";
+           htmlEscape(run.run_id) + "/cancel\"><button type=\"submit\" class=\"ci-cancel-button\"" +
+           (cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") +
+           "</button></form>";
     out += "<details class=\"ci-cancel-cli\"><summary>Cancel from the command line</summary><pre><code>"
            "ckgit ci cancel " + htmlEscape(run.run_id) + " --project " + htmlEscape(project.name) +
            "</code></pre></details></div>";
@@ -293,10 +298,11 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
            "function stop(m){if(e){e.close();e=null;}b.textContent='Resume';if(m)n.textContent=m;}"
            "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';x.textContent='';e=new EventSource(u);"
            "e.onopen=function(){n.textContent='Following live\\u2026';};"
-           "e.onmessage=function(ev){var s=atBottom();x.textContent+=ev.data+'\\n';if(s)x.scrollTop=x.scrollHeight;};"
+           "e.onmessage=function(ev){var s=atBottom();x.appendChild(document.createTextNode(ev.data+'\\n'));"
+           "if(x.childNodes.length>20000)x.removeChild(x.firstChild);if(s)x.scrollTop=x.scrollHeight;};"
            "e.addEventListener('done',function(){n.textContent='Step finished \\u2014 reloading\\u2026';"
            "if(e){e.close();e=null;}setTimeout(function(){location.reload();},600);});"
-           "e.onerror=function(){n.textContent='Reconnecting\\u2026';};}"
+           "e.onerror=function(){if(e&&e.readyState===2){stop('Connection closed.');}else{n.textContent='Reconnecting\\u2026';}};}"
            "b.addEventListener('click',function(){e?stop('Paused.'):start();});"
            "start();"
            "})();";
@@ -352,9 +358,10 @@ std::string renderCiLogView(const ProjectSummary& project, const std::string& ru
          // resumes from Last-Event-ID and appends, so it must not clear.
          "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';x.textContent='';e=new EventSource(u);"
          "e.onopen=function(){n.textContent='Following live\\u2026';};"
-         "e.onmessage=function(ev){var s=atBottom();x.textContent+=ev.data+'\\n';if(s)x.scrollTop=x.scrollHeight;};"
+         "e.onmessage=function(ev){var s=atBottom();x.appendChild(document.createTextNode(ev.data+'\\n'));"
+         "if(x.childNodes.length>20000)x.removeChild(x.firstChild);if(s)x.scrollTop=x.scrollHeight;};"
          "e.addEventListener('done',function(){stop('Run finished.');});"
-         "e.onerror=function(){n.textContent='Reconnecting\\u2026';};}"
+         "e.onerror=function(){if(e&&e.readyState===2){stop('Connection closed.');}else{n.textContent='Reconnecting\\u2026';}};}"
          "b.addEventListener('click',function(){e?stop(''):start();});"
          "})();";
   out += "</script>";
@@ -369,8 +376,10 @@ std::string renderReleases(const ProjectSummary& project) {
            "<code>artifacts:</code> bundle to publish one; it is kept until the tag is deleted.</p>";
   }
   for (const CiReleaseRecord& release : project.releases) {
-    out += "<section class=\"release\"><h2>" + htmlEscape(release.tag) + "</h2>";
-    out += "<p class=\"muted\"><code>" + htmlEscape(shortId(release.commit_id)) + "</code>";
+    out += "<section class=\"release\"><h2><a href=\"/project/" + htmlEscape(project.name) + "/tree/tags/" +
+           htmlEscape(release.tag) + "\">" + htmlEscape(release.tag) + "</a></h2>";
+    out += "<p class=\"muted\"><a href=\"/project/" + htmlEscape(project.name) + "/commit/" +
+           htmlEscape(release.commit_id) + "\"><code>" + htmlEscape(shortId(release.commit_id)) + "</code></a>";
     if (release.created_epoch_seconds != 0) {
       out += " · <span title=\"" + htmlEscape(formatUtcTimestamp(release.created_epoch_seconds)) + "\">" +
              htmlEscape(relativeTime(release.created_epoch_seconds)) + "</span>";
@@ -412,7 +421,9 @@ std::string renderCiRunners(const std::vector<CiRunnerRecord>& runners, const st
   out += "<table class=\"ci-runners\"><thead><tr><th>Runner</th><th>State</th><th>Last seen</th><th>Version</th>"
          "<th>Labels</th><th>Working on</th></tr></thead><tbody>";
   std::vector<std::string> names = {kCiPrimaryRunnerName};
-  for (const CiRunnerRecord& runner : runners) names.push_back(runner.name);
+  for (const CiRunnerRecord& runner : runners) {
+    if (std::find(names.begin(), names.end(), runner.name) == names.end()) names.push_back(runner.name);
+  }
   for (const CiClaim& claim : claims) {
     if (std::find(names.begin(), names.end(), claim.lease.runner) == names.end()) names.push_back(claim.lease.runner);
   }

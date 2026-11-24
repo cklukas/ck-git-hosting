@@ -61,11 +61,21 @@ int usage(std::ostream& out, int code) {
   return code;
 }
 
-// Reads the request header block (up to the blank line), bounded.
+// Reads the request header block (up to the blank line), bounded in both
+// bytes and total wall-clock time so slow-loris clients cannot pin workers.
 bool readHeaders(int fd, std::string* out) {
   char buffer[4096];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (out->find("\r\n\r\n") == std::string::npos) {
     if (out->size() >= kMaximumRequestBytes) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const int remaining_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    pollfd pfd{fd, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, std::max(1, remaining_ms));
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready <= 0) return false;
     const std::size_t room = std::min(sizeof(buffer), kMaximumRequestBytes - out->size());
     const ssize_t received = ::read(fd, buffer, room);
     if (received < 0 && errno == EINTR) continue;
@@ -168,40 +178,40 @@ void handle(int fd, const std::filesystem::path& pages_root) {
        path.find("assets/diagram-") != std::string_view::npos)
           ? "public, max-age=31536000, immutable"
           : "no-cache";
-  const std::optional<ckgit::PageFileMeta> meta =
-      ckgit::inspectCurrentPage(pages_root, project, path, kMaximumServedBytes);
-  if (!meta.has_value()) {
+  // Single open+fstat path: streamCurrentPage delivers metadata in `begin`
+  // before reading any bytes, allowing 304 and HEAD to abort without I/O.
+  bool handled = false;
+  bool headers_sent = false;
+  const bool streamed = ckgit::streamCurrentPage(
+      pages_root, project, path, kMaximumServedBytes,
+      [&](const ckgit::PageFileMeta& opened) {
+        if (!opened.etag.empty() && ckgit::httpEtagMatches(request->if_none_match, opened.etag)) {
+          const std::string not_modified = "HTTP/1.1 304 Not Modified\r\nETag: " + opened.etag +
+                                           "\r\nX-Content-Type-Options: nosniff"
+                                           "\r\nReferrer-Policy: no-referrer"
+                                           "\r\nCache-Control: " + std::string(cache_control) +
+                                           "\r\nConnection: close\r\n\r\n";
+          writeAll(fd, not_modified);
+          handled = true;
+          return false;
+        }
+        headers_sent = true;
+        const bool ok = writeAll(
+            fd, responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control));
+        if (head_only) {
+          handled = true;
+          return false;
+        }
+        return ok;
+      },
+      [&](std::string_view chunk) { return writeAll(fd, chunk); });
+  if (!streamed && !handled && !headers_sent) {
     if (!path.empty() && path.back() != '/' &&
         ckgit::inspectCurrentPage(pages_root, project, std::string(path) + "/", kMaximumServedBytes).has_value()) {
       sendRedirect(fd, std::string(target) + "/", head_only);
       return;
     }
     sendError(fd, 404, "Not Found", head_only);
-    return;
-  }
-  if (!meta->etag.empty() && ckgit::httpEtagMatches(request->if_none_match, meta->etag)) {
-    const std::string not_modified = "HTTP/1.1 304 Not Modified\r\nETag: " + meta->etag +
-                                     "\r\nX-Content-Type-Options: nosniff"
-                                     "\r\nReferrer-Policy: no-referrer"
-                                     "\r\nCache-Control: " + std::string(cache_control) +
-                                     "\r\nConnection: close\r\n\r\n";
-    writeAll(fd, not_modified);
-    return;
-  }
-  if (head_only) {
-    writeAll(fd, responseHeaders(200, "OK", meta->content_type, meta->size, meta->etag, cache_control));
-    return;
-  }
-  bool headers_sent = false;
-  const bool streamed = ckgit::streamCurrentPage(
-      pages_root, project, path, kMaximumServedBytes,
-      [&](const ckgit::PageFileMeta& opened) {
-        headers_sent = true;
-        return writeAll(fd, responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control));
-      },
-      [&](std::string_view chunk) { return writeAll(fd, chunk); });
-  if (!streamed && !headers_sent) {
-    sendError(fd, 404, "Not Found", false);
   }
 }
 
@@ -254,7 +264,7 @@ int serve(const std::filesystem::path& config_path) {
   address.sin_addr.s_addr = htonl(INADDR_ANY);  // LAN-exposable, a distinct origin
   address.sin_port = htons(port);
   if (::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-      ::listen(listener, 16) != 0) {
+      ::listen(listener, 128) != 0) {
     std::cerr << "ck-pagesd: could not bind port " << port << "\n";
     ::close(listener);
     return 1;
@@ -274,8 +284,8 @@ int serve(const std::filesystem::path& config_path) {
     bound_port = ntohs(bound.sin_port);
   }
   std::cout << "ck-pagesd: pages ready on " << bound_port << "\n" << std::flush;
-  constexpr std::size_t kPagesWorkerCount = 8;
-  constexpr std::size_t kMaximumQueuedClients = 32;
+  constexpr std::size_t kPagesWorkerCount = 16;
+  constexpr std::size_t kMaximumQueuedClients = 128;
   std::deque<int> queue;
   std::mutex mutex;
   std::condition_variable ready;

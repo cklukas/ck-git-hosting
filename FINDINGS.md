@@ -291,7 +291,7 @@
 - **Details:** `blob`/`source` ETags omit `route.path`, so two identical files at different paths in the same commit share one ETag despite having different breadcrumbs, tree highlights, and relative Markdown links. Both `blob` and `commit` ETags also omit `pages_site_url` and daemon-version changes.
 - **Fix:** Hash `route.path` (and layout/version fingerprint) into the `blob`/`source`/`commit` ETag.
 
-### `WEB-14` `[ ]` `[P2]` Router edge cases: slash-bearing release tags, `calendar`/`commits` branch names, `kTree` on files
+### `WEB-14` `[x]` `[P2]` Router edge cases: slash-bearing release tags, `calendar`/`commits` branch names, `kTree` on files
 - **Location:** `src/common/http_router.cpp:215-235, 275-293`, `src/common/web/dashboard.cpp:303-307`
 - **Details:**
   - `releases/<tag>/<name>` splits at the *first* `/` and forbids `/` in tags, breaking `release/v1.0` or `pkg/v1.2.3`.
@@ -299,12 +299,12 @@
   - `/tree/<ref>:<file>` returns `404` instead of redirecting `302` to `blob` (symmetric with `blob` on a directory).
 - **Fix:** Split `releases/<tag>/<name>` at the *last* `/` (validating `<tag>` with `isValidReleaseTag`), only strip valid date/OID suffixes in `calendar`/`commits`, and redirect `tree` on a regular file to `blob`.
 
-### `WEB-15` `[ ]` `[P2]` Control socket `EINTR`, `listProjects` loop guard, `--check` missing keys, `POST /cancel` refresh
+### `WEB-15` `[x]` `[P2]` Control socket `EINTR`, `listProjects` loop guard, `--check` missing keys, `POST /cancel` refresh
 - **Location:** `src/server/main.cpp:175-196, 238-257, 1116-1121`
 - **Details:** `sendAll` treats `EINTR` as fatal; `listProjects` clears `error` without stopping on `increment(error)`; `--check` omits `pages_root`, `pages_http_port`, `pages_public_url`, and `ci_runner_labels`; `POST .../cancel` ignores `requestCiCancel()` return value and forces a full Git re-index even on nonexistent runs.
 - **Fix:** Retry `EINTR` in `sendAll`, break on `increment` error, print Pages/CI keys in `effectiveConfig`, and return `404`/`409` when `requestCiCancel()` fails.
 
-### `WEB-16` `[ ]` `[P2]` Commit pagination off-by-one, negative/epoch-0 timestamps, indexing `200 OK`, error-page titles
+### `WEB-16` `[x]` `[P2]` Commit pagination off-by-one, negative/epoch-0 timestamps, indexing `200 OK`, error-page titles
 - **Location:** `src/common/web/repository.cpp:182`, `src/common/web/history.cpp:77-78`, `src/common/display_format.cpp:23-24`, `src/common/web_renderer.cpp:46-47`, `src/common/web/dashboard.cpp:251-254, 406-424`, `src/common/web/ci.cpp:414-418`, `src/common/project_index.cpp:474-484`
 - **Details:**
   - `skip + kCommitPageSize > kHistoryLimit` rejects `skip` in `[199951, 199999]` with `503`.
@@ -313,7 +313,7 @@
   - `renderCiRunners` can duplicate `primary`; `refreshMetadata` never clears a stale `index_error` on subsequent success.
 - **Fix:** Clamp `skip >= kHistoryLimit`, handle signed/zero epochs cleanly, return proper HTTP status/headings per code, deduplicate primary runner, and clear `index_error` on successful `refreshMetadata`.
 
-### `WEB-17` `[ ]` `[P2]` SSE `streamCiLog` O(N²) buffer shift, unbounded `\r` RAM, 64 MiB truncation & browser O(N²) replay
+### `WEB-17` `[x]` `[P2]` SSE `streamCiLog` O(N²) buffer shift, unbounded `\r` RAM, 64 MiB truncation & browser O(N²) replay
 - **Location:** `src/server/main.cpp:908-928, 963, 979`, `src/common/web/ci.cpp:259-303, 353-358`, `src/common/web/style.hpp:90-91`
 - **Details:**
   - `drainLines` calls `pending.erase(0, newline + 1)` per line (O(N²)); `\r`-only output grows `pending` unbounded; idle pings fire every 250ms; completion drain truncates at 64 MiB.
@@ -321,32 +321,32 @@
   - `#ci-live-btn` is unstyled in `style.hpp`; `e.onerror` stays `"Reconnecting…"` forever even when `readyState === CLOSED`.
 - **Fix:** Use cursor offset instead of `erase(0, ...)` and bound line length (flushing `\r` chunks), send SSE `id:` byte offsets + support `Last-Event-ID`, append `TextNode`s in batches in JS, style `#ci-live-btn`, and handle `EventSource.CLOSED`.
 
-### `WEB-18` `[ ]` `[P2]` Slow-loris header exhaustion, connection-queue drops & double open in `ck-pagesd`
+### `WEB-18` `[x]` `[P2]` Slow-loris header exhaustion, connection-queue drops & double open in `ck-pagesd`
 - **Location:** `src/pages-server/main.cpp:64-74, 148, 166, 246-247, 282-292`
 - **Details:** Per-`read()` 10s `SO_RCVTIMEO` allows 8 slow clients to hold all 8 workers indefinitely; `Connection: close` + 32-client queue can drop connections on 40-asset docs pages; every GET opens/stats the file twice (`inspectCurrentPage` + `streamCurrentPage`).
 - **Fix:** Enforce a wall-clock total header deadline, raise queue limit / support HTTP/1.1 keep-alive, and combine inspect + stream into a single `openat` + `fstat`.
 
-### `WEB-19` `[ ]` `[P2]` `WebRepository::commits` 200k-commit walk & per-request redundant work
+### `WEB-19` `[x]` `[P2]` `WebRepository::commits` 200k-commit walk & per-request redundant work
 - **Location:** `src/common/web/repository.cpp:78, 174-184`, `src/common/project_index.cpp:599-640, 694-768`, `src/server/main.cpp:996-997`, `src/common/web/tree.cpp:107`
 - **Details:** Every commit-page click runs `git rev-list --max-count=200001` with `core.commitGraph=false`; `handleHttpClient` reads runtime version files on every request (including `304`/raw/SSE); `renderFileTree` calls `parseHttpRoute()` up to 5,000 times per render.
 - **Fix:** Walk directly from `<cursor>` (`git log --max-count=51 <cursor>^` / date cursor) without scanning 200k commits, cache runtime status with a short TTL or read only when rendering HTML layouts, and build tree URLs directly without round-tripping `parseHttpRoute`.
 
-### `WEB-20` `[ ]` `[P2]` Markdown: unclosed `<!--` leaks across blocks; CommonMark code spans break on `\`
+### `WEB-20` `[x]` `[P2]` Markdown: unclosed `<!--` leaks across blocks; CommonMark code spans break on `\`
 - **Location:** `src/common/markdown.cpp:882-889, 1098, 1886-1934, 2101, 2159-2285`
 - **Details:** Unclosed `<!--` stays open on `Renderer::comment_open_` and deletes all subsequent blocks. `find()` treats `\` before `` ` `` as an escape, breaking `` `foo\` ``. Emphasis, strikethrough, and link scans don't skip inline code spans.
 - **Fix:** Scope HTML comment state per block, follow CommonMark verbatim code-span scanning (no backslash escapes inside backticks), and skip code spans during inline delimiter matching.
 
-### `WEB-21` `[ ]` `[P2]` Markdown: container colon count ignored, `<details>` fence indentation, `?` in relative links, `<a>` in `<label>`
+### `WEB-21` `[x]` `[P2]` Markdown: container colon count ignored, `<details>` fence indentation, `?` in relative links, `<a>` in `<label>`
 - **Location:** `src/common/markdown.cpp:163, 587-605, 1501-1518, 1565, 1636, 1957-1960`
 - **Details:** `:::` prematurely closes an outer `::::` container; `detailsEnd` ignores `indentation <= 3` for fence closers; `linkTarget` drops relative links with `?`; `::: tabs` permits `<a>` inside `<label>`.
 - **Fix:** Check `colons >= open_colons`, enforce `<= 3` leading spaces in `detailsEnd`, allow query strings in relative links where safe, and set `allow_links=false` for tab `<label>` text.
 
-### `WEB-22` `[ ]` `[P2]` Highlighter: interpolation closer mismatch & `#include "http://..."` cut by `//`
+### `WEB-22` `[x]` `[P2]` Highlighter: interpolation closer mismatch & `#include "http://..."` cut by `//`
 - **Location:** `src/common/highlight.cpp:332-337` (`tokenizeCFamily`), `1351-1360` (`Generic::punctuation`)
 - **Details:** `Generic::punctuation` resumes interpolated strings on any `)`/`]`/`}` regardless of opening delimiter; `tokenizeCFamily` splits `#include`/`#define` at `//` inside string literals.
 - **Fix:** Match closing delimiter against `x_.interpolation` and ignore `//` inside quoted strings on preprocessor lines.
 
-### `WEB-23` `[ ]` `[P2]` Dashboard UI polish & consistency issues
+### `WEB-23` `[x]` `[P2]` Dashboard UI polish & consistency issues
 - **Location:** `src/common/web/ci.cpp:106, 205-207, 372-373`, `src/common/web/history.cpp:17, 32, 134-135`, `src/common/web/dashboard.cpp:165-175, 200`, `src/server/main.cpp:792`
 - **Details:**
   - Commit SHAs in CI Runs and Releases tables and tag names in Releases are plain text instead of links.

@@ -44,7 +44,7 @@ std::string renderLastCommit(const ckgit::ProjectSummary& project) {
   if (project.indexing) return "<span class=\"muted\">Indexing…</span>";
   if (!project.index_error.empty()) return "<span class=\"warn\">Index unavailable</span>";
   const auto epoch = project.last_commit ? project.last_commit->epoch_seconds : project.last_commit_epoch_seconds;
-  if (!epoch) return "<span class=\"muted\">none</span>";
+  if (!project.last_commit && !epoch) return "<span class=\"muted\">none</span>";
   std::string out = ckgit::htmlEscape(formatTimestamp(epoch));
   if (project.last_commit) {
     const auto& commit = *project.last_commit;

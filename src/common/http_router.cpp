@@ -283,12 +283,19 @@ Route parseHttpRoute(std::string_view target) {
     route.kind = operation == "commits" ? RouteKind::kCommits : RouteKind::kGraph;
   } else if (operation == "calendar") {
     // A YYYY/MM suffix selects a month; slash-bearing branch names otherwise
-    // remain intact. Years are deliberately limited to four positive digits.
+    // remain intact. Only treat the tail as a date suffix when its 4+2
+    // characters are ASCII digits so non-numeric branch names like
+    // feature/docs/en work without a trailing colon.
     if (target.size() >= 8 && target[target.size() - 3] == '/' && target[target.size() - 8] == '/') {
       const auto suffix = target.substr(target.size() - 7);
-      if (!parseDecimal(suffix.substr(0, 4), 4, 1, 9999, route.year) ||
-          !parseDecimal(suffix.substr(5), 2, 1, 12, route.month)) return {};
-      target.remove_suffix(8);
+      const auto allDigits = [](std::string_view s) {
+        return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+      };
+      if (allDigits(suffix.substr(0, 4)) && allDigits(suffix.substr(5, 2))) {
+        if (!parseDecimal(suffix.substr(0, 4), 4, 1, 9999, route.year) ||
+            !parseDecimal(suffix.substr(5), 2, 1, 12, route.month)) return {};
+        target.remove_suffix(8);
+      }
     }
     route.kind = RouteKind::kCalendar;
   } else if (operation == "day") {

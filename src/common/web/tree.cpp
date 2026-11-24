@@ -98,13 +98,28 @@ std::string renderTree(WebRepository& repository, const ProjectSummary& project,
   const auto root_url = sourceUrl(project.name, "tree", ref);
   std::string out = "<aside class=\"tree-pane\" aria-label=\"Repository files\"><div class=\"tree-row tree-root" +
       std::string(selected.empty() ? " selected" : "") + "\">" + icon("folder") + entryLink(root_url, project.name, selected.empty()) + "</div>";
+  const auto isBrowsablePath = [](std::string_view p) {
+    if (p.empty() || p.size() > 4096 || p.front() == '/' || p.back() == '/') return false;
+    std::size_t depth = 0;
+    for (std::size_t start = 0; start <= p.size();) {
+      const auto slash = p.find('/', start);
+      const auto seg = p.substr(start, slash == std::string_view::npos ? p.size() - start : slash - start);
+      if (seg.empty() || seg == "." || seg == ".." || seg.size() > 255 || ++depth > kMaximumRoutePathDepth) return false;
+      for (const unsigned char ch : seg) {
+        if (ch < 0x20 || ch == 0x7f || ch == '\\') return false;
+      }
+      if (slash == std::string_view::npos) break;
+      start = slash + 1;
+    }
+    return true;
+  };
   const auto render = [&](auto&& self, const std::string& path) -> void {
     out += "<ul class=\"tree-list\">";
     for (const auto& entry : children[path]) {
       const bool folder = entry.type == "tree";
       const bool current = entry.name == selected;
       const auto url = sourceUrl(project.name, folder ? "tree" : "blob", ref, entry.name);
-      const bool browsable = entry.type != "commit" && parseHttpRoute(url).kind != RouteKind::kNotFound;
+      const bool browsable = entry.type != "commit" && isBrowsablePath(entry.name);
       const auto label = browsable ? entryLink(url, basename(entry.name), current) : "<span class=\"tree-label\">" + htmlEscape(basename(entry.name)) + "</span>";
       const auto row_class = std::string("tree-row") + (current ? " selected" : "");
       out += "<li class=\"tree-node " + std::string(folder ? "tree-directory" : "tree-leaf") + "\">";

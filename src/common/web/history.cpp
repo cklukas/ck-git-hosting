@@ -14,7 +14,7 @@ std::vector<std::string> renderGraphRows(const std::vector<WebCommit>& commits) 
     const bool has_incoming = found != lanes.end();
     if (found == lanes.end()) { lanes.push_back(commit.id); found = lanes.end() - 1; }
     if (lanes.size() > maximum_lanes || commit.parents.size() > maximum_lanes) {
-      rows.resize(commits.size(), "<span class=\"muted\">Graph exceeds 128 lanes</span>"); return rows;
+      return std::vector<std::string>(commits.size(), "<span class=\"muted\">Graph exceeds 128 lanes</span>");
     }
     const auto lane = static_cast<std::size_t>(found - lanes.begin());
     const auto before = lanes;
@@ -29,8 +29,7 @@ std::vector<std::string> renderGraphRows(const std::vector<WebCommit>& commits) 
     for (const auto& id : lanes) if (std::find(unique.begin(), unique.end(), id) == unique.end()) unique.push_back(id);
     lanes = std::move(unique);
     if (lanes.size() > maximum_lanes) {
-      rows.resize(commits.size(), "<span class=\"muted\">Graph exceeds 128 lanes</span>");
-      return rows;
+      return std::vector<std::string>(commits.size(), "<span class=\"muted\">Graph exceeds 128 lanes</span>");
     }
     auto x = [](std::size_t n) { return std::to_string(n * 14 + 8); };
     auto color = [](std::size_t n) { return "lane" + std::to_string(n % 6); };
@@ -72,10 +71,11 @@ std::string renderCommitRows(const std::string& project, const std::vector<WebCo
   for (std::size_t i = 0; i < commits.size(); ++i) {
     const auto& c = commits[i];
     const auto link = htmlEscape(sourceUrl(project, "commit", c.id));
+    const auto clamped_epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, c.epoch));
     out += "<tr><td class=\"graph-cell\">" + graph[i] + "</td><td class=\"commit-id\"><a href=\"" + link + "\"><code>" +
         htmlEscape(c.id.substr(0, 8)) + "</code></a></td><td class=\"commit-subject\"><a href=\"" + link + "\">" + htmlEscape(c.subject) +
-        "</a></td><td class=\"commit-author\">" + htmlEscape(c.author) + "</td><td class=\"commit-time\"><time title=\"" + formatUtcTimestamp(c.epoch) + "\">" +
-        relativeTime(c.epoch) + "</time><br><small class=\"muted\">" + formatUtcTimestamp(c.epoch) + "</small></td></tr>";
+        "</a></td><td class=\"commit-author\">" + htmlEscape(c.author) + "</td><td class=\"commit-time\"><time title=\"" + formatUtcTimestamp(clamped_epoch) + "\">" +
+        relativeTime(clamped_epoch) + "</time><br><small class=\"muted\">" + formatUtcTimestamp(clamped_epoch) + "</small></td></tr>";
   }
   if (commits.empty()) out += "<tr><td colspan=\"5\">No commits.</td></tr>";
   return out + "</tbody></table>";
@@ -131,8 +131,9 @@ std::string renderCalendarGrid(const std::string& project, const std::string& re
       if (day < jan || day > dec) { out += "<td></td>"; continue; }
       const auto key = dateString(int(date.year()), unsigned(date.month()), unsigned(date.day()));
       auto found = activity.counts.find(key); auto count = found == activity.counts.end() ? 0 : found->second;
-      out += "<td class=\"" + heat(count) + "\"><a title=\"" + key + ": " + std::to_string(count) + " commits\" aria-label=\"" +
-          key + ": " + std::to_string(count) + " commits\" href=\"" + htmlEscape(sourceUrl(project, "day", ref) + "/" + key) + "\"></a></td>";
+      const char* unit = count == 1 ? " commit" : " commits";
+      out += "<td class=\"" + heat(count) + "\"><a title=\"" + key + ": " + std::to_string(count) + unit + "\" aria-label=\"" +
+          key + ": " + std::to_string(count) + unit + "\" href=\"" + htmlEscape(sourceUrl(project, "day", ref) + "/" + key) + "\"></a></td>";
     }
     out += "</tr>";
   }

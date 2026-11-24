@@ -180,6 +180,10 @@ ckgit::ServerConfig effectiveConfig(const Options& options) {
   config.hook_directory = options.hook_directory;
   config.http_port = options.http_port;
   config.ssh_clone_target = options.ssh_clone_target;
+  config.pages_root = options.pages_root;
+  config.pages_http_port = options.pages_http_port;
+  config.pages_public_url = options.pages_public_url;
+  config.ci_runner_labels = options.ci_runner_labels;
   return config;
 }
 
@@ -188,6 +192,9 @@ void sendAll(int descriptor, std::string_view response) {
   while (sent_total < response.size()) {
     const ssize_t sent = send(descriptor, response.data() + sent_total,
                               response.size() - sent_total, MSG_NOSIGNAL);
+    if (sent < 0 && errno == EINTR) {
+      continue;
+    }
     if (sent <= 0) {
       return;
     }
@@ -252,7 +259,7 @@ std::vector<std::string> listProjects(const std::filesystem::path& root) {
     error.clear();
     iterator.increment(error);
     if (error) {
-      error.clear();
+      break;
     }
   }
   std::sort(projects.begin(), projects.end());
@@ -891,9 +898,10 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
   };
 
   constexpr std::size_t kChunkBytes = 256 * 1024;
+  constexpr std::size_t kMaxPendingLineBytes = 8192;
   std::uint64_t offset = start_offset;   // next unread byte in the log file
   std::uint64_t emitted = start_offset;  // bytes emitted as whole lines (the resume point)
-  std::string pending;                   // bytes read but not yet ending in a newline
+  std::string pending;                   // bytes read but not yet emitted
 
   // Appends the log's growth since `offset` into `pending`; returns the number of
   // bytes read (0 when caught up, the step has not started writing, or on error).
@@ -904,18 +912,36 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
     pending += *chunk;
     return chunk->size();
   };
-  // Moves every complete line out of `pending` into `out` as an id'd SSE event.
+  // Moves complete lines (and bounded CR-only / oversized partial lines) out of
+  // `pending` in O(N) using a read cursor instead of repeated erase(0, ...).
   const auto drainLines = [&](std::string& out) {
-    std::size_t newline;
-    while ((newline = pending.find('\n')) != std::string::npos) {
-      emitted += newline + 1;
+    std::size_t pos = 0;
+    while (pos < pending.size()) {
+      const std::size_t newline = pending.find('\n', pos);
+      if (newline != std::string::npos) {
+        const std::size_t len = newline - pos;
+        emitted += len + 1;
+        out += "id: " + std::to_string(emitted) + "\ndata: " +
+               clean(std::string_view(pending).substr(pos, len)) + "\n\n";
+        pos = newline + 1;
+        continue;
+      }
+      const std::size_t remaining = pending.size() - pos;
+      if (remaining < kMaxPendingLineBytes) break;
+      // Flush oversized CR-only or newline-free output so RAM stays bounded.
+      std::size_t cut = kMaxPendingLineBytes;
+      const std::size_t cr = pending.rfind('\r', pos + kMaxPendingLineBytes - 1);
+      if (cr != std::string::npos && cr >= pos) cut = cr - pos + 1;
+      emitted += cut;
       out += "id: " + std::to_string(emitted) + "\ndata: " +
-             clean(std::string_view(pending).substr(0, newline)) + "\n\n";
-      pending.erase(0, newline + 1);
+             clean(std::string_view(pending).substr(pos, cut)) + "\n\n";
+      pos += cut;
     }
+    if (pos > 0) pending.erase(0, pos);
   };
 
   int since_status = 0;
+  int idle_ticks = 0;
   // A run is requeued when the runner holding it was lost: it drops back from
   // Running to Pending and its next attempt starts over with fresh step logs,
   // so a stream following the lost attempt ends and the page reloads onto the
@@ -932,6 +958,7 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
       if (!batch.empty()) {
         if (!sendHttpBytes(descriptor, batch, deadline)) return;
         wrote = true;
+        idle_ticks = 0;
       }
       // The run status is heavier to read, so check it about once a second while
       // the log itself is tailed several times faster.
@@ -946,15 +973,18 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
                             step == record->steps.size();
         if (!active) {
           // The step's whole log is on disk before its result is recorded, so
-          // drain until caught up — no trailing bytes are lost to the final poll.
-          std::string final_batch;
-          for (int guard = 0; guard < 256 && pull() != 0; ++guard) drainLines(final_batch);
+          // stream until caught up — no trailing bytes are lost or truncated.
+          while (!stop_requested && std::chrono::steady_clock::now() < deadline && pull() != 0) {
+            std::string final_batch;
+            drainLines(final_batch);
+            if (!final_batch.empty() && !sendHttpBytes(descriptor, final_batch, deadline)) return;
+          }
           if (!pending.empty()) {  // a final line with no trailing newline
             emitted += pending.size();
-            final_batch += "id: " + std::to_string(emitted) + "\ndata: " + clean(pending) + "\n\n";
+            const std::string tail = "id: " + std::to_string(emitted) + "\ndata: " + clean(pending) + "\n\n";
             pending.clear();
+            if (!sendHttpBytes(descriptor, tail, deadline)) return;
           }
-          if (!final_batch.empty() && !sendHttpBytes(descriptor, final_batch, deadline)) return;
           sendHttpBytes(descriptor, "event: done\ndata: end\n\n", deadline);
           return;
         }
@@ -962,14 +992,34 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
     } catch (const std::exception&) {
       return;  // a read failure ends the stream rather than spinning on the error
     }
-    // When idle, a keep-alive comment holds the connection and surfaces a gone
-    // client; active writes already do that.
-    if (!wrote && !sendHttpBytes(descriptor, ": ping\n\n", deadline)) return;
+    // When idle, send a keep-alive comment every ~10 seconds (40 × 250 ms)
+    // to hold the connection and detect a closed client without chatty traffic.
+    if (!wrote && ++idle_ticks >= 40) {
+      idle_ticks = 0;
+      if (!sendHttpBytes(descriptor, ": ping\n\n", deadline)) return;
+    }
     if (std::chrono::steady_clock::now() >= deadline) return;
     for (int tick = 0; tick < 5 && !stop_requested; ++tick) {  // ~250 ms, shutdown-responsive
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
   }
+}
+
+void refreshAboutComponentsCached(const std::optional<std::filesystem::path>& state_root) {
+  static std::mutex cache_mutex;
+  static std::chrono::steady_clock::time_point last_refresh{};
+  static std::filesystem::path last_root;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(cache_mutex);
+  const auto current_root = state_root.value_or(std::filesystem::path{});
+  if (last_refresh.time_since_epoch().count() != 0 && current_root == last_root &&
+      now - last_refresh < std::chrono::seconds(2)) {
+    return;
+  }
+  ckgit::setAboutServerComponents(state_root.has_value() ? ckgit::readRuntimeComponents(*state_root)
+                                                         : std::vector<ckgit::RuntimeComponent>{});
+  last_root = current_root;
+  last_refresh = now;
 }
 
 void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::ProjectIndex& index, Deadline deadline,
@@ -978,11 +1028,7 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
                       const std::optional<unsigned short>& pages_http_port,
                       const std::optional<std::string>& pages_public_url,
                       const std::vector<std::string>& primary_labels) {
-  // Refresh the versions the About dialog lists, so every page shows the running
-  // host and service builds. Best-effort and per request (the dashboard is
-  // loopback-only and low-traffic), reflecting a service restart immediately.
-  ckgit::setAboutServerComponents(state_root.has_value() ? ckgit::readRuntimeComponents(*state_root)
-                                                         : std::vector<ckgit::RuntimeComponent>{});
+  refreshAboutComponentsCached(state_root);
   std::string request;
   std::array<char, 1024> buffer{};
   const auto header_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5));
@@ -1103,8 +1149,15 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
             !ckgit::isSameLoopbackOrigin(parsed->origin, parsed->host)) {
           throw ckgit::WebError(403, "Cross-origin request refused.");
         }
-        index.requestCiCancel(route.project, route.run_id);
-        index.refresh(route.project);
+        const auto existing = index.readCiRun(route.project, route.run_id);
+        if (!existing) throw ckgit::WebError(404, "CI run was not found.");
+        if (!ckgit::ciRunStatusIsActive(existing->status)) {
+          throw ckgit::WebError(409, "CI run has already finished.");
+        }
+        if (!index.requestCiCancel(route.project, route.run_id)) {
+          throw ckgit::WebError(404, "CI run was not found.");
+        }
+        index.refreshMetadata(route.project);
         response.status = 303;
         response.location = "/project/" + route.project + "/ci/" + route.run_id;
         response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
@@ -1130,10 +1183,12 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         }
         const bool has_sse_script = jobs.empty() && display.active && live_log.has_value();
         const std::string nonce = has_sse_script ? generateNonce() : std::string();
+        const bool cancel_pending =
+            state_root.has_value() && ckgit::isCiCancelRequested(*state_root, route.project, route.run_id);
         ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
         response.body = ckgit::pageLayout(project->name + " \xc2\xb7 CI run",
-            ckgit::renderCiRunDetail(*project, *run, live_log, live_step, nonce, jobs), &*project, &ci_context,
-            display.active ? 3u : 0u, has_sse_script);
+            ckgit::renderCiRunDetail(*project, *run, live_log, live_step, nonce, jobs, cancel_pending),
+            &*project, &ci_context, display.active ? 3u : 0u, has_sse_script);
         if (has_sse_script) {
           // Scope the relaxation to this page only, matching the per-step log
           // page: a nonce'd follow script and a same-origin EventSource.

@@ -1499,7 +1499,8 @@ class Renderer {
   // containers nested in it and skipping fenced code; the end of the lines
   // when it is never closed (it then runs to the end of its parent).
   std::size_t containerEnd(const Lines& lines, std::size_t index) {
-    std::size_t open = 0;
+    const auto opener = containerLine(lines[index]);
+    std::vector<std::size_t> open_colons{opener ? opener->colons : 3};
     std::optional<Fence> fence;
     for (std::size_t at = index + 1; at < lines.size(); ++at) {
       spend(lines[at].size() + 1);
@@ -1510,9 +1511,12 @@ class Renderer {
       if ((fence = fenceStart(lines[at]))) continue;
       const auto line = containerLine(lines[at]);
       if (!line) continue;
-      if (!line->kind.empty()) ++open;
-      else if (open == 0) return at;
-      else --open;
+      if (!line->kind.empty()) {
+        open_colons.push_back(line->colons);
+      } else if (line->colons >= open_colons.back()) {
+        open_colons.pop_back();
+        if (open_colons.empty()) return at;
+      }
     }
     return lines.size();
   }
@@ -1528,17 +1532,17 @@ class Renderer {
   std::vector<Part> splitParts(const Lines& lines, const LineNumbers& numbers,
                                const std::function<std::optional<std::string>(std::size_t)>& starts) {
     std::vector<Part> parts(1);
-    std::size_t nested = 0;
+    std::vector<std::size_t> nested_colons;
     std::optional<Fence> fence;
     for (std::size_t at = 0; at < lines.size(); ++at) {
       spend(lines[at].size() + 1);
       if (fence) {
         if (fenceCloses(*fence, lines[at])) fence.reset();
       } else if (const auto line = containerLine(lines[at])) {
-        if (!line->kind.empty()) ++nested;
-        else if (nested > 0) --nested;
+        if (!line->kind.empty()) nested_colons.push_back(line->colons);
+        else if (!nested_colons.empty() && line->colons >= nested_colons.back()) nested_colons.pop_back();
       } else {
-        if (nested == 0) {
+        if (nested_colons.empty()) {
           if (const auto label = starts(at)) {
             parts.push_back(Part{*label, {}, {}});
             if (tabLabel(lines[at])) continue;  // `== Label` itself is not content
@@ -1576,7 +1580,7 @@ class Renderer {
     const auto title = [&](std::string_view fallback) {
       if (container.title.empty()) return escaped(fallback);
       enterBlock(LineNumbers{where}, 0, 1);
-      return inlineText(withoutComments(container.title), 0);
+      return inlineText(withoutCommentsIsolated(container.title), 0);
     };
     if (container.kind == "details") {
       return std::string(container.open ? "<details class=\"details-container\" open>" : "<details class=\"details-container\">") +
@@ -1633,7 +1637,7 @@ class Renderer {
       std::string before = blocks(parts.front().lines, parts.front().numbers, depth + 1);
       for (std::size_t index = 1; index < parts.size(); ++index) {
         enterBlock(LineNumbers{parts[index].numbers.empty() ? where : parts[index].numbers.front()}, 0, 1);
-        labels.push_back(inlineText(withoutComments(parts[index].label), 0));
+        labels.push_back(inlineText(withoutCommentsIsolated(parts[index].label), 0, false));
         panels.push_back(blocks(parts[index].lines, parts[index].numbers, depth + 1));
       }
       return before + tabsOrPanels(number, "tab-set", labels, panels, where);
@@ -1891,6 +1895,35 @@ class Renderer {
     return std::string_view::npos;
   }
 
+  // CommonMark §6.1: backtick strings inside code spans are matched verbatim
+  // (backslashes are ordinary characters, never escaping a closing backtick).
+  std::size_t findBackticks(std::string_view value, std::size_t count, std::size_t start) {
+    for (std::size_t index = start; index < value.size();) {
+      spend(1);
+      if (value[index] != '`') { ++index; continue; }
+      std::size_t run = 1;
+      while (index + run < value.size() && value[index + run] == '`') { spend(1); ++run; }
+      if (run == count) return index;
+      index += run;
+    }
+    return std::string_view::npos;
+  }
+
+  std::size_t skipCodeSpan(std::string_view value, std::size_t start) {
+    std::size_t count = 1;
+    while (start + count < value.size() && value[start + count] == '`') ++count;
+    const auto end = findBackticks(value, count, start + count);
+    return end == std::string_view::npos ? start + count : end + count;
+  }
+
+  std::string withoutCommentsIsolated(std::string_view value) {
+    const bool saved = comment_open_;
+    comment_open_ = false;
+    std::string out = withoutComments(value);
+    comment_open_ = saved;
+    return out;
+  }
+
   std::string withoutComments(std::string_view value) {
     std::string output;
     for (std::size_t index = 0; index < value.size();) {
@@ -1909,18 +1942,9 @@ class Renderer {
         continue;
       }
       if (value[index] == '`') {
-        std::size_t count = 1;
-        while (index + count < value.size() && value[index + count] == '`') ++count;
-        const auto delimiter = value.substr(index, count);
-        auto end = find(value, delimiter, index + count);
-        while (end != std::string_view::npos && end + count < value.size() && value[end + count] == '`') {
-          std::size_t skip = count;
-          while (end + skip < value.size() && value[end + skip] == '`') ++skip;
-          end = find(value, delimiter, end + skip);
-        }
-        const auto length = end == std::string_view::npos ? count : end + count - index;
-        append(output, value.substr(index, length));
-        index += length;
+        const auto next = skipCodeSpan(value, index);
+        append(output, value.substr(index, next - index));
+        index = next;
         continue;
       }
       if (value.substr(index).starts_with("<!--")) {
@@ -1954,10 +1978,7 @@ class Renderer {
     for (std::size_t at = index + 1; at < lines.size(); ++at) {
       spend(lines[at].size() + 1);
       if (fence.has_value()) {
-        const auto closing = trim(lines[at]);
-        std::size_t count = 0;
-        while (count < closing.size() && closing[count] == fence->marker) ++count;
-        if (count >= fence->length && trim(closing.substr(count)).empty()) fence.reset();
+        if (fenceCloses(*fence, lines[at])) fence.reset();
         continue;
       }
       if ((fence = fenceStart(lines[at]))) continue;
@@ -2098,12 +2119,7 @@ class Renderer {
         std::size_t count = 1;
         while (index + count < value.size() && value[index + count] == '`') ++count;
         const auto delimiter = value.substr(index, count);
-        auto end = find(value, delimiter, index + count);
-        while (end != std::string_view::npos && end + count < value.size() && value[end + count] == '`') {
-          std::size_t skip = count;
-          while (end + skip < value.size() && value[end + skip] == '`') ++skip;
-          end = find(value, delimiter, end + skip);
-        }
+        const auto end = findBackticks(value, count, index + count);
         if (end != std::string_view::npos) {
           std::string code(value.substr(index + count, end - index - count));
           std::replace(code.begin(), code.end(), '\n', ' ');
@@ -2159,6 +2175,7 @@ class Renderer {
         for (; label_end < value.size(); ++label_end) {
           spend(1);
           if (value[label_end] == '\\' && label_end + 1 < value.size()) { ++label_end; continue; }
+          if (value[label_end] == '`') { label_end = skipCodeSpan(value, label_end) - 1; continue; }
           if (value[label_end] == '[') ++nested;
           if (value[label_end] == ']' && --nested == 0) break;
         }
@@ -2245,6 +2262,7 @@ class Renderer {
           while (end + 1 < value.size()) {
             spend(1);
             if (value[end] == '\\' && end + 1 < value.size()) { end += 2; continue; }
+            if (value[end] == '`') { end = skipCodeSpan(value, end); continue; }
             if (value[end] != '~') { ++end; continue; }
             std::size_t run = 1;
             while (end + run < value.size() && value[end + run] == '~') ++run;
@@ -2273,6 +2291,7 @@ class Renderer {
           while (end < value.size()) {
             spend(1);
             if (value[end] == '\\' && end + 1 < value.size()) { end += 2; continue; }
+            if (value[end] == '`') { end = skipCodeSpan(value, end); continue; }
             if (value[end] != marker) { ++end; continue; }
             std::size_t run = 1;
             while (end + run < value.size() && value[end + run] == marker) ++run;

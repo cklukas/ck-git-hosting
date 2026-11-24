@@ -76,7 +76,7 @@ ProcessResult WebRepository::git(std::vector<std::string> arguments, std::size_t
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - std::chrono::steady_clock::now());
   if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
   std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
-      "-c", "core.quotePath=false", "-c", "core.commitGraph=false", "-c", "log.showSignature=false"};
+      "-c", "core.quotePath=false", "-c", "log.showSignature=false"};
   command.insert(command.end(), arguments.begin(), arguments.end());
   auto result = runProcess(command, std::min(remaining, std::chrono::milliseconds(10000)), limit);
   if (result.timed_out || (result.output_truncated && !allow_truncation))
@@ -170,21 +170,59 @@ WebCommit WebRepository::commit(const std::string& id) const {
 CommitPage WebRepository::commits(const std::string& id, const std::string& cursor) const {
   std::size_t skip = 0;
   if (!cursor.empty()) {
-    // A cursor's own ancestry omits the other side of a merge. Locate it in
-    // the pinned tip's bounded date-order traversal before selecting a page.
-    auto ids = split(git({"rev-list", "--date-order", "--max-count=" + std::to_string(kHistoryLimit + 1), id, "--"},
-                         (kHistoryLimit + 1) * 65).output, '\n');
-    auto found = std::find(ids.begin(), ids.end(), cursor);
-    if (found == ids.end()) throw WebError(404, "Paging cursor is not in this history.");
-    if (static_cast<std::size_t>(found - ids.begin()) >= kHistoryLimit)
+    // A cursor's own ancestry omits the other side of a merge. Stream the
+    // pinned tip's bounded date-order traversal and stop as soon as the cursor
+    // is located rather than walking all 200k commits on every page click.
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline_ - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
+    std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
+        "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+        "rev-list", "--date-order", "--max-count=" + std::to_string(kHistoryLimit + 1), id, "--"};
+    std::size_t count = 0;
+    std::optional<std::size_t> found_index;
+    std::string line_buf;
+    ProcessOptions opts;
+    opts.timeout = std::min(remaining, std::chrono::milliseconds(10000));
+    opts.output_limit = 0;
+    opts.on_output = [&](std::string_view chunk) {
+      if (found_index.has_value()) return;
+      line_buf.append(chunk.data(), chunk.size());
+      std::size_t pos = 0;
+      while (pos < line_buf.size()) {
+        const auto nl = line_buf.find('\n', pos);
+        if (nl == std::string::npos) break;
+        const std::string_view oid(line_buf.data() + pos, nl - pos);
+        if (oid == cursor) {
+          found_index = count;
+          break;
+        }
+        ++count;
+        pos = nl + 1;
+      }
+      if (pos > 0) line_buf.erase(0, pos);
+    };
+    opts.should_continue = [&]() { return !found_index.has_value(); };
+    const auto result = runProcess(command, opts);
+    if (!found_index.has_value() && !line_buf.empty() && line_buf == cursor) found_index = count;
+    if (!found_index.has_value()) {
+      if (result.timed_out) throw WebError(503, "Repository data exceeded the time or output limit.");
+      if (result.exit_code != 0) throw WebError(503, "Repository data could not be read.");
+      throw WebError(404, "Paging cursor is not in this history.");
+    }
+    if (*found_index >= kHistoryLimit)
       throw WebError(503, "History exceeds the 200000-commit paging limit.");
-    skip = static_cast<std::size_t>(found - ids.begin()) + 1;
+    skip = *found_index + 1;
   }
-  if (skip + kCommitPageSize > kHistoryLimit) throw WebError(503, "History exceeds the 200000-commit paging limit.");
-  auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "-n", "51", "--skip=" + std::to_string(skip),
+  if (skip >= kHistoryLimit) throw WebError(503, "History exceeds the 200000-commit paging limit.");
+  const std::size_t remaining_budget = kHistoryLimit - skip;
+  const std::size_t page_limit = std::min(kCommitPageSize, remaining_budget);
+  const std::size_t fetch_limit = std::min(page_limit + 1, remaining_budget);
+  auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "-n", std::to_string(fetch_limit),
+                                "--skip=" + std::to_string(skip),
                                 kFormat, "--end-of-options", id, "--"}, 1024 * 1024).output);
-  bool more = rows.size() > kCommitPageSize;
-  if (more) rows.resize(kCommitPageSize);
+  const bool more = rows.size() > page_limit;
+  if (more) rows.resize(page_limit);
   return {std::move(rows), more};
 }
 std::string utcDate(std::int64_t epoch) {

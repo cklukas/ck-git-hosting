@@ -514,6 +514,7 @@ class ProjectIndex::Impl {
         found->second.dependency_requests_truncated = updated.dependency_requests_truncated;
         found->second.dependency_error = std::move(updated.dependency_error);
         found->second.releases = std::move(updated.releases);
+        found->second.index_error.clear();
       } else {
         found->second.index_error = std::move(error);
       }
