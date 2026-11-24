@@ -13,10 +13,16 @@
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 namespace ckgit {
 namespace {
 using Deadline = std::chrono::steady_clock::time_point;
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 void waitForSocket(int descriptor, short events, Deadline deadline) {
   while (true) {
@@ -45,7 +51,7 @@ void sendAll(int descriptor, std::string_view message, Deadline deadline) {
   while (offset < message.size()) {
     waitForSocket(descriptor, POLLOUT, deadline);
     const ssize_t sent = send(descriptor, message.data() + offset, message.size() - offset,
-                              MSG_NOSIGNAL);
+                              kSendFlags);
     if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
       continue;
     }
@@ -87,18 +93,46 @@ bool forwardControlRpc(const std::filesystem::path& socket_path,
     if (fcntl(descriptor, F_SETFL, O_NONBLOCK) != 0 || fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0) {
       throw std::runtime_error("could not configure control socket");
     }
+#ifdef SO_NOSIGPIPE
+    const int no_sigpipe = 1;
+    if (setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) != 0) {
+      throw std::runtime_error("could not disable SIGPIPE on control socket");
+    }
+#endif
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.data(), path.size());
-    if (connect(descriptor, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
-      if (errno != EINPROGRESS) {
-        throw std::runtime_error("could not connect to control socket: " + std::string(std::strerror(errno)));
+    while (true) {
+      if (connect(descriptor, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+        break;
       }
-      waitForSocket(descriptor, POLLOUT, deadline);
-      int socket_error = 0;
-      socklen_t error_size = sizeof(socket_error);
-      if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socket_error, &error_size) != 0 || socket_error != 0) {
-        throw std::runtime_error("could not connect to control socket");
+      const int error_number = errno;
+      if (error_number == EINTR) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          throw std::runtime_error("control request timed out");
+        }
+        continue;
       }
+      if (error_number == EAGAIN) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) {
+          throw std::runtime_error("control request timed out");
+        }
+        std::this_thread::sleep_for(std::min(remaining, std::chrono::milliseconds(10)));
+        continue;
+      }
+      if (error_number == EINPROGRESS) {
+        waitForSocket(descriptor, POLLOUT, deadline);
+        int socket_error = 0;
+        socklen_t error_size = sizeof(socket_error);
+        if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socket_error, &error_size) != 0 ||
+            socket_error != 0) {
+          throw std::runtime_error("could not connect to control socket");
+        }
+        break;
+      }
+      throw std::runtime_error("could not connect to control socket: " +
+                               std::string(std::strerror(error_number)));
     }
     std::string request = "CKGIT-CONTROL/1 " + std::string(client_id) + " " +
                           std::string(operation);

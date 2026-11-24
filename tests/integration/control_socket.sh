@@ -952,6 +952,64 @@ if SSH_ORIGINAL_COMMAND="git-upload-pack '../alpha.git'" "$CK_GIT_SHELL" \
   exit 1
 fi
 
+# CLI-01: slash-bearing branches work over ckgit-rpc create and default-branch.
+[ "$(rpc 'ckgit-rpc 1 create slashproj feature/init')" = 'ok created' ] ||
+  { echo "create RPC rejected slash-bearing branch feature/init" >&2; exit 1; }
+[ "$(git --git-dir "$test_root/slashproj.git" symbolic-ref HEAD)" = 'refs/heads/feature/init' ] ||
+  { echo "slashproj HEAD did not point at refs/heads/feature/init" >&2; exit 1; }
+git -C "$test_root/work" push -q local HEAD:refs/heads/feature/sub
+[ "$(client_default --project alpha feature/sub --yes)" != '' ] ||
+  { echo "ckgit default-branch failed on slash-bearing branch feature/sub" >&2; exit 1; }
+[ "$(git --git-dir "$test_root/alpha.git" symbolic-ref HEAD)" = 'refs/heads/feature/sub' ] ||
+  { echo "ckgit default-branch did not move HEAD to feature/sub" >&2; exit 1; }
+client_default --project alpha main --yes >/dev/null
+
+# CLI-03: --git-exec-path resolution and TMPDIR validation in ck-git-shell.
+mkdir -p "$test_root/fake-git-exec"
+cat > "$test_root/fake-git-exec/git-upload-pack" <<'EOF'
+#!/bin/sh
+printf 'ENV_TMPDIR=%s\nENV_PATH=%s\n' "${TMPDIR-UNSET}" "$PATH"
+EOF
+chmod +x "$test_root/fake-git-exec/git-upload-pack"
+shell_env=$(TMPDIR="../unsafe" SSH_ORIGINAL_COMMAND="git-upload-pack 'alpha.git'" "$CK_GIT_SHELL" \
+  --client-id mac-studio --repo-root "$test_root" --control-socket "$test_root/control.sock" \
+  --git-exec-path "$test_root/fake-git-exec")
+case "$shell_env" in
+  *'ENV_TMPDIR=UNSET'*'ENV_PATH='"$test_root/fake-git-exec:"*) ;;
+  *) echo "ck-git-shell --git-exec-path or TMPDIR filtering failed: $shell_env" >&2; exit 1 ;;
+esac
+if SSH_ORIGINAL_COMMAND="git-upload-pack 'alpha.git'" "$CK_GIT_SHELL" \
+  --client-id mac-studio --repo-root "$test_root" --control-socket "$test_root/control.sock" \
+  --git-exec-path "$test_root/no-such-exec-dir" --dry-run >/dev/null 2>&1; then
+  echo "ck-git-shell accepted a nonexistent --git-exec-path" >&2
+  exit 1
+fi
+
+# CLI-04: receive-hook accepts refs/notes/* and UTF-8 refs, rejects uppercase OIDs,
+# and removes releases on tag deletion even when CI is disabled.
+zero_oid='0000000000000000000000000000000000000000'
+head_oid=$(git --git-dir "$test_root/alpha.git" rev-parse HEAD)
+upper_oid=$(printf '%s' "$head_oid" | tr 'a-f' 'A-F')
+hook_bin="$CKGIT_POST_RECEIVE"
+if printf '%s %s refs/heads/main\n' "$zero_oid" "$upper_oid" | \
+  CKGIT_STATE_ROOT="$test_root/state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=alpha \
+  CKGIT_REPOSITORY_ROOT="$test_root" "$hook_bin" >/dev/null 2>&1; then
+  echo "receive-hook accepted uppercase hex object id" >&2
+  exit 1
+fi
+printf '%s %s refs/notes/commits\n%s %s refs/heads/café\n' "$zero_oid" "$head_oid" "$zero_oid" "$head_oid" | \
+  CKGIT_STATE_ROOT="$test_root/state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=alpha \
+  CKGIT_REPOSITORY_ROOT="$test_root" "$hook_bin" ||
+  { echo "receive-hook rejected refs/notes/* or UTF-8 branch ref" >&2; exit 1; }
+mkdir -p "$test_root/state/releases/alpha/v9.0"
+printf 'version = 1\ntag = v9.0\n' > "$test_root/state/releases/alpha/v9.0/release.ini"
+printf '%s %s refs/tags/v9.0\n' "$head_oid" "$zero_oid" | \
+  CKGIT_STATE_ROOT="$test_root/state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=alpha \
+  CKGIT_REPOSITORY_ROOT="$test_root" "$hook_bin" ||
+  { echo "receive-hook failed on tag deletion with CI disabled" >&2; exit 1; }
+[ ! -e "$test_root/state/releases/alpha/v9.0" ] ||
+  { echo "receive-hook did not clean up release on tag deletion when CI is disabled" >&2; exit 1; }
+
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=''

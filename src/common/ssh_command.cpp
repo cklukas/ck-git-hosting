@@ -21,7 +21,8 @@ struct Token {
 constexpr std::size_t kMaximumCommandTokens = 3 + kMaximumControlArguments;
 
 bool allowedBareTokenCharacter(unsigned char character) {
-  return std::isalnum(character) != 0 || character == '-' || character == '_' || character == '.';
+  return std::isalnum(character) != 0 || character == '-' || character == '_' || character == '.' ||
+         character == '/';
 }
 
 void reject(std::string_view message, std::string* reason) {

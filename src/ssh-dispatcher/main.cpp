@@ -31,6 +31,7 @@ struct Options {
   std::filesystem::path repo_root;
   std::filesystem::path control_socket;
   std::optional<std::filesystem::path> state_root;
+  std::optional<std::filesystem::path> git_exec_path;
   // Set for a CI runner key (see renderAuthorizedKeyLine): only ckgit-runner
   // operations, handed to the runner gateway.
   std::optional<std::filesystem::path> runner_config;
@@ -40,7 +41,7 @@ struct Options {
 
 void usage(std::ostream& output) {
   output << "Usage: ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root ROOT]\n"
-            "                    [--runner-config FILE [--runner-program PATH]] [--dry-run]\n";
+            "                    [--git-exec-path DIR] [--runner-config FILE [--runner-program PATH]] [--dry-run]\n";
 }
 
 bool parseOptions(int argc, char* argv[], Options* options) {
@@ -51,7 +52,8 @@ bool parseOptions(int argc, char* argv[], Options* options) {
       continue;
     }
     if ((argument == "--client-id" || argument == "--repo-root" || argument == "--control-socket" ||
-         argument == "--state-root" || argument == "--runner-config" || argument == "--runner-program") &&
+         argument == "--state-root" || argument == "--git-exec-path" ||
+         argument == "--runner-config" || argument == "--runner-program") &&
         index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--runner-config") {
@@ -64,6 +66,8 @@ bool parseOptions(int argc, char* argv[], Options* options) {
         options->repo_root = value;
       } else if (argument == "--state-root") {
         options->state_root.emplace(value);
+      } else if (argument == "--git-exec-path") {
+        options->git_exec_path.emplace(value);
       } else {
         options->control_socket = value;
       }
@@ -73,6 +77,82 @@ bool parseOptions(int argc, char* argv[], Options* options) {
   }
   return ckgit::isValidClientId(options->client_id) && !options->repo_root.empty() &&
          !options->control_socket.empty();
+}
+
+bool isSafeAbsoluteDirectoryPath(std::string_view raw) {
+  if (raw.empty() || raw.size() > 512 || raw.front() != '/') {
+    return false;
+  }
+  for (const unsigned char character : raw) {
+    if (character < 0x20 || character == 0x7f) {
+      return false;
+    }
+  }
+  const std::filesystem::path candidate(raw);
+  for (const auto& part : candidate) {
+    if (part == "..") {
+      return false;
+    }
+  }
+  std::error_code error;
+  return std::filesystem::is_directory(candidate, error) && !error;
+}
+
+void appendValidatedTmpDir(std::vector<std::string>& environment_values) {
+  const char* temporary_root = std::getenv("TMPDIR");
+  if (temporary_root == nullptr) return;
+  const std::string_view value(temporary_root);
+  if (isSafeAbsoluteDirectoryPath(value)) {
+    environment_values.push_back("TMPDIR=" + std::string(value));
+  }
+}
+
+bool isExecutableFile(const std::filesystem::path& candidate) {
+  std::error_code error;
+  return std::filesystem::is_regular_file(candidate, error) && !error &&
+         ::access(candidate.c_str(), X_OK) == 0;
+}
+
+std::filesystem::path resolveGitServiceProgram(
+    std::string_view service_name,
+    const std::optional<std::filesystem::path>& git_exec_path) {
+  if (git_exec_path.has_value()) {
+    const std::string configured = git_exec_path->string();
+    if (!isSafeAbsoluteDirectoryPath(configured)) {
+      throw std::runtime_error("configured --git-exec-path is not a valid absolute directory");
+    }
+    const std::filesystem::path candidate = *git_exec_path / service_name;
+    if (!isExecutableFile(candidate)) {
+      throw std::runtime_error("configured --git-exec-path does not contain executable " +
+                               std::string(service_name));
+    }
+    return candidate;
+  }
+  const std::vector<std::filesystem::path> trusted_directories = {
+#ifdef CKGIT_GIT_EXEC_PATH
+      std::filesystem::path(CKGIT_GIT_EXEC_PATH),
+#endif
+      "/usr/bin",
+      "/usr/libexec/git-core",
+      "/usr/lib/git-core",
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+  };
+  for (const auto& directory : trusted_directories) {
+    const std::filesystem::path candidate = directory / service_name;
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  throw std::runtime_error("could not locate executable " + std::string(service_name));
+}
+
+std::string minimalPathForProgram(const std::filesystem::path& program) {
+  const std::string dir = program.parent_path().string();
+  if (!dir.empty() && dir != "/usr/bin" && dir != "/bin") {
+    return "PATH=" + dir + ":/usr/bin:/bin";
+  }
+  return "PATH=/usr/bin:/bin";
 }
 
 void requireExistingRepository(const std::filesystem::path& repository) {
@@ -95,25 +175,21 @@ void appendGitProtocol(std::vector<std::string>& environment_values) {
   }
 }
 
-[[noreturn]] void execGitService(const ckgit::SshCommand& command,
+[[noreturn]] void execGitService(const std::filesystem::path& program_path,
                                  const std::filesystem::path& repository,
                                  std::string_view client_id,
                                  std::string_view project_name,
                                  const std::optional<std::filesystem::path>& state_root,
                                  const std::filesystem::path& control_socket) {
-  const char* program = command.kind == ckgit::SshCommandKind::kUploadPack
-                            ? "/usr/bin/git-upload-pack"
-                            : "/usr/bin/git-receive-pack";
-  char* const arguments[] = {const_cast<char*>(program),
+  const std::string program = program_path.string();
+  char* const arguments[] = {const_cast<char*>(program.c_str()),
                              const_cast<char*>(repository.c_str()), nullptr};
-  std::vector<std::string> environment_values{"PATH=/usr/bin:/bin", "LANG=C",
+  std::vector<std::string> environment_values{minimalPathForProgram(program_path), "LANG=C",
                                                "CKGIT_CLIENT_ID=" + std::string(client_id),
                                                "CKGIT_PROJECT_NAME=" + std::string(project_name)};
   environment_values.push_back("CKGIT_CONTROL_SOCKET=" + control_socket.string());
   environment_values.push_back("CKGIT_REPOSITORY_ROOT=" + repository.parent_path().string());
-  if (const char* temporary_root = std::getenv("TMPDIR")) {
-    environment_values.push_back("TMPDIR=" + std::string(temporary_root));
-  }
+  appendValidatedTmpDir(environment_values);
   if (state_root.has_value()) {
     environment_values.push_back("CKGIT_STATE_ROOT=" + state_root->string());
   }
@@ -124,7 +200,7 @@ void appendGitProtocol(std::vector<std::string>& environment_values) {
     environment.push_back(value.data());
   }
   environment.push_back(nullptr);
-  execve(program, arguments, environment.data());
+  execve(program.c_str(), arguments, environment.data());
   throw std::runtime_error("could not start Git service: " + std::string(std::strerror(errno)));
 }
 
@@ -150,9 +226,7 @@ int dispatchRunner(const Options& options, const char* original) {
   std::vector<std::string> arguments{program, "gateway", "--config", config, "--runner", options.client_id,
                                      "--command", original};
   std::vector<std::string> environment_values{"PATH=/usr/bin:/bin", "LANG=C"};
-  if (const char* temporary_root = std::getenv("TMPDIR")) {
-    environment_values.push_back("TMPDIR=" + std::string(temporary_root));
-  }
+  appendValidatedTmpDir(environment_values);
   appendGitProtocol(environment_values);
   std::vector<char*> argv_raw;
   for (auto& argument : arguments) argv_raw.push_back(argument.data());
@@ -200,14 +274,16 @@ int dispatch(const Options& options) {
       : std::nullopt;
   const auto repository = ckgit::bareRepositoryPath(root, command->project_name);
   requireExistingRepository(repository);
+  const std::string_view service_name = command->kind == ckgit::SshCommandKind::kUploadPack
+                                            ? "git-upload-pack"
+                                            : "git-receive-pack";
+  const auto service_program = resolveGitServiceProgram(service_name, options.git_exec_path);
   if (options.dry_run) {
-    std::cout << (command->kind == ckgit::SshCommandKind::kUploadPack ? "git-upload-pack "
-                                                                        : "git-receive-pack ")
-              << repository.string() << " for " << options.client_id << "\n";
+    std::cout << service_name << " " << repository.string() << " for " << options.client_id << "\n";
     return 0;
   }
-  execGitService(*command, repository, options.client_id, command->project_name, state_root,
-                  options.control_socket);
+  execGitService(service_program, repository, options.client_id, command->project_name, state_root,
+                 options.control_socket);
 }
 
 }  // namespace

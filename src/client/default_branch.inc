@@ -35,12 +35,14 @@ ServerDefaultBranch fetchDefaultBranch(const ckgit::ClientConfig& config, const 
   return {branch, state == "present"};
 }
 
-// The SSH dispatcher accepts only [A-Za-z0-9._-] in ckgit-rpc tokens, so a
-// branch name with a slash cannot travel over the control channel.
+// The SSH dispatcher accepts [A-Za-z0-9._/-] in ckgit-rpc tokens, and the
+// control protocol further validates branch names with isValidBranchName.
 bool isControlChannelToken(std::string_view value) {
-  return std::all_of(value.begin(), value.end(), [](unsigned char character) {
-    return std::isalnum(character) != 0 || character == '-' || character == '_' || character == '.';
-  });
+  return ckgit::isValidBranchName(value) &&
+         std::all_of(value.begin(), value.end(), [](unsigned char character) {
+           return std::isalnum(character) != 0 || character == '-' || character == '_' ||
+                  character == '.' || character == '/';
+         });
 }
 
 int defaultBranchCommand(const std::vector<std::string>& arguments) {
@@ -69,7 +71,7 @@ int defaultBranchCommand(const std::vector<std::string>& arguments) {
       return 0;
     }
     if (!isControlChannelToken(branch)) {
-      std::cerr << "ckgit: the control channel accepts only letters, digits, '.', '_', and '-' in a branch name;\n"
+      std::cerr << "ckgit: the control channel accepts only valid branch names using letters, digits, '.', '_', '-', and '/';\n"
                 << "  set " << branch << " on the server instead: ckgit-admin default-branch " << *project << " "
                 << branch << " --config FILE\n";
       return 1;

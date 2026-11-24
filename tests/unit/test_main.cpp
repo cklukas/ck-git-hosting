@@ -748,11 +748,24 @@ void testSshCommandGrammar() {
   expect(set_default.has_value() && set_default->rpc_operation == "set-default-branch" &&
              set_default->rpc_arguments == std::vector<std::string>{"cworks", "develop"},
          "set-default-branch RPC is accepted with a project and branch");
+  const auto slash_create = ckgit::parseSshOriginalCommand("ckgit-rpc 1 create cworks feature/foo", &reason);
+  expect(slash_create.has_value() && slash_create->rpc_operation == "create" &&
+             slash_create->rpc_arguments == std::vector<std::string>{"cworks", "feature/foo"},
+         "create RPC accepts a slash-bearing branch name");
+  const auto slash_default =
+      ckgit::parseSshOriginalCommand("ckgit-rpc 1 set-default-branch cworks release/v1.0", &reason);
+  expect(slash_default.has_value() && slash_default->rpc_operation == "set-default-branch" &&
+             slash_default->rpc_arguments == std::vector<std::string>{"cworks", "release/v1.0"},
+         "set-default-branch RPC accepts a slash-bearing branch name");
   for (const std::string rejected : {"ckgit-rpc 1 default-branch", "ckgit-rpc 1 default-branch cworks main",
                                      "ckgit-rpc 1 set-default-branch cworks", "ckgit-rpc 1 set-default-branch cworks ../main",
                                      "ckgit-rpc 1 set-default-branch cworks -main",
+                                     "ckgit-rpc 1 set-default-branch cworks /main",
+                                     "ckgit-rpc 1 set-default-branch cworks main/",
+                                     "ckgit-rpc 1 set-default-branch cworks feature//foo",
                                      "ckgit-rpc 1 set-default-branch cworks main extra",
-                                     "ckgit-rpc 1 set-default-branch ../cworks main"}) {
+                                     "ckgit-rpc 1 set-default-branch ../cworks main",
+                                     "ckgit-rpc 1 refs a/b"}) {
     expect(!ckgit::parseSshOriginalCommand(rejected, &reason).has_value(), "SSH layer rejects: " + rejected);
   }
   expect(!ckgit::parseSshOriginalCommand("ckgit-rpc 1 register cworks not-hex", &reason).has_value(),

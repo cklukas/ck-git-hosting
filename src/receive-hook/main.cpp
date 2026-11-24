@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -29,20 +30,54 @@ namespace {
 constexpr std::size_t kMaximumInputBytes = 16 * 1024 * 1024;
 constexpr std::size_t kMaximumRefUpdates = 200000;
 
-bool isObjectId(std::string_view value) {
-  return (value.size() == 40 || value.size() == 64) &&
-         std::all_of(value.begin(), value.end(), [](unsigned char character) {
-           return std::isxdigit(character) != 0;
-         });
+bool isValidUtf8(std::string_view value) {
+  std::size_t index = 0;
+  while (index < value.size()) {
+    const auto lead = static_cast<unsigned char>(value[index]);
+    if (lead < 0x80) {
+      ++index;
+      continue;
+    }
+    std::size_t length = 0;
+    std::uint32_t codepoint = 0;
+    std::uint32_t min_codepoint = 0;
+    if ((lead & 0xe0) == 0xc0) {
+      length = 2;
+      codepoint = lead & 0x1f;
+      min_codepoint = 0x80;
+    } else if ((lead & 0xf0) == 0xe0) {
+      length = 3;
+      codepoint = lead & 0x0f;
+      min_codepoint = 0x800;
+    } else if ((lead & 0xf8) == 0xf0) {
+      length = 4;
+      codepoint = lead & 0x07;
+      min_codepoint = 0x10000;
+    } else {
+      return false;
+    }
+    if (index + length > value.size()) return false;
+    for (std::size_t offset = 1; offset < length; ++offset) {
+      const auto cont = static_cast<unsigned char>(value[index + offset]);
+      if ((cont & 0xc0) != 0x80) return false;
+      codepoint = (codepoint << 6) | (cont & 0x3f);
+    }
+    if (codepoint < min_codepoint || codepoint > 0x10ffff ||
+        (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+      return false;
+    }
+    index += length;
+  }
+  return true;
 }
 
-bool isAllowedRef(std::string_view value) {
-  const bool allowed_namespace = value.rfind("refs/heads/", 0) == 0 ||
-                                 value.rfind("refs/tags/", 0) == 0;
-  return allowed_namespace && value.size() <= 512 &&
-         std::all_of(value.begin(), value.end(), [](unsigned char character) {
-           return character >= 0x21 && character <= 0x7e && character != '\\';
-         });
+bool isValidReceiveRef(std::string_view value) {
+  if (value.rfind("refs/", 0) != 0 || value.size() <= 5 || value.size() > 512 || !isValidUtf8(value)) {
+    return false;
+  }
+  return std::all_of(value.begin(), value.end(), [](unsigned char character) {
+    return character >= 0x21 && character != 0x7f && character != '\\';
+  });
 }
 
 std::string readUpdates() {
@@ -88,8 +123,8 @@ void validateUpdates(std::string_view input) {
     const std::string_view old_id = line.substr(0, first_space);
     const std::string_view new_id = line.substr(first_space + 1, second_space - first_space - 1);
     const std::string_view ref_name = line.substr(second_space + 1);
-    if (!isObjectId(old_id) || !isObjectId(new_id) || old_id.size() != new_id.size() ||
-        !isAllowedRef(ref_name)) {
+    if (!ckgit::isValidObjectId(old_id) || !ckgit::isValidObjectId(new_id) || old_id.size() != new_id.size() ||
+        !isValidReceiveRef(ref_name)) {
       throw std::runtime_error("post-receive input contains unsafe ref data");
     }
     start = newline + 1;
@@ -102,7 +137,8 @@ void validateUpdates(std::string_view input) {
 // event, a failure here must never fail an already-accepted push.
 void enqueueCiJobs(const char* state_root, const std::string& project, const std::string& client_id,
                    std::string_view updates, const std::filesystem::path& repository) {
-  if (state_root == nullptr || !ckgit::isProjectCiEnabled(state_root, project)) return;
+  if (state_root == nullptr) return;
+  const bool ci_enabled = ckgit::isProjectCiEnabled(state_root, project);
   const auto now = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
@@ -125,12 +161,13 @@ void enqueueCiJobs(const char* state_root, const std::string& project, const std
       if (ckgit::isValidReleaseTag(tag)) {
         try {
           ckgit::removeCiRelease(state_root, project, std::string(tag));
-        } catch (const std::exception&) {
+        } catch (const std::exception& error) {
+          std::cerr << "ckgit post-receive: release cleanup failed for " << tag << ": " << error.what() << "\n";
         }
       }
       continue;
     }
-    if (deletion) continue;                                                 // a branch deletion queues nothing
+    if (!ci_enabled || deletion) continue;                                  // disabled CI or branch deletion queues nothing
     ckgit::CiJobRequest job;
     job.job_id = ckgit::generateCiId();
     job.project_name = project;
@@ -138,7 +175,11 @@ void enqueueCiJobs(const char* state_root, const std::string& project, const std
     job.commit_id = std::string(new_id);
     job.client_id = client_id;
     job.queued_epoch_seconds = now;
-    ckgit::enqueueCiWorkflow(state_root, repository, job);
+    try {
+      ckgit::enqueueCiWorkflow(state_root, repository, job);
+    } catch (const std::exception& error) {
+      std::cerr << "ckgit post-receive: CI enqueue failed for " << ref << ": " << error.what() << "\n";
+    }
   }
 }
 

@@ -361,7 +361,7 @@
 
 ## 5. Client CLI, Admin CLI, SSH Shell, Receive Hook & Portability (`CLI-*`)
 
-### `CLI-01` `[ ]` `[P1]` `ckgit create` / `publish` fail on slash-bearing branches (`feature/foo`)
+### `CLI-01` `[x]` `[P1]` `ckgit create` / `publish` fail on slash-bearing branches (`feature/foo`)
 - **Location:** `src/common/ssh_command.cpp:23-25, 81`, `src/client/main.cpp:1299, 1384` vs. `src/client/default_branch.inc:71-76`
 - **Details:** `allowedBareTokenCharacter` rejects `/` in `ckgit-rpc` tokens, so publishing or creating a project checked out on `feature/foo` fails remotely with exit 126.
 - **Fix:** Allow validated branch names containing `/` in `ssh_command.cpp` (or pass encoded ref tokens consistently across `create`, `publish`, and `default-branch`).
@@ -377,12 +377,12 @@
   - `cloneCommand` emits POSIX single-quote escaping on Windows; `setup_doctor.inc` prints POSIX `0600` / `~/.ssh/config` on Windows.
 - **Fix:** Convert all `fs::path` boundaries in `src/client/` to `pathFromUtf8`/`pathToUtf8`, enable `CP_UTF8` and VT processing in `wmain`, resolve absolute `ssh.exe` path for `GIT_SSH_COMMAND`, and use `fs::equivalent` / case-aware normalization in `samePath`.
 
-### `CLI-03` `[ ]` `[P1]` `ck-git-shell` hardcodes `/usr/bin/git-{upload,receive}-pack`
+### `CLI-03` `[x]` `[P1]` `ck-git-shell` hardcodes `/usr/bin/git-{upload,receive}-pack`
 - **Location:** `src/ssh-dispatcher/main.cpp:104-106, 109, 114-116, 153-155`
 - **Details:** Fails on macOS, BSD, NixOS, and custom prefixes; `PATH=/usr/bin:/bin` excludes Homebrew/local paths; `TMPDIR` is forwarded unvalidated.
 - **Fix:** Add `--git-exec-path` (or `--git-upload-pack` / `--git-receive-pack`) option with build-time/runtime detection, and validate forwarded `TMPDIR`.
 
-### `CLI-04` `[ ]` `[P1]` `receive-hook` aborts all refs on `refs/notes/*` or non-ASCII refs & skips tag cleanup when CI disabled
+### `CLI-04` `[x]` `[P1]` `receive-hook` aborts all refs on `refs/notes/*` or non-ASCII refs & skips tag cleanup when CI disabled
 - **Location:** `src/receive-hook/main.cpp:32-46, 105, 110-142, 174-182`
 - **Details:** `isAllowedRef` rejects non-`heads`/`tags` refs and non-ASCII UTF-8 names, aborting event logging, CI enqueue, and dashboard refresh for every ref in the push. One ref's enqueue error aborts all remaining refs; disabling CI skips `removeCiRelease` on tag deletion; `isObjectId` accepts uppercase hex unlike `validation.cpp`.
 - **Fix:** Ignore (rather than abort on) non-branch/tag refs, handle UTF-8 ref names, isolate per-ref `try/catch`, run `removeCiRelease` independently of CI enabled state, and reuse `isValidObjectId`.
@@ -418,7 +418,7 @@
 - **Details:** `projectNameError` permits leading `-` (and also allows Windows-illegal trailing dots `foo.` and `con.txt`/`nul.1`), yet most client and admin subcommands fail to handle `--` before `-*` project names.
 - **Fix:** Either disallow leading `-`, trailing `.`, and Windows reserved basenames in `projectNameError` (recommended for new projects) and consistently support `--` across all client/admin subcommands.
 
-### `CLI-10` `[ ]` `[P1]` `control_transport_posix.cpp`: `EAGAIN` on busy Unix socket & unguarded `MSG_NOSIGNAL`
+### `CLI-10` `[x]` `[P1]` `control_transport_posix.cpp`: `EAGAIN` on busy Unix socket & unguarded `MSG_NOSIGNAL`
 - **Location:** `src/common/control_transport_posix.cpp:48, 92-95`
 - **Details:** Non-blocking `connect()` on Linux `AF_UNIX` returns `EAGAIN` (not `EINPROGRESS`) when the listen backlog is full, throwing immediately; `MSG_NOSIGNAL` is used without `#ifdef` / `SO_NOSIGPIPE` guard for macOS/BSD.
 - **Fix:** Treat `EAGAIN` identically to `EINPROGRESS` with bounded retry/poll, and guard `MSG_NOSIGNAL` / set `SO_NOSIGPIPE`.
