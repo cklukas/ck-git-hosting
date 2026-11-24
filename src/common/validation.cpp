@@ -30,7 +30,9 @@ bool isAsciiProjectCharacter(unsigned char character) {
 }
 
 bool isReservedName(std::string_view name) {
-  std::string lower{name};
+  const std::size_t dot = name.find('.');
+  const std::string_view base = dot == std::string_view::npos ? name : name.substr(0, dot);
+  std::string lower{base};
   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
@@ -49,6 +51,9 @@ std::string projectNameError(std::string_view name) {
   }
   if (name.front() == '.') {
     return "must not begin with a dot";
+  }
+  if (name.back() == '.') {
+    return "must not end with a dot";
   }
   if (name.find("..") != std::string_view::npos) {
     return "must not contain consecutive dots";

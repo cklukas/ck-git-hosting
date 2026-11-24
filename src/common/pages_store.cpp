@@ -170,6 +170,7 @@ void removeProjectPages(const fs::path& pages_root, std::string_view project) {
   if (!isValidProjectName(project)) fail("invalid project name for pages removal");
   std::error_code error;
   fs::remove_all(pages_root / std::string(project), error);
+  if (error) fail("could not remove pages for project " + std::string(project) + ": " + error.message());
 }
 
 }  // namespace ckgit

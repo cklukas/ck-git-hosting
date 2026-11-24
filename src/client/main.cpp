@@ -1274,16 +1274,20 @@ int createCommand(const std::vector<std::string>& arguments) {
   std::optional<std::filesystem::path> config_path;
   std::optional<std::string> project_name;
   std::string branch{"main"};
+  bool positional_only = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
-    if ((arguments[index] == "--config" || arguments[index] == "--default-branch") &&
-        index + 1 < arguments.size()) {
+    if (!positional_only && arguments[index] == "--") {
+      positional_only = true;
+    } else if (!positional_only && (arguments[index] == "--config" || arguments[index] == "--default-branch") &&
+               index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (arguments[index - 1] == "--config") {
         config_path.emplace(value);
       } else {
         branch = value;
       }
-    } else if (!arguments[index].empty() && arguments[index].front() != '-' && !project_name.has_value()) {
+    } else if ((positional_only || (!arguments[index].empty() && arguments[index].front() != '-')) &&
+               !project_name.has_value()) {
       project_name.emplace(arguments[index]);
     } else {
       std::cerr << "ckgit: usage: ckgit create --config PATH NAME [--default-branch BRANCH]\n";
@@ -2104,14 +2108,17 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
   std::vector<std::string> positional;
   bool scan = false;
   bool dry_run = false;
+  bool positional_only = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
-    if (arguments[index] == "--config" && index + 1 < arguments.size()) {
+    if (!positional_only && arguments[index] == "--") {
+      positional_only = true;
+    } else if (!positional_only && arguments[index] == "--config" && index + 1 < arguments.size()) {
       config_path.emplace(arguments[++index]);
-    } else if (arguments[index] == "--scan") {
+    } else if (!positional_only && arguments[index] == "--scan") {
       scan = true;
-    } else if (arguments[index] == "--dry-run") {
+    } else if (!positional_only && arguments[index] == "--dry-run") {
       dry_run = true;
-    } else if (!arguments[index].empty() && arguments[index].front() == '-') {
+    } else if (!positional_only && !arguments[index].empty() && arguments[index].front() == '-') {
       std::cerr << "ckgit: invalid checkout option; see ckgit checkout --help\n";
       return kUsage;
     } else {
@@ -2700,16 +2707,29 @@ std::optional<std::filesystem::path> installVerifiedDownload(const std::filesyst
 int releaseListCommand(const std::vector<std::string>& arguments) {
   std::optional<std::filesystem::path> config_path;
   bool json = false;
+  bool positional_only = false;
   std::string project;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     const auto& argument = arguments[index];
-    if (argument == "--config" && index + 1 < arguments.size()) {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (!positional_only && argument == "--config" && index + 1 < arguments.size()) {
       config_path = arguments[++index];
-    } else if (argument == "--json") {
+    } else if (!positional_only && argument == "--json") {
       json = true;
-    } else {
+    } else if (!positional_only && !argument.empty() && argument.front() == '-') {
+      std::cerr << "ckgit: invalid release list option: " << argument << "\n";
+      return kUsage;
+    } else if (project.empty()) {
       project = argument;
+    } else {
+      std::cerr << "ckgit: unexpected release list argument: " << argument << "\n";
+      return kUsage;
     }
+  }
+  if (!ckgit::isValidProjectName(project)) {
+    std::cerr << "ckgit: release list requires a valid project name\n";
+    return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
   std::vector<ckgit::CiReleaseRecord> releases;
@@ -2763,20 +2783,34 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
   std::optional<std::string> asset_filter;
   std::filesystem::path into_dir = ".";
   std::optional<std::string> dashboard_url;
+  bool positional_only = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     const auto& argument = arguments[index];
-    if ((argument == "--config" || argument == "--tag" || argument == "--asset" || argument == "--into" ||
-         argument == "--dashboard-url") &&
-        index + 1 < arguments.size()) {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (!positional_only &&
+               (argument == "--config" || argument == "--tag" || argument == "--asset" || argument == "--into" ||
+                argument == "--dashboard-url") &&
+               index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (argument == "--config") config_path = value;
       else if (argument == "--tag") tag_filter = value;
       else if (argument == "--asset") asset_filter = value;
       else if (argument == "--into") into_dir = value;
       else dashboard_url = value;
-    } else {
+    } else if (!positional_only && !argument.empty() && argument.front() == '-') {
+      std::cerr << "ckgit: invalid release download option: " << argument << "\n";
+      return kUsage;
+    } else if (project.empty()) {
       project = argument;
+    } else {
+      std::cerr << "ckgit: unexpected release download argument: " << argument << "\n";
+      return kUsage;
     }
+  }
+  if (!ckgit::isValidProjectName(project)) {
+    std::cerr << "ckgit: release download requires a valid project name\n";
+    return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
   std::vector<ckgit::CiReleaseRecord> releases;

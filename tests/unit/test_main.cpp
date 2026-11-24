@@ -84,10 +84,16 @@ void testValidation() {
   expect(ckgit::isValidProjectName("cworks"), "ordinary name is valid");
   expect(ckgit::isValidProjectName("ck_git-hosting.2"), "portable punctuation is valid");
   expect(!ckgit::isValidProjectName(".hidden"), "dot-prefixed name is rejected");
+  expect(!ckgit::isValidProjectName("trailing."), "trailing-dot name is rejected");
   expect(!ckgit::isValidProjectName("a..b"), "traversal-like name is rejected");
   expect(!ckgit::isValidProjectName("project.git"), "git suffix is rejected");
   expect(!ckgit::isValidProjectName("../escape"), "path separator is rejected");
   expect(!ckgit::isValidProjectName("CON"), "reserved name is rejected");
+  expect(!ckgit::isValidProjectName("con.txt"), "reserved basename with extension is rejected");
+  expect(!ckgit::isValidProjectName("nul.1"), "reserved nul.1 is rejected");
+  expect(!ckgit::isValidProjectName("LPT9.tar"), "reserved LPT9 with extension is rejected");
+  expect(ckgit::isValidProjectName("console.txt"), "non-reserved prefix with extension is valid");
+  expect(ckgit::isValidProjectName("com10"), "com10 is not a reserved device name");
   expect(ckgit::isValidClientId("mac-studio_2"), "client id is valid");
   expect(!ckgit::isValidClientId("-bad"), "option-like client id is rejected");
 }

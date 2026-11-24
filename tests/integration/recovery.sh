@@ -91,6 +91,9 @@ contains "$command_output" 'use --yes'
 capture admin backup --output "$test_root/backup" --yes
 succeeded
 contains "$command_output" 'verified and saved'
+# Remove the synthetic backup-only group fixture before live remove-project tests
+# so removeProjectCi parses only real CI state (we test CI cleanup error surfacing below).
+rm -f "$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"
 capture "$CKGIT_ADMIN" verify-backup "$test_root/backup"
 succeeded
 contains "$command_output" '3 project(s)'
@@ -150,6 +153,7 @@ succeeded
 contains "$command_output" "$entry"
 capture admin restore-project "$entry" --dry-run
 succeeded
+contains "$command_output" 'retained trash copy'
 [ ! -e "$test_root/repos/alpha.git" ] || fail 'trash preview recreated repository'
 capture admin restore-project "$entry" --yes --hook-directory "$test_root/hooks"
 succeeded
@@ -174,4 +178,121 @@ succeeded
 capture "$CKGIT_ADMIN" verify-backup "$test_root/backup" --allow-legacy-fsck
 succeeded
 contains "$command_output" 'warning: --allow-legacy-fsck enabled'
+
+# CLI-06 & CLI-09: admin strictness, -- handling, nonexistent checks, --pages-root,
+# O_NOFOLLOW public keys, and --help/--version scoping.
+capture admin remove-project nosuch
+rejected
+case "$command_output" in
+  *'Preview only'*) fail 'remove-project prompted/previewed before checking project existence' ;;
+esac
+mkdir -p "$test_root/pages/-dashproj"
+printf 'hi\n' > "$test_root/pages/-dashproj/index.html"
+"$CKGIT_ADMIN" create --repo-root "$test_root/repos" -- -dashproj >/dev/null
+"$CKGIT_ADMIN" ci enable --repo-root "$test_root/repos" --state-root "$test_root/state" -- -dashproj >/dev/null
+capture "$CKGIT_ADMIN" ci enable --repo-root "$test_root/repos" --state-root "$test_root/state" nosuch
+rejected
+capture "$CKGIT_ADMIN" ci enable --state-root "$test_root/state" alpha extra
+rejected
+capture "$CKGIT_ADMIN" ci log alpha 00000000000000000001-abcd1234 1abc --state-root "$test_root/state"
+rejected
+capture "$CKGIT_ADMIN" runner enable nosuch --state-root "$test_root/state"
+rejected
+[ ! -e "$test_root/state/ci/runners/nosuch.ini" ] || fail 'runner enable created nonexistent runner record'
+capture "$CKGIT_ADMIN" runner list extra --state-root "$test_root/state"
+rejected
+capture "$CKGIT_ADMIN" runner list --shell /bin/sh --state-root "$test_root/state"
+rejected
+ln -s /etc/hosts "$test_root/symlink.pub"
+capture "$CKGIT_ADMIN" authorized-key --client-id dev --public-key "$test_root/symlink.pub"
+rejected
+capture "$CKGIT_ADMIN" create --repo-root "$test_root/repos" -- --help
+succeeded
+[ -d "$test_root/repos/--help.git" ] || fail 'create -- --help was hijacked by global --help'
+"$CKGIT_ADMIN" remove-project --repo-root "$test_root/repos" --state-root "$test_root/state" --yes -- --help >/dev/null
+"$CKGIT_ADMIN" remove-project --repo-root "$test_root/repos" --state-root "$test_root/state" --pages-root "$test_root/pages" --yes -- -dashproj >/dev/null
+[ ! -e "$test_root/repos/-dashproj.git" ] || fail 'remove-project -- -dashproj did not remove repo'
+[ ! -e "$test_root/pages/-dashproj" ] || fail 'remove-project --pages-root did not remove pages site'
+
+# CLI-05: ci log --follow drains step 0 tail bytes and does not reprint step 1 on finish,
+# and non-follow on an active run shows the currently running step.
+follow_run='00000000001727000001-abcd1234'
+run_dir="$test_root/state/ci/runs/alpha/$follow_run"
+mkdir -p "$run_dir/steps"
+chmod 0700 "$test_root/state/ci" "$test_root/state/ci/runs" "$test_root/state/ci/runs/alpha" "$run_dir" "$run_dir/steps"
+cat > "$run_dir/run.ini" <<EOF
+schema_version=4
+run_id=$follow_run
+project=alpha
+ref_hex=726566732f68656164732f6d61696e
+commit=1111111111111111111111111111111111111111
+status=running
+started_epoch=1727000001
+finished_epoch=0
+heartbeat_epoch=1727000001
+runner=primary
+attempt=1
+parent_run_id=
+workflow_job=
+detail_hex=
+step_count=0
+EOF
+chmod 0600 "$run_dir/run.ini"
+printf 'step0-head\n' > "$run_dir/steps/0.log"
+chmod 0600 "$run_dir/steps/0.log"
+"$CKGIT_ADMIN" ci log alpha "$follow_run" --follow --state-root "$test_root/state" > "$test_root/follow.out" &
+follow_pid=$!
+sleep 0.5
+printf 'step0-tail\n' >> "$run_dir/steps/0.log"
+printf 'step1-body\n' > "$run_dir/steps/1.log"
+chmod 0600 "$run_dir/steps/1.log"
+cat > "$run_dir/run.ini.tmp" <<EOF
+schema_version=4
+run_id=$follow_run
+project=alpha
+ref_hex=726566732f68656164732f6d61696e
+commit=1111111111111111111111111111111111111111
+status=running
+started_epoch=1727000001
+finished_epoch=0
+heartbeat_epoch=1727000002
+runner=primary
+attempt=1
+parent_run_id=
+workflow_job=
+detail_hex=
+step_count=1
+step=0,0,0,6275696c64
+EOF
+chmod 0600 "$run_dir/run.ini.tmp"
+mv "$run_dir/run.ini.tmp" "$run_dir/run.ini"
+# Non-follow on an active run with 1 completed step reads running step 1.
+active_log=$("$CKGIT_ADMIN" ci log alpha "$follow_run" --state-root "$test_root/state")
+contains "$active_log" 'step1-body'
+sleep 0.5
+cat > "$run_dir/run.ini.tmp" <<EOF
+schema_version=4
+run_id=$follow_run
+project=alpha
+ref_hex=726566732f68656164732f6d61696e
+commit=1111111111111111111111111111111111111111
+status=success
+started_epoch=1727000001
+finished_epoch=1727000003
+heartbeat_epoch=1727000003
+runner=primary
+attempt=1
+parent_run_id=
+workflow_job=
+detail_hex=
+step_count=2
+step=0,0,0,6275696c64
+step=0,0,0,74657374
+EOF
+chmod 0600 "$run_dir/run.ini.tmp"
+mv "$run_dir/run.ini.tmp" "$run_dir/run.ini"
+wait "$follow_pid" || fail 'ci log --follow failed'
+grep -q 'step0-head' "$test_root/follow.out" || fail 'ci log --follow missed step0-head'
+grep -q 'step0-tail' "$test_root/follow.out" || fail 'ci log --follow dropped step0-tail on step transition'
+[ "$(grep -c 'step1-body' "$test_root/follow.out")" -eq 1 ] || fail 'ci log --follow reprinted final step on finish'
 printf 'recovery command journeys passed\n'

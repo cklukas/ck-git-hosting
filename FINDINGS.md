@@ -387,12 +387,12 @@
 - **Details:** `isAllowedRef` rejects non-`heads`/`tags` refs and non-ASCII UTF-8 names, aborting event logging, CI enqueue, and dashboard refresh for every ref in the push. One ref's enqueue error aborts all remaining refs; disabling CI skips `removeCiRelease` on tag deletion; `isObjectId` accepts uppercase hex unlike `validation.cpp`.
 - **Fix:** Ignore (rather than abort on) non-branch/tag refs, handle UTF-8 ref names, isolate per-ref `try/catch`, run `removeCiRelease` independently of CI enabled state, and reuse `isValidObjectId`.
 
-### `CLI-05` `[ ]` `[P1]` `ckgit-admin ci log --follow` reprints the entire final step & skips tail bytes
+### `CLI-05` `[x]` `[P1]` `ckgit-admin ci log --follow` reprints the entire final step & skips tail bytes
 - **Location:** `src/admin/main.cpp:537-572, 1021`
 - **Details:** Non-follow shows `steps.size() - 1` instead of the running step; `--follow` drops unread tail bytes on step transitions and reprints the entire last step from byte 0 when the run finishes (`target` flips from `N` to `N-1`). `std::stoul` ignores trailing garbage (`"1abc"`).
 - **Fix:** Drain the current step file to EOF before advancing, track the last rendered step across terminal transition, and use strict integer parsing.
 
-### `CLI-06` `[ ]` `[P1]` `ckgit-admin` global `--help`/`--version` hijack & silent invalid-input bugs
+### `CLI-06` `[x]` `[P1]` `ckgit-admin` global `--help`/`--version` hijack & silent invalid-input bugs
 - **Location:** `src/admin/main.cpp:192, 420-450, 463-480, 657-686, 731, 845-849, 1007-1031, 1092-1102`
 - **Details:**
   - Scanning all `argv` for `--help`/`--version` hijacks delegated `ckgit-macos-native`/`ckgit-macos-vm` subcommands and values after `--`.
@@ -413,7 +413,7 @@
 - **Details:** No `EINTR` retry on socket read/write; `MSG_NOSIGNAL`/`SO_NOSIGPIPE` omitted so early close under `--dashboard-url` kills `ckgit` via `SIGPIPE`; `buffer.size() > 16384` checked before `\r\n\r\n`; buffers entire download in RAM; rejects `HTTP/1.0 200`.
 - **Fix:** Retry `EINTR`, suppress `SIGPIPE`, stream download body straight to temp file while computing SHA-256 incrementally, and accept `HTTP/1.0 200 `.
 
-### `CLI-09` `[ ]` `[P1]` Project names starting with `-` broken across client & admin CLIs
+### `CLI-09` `[x]` `[P1]` Project names starting with `-` broken across client & admin CLIs
 - **Location:** `src/common/validation.cpp:46-68`, `src/common/cli_help.cpp:754-761`, `src/client/main.cpp:1286, 2114, 2708, 2768`, `src/admin/main.cpp:227, 302, 380, 711, 872, 984`
 - **Details:** `projectNameError` permits leading `-` (and also allows Windows-illegal trailing dots `foo.` and `con.txt`/`nul.1`), yet most client and admin subcommands fail to handle `--` before `-*` project names.
 - **Fix:** Either disallow leading `-`, trailing `.`, and Windows reserved basenames in `projectNameError` (recommended for new projects) and consistently support `--` across all client/admin subcommands.

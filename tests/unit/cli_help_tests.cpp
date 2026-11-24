@@ -207,6 +207,18 @@ void testCliHelp() {
   require(!dash_clone.exit_code && dash_clone.arguments ==
               std::vector<std::string>{"--config", "/path/to/client.ini", "--", "--config", "./-folder"},
           "clone retains the project argument boundary even when a project is named after an option");
+  const auto dash_create = ckgit::prepareClientInvocation({"create", "--config", "/path/to/client.ini", "--", "--config"});
+  require(!dash_create.exit_code && dash_create.arguments ==
+              std::vector<std::string>{"--config", "/path/to/client.ini", "--", "--config"},
+          "create retains the positional boundary for option-like project names");
+  const auto dash_release_list = ckgit::prepareClientInvocation({"release", "list", "--json", "--", "--json"});
+  require(!dash_release_list.exit_code && dash_release_list.arguments ==
+              std::vector<std::string>{"list", "--json", "--", "--json"},
+          "release list retains the positional boundary for option-like project names");
+  const auto dash_checkout_list = ckgit::prepareClientInvocation({"checkout", "list", "--", "--scan"});
+  require(!dash_checkout_list.exit_code && dash_checkout_list.arguments ==
+              std::vector<std::string>{"list", "--", "--scan"},
+          "checkout list retains the positional boundary for option-like project names");
   require(!ckgit::prepareClientInvocation({"checkout", "migrate", "--dry-run"}).exit_code,
           "migration should be documented and accepted by the same schema");
   require(!ckgit::prepareClientInvocation({"publish", "--verbose", "--dry-run"}).exit_code &&

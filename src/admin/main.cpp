@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include <chrono>
+#include <charconv>
 #include <cerrno>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <algorithm>
@@ -48,7 +50,8 @@ void usage(std::ostream& output) {
          << "  ckgit-admin create NAME (--config FILE | --repo-root ROOT) [--default-branch BRANCH] [--hook-directory PATH] [--dry-run]\n"
          << "  ckgit-admin default-branch NAME [BRANCH] (--config FILE | --repo-root ROOT [--state-root ROOT])\n"
          << "                             [--control-socket PATH] [--dry-run]\n"
-         << "  ckgit-admin remove-project NAME (--config FILE | --repo-root ROOT --state-root ROOT) [--control-socket PATH] [--dry-run] [--yes]\n"
+         << "  ckgit-admin remove-project NAME (--config FILE | --repo-root ROOT --state-root ROOT [--pages-root ROOT])\n"
+         << "                             [--control-socket PATH] [--dry-run] [--yes]\n"
          << "  ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT]\n"
          << "                             [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]\n"
          << "  ckgit-admin backup --output DIR [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
@@ -213,7 +216,8 @@ int recoveryCommand(int argc, char* argv[]) {
   }
   for (const auto& project : affected) std::cout << "  " << project << "\n";
   if (verb != "backup") {
-    std::cout << "Fresh hosting safety settings will be installed. Original Git config stays in the backup for review.\n"
+    std::cout << "Fresh hosting safety settings will be installed. Original Git config stays in the "
+              << (verb == "restore-project" ? "retained trash copy" : "backup") << " for review.\n"
               << "Destination hooks: " << (paths.hook_directory.has_value() ? paths.hook_directory->string() : "none configured") << "\n";
   }
   if (dry_run) { std::cout << "Preview only; nothing changed.\n"; return 0; }
@@ -251,14 +255,39 @@ int create(int argc, char* argv[]) {
     usage(std::cerr);
     return kUsage;
   }
-  const std::string name = argv[2];
+  std::optional<std::string> name;
   std::optional<std::filesystem::path> config;
   std::filesystem::path root;
   std::optional<std::filesystem::path> hook_directory;
   std::string branch{"main"};
   bool dry_run = false;
-  for (int index = 3; index < argc; ++index) {
+  int start = 2;
+  bool has_double_dash = false;
+  for (int index = 2; index < argc; ++index) {
+    if (std::string_view(argv[index]) == "--") {
+      has_double_dash = true;
+      break;
+    }
+  }
+  if (!has_double_dash) {
+    name = argv[2];
+    start = 3;
+  }
+  bool positional_only = false;
+  for (int index = start; index < argc; ++index) {
     const std::string argument = argv[index];
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+      continue;
+    }
+    if (positional_only) {
+      if (name.has_value()) {
+        std::cerr << "ckgit-admin: unexpected create argument: " << argument << "\n";
+        return kUsage;
+      }
+      name = argument;
+      continue;
+    }
     if (argument == "--repo-root" || argument == "--config" || argument == "--default-branch" ||
         argument == "--hook-directory") {
       if (index + 1 == argc) {
@@ -277,10 +306,16 @@ int create(int argc, char* argv[]) {
       }
     } else if (argument == "--dry-run") {
       dry_run = true;
+    } else if (!argument.empty() && argument.front() != '-' && !name.has_value()) {
+      name = argument;
     } else {
       std::cerr << "ckgit-admin: unknown option: " << argument << "\n";
       return kUsage;
     }
+  }
+  if (!name.has_value()) {
+    usage(std::cerr);
+    return kUsage;
   }
   if (config.has_value() && !root.empty()) {
     std::cerr << "ckgit-admin: --config cannot be combined with --repo-root\n";
@@ -295,7 +330,7 @@ int create(int argc, char* argv[]) {
     std::cerr << "ckgit-admin: create requires --config or --repo-root\n";
     return kUsage;
   }
-  const auto repository = ckgit::createBareRepository(root, name, branch, dry_run, hook_directory);
+  const auto repository = ckgit::createBareRepository(root, *name, branch, dry_run, hook_directory);
   std::cout << (dry_run ? "Would create " : "Created ") << repository.string() << "\n";
   return 0;
 }
@@ -311,9 +346,14 @@ int defaultBranch(int argc, char* argv[]) {
   std::optional<std::filesystem::path> control_socket;
   std::vector<std::string> positional;
   bool dry_run = false;
+  bool positional_only = false;
   for (int index = 2; index < argc; ++index) {
     const std::string argument = argv[index];
-    if (argument == "--dry-run") {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (positional_only) {
+      positional.push_back(argument);
+    } else if (argument == "--dry-run") {
       dry_run = true;
     } else if (argument == "--config" || argument == "--repo-root" || argument == "--state-root" ||
                argument == "--control-socket") {
@@ -404,33 +444,62 @@ int removeProject(int argc, char* argv[]) {
     usage(std::cerr);
     return kUsage;
   }
-  const std::string name = argv[2];
+  std::optional<std::string> name;
   std::optional<std::filesystem::path> config;
   std::filesystem::path repo_root;
   std::filesystem::path state_root;
   std::filesystem::path pages_root;
   std::optional<std::filesystem::path> control_socket;
   bool dry_run = false, yes = false;
-  for (int index = 3; index < argc; ++index) {
+  int start = 2;
+  bool has_double_dash = false;
+  for (int index = 2; index < argc; ++index) {
+    if (std::string_view(argv[index]) == "--") {
+      has_double_dash = true;
+      break;
+    }
+  }
+  if (!has_double_dash) {
+    name = argv[2];
+    start = 3;
+  }
+  bool positional_only = false;
+  for (int index = start; index < argc; ++index) {
     const std::string argument = argv[index];
-    if (argument == "--dry-run") {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (positional_only) {
+      if (name.has_value()) {
+        std::cerr << "ckgit-admin: unexpected remove-project argument: " << argument << "\n";
+        return kUsage;
+      }
+      name = argument;
+    } else if (argument == "--dry-run") {
       dry_run = true;
     } else if (argument == "--yes") {
       yes = true;
     } else if ((argument == "--config" || argument == "--repo-root" || argument == "--state-root" ||
-                argument == "--control-socket") && index + 1 < argc) {
+                argument == "--pages-root" || argument == "--control-socket") &&
+               index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
       else if (argument == "--repo-root") repo_root = value;
       else if (argument == "--state-root") state_root = value;
+      else if (argument == "--pages-root") pages_root = value;
       else control_socket = value;
+    } else if (!argument.empty() && argument.front() != '-' && !name.has_value()) {
+      name = argument;
     } else {
       std::cerr << "ckgit-admin: invalid remove-project option: " << argument << "\n";
       return kUsage;
     }
   }
-  if (config.has_value() && (!repo_root.empty() || !state_root.empty())) {
-    std::cerr << "ckgit-admin: --config cannot be combined with --repo-root or --state-root\n";
+  if (!name.has_value()) {
+    usage(std::cerr);
+    return kUsage;
+  }
+  if (config.has_value() && (!repo_root.empty() || !state_root.empty() || !pages_root.empty())) {
+    std::cerr << "ckgit-admin: --config cannot be combined with --repo-root, --state-root, or --pages-root\n";
     return kUsage;
   }
   if (config.has_value()) {
@@ -444,15 +513,17 @@ int removeProject(int argc, char* argv[]) {
     std::cerr << "ckgit-admin: remove-project requires --config with state_root, or both --repo-root and --state-root\n";
     return kUsage;
   }
+  // Validate project name and repository existence before printing a plan or
+  // prompting for interactive confirmation.
+  const auto preview_destination = ckgit::removeProject(repo_root, state_root, *name, true);
   if (dry_run) {
-    const auto destination = ckgit::removeProject(repo_root, state_root, name, true);
-    std::cout << "Would move repository to " << destination.string() << " and remove its metadata\n";
+    std::cout << "Would move repository to " << preview_destination.string() << " and remove its metadata\n";
     return 0;
   }
   // The exact trash destination is computed at execution time (its suffix is
   // derived from that moment), so the plan describes the operation rather
   // than promising a path that an interactive confirmation delay could miss.
-  std::cout << "Remove hosted project " << name << ": moves its Git repository into "
+  std::cout << "Remove hosted project " << *name << ": moves its Git repository into "
             << (repo_root / ".trash").string()
             << " and clears its checkout registrations, derived metadata, and event-archive entries.\n"
                "The repository stays recoverable with ckgit-admin trash list / restore-project.\n";
@@ -466,47 +537,73 @@ int removeProject(int argc, char* argv[]) {
     std::getline(std::cin, answer);
     if (answer != "yes") { std::cout << "Cancelled; nothing changed.\n"; return 0; }
   }
-  const auto destination = ckgit::removeProject(repo_root, state_root, name, false);
+  const auto destination = ckgit::removeProject(repo_root, state_root, *name, false);
+  bool cleanup_failed = false;
   try {
-    ckgit::removeProjectCi(state_root, name);
-  } catch (const std::exception&) {
-    // CI state is best-effort cleanup; the repository move already succeeded.
+    ckgit::removeProjectCi(state_root, *name);
+  } catch (const std::exception& error) {
+    cleanup_failed = true;
+    std::cerr << "ckgit-admin: warning: repository moved to " << destination.string()
+              << ", but CI cleanup failed: " << error.what() << "\n";
   }
   if (!pages_root.empty()) {
     try {
-      ckgit::removeProjectPages(pages_root, name);
-    } catch (const std::exception&) {
+      ckgit::removeProjectPages(pages_root, *name);
+    } catch (const std::exception& error) {
+      cleanup_failed = true;
+      std::cerr << "ckgit-admin: warning: repository moved to " << destination.string()
+                << ", but Pages cleanup failed: " << error.what() << "\n";
     }
   }
   if (control_socket.has_value()) {
     try {
-      ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {name}, nullptr,
+      ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {*name}, nullptr,
                                std::chrono::seconds(2));
     } catch (const std::exception&) {
       // The periodic index sweep also discovers the removed repository.
     }
   }
   std::cout << "Moved repository to " << destination.string() << " and removed its metadata\n";
-  return 0;
+  return cleanup_failed ? 1 : 0;
 }
 
 std::string readPublicKeyFile(const std::filesystem::path& path) {
-  std::error_code error;
-  const auto status = std::filesystem::symlink_status(path, error);
-  if (error || !std::filesystem::is_regular_file(status) || std::filesystem::is_symlink(status)) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      throw std::runtime_error("public key must be a regular non-symlink file: " + path.string());
+    }
+    throw std::runtime_error("cannot open public key file: " + path.string() + ": " + std::strerror(errno));
+  }
+  struct CloseGuard {
+    int fd;
+    ~CloseGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } close_guard{fd};
+  struct stat status {};
+  if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
     throw std::runtime_error("public key must be a regular non-symlink file: " + path.string());
   }
-  const auto size = std::filesystem::file_size(path, error);
-  if (error || size > kMaximumKeyFileBytes) {
+  if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) > kMaximumKeyFileBytes) {
     throw std::runtime_error("public key file is too large or unavailable: " + path.string());
   }
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    throw std::runtime_error("cannot open public key file: " + path.string());
+  std::string content;
+  content.reserve(static_cast<std::size_t>(status.st_size));
+  char buffer[4096];
+  for (;;) {
+    const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+    if (received < 0 && errno == EINTR) continue;
+    if (received < 0) {
+      throw std::runtime_error("cannot read public key file: " + path.string());
+    }
+    if (received == 0) break;
+    if (content.size() + static_cast<std::size_t>(received) > kMaximumKeyFileBytes) {
+      throw std::runtime_error("public key file is too large or unavailable: " + path.string());
+    }
+    content.append(buffer, static_cast<std::size_t>(received));
   }
-  std::ostringstream content;
-  content << file.rdbuf();
-  return content.str();
+  return content;
 }
 
 std::uint64_t ciNowEpoch() { return static_cast<std::uint64_t>(std::time(nullptr)); }
@@ -570,32 +667,61 @@ int ciLog(const std::filesystem::path& state_root, const std::string& name, cons
   if (!follow) {
     auto record = ckgit::loadCiRun(state_root, name, run);
     if (!record.has_value()) { std::cerr << "ckgit-admin: no such CI run " << run << "\n"; return 1; }
-    const std::size_t which = step.value_or(record->steps.empty() ? 0 : record->steps.size() - 1);
-    const auto log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
+    std::size_t which = 0;
+    std::optional<std::string> log;
+    if (step.has_value()) {
+      which = *step;
+      log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
+    } else if (ckgit::ciRunStatusIsActive(record->status)) {
+      which = record->steps.size();
+      log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
+      if (!log.has_value() && !record->steps.empty()) {
+        which = record->steps.size() - 1;
+        log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
+      }
+    } else {
+      which = record->steps.empty() ? 0 : record->steps.size() - 1;
+      log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
+    }
     if (!log.has_value()) { std::cerr << "ckgit-admin: no log for step " << which << " of run " << run << "\n"; return 1; }
     std::cout << *log;
     if (!log->empty() && log->back() != '\n') std::cout << "\n";
     return 0;
   }
-  // Follow: stream the run's current step, advancing as steps complete, until the
-  // run reaches a terminal status.
+  // Follow: drain each step to EOF before advancing to the next step that has
+  // started, and never rewind/reprint when the run transitions to terminal.
   std::size_t current = step.value_or(0);
   std::size_t shown = 0;
-  for (;;) {
-    const auto record = ckgit::loadCiRun(state_root, name, run);
-    if (!record.has_value()) { std::cerr << "ckgit-admin: no such CI run " << run << "\n"; return 1; }
-    const bool active = ckgit::ciRunStatusIsActive(record->status);
-    const std::size_t target = step.has_value() ? *step
-                             : active ? record->steps.size()
-                             : (record->steps.empty() ? 0 : record->steps.size() - 1);
-    if (target != current) { std::cout << "\n--- step " << target << " ---\n"; current = target; shown = 0; }
+  const auto drain_current = [&]() {
     const auto log = ckgit::readCiRunLog(state_root, name, run, current, kCap);
     if (log.has_value() && log->size() > shown) {
       std::cout << log->substr(shown) << std::flush;
       shown = log->size();
     }
+  };
+  for (;;) {
+    const auto record = ckgit::loadCiRun(state_root, name, run);
+    if (!record.has_value()) { std::cerr << "ckgit-admin: no such CI run " << run << "\n"; return 1; }
+    const bool active = ckgit::ciRunStatusIsActive(record->status);
+    drain_current();
+    if (!step.has_value()) {
+      const std::size_t max_target =
+          active ? record->steps.size() : (record->steps.empty() ? 0 : record->steps.size() - 1);
+      while (current < max_target) {
+        const std::size_t next = current + 1;
+        const bool next_ready =
+            next < record->steps.size() || ckgit::readCiRunLog(state_root, name, run, next, kCap).has_value();
+        if (!next_ready) break;
+        // Drain one final time before switching away from the completed step.
+        drain_current();
+        current = next;
+        shown = 0;
+        std::cout << "\n--- step " << current << " ---\n" << std::flush;
+        drain_current();
+      }
+    }
     if (!active) break;
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
   }
   std::cout << "\n";
   return 0;
@@ -724,18 +850,25 @@ int runnerCommand(int argc, char* argv[]) {
   std::filesystem::path state_root;
   std::optional<std::filesystem::path> public_key;
   std::filesystem::path shell(ckgit::kInstalledShellPath);
+  bool shell_set = false;
   std::optional<std::string> labels_text;
   std::vector<std::string> positional;
+  bool positional_only = false;
   for (int index = 3; index < argc; ++index) {
     const std::string argument = argv[index];
-    if ((argument == "--config" || argument == "--state-root" || argument == "--public-key" ||
-         argument == "--shell" || argument == "--labels") && index + 1 < argc) {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (positional_only) {
+      positional.push_back(argument);
+    } else if ((argument == "--config" || argument == "--state-root" || argument == "--public-key" ||
+                argument == "--shell" || argument == "--labels") &&
+               index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
       else if (argument == "--state-root") state_root = value;
       else if (argument == "--public-key") public_key = value;
       else if (argument == "--labels") labels_text = value;
-      else shell = value;
+      else { shell = value; shell_set = true; }
     } else if (argument == "-" && action == "labels") {
       positional.push_back(argument);
     } else if (!argument.empty() && argument.front() != '-') {
@@ -744,6 +877,14 @@ int runnerCommand(int argc, char* argv[]) {
       std::cerr << "ckgit-admin: invalid runner option: " << argument << "\n";
       return kUsage;
     }
+  }
+  if (action != "add" && (public_key.has_value() || shell_set || labels_text.has_value())) {
+    if (labels_text.has_value()) {
+      std::cerr << "ckgit-admin: --labels belongs to runner add; use runner labels NAME LABELS to change them\n";
+    } else {
+      std::cerr << "ckgit-admin: --public-key and --shell belong only to runner add\n";
+    }
+    return kUsage;
   }
   std::optional<ckgit::ServerConfig> server;
   if (config.has_value()) {
@@ -759,6 +900,10 @@ int runnerCommand(int argc, char* argv[]) {
     return kUsage;
   }
   if (action == "list") {
+    if (!positional.empty()) {
+      std::cerr << "ckgit-admin: runner list takes no positional arguments\n";
+      return kUsage;
+    }
     const auto records = ckgit::loadCiRunnerRecords(state_root);
     const auto claims = ckgit::listCiClaims(state_root);
     std::vector<std::string> names;
@@ -876,13 +1021,15 @@ int runnerCommand(int argc, char* argv[]) {
     return 0;
   }
   const bool enable = action == "enable";
-  ckgit::updateCiRunnerRecord(state_root, name, [&](std::optional<ckgit::CiRunnerRecord>& existing) {
-    ckgit::CiRunnerRecord record = existing.value_or(ckgit::CiRunnerRecord{});
-    record.name = name;
-    record.enabled = enable;
-    existing = std::move(record);
+  const bool updated = ckgit::updateCiRunnerRecord(state_root, name, [&](std::optional<ckgit::CiRunnerRecord>& existing) {
+    if (!existing.has_value()) return false;
+    existing->enabled = enable;
     return true;
   });
+  if (!updated) {
+    std::cerr << "ckgit-admin: no runner named " << name << "; register it with runner add first\n";
+    return 1;
+  }
   std::cout << name << ": " << (enable ? "enabled" : "disabled (finishes its current job, claims no new one)")
             << "\n";
   return 0;
@@ -900,9 +1047,12 @@ int ciDependencyCommand(int argc, char* argv[]) {
   std::filesystem::path state_root;
   std::filesystem::path repo_root;
   std::vector<std::string> args;
+  bool positional_only = false;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
-    if ((arg == "--config" || arg == "--state-root") && i + 1 < argc) {
+    if (!positional_only && arg == "--") positional_only = true;
+    else if (positional_only) args.push_back(arg);
+    else if ((arg == "--config" || arg == "--state-root") && i + 1 < argc) {
       if (arg == "--config") config = argv[++i];
       else state_root = argv[++i];
     } else if (!arg.empty() && arg.front() != '-') args.push_back(arg);
@@ -996,6 +1146,14 @@ int ciDependencyCommand(int argc, char* argv[]) {
   return 0;
 }
 
+std::optional<std::size_t> parseStrictStepIndex(std::string_view value) {
+  if (value.empty() || value.front() < '0' || value.front() > '9') return std::nullopt;
+  std::size_t parsed = 0;
+  const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+  if (ec != std::errc{} || end != value.data() + value.size()) return std::nullopt;
+  return parsed;
+}
+
 int ciCommand(int argc, char* argv[]) {
   if (argc < 3) { usage(std::cerr); return kUsage; }
   const std::string action = argv[2];
@@ -1007,14 +1165,25 @@ int ciCommand(int argc, char* argv[]) {
   }
   std::optional<std::filesystem::path> config;
   std::filesystem::path state_root;
+  std::optional<std::filesystem::path> repo_root;
+  std::optional<std::filesystem::path> control_socket;
   std::vector<std::string> positional;
   bool follow = false;
+  bool positional_only = false;
   for (int index = 3; index < argc; ++index) {
     const std::string argument = argv[index];
-    if ((argument == "--config" || argument == "--state-root") && index + 1 < argc) {
+    if (!positional_only && argument == "--") {
+      positional_only = true;
+    } else if (positional_only) {
+      positional.push_back(argument);
+    } else if ((argument == "--config" || argument == "--state-root" || argument == "--repo-root" ||
+                argument == "--control-socket") &&
+               index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
-      else state_root = value;
+      else if (argument == "--state-root") state_root = value;
+      else if (argument == "--repo-root") repo_root = value;
+      else control_socket = value;
     } else if (argument == "--follow" && action == "log") {
       follow = true;
     } else if (!argument.empty() && argument.front() != '-') {
@@ -1025,16 +1194,29 @@ int ciCommand(int argc, char* argv[]) {
     }
   }
   if (positional.empty()) { std::cerr << "ckgit-admin: ci " << action << " requires a project name\n"; return kUsage; }
-  const std::string& name = positional[0];
-  if (config.has_value() && !state_root.empty()) {
-    std::cerr << "ckgit-admin: --config cannot be combined with --state-root\n";
+  if ((action == "enable" || action == "disable" || action == "status" || action == "runs") &&
+      positional.size() != 1) {
+    std::cerr << "ckgit-admin: ci " << action << " takes exactly one project name\n";
     return kUsage;
   }
-  std::optional<std::filesystem::path> control_socket;
+  if (action == "cancel" && positional.size() != 2) {
+    std::cerr << "ckgit-admin: ci cancel requires a project name and a run id\n";
+    return kUsage;
+  }
+  if (action == "log" && (positional.size() < 2 || positional.size() > 3)) {
+    std::cerr << "ckgit-admin: ci log requires a project name, a run id, and an optional step index\n";
+    return kUsage;
+  }
+  const std::string& name = positional[0];
+  if (config.has_value() && (!state_root.empty() || repo_root.has_value())) {
+    std::cerr << "ckgit-admin: --config cannot be combined with --state-root or --repo-root\n";
+    return kUsage;
+  }
   if (config.has_value()) {
     const auto server = ckgit::loadServerConfig(*config);
     state_root = server.state_root.value_or(std::filesystem::path{});
-    if (!server.control_socket.empty()) control_socket = server.control_socket;
+    repo_root = server.repo_root;
+    if (!control_socket.has_value() && !server.control_socket.empty()) control_socket = server.control_socket;
   }
   if (state_root.empty()) {
     std::cerr << "ckgit-admin: ci requires --config with state_root, or --state-root\n";
@@ -1046,23 +1228,41 @@ int ciCommand(int argc, char* argv[]) {
   }
   if (action == "runs") return ciRunsList(state_root, name);
   if (action == "cancel") {
-    if (positional.size() < 2) { std::cerr << "ckgit-admin: ci cancel requires a project name and a run id\n"; return kUsage; }
     return ciCancelRun(state_root, name, positional[1], control_socket);
   }
   if (action == "log") {
-    if (positional.size() < 2) { std::cerr << "ckgit-admin: ci log requires a project name and a run id\n"; return kUsage; }
     std::optional<std::size_t> step;
-    if (positional.size() >= 3) {
-      try {
-        step = static_cast<std::size_t>(std::stoul(positional[2]));
-      } catch (const std::exception&) {
-        std::cerr << "ckgit-admin: ci log step must be a number\n";
+    if (positional.size() == 3) {
+      step = parseStrictStepIndex(positional[2]);
+      if (!step.has_value()) {
+        std::cerr << "ckgit-admin: ci log step must be a non-negative integer\n";
         return kUsage;
       }
     }
     return ciLog(state_root, name, positional[1], step, follow);
   }
+  if (!ckgit::isValidProjectName(name)) {
+    std::cerr << "ckgit-admin: invalid project name: " << name << "\n";
+    return kUsage;
+  }
+  if (repo_root.has_value()) {
+    const auto validated_root = ckgit::validatedRepositoryRoot(*repo_root);
+    const auto repository = ckgit::bareRepositoryPath(validated_root, name);
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(repository, error);
+    if (error || !std::filesystem::is_directory(status) || std::filesystem::is_symlink(status)) {
+      std::cerr << "ckgit-admin: no hosted project named " << name << "\n";
+      return 1;
+    }
+  }
   ckgit::setProjectCiEnabled(state_root, name, action == "enable");
+  if (control_socket.has_value()) {
+    try {
+      ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {name}, nullptr, std::chrono::seconds(2));
+    } catch (const std::exception&) {
+      // The periodic index sweep also picks up the updated CI opt-in state.
+    }
+  }
   std::cout << "CI " << (action == "enable" ? "enabled" : "disabled") << " for project " << name << "\n";
   return 0;
 }
@@ -1125,15 +1325,28 @@ int authorizedKey(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
   try {
     ckgit::installChildTerminationForwarding();
-    for (int index = 1; index < argc; ++index) {
-      const std::string argument = argv[index];
-      if (argument == "--help" || argument == "-h" || (index == 1 && argument == "help")) {
+    if (argc >= 2) {
+      const std::string first = argv[1];
+      if (first == "--help" || first == "-h" || first == "help") {
         usage(std::cout);
         return 0;
       }
-      if (argument == "--version" || argument == "-V") {
+      if (first == "--version" || first == "-V") {
         std::cout << ckgit::versionLine("ckgit-admin");
         return 0;
+      }
+      const bool delegated_runner =
+          first == "runner" && argc >= 3 &&
+          (std::string_view(argv[2]) == "macos-native" || std::string_view(argv[2]) == "macos-vm");
+      if (!delegated_runner) {
+        for (int index = 2; index < argc; ++index) {
+          const std::string_view argument = argv[index];
+          if (argument == "--") break;
+          if (argument == "--help" || argument == "-h") {
+            usage(std::cout);
+            return 0;
+          }
+        }
       }
     }
     if (argc >= 2) {

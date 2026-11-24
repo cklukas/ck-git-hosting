@@ -749,16 +749,23 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
       (static_cast<int>(present_options.contains("--repo")) + static_cast<int>(present_options.contains("--project")) +
        static_cast<int>(present_options.contains("--all")) > 1))
     return failure(path, "choose one scope: --repo PATH, --project NAME, or --all");
-  // Project names may begin with '-'. Keep the clone boundary after normalizing
-  // options, including for a project literally named '--config'.
-  if ((first == "clone" || path == std::vector<std::string>{"checkout", "forget"}) &&
-      !positionals.empty() && !positionals.front().empty() && positionals.front().front() == '-')
-    result.arguments.push_back("--");
-  // CI run ids and artifact names may begin with '-' as well.
-  if (first == "ci" && std::any_of(positionals.begin(), positionals.end(), [](const std::string& value) {
-        return !value.empty() && value.front() == '-';
-      }))
-    result.arguments.push_back("--");
+  // Project names, CI run ids, and artifact names may begin with '-'. Keep a
+  // '--' boundary before positionals whenever any non-path positional begins
+  // with '-', so handlers never mistake a project literally named '--config'
+  // or '--json' for an option.
+  bool needs_positional_boundary = false;
+  for (std::size_t arg_index = 0, pos_index = 0;
+       arg_index < command->arguments.size() && pos_index < positionals.size(); ++arg_index) {
+    const auto& argument = command->arguments[arg_index];
+    do {
+      if (argument.kind != ValueKind::kPath && !positionals[pos_index].empty() &&
+          positionals[pos_index].front() == '-') {
+        needs_positional_boundary = true;
+      }
+      ++pos_index;
+    } while (argument.repeatable && pos_index < positionals.size());
+  }
+  if (needs_positional_boundary) result.arguments.push_back("--");
   std::size_t positional_index = 0;
   for (const auto& argument : command->arguments) {
     if (positional_index == positionals.size()) {
