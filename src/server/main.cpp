@@ -1118,21 +1118,23 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         if (!run) throw ckgit::WebError(404, "CI run was not found.");
         const ckgit::CiRunDisplay display = ckgit::ciRunDisplay(*run);
         const std::size_t live_step = run->steps.size();
+        const auto jobs = index.readCiJobs(project->name, run->run_id);
         std::optional<std::string> live_log;
-        const std::string nonce = display.active ? generateNonce() : std::string();
         // Only the end of the running step's log is shown (and the live
         // stream follows from there), so read just that: a step log may be
         // far larger than a whole-file read allows.
-        if (display.active) {
+        if (display.active && jobs.empty()) {
           if (const auto tail = index.readCiLogTail(route.project, route.run_id, live_step, 64 * 1024)) {
             live_log = tail->bytes;
           }
         }
+        const bool has_sse_script = jobs.empty() && display.active && live_log.has_value();
+        const std::string nonce = has_sse_script ? generateNonce() : std::string();
         ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
         response.body = ckgit::pageLayout(project->name + " \xc2\xb7 CI run",
-            ckgit::renderCiRunDetail(*project, *run, live_log, live_step, nonce, index.readCiJobs(project->name, run->run_id)), &*project, &ci_context,
-            display.active ? 3u : 0u);
-        if (display.active) {
+            ckgit::renderCiRunDetail(*project, *run, live_log, live_step, nonce, jobs), &*project, &ci_context,
+            display.active ? 3u : 0u, has_sse_script);
+        if (has_sse_script) {
           // Scope the relaxation to this page only, matching the per-step log
           // page: a nonce'd follow script and a same-origin EventSource.
           response.csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +

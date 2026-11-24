@@ -84,7 +84,8 @@ struct RuntimeComponent;  // ckgit/runtime_status.hpp
 // this process's own build.
 void setAboutServerComponents(std::vector<RuntimeComponent> components);
 std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* project = nullptr,
-                       const PageContext* context = nullptr, unsigned refresh_seconds = 0);
+                       const PageContext* context = nullptr, unsigned refresh_seconds = 0,
+                       bool noscript_refresh = false);
 std::string formatUtcTimestamp(std::uint64_t epoch);
 std::string relativeTime(std::uint64_t epoch);
 // relativeTime measured against an explicit clock, for a caller that renders

@@ -70,13 +70,16 @@ void testRouterMarkdown() {
   check(!contains(pageLayout("demo", "<p>x</p>", &no_pages), ">Docs</a>"),
         "a project without a published site shows no Docs link");
 
-  // The no-JS refresh fallback is wrapped in <noscript>, not emitted bare: a
-  // bare <meta refresh> arms its timer the moment the browser parses it, well
-  // before any later body script could remove it, so a script-enabled reader
-  // must never see it live at all rather than racing to cancel it.
-  const auto refreshing = pageLayout("demo", "<p>x</p>", nullptr, nullptr, 3u);
-  check(contains(refreshing, "<noscript><meta http-equiv=\"refresh\" content=\"3\"></noscript>"),
-        "an active-run page's refresh fallback is confined to <noscript>");
+  // WEB-08: non-SSE auto-refresh pages emit a bare <meta refresh> so JS-enabled
+  // browsers refresh; pages with an active SSE follow script opt into wrapping
+  // the fallback inside <noscript> so it cannot race the script.
+  const auto bare_refresh = pageLayout("demo", "<p>x</p>", nullptr, nullptr, 5u);
+  check(contains(bare_refresh, "<meta http-equiv=\"refresh\" content=\"5\">") &&
+            !contains(bare_refresh, "<noscript><meta http-equiv=\"refresh\""),
+        "non-SSE pages emit a bare <meta refresh> active for JS-enabled browsers");
+  const auto sse_refresh = pageLayout("demo", "<p>x</p>", nullptr, nullptr, 3u, true);
+  check(contains(sse_refresh, "<noscript><meta http-equiv=\"refresh\" content=\"3\"></noscript>"),
+        "SSE pages confine their refresh fallback to <noscript>");
   check(!contains(pageLayout("demo", "<p>x</p>"), "http-equiv=\"refresh\""),
         "a page with no refresh interval emits no refresh meta at all");
 

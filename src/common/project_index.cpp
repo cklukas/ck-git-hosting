@@ -172,7 +172,7 @@ class Inspection {
   explicit Inspection(std::filesystem::path repository)
       : repository_(std::move(repository)), deadline_(Clock::now() + kProjectDeadline) {}
 
-  ProcessResult git(std::initializer_list<std::string> arguments, std::size_t limit) const {
+  ProcessResult git(const std::vector<std::string>& arguments, std::size_t limit) const {
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - Clock::now());
     if (remaining.count() <= 0) {
       throw std::runtime_error("project indexing exceeded 60 seconds");
@@ -203,6 +203,8 @@ class Inspection {
 };
 
 void readRefs(ProjectSummary& summary, const std::string& listing) {
+  std::vector<ProjectRef> branches;
+  std::vector<ProjectRef> tags;
   for (const auto line : split(listing, '\n')) {
     if (line.empty()) {
       continue;
@@ -226,34 +228,68 @@ void readRefs(ProjectSummary& summary, const std::string& listing) {
     // creation (tagger) date is kept distinct from the commit it points at.
     ref.id = isObjectId(fields[2]) ? fields[2] : fields[1];
     ref.epoch_seconds = unsignedNumber(fields[3]);
-    summary.refs.push_back(std::move(ref));
+    if (ref.is_tag) tags.push_back(std::move(ref));
+    else branches.push_back(std::move(ref));
   }
-  std::sort(summary.refs.begin(), summary.refs.end(), [](const ProjectRef& left, const ProjectRef& right) {
+  const auto refOrder = [](const ProjectRef& left, const ProjectRef& right) {
     if (left.epoch_seconds != right.epoch_seconds) {
       return left.epoch_seconds > right.epoch_seconds;
     }
     return left.name != right.name ? left.name < right.name : left.is_tag < right.is_tag;
-  });
-  summary.refs_truncated = summary.refs.size() > kProjectIndexRefLimit;
-  if (summary.refs_truncated) {
-    summary.refs.resize(kProjectIndexRefLimit);
+  };
+  std::sort(branches.begin(), branches.end(), refOrder);
+  std::sort(tags.begin(), tags.end(), refOrder);
+  summary.refs_truncated = branches.size() + tags.size() > kProjectIndexRefLimit;
+  // Reserve capacity for branches (always retaining default_branch) separately
+  // from tags so >500 recent tags can never evict the default branch or other
+  // active branches from the dashboard ref picker.
+  if (branches.size() > kProjectIndexRefLimit) {
+    std::vector<ProjectRef> kept;
+    kept.reserve(kProjectIndexRefLimit);
+    if (!summary.default_branch.empty()) {
+      const auto def = std::find_if(branches.begin(), branches.end(), [&](const ProjectRef& r) {
+        return r.name == summary.default_branch;
+      });
+      if (def != branches.end()) {
+        kept.push_back(*def);
+        branches.erase(def);
+      }
+    }
+    for (std::size_t i = 0; i < branches.size() && kept.size() < kProjectIndexRefLimit; ++i) {
+      kept.push_back(std::move(branches[i]));
+    }
+    branches = std::move(kept);
   }
+  const std::size_t tag_cap = branches.size() < kProjectIndexRefLimit ? kProjectIndexRefLimit - branches.size() : 0;
+  if (tags.size() > tag_cap) tags.resize(tag_cap);
+  summary.refs.reserve(branches.size() + tags.size());
+  for (auto& b : branches) summary.refs.push_back(std::move(b));
+  for (auto& t : tags) summary.refs.push_back(std::move(t));
+  std::sort(summary.refs.begin(), summary.refs.end(), refOrder);
 }
 
 void readLastCommit(ProjectSummary& summary, const Inspection& inspection) {
   // Committer timestamps need not increase along a branch. A one-commit
   // log only examines tips and can miss a later-dated ancestor, so choose
-  // the maximum timestamp over a bounded walk of every advertised ref.
-  const auto listing = inspection.git(
-      {"log", "--all", "--format=%ct%x09%H",
-       "--max-count=" + std::to_string(kProjectIndexCommitLimit + 1)}, kCommitListingOutputLimit);
+  // the maximum timestamp over a bounded walk of advertised refs (matching
+  // fingerprint(): refs/heads and refs/tags, plus detached HEAD when valid).
+  std::vector<std::string> args{"log", "--branches", "--tags"};
+  if (summary.valid_head) args.push_back(summary.head_id);
+  args.push_back("--format=%ct%x09%H");
+  args.push_back("--max-count=" + std::to_string(kProjectIndexCommitLimit + 1));
+  const auto listing = inspection.git(std::move(args), kCommitListingOutputLimit);
   if (listing.output_truncated) {
     throw std::runtime_error("commit index output limit exceeded");
   }
-  if (listing.exit_code != 0 || listing.output.empty()) {
-    if (summary.branch_count != 0 || summary.tag_count != 0) {
+  if (listing.exit_code != 0) {
+    if (summary.branch_count != 0 || summary.valid_head) {
       throw std::runtime_error("Git could not read the last commit");
     }
+    return;
+  }
+  if (listing.output.empty()) {
+    // Valid for an empty repo or a tag-only repo whose tags point solely to
+    // non-commit objects (blobs/trees).
     return;
   }
   std::string newest_id;
@@ -264,7 +300,6 @@ void readLastCommit(ProjectSummary& summary, const Inspection& inspection) {
       continue;
     }
     if (count++ == kProjectIndexCommitLimit) {
-      summary.history_truncated = true;
       break;
     }
     const auto fields = split(line, '\t');

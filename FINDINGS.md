@@ -258,27 +258,27 @@
   - `HTTP/1.0` requests are rejected with `400 Bad Request`.
 - **Fix:** Share one RFC 9110-compliant `etagMatches` helper across both servers, combine multiple `If-None-Match` headers, omit `Content-Length` on `304`, add `Allow` on `405`, and accept `HTTP/1.0`.
 
-### `WEB-08` `[ ]` `[P1]` Dashboard auto-refresh disabled for JS-enabled browsers on all non-SSE pages
+### `WEB-08` `[x]` `[P1]` Dashboard auto-refresh disabled for JS-enabled browsers on all non-SSE pages
 - **Location:** `src/common/web/layout.cpp:118-120` (`pageLayout`), `src/common/web_renderer.cpp:203`, `src/common/web/dashboard.cpp:240`, `src/server/main.cpp:1144`
 - **Details:** `pageLayout` unconditionally wraps `<meta http-equiv="refresh">` inside `<noscript>`, disabling auto-refresh for JS-enabled browsers on `/`, `/project/<p>/ci`, multi-job runs, and `Pending` runs that have no SSE stream script.
 - **Fix:** Only wrap `<meta http-equiv="refresh">` in `<noscript>` on pages that actually attach an active SSE live-log script; emit a bare `<meta http-equiv="refresh">` on all other auto-refreshing pages.
 
-### `WEB-09` `[ ]` `[P1]` `WebRepository::activity` crashes (`503`) on out-of-range commit timestamps
+### `WEB-09` `[x]` `[P1]` `WebRepository::activity` crashes (`503`) on out-of-range commit timestamps
 - **Location:** `src/common/web/repository.cpp:189-201` (`utcDate`, `activity`), `src/common/web/dashboard.cpp:370-371, 382-385`
 - **Details:** Unbounded `tm_year` can insert empty key `""` into `data.counts`; `dashboard.cpp` calls `date.substr(5, 2)` → `std::out_of_range` → `503`.
 - **Fix:** Guard `utcDate` identically to `project_index.cpp:utcDay` and skip empty date keys.
 
-### `WEB-10` `[ ]` `[P1]` Commit page returns `503` instead of truncating large `--stat` output
+### `WEB-10` `[x]` `[P1]` Commit page returns `503` instead of truncating large `--stat` output
 - **Location:** `src/common/web/repository.cpp:220` (`WebRepository::diff`), `src/common/web/dashboard.cpp:193` (`renderChangedFiles`)
 - **Details:** `WebRepository::diff` passes `allow_truncation = !stat` (`false` when `stat == true`), throwing `503` when `--stat` exceeds 128 KiB even though `renderChangedFiles` handles `stat.output_truncated`.
 - **Fix:** Pass `allow_truncation = true` for `--stat` as well.
 
-### `WEB-11` `[ ]` `[P1]` Detached `HEAD` bare repositories emit broken `heads/` URLs
+### `WEB-11` `[x]` `[P1]` Detached `HEAD` bare repositories emit broken `heads/` URLs
 - **Location:** `src/common/web_renderer.cpp:207, 214-215` (`renderProjectDetail`), `src/common/web/dashboard.cpp:228-231, 409`
 - **Details:** When `project.valid_head` is true and `project.default_branch` is empty, links build `"heads/"` (invalid ref → 404).
 - **Fix:** Guard with `!project.default_branch.empty()` (matching `layout.cpp:128`) and fall back to the resolved commit OID.
 
-### `WEB-12` `[ ]` `[P1]` Tag-only repos with non-commit tags permanently fail indexing; 500-ref cap evicts default branch
+### `WEB-12` `[x]` `[P1]` Tag-only repos with non-commit tags permanently fail indexing; 500-ref cap evicts default branch
 - **Location:** `src/common/project_index.cpp:231-240` (`readRefs`), `247-269, 710-713` (`readLastCommit`, `rebuild`)
 - **Details:**
   - `git log --all` returns empty with exit 0 when tags point only to blobs/trees, throwing `"Git could not read the last commit"`.
@@ -286,7 +286,7 @@
   - Branches and tags share one 500-ref cap sorted by date, so >500 recent tags evict the default branch.
 - **Fix:** Handle empty commit log on non-commit tags cleanly, scope `readLastCommit` to `refs/heads` + `refs/tags`, and reserve capacity for branches (always including `default_branch`) separately from tags.
 
-### `WEB-13` `[ ]` `[P1]` `blob`/`source` ETag collides across identical files at different paths
+### `WEB-13` `[x]` `[P1]` `blob`/`source` ETag collides across identical files at different paths
 - **Location:** `src/common/web/dashboard.cpp:308-315, 345-351`
 - **Details:** `blob`/`source` ETags omit `route.path`, so two identical files at different paths in the same commit share one ETag despite having different breadcrumbs, tree highlights, and relative Markdown links. Both `blob` and `commit` ETags also omit `pages_site_url` and daemon-version changes.
 - **Fix:** Hash `route.path` (and layout/version fingerprint) into the `blob`/`source`/`commit` ETag.

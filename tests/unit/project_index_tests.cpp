@@ -433,5 +433,60 @@ void testProjectIndex() {
   requireIndex(ckgit::loadCheckoutMetadata(fixture.state, "sample").empty() &&
                    ckgit::loadProjectEvents(fixture.state, "sample").empty(),
                "orphan sweep removes registrations and events of a deleted project");
+
+  // WEB-12: a tag-only repo whose tags point only to non-commit objects (e.g. a blob)
+  // must index cleanly without failing on empty git log output.
+  ckgit::createBareRepository(fixture.repos, "blob-tags", "main");
+  const auto blob_repo = fixture.repos / "blob-tags.git";
+  const auto blob_input = fixture.root / "blob-input.txt";
+  std::ofstream(blob_input) << "hello-blob\n";
+  const auto hash_res = ckgit::runProcess(
+      {"git", "--git-dir", blob_repo.string(), "hash-object", "-w", blob_input.string()},
+      std::chrono::seconds(10));
+  requireIndex(hash_res.exit_code == 0, "created blob object in bare repo");
+  std::string blob_oid = hash_res.output;
+  while (!blob_oid.empty() && (blob_oid.back() == '\n' || blob_oid.back() == '\r')) blob_oid.pop_back();
+  requireIndex(ckgit::runProcess({"git", "--git-dir", blob_repo.string(), "update-ref",
+                                  "refs/tags/v0-blob", blob_oid}, std::chrono::seconds(10)).exit_code == 0,
+               "tagged blob object");
+  index.sweep();
+  const auto blob_summary = requireProject(index, "blob-tags");
+  requireIndex(blob_summary.index_error.empty() && blob_summary.tag_count == 1 && !blob_summary.last_commit.has_value(),
+               "tag-only repo with non-commit tags indexes cleanly without index_error");
+
+  // WEB-12: >500 recent tags must never evict the default branch from summary.refs.
+  ckgit::createBareRepository(fixture.repos, "many-tags", "main");
+  const auto mt_work = fixture.root / "mt-work";
+  std::filesystem::create_directories(mt_work);
+  requireIndex(ckgit::runProcess({"git", "init", "-q", "--initial-branch=main", mt_work.string()},
+                                 std::chrono::seconds(10)).exit_code == 0, "init many-tags work");
+  std::ofstream(mt_work / "f.txt") << "x\n";
+  requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "add", "f.txt"}, std::chrono::seconds(10)).exit_code == 0, "add");
+  ckgit::ProcessOptions mt_commit_opts;
+  mt_commit_opts.timeout = std::chrono::seconds(10);
+  mt_commit_opts.environment = {{"GIT_AUTHOR_DATE", "2020-01-01T00:00:00+0000"},
+                                {"GIT_COMMITTER_DATE", "2020-01-01T00:00:00+0000"}};
+  requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "-c", "user.name=T", "-c", "user.email=t@e",
+                                  "commit", "-q", "-m", "old main"}, mt_commit_opts).exit_code == 0, "commit");
+  requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "push", "-q",
+                                  (fixture.repos / "many-tags.git").string(), "main"},
+                                 std::chrono::seconds(10)).exit_code == 0, "push");
+  const auto mt_head_res = ckgit::runProcess(
+      {"git", "--git-dir", (fixture.repos / "many-tags.git").string(), "rev-parse", "refs/heads/main"},
+      std::chrono::seconds(10));
+  std::string mt_head = mt_head_res.output;
+  while (!mt_head.empty() && (mt_head.back() == '\n' || mt_head.back() == '\r')) mt_head.pop_back();
+  const auto tags_dir = fixture.repos / "many-tags.git" / "refs" / "tags";
+  std::filesystem::create_directories(tags_dir);
+  for (std::size_t t = 0; t < ckgit::kProjectIndexRefLimit + 5; ++t) {
+    std::ofstream(tags_dir / ("t" + std::to_string(t))) << mt_head << '\n';
+  }
+  index.sweep();
+  const auto mt_summary = requireProject(index, "many-tags");
+  const bool has_main = std::any_of(mt_summary.refs.begin(), mt_summary.refs.end(), [](const ckgit::ProjectRef& r) {
+    return !r.is_tag && r.name == "main";
+  });
+  requireIndex(mt_summary.refs_truncated && mt_summary.refs.size() == ckgit::kProjectIndexRefLimit && has_main,
+               ">500 tags never evict default branch main from displayed refs");
   testRefreshPriority();
 }

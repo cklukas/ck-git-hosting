@@ -104,19 +104,18 @@ std::string renderReadme(const ProjectSummary& p, const std::string& id,
   else out += "<pre>" + escapePre(content) + "</pre>";
   return out + "</section>";
 }
-std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* p, const PageContext* context, unsigned refresh_seconds) {
+std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* p, const PageContext* context,
+                       unsigned refresh_seconds, bool noscript_refresh) {
   if (body.size() > kMaximumPageBytes) throw WebError(503, "Page exceeds the 8 MiB rendered output limit.");
   std::string out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
-  // A no-JS live refresh for pages that show an in-progress CI run; the page
-  // stops emitting it once the run is terminal. Wrapped in <noscript>: a plain
-  // <meta refresh> is parsed and its timer armed the moment the browser sees
-  // it, before any of the page's own body script has a chance to run, so a
-  // script cannot reliably race it by removing the tag afterward. <noscript>
-  // content is inert whenever scripting is enabled — exactly the no-JS-only
-  // fallback this is meant to be — and fully active (a plain timed reload)
-  // when it is not, without any removal race either way.
+  // Live refresh for pages showing in-progress CI runs. Wrap in <noscript>
+  // only when the page itself attaches an active SSE follow script (where a
+  // bare <meta refresh> would race the script and trigger redundant full
+  // reloads). Non-SSE pages (index table, CI run list, multi-job parent runs,
+  // Pending runs) emit a bare <meta refresh> so JS-enabled browsers refresh.
   if (refresh_seconds > 0) {
-    out += "<noscript><meta http-equiv=\"refresh\" content=\"" + std::to_string(refresh_seconds) + "\"></noscript>";
+    const std::string meta = "<meta http-equiv=\"refresh\" content=\"" + std::to_string(refresh_seconds) + "\">";
+    out += noscript_refresh ? "<noscript>" + meta + "</noscript>" : meta;
   }
   out += "<title>" + htmlEscape(title) + " · ck-git-hosting</title><style>";
   out += kWebStyles;
@@ -125,7 +124,7 @@ std::string pageLayout(std::string_view title, std::string_view body, const Proj
       "<a class=\"brand\" href=\"/\" aria-label=\"ck-git-hosting\">" + std::string(kTextBrand) + "</a><a href=\"/\">Projects</a>";
   if (p) {
     const auto ref = context && !context->ref.empty() ? context->ref :
-        p->valid_head && !p->default_branch.empty() ? "heads/" + p->default_branch : std::string{};
+        p->valid_head ? (!p->default_branch.empty() ? "heads/" + p->default_branch : p->head_id) : std::string{};
     out += "<a href=\"" + htmlEscape(ref.empty() ? "/project/" + p->name : sourceUrl(p->name, "overview", ref)) + "\">" + htmlEscape(p->name) + "</a><nav aria-label=\"Project sections\">";
     out += "<a href=\"" + htmlEscape(ref.empty() ? "/project/" + p->name : sourceUrl(p->name, "overview", ref)) +
         "\"" + (context == nullptr || context->section == "overview" ? " aria-current=\"page\"" : "") + ">Overview</a>";

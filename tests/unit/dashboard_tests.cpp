@@ -363,6 +363,59 @@ void testDashboard() {
   auto missing_default = *project; missing_default.valid_head = false; missing_default.head_id.clear();
   require(ckgit::renderProjectDetail(missing_default).find("default branch is unavailable") != std::string::npos &&
           ckgit::renderProjectDetail(missing_default).find("No commits published yet") == std::string::npos, "missing default still offers existing refs");
+
+  // WEB-11: detached HEAD (valid_head=true, default_branch="") never emits broken "heads/" URLs.
+  auto detached = *project;
+  detached.default_branch.clear();
+  const auto detached_detail = ckgit::renderProjectDetail(detached);
+  require(detached_detail.find("heads/\"") == std::string::npos &&
+              detached_detail.find("heads/:") == std::string::npos &&
+              detached_detail.find("Latest default branch") == std::string::npos &&
+              detached_detail.find("/tree/" + detached.head_id) != std::string::npos,
+          "detached HEAD overview falls back to commit OID instead of broken heads/ URLs");
+  const auto detached_err = ckgit::renderDashboardError(
+      ckgit::parseHttpRoute("/project/demo/missing"), detached, 404, "Not found.");
+  require(detached_err.body.find("heads/\"") == std::string::npos &&
+              detached_err.body.find("heads/:") == std::string::npos &&
+              detached_err.body.find("/tree/" + detached.head_id) != std::string::npos,
+          "detached HEAD error page emits no broken heads/ URLs");
+
+  // WEB-09: malformed/empty activity keys cannot crash calendar rendering.
+  const auto demo_repo = repos / "demo.git";
+  auto bad_activity = *project;
+  bad_activity.activity[""] = 1;
+  bad_activity.activity["bad"] = 2;
+  const auto bad_cal = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/calendar/" + project->head_id), bad_activity, demo_repo);
+  require(bad_cal.status == 200, "calendar skips empty or short activity date keys without throwing");
+
+  // WEB-13: blob/source ETags distinguish identical file contents at different paths
+  // and vary when layout metadata (such as pages_site_url) changes.
+  write(work / "dup-a.txt", "identical-bytes\n");
+  write(work / "dup-b.txt", "identical-bytes\n");
+  git(work, {"add", "dup-a.txt", "dup-b.txt"});
+  git(work, {"commit", "-q", "-m", "Duplicate blobs"}, "2024-03-02T00:00:00Z");
+  git(work, {"push", "-q", demo_repo.string(), "refs/heads/main"});
+  const auto dup_commit = git(work, {"rev-parse", "HEAD"});
+  index.sweep();
+  const auto dup_project = index.find("demo");
+  require(dup_project.has_value(), "demo project refreshed");
+  const auto blob_a = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/blob/" + dup_commit + ":dup-a.txt"), *dup_project, demo_repo);
+  const auto blob_b = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/blob/" + dup_commit + ":dup-b.txt"), *dup_project, demo_repo);
+  require(!blob_a.etag.empty() && !blob_b.etag.empty() && blob_a.etag != blob_b.etag,
+          "identical blobs at different paths have distinct ETags");
+  auto with_pages = *dup_project;
+  with_pages.pages_site_url = "http://127.0.0.1:8421/demo/";
+  const auto blob_a_pages = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/blob/" + dup_commit + ":dup-a.txt"), with_pages, demo_repo);
+  const auto commit_no_pages = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/commit/" + dup_commit), *dup_project, demo_repo);
+  const auto commit_with_pages = ckgit::renderDashboard(
+      ckgit::parseHttpRoute("/project/demo/commit/" + dup_commit), with_pages, demo_repo);
+  require(blob_a_pages.etag != blob_a.etag && commit_with_pages.etag != commit_no_pages.etag,
+          "blob and commit ETags change when layout pages_site_url changes");
   ckgit::ActivityData data;
   require(ckgit::renderCalendarGrid("demo", resolved.id, 2023, 2, data).find("2023-02-29") == std::string::npos, "ordinary February");
   auto binary_readme = ckgit::renderReadme(*project, resolved.id, "README.md", std::string("a\0b",3));

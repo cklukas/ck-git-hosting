@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
+#include "ckgit/cli_help.hpp"
+#include "ckgit/hash.hpp"
 #include "ckgit/highlight.hpp"
 #include "ckgit/http_request.hpp"
 #include "ckgit/markdown.hpp"
@@ -216,7 +218,7 @@ std::string sectionForRoute(const Route& route) {
   }
 }
 std::string latestLink(const ProjectSummary& project, const std::string& ref) {
-  if (!project.valid_head || ref == "heads/" + project.default_branch) return {};
+  if (!project.valid_head || project.default_branch.empty() || ref == "heads/" + project.default_branch) return {};
   return "<p>" + link(sourceUrl(project.name, "overview", "heads/" + project.default_branch), "Latest default branch") + "</p>";
 }
 }  // namespace
@@ -244,7 +246,9 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
   }
   WebRepository repo(repository, deadline);
   const bool indexed_calendar = route.kind == RouteKind::kCalendar && !project.indexing && project.index_error.empty() &&
-      !project.head_id.empty() && (route.ref == project.head_id || route.ref == "heads/" + project.default_branch);
+      !project.head_id.empty() &&
+      (route.ref == project.head_id ||
+       (!project.default_branch.empty() && route.ref == "heads/" + project.default_branch));
   const auto resolved = indexed_calendar ? ResolvedRef{project.head_id, route.ref, false} : repo.resolve(route.ref);
   const auto& id = resolved.id;
   const auto& ref = resolved.name;
@@ -296,8 +300,22 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
         return response;
       }
       if (immutable_ref) {
+        std::string key;
+        key += (route.kind == RouteKind::kSource ? "source" : "blob");
+        key.push_back('\0');
+        key += id;
+        key.push_back('\0');
+        key += entry.id;
+        key.push_back('\0');
+        key += route.path;
+        key.push_back('\0');
+        key += project.head_id;
+        key.push_back('\0');
+        key += project.pages_site_url;
+        key.push_back('\0');
+        key += buildVersion();
         response.etag = std::string("\"") + (route.kind == RouteKind::kSource ? "source-" : "blob-") +
-            id.substr(0, 16) + "-" + entry.id + "-" + project.head_id.substr(0, 12) + "\"";
+            sha256Hex(key).substr(0, 32) + "\"";
         if (etagMatches(if_none_match, response.etag)) {
           response.status = 304;
           return response;
@@ -333,7 +351,16 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
         (page.has_more ? link(sourceUrl(project.name, context.section, ref) + "/before/" + page.commits.back().id, "Older →") : "<span>End of history</span>") + "</div>";
   } else if (route.kind == RouteKind::kCommit) {
     if (immutable_ref) {
-      response.etag = "\"commit-" + id + "-" + project.head_id.substr(0, 12) + "\"";
+      std::string key = "commit";
+      key.push_back('\0');
+      key += id;
+      key.push_back('\0');
+      key += project.head_id;
+      key.push_back('\0');
+      key += project.pages_site_url;
+      key.push_back('\0');
+      key += buildVersion();
+      response.etag = "\"commit-" + sha256Hex(key).substr(0, 32) + "\"";
       if (etagMatches(if_none_match, response.etag)) {
         response.status = 304;
         return response;
@@ -356,10 +383,16 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     if (!y) {
       // Open on this ref's own most recent activity rather than today's real-
       // world month, which is usually empty for a dormant project or branch.
-      if (!activity.counts.empty()) {
-        const auto& latest = activity.counts.rbegin()->first;
-        y = std::atoi(latest.substr(0, 4).c_str()); m = std::atoi(latest.substr(5, 2).c_str());
-      } else {
+      bool found_latest = false;
+      for (auto it = activity.counts.rbegin(); it != activity.counts.rend(); ++it) {
+        if (it->first.size() >= 10) {
+          y = std::atoi(it->first.substr(0, 4).c_str());
+          m = std::atoi(it->first.substr(5, 2).c_str());
+          found_latest = true;
+          break;
+        }
+      }
+      if (!found_latest) {
         using namespace std::chrono;
         const year_month_day now{floor<days>(system_clock::now())}; y = int(now.year()); m = int(unsigned(now.month()));
       }
@@ -369,7 +402,10 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     if (!activity.counts.empty()) {
       body += "<p>Active years: ";
       std::string last;
-      for (const auto& [date, count] : activity.counts) { static_cast<void>(count); auto year = date.substr(0, 4);
+      for (const auto& [date, count] : activity.counts) {
+        static_cast<void>(count);
+        if (date.size() < 10) continue;
+        auto year = date.substr(0, 4);
         // Land on this year's own first active month rather than an
         // unconditional January, which is often empty for that year.
         if (year != last) { body += link(sourceUrl(project.name, "calendar", ref) + "/" + year + "/" + date.substr(5, 2), year) + " "; last = year; }
@@ -396,7 +432,10 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
 DashboardResponse renderDashboardError(const Route& route, const ProjectSummary& project, int status, const std::string& message) {
   DashboardResponse response; response.status = status;
   PageContext context{route.ref, isObjectId(route.ref) ? route.ref : "", sectionForRoute(route), route.path, route.year, route.month};
-  const auto ref = route.ref.empty() && project.valid_head ? "heads/" + project.default_branch : route.ref;
+  const std::string fallback_ref = project.valid_head
+      ? (!project.default_branch.empty() ? "heads/" + project.default_branch : project.head_id)
+      : std::string{};
+  const auto ref = route.ref.empty() ? fallback_ref : route.ref;
   std::string body = "<h1>" + std::string(status == 503 ? "Temporarily unavailable" : "Content not found") + "</h1>";
   body += "<p class=\"notice\">" + htmlEscape(message) + "</p>";
   if (!route.path.empty()) body += "<p>Requested file or directory: <code>" + htmlEscape(route.path) + "</code></p>";

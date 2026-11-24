@@ -204,14 +204,17 @@ std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool
 }
 
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* requested_context) {
-  const PageContext default_context{project.valid_head ? "heads/" + project.default_branch : "", project.head_id, "overview", "", 0, 0};
+  const std::string default_ref = project.valid_head
+      ? (!project.default_branch.empty() ? "heads/" + project.default_branch : project.head_id)
+      : std::string{};
+  const PageContext default_context{default_ref, project.head_id, "overview", "", 0, 0};
   const auto& context = requested_context ? *requested_context : default_context;
   std::string body = "<h1>" + htmlEscape(project.name) + "</h1>";
   if (project.branch_count || project.tag_count || !context.commit_id.empty())
     body += refPicker(project, context.ref, "overview");
   if (isObjectId(context.commit_id))
     body += "<p><a href=\"" + htmlEscape(sourceUrl(project.name, "overview", context.commit_id)) + "\">Permalink</a>" +
-        (project.valid_head && context.ref != "heads/" + project.default_branch ?
+        (project.valid_head && !project.default_branch.empty() && context.ref != "heads/" + project.default_branch ?
             " · <a href=\"" + htmlEscape(sourceUrl(project.name, "overview", "heads/" + project.default_branch)) + "\">Latest default branch</a>" : "") + "</p>";
   if (project.indexing) body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>";
   if (!project.index_error.empty()) body += "<p class=\"notice\">Index temporarily unavailable. " + htmlEscape(project.index_error) + " Reload to retry.</p>";

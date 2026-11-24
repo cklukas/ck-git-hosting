@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cctype>
 #include <ctime>
+#include <limits>
 #include <sstream>
 #include "ckgit/http_router.hpp"
 #include "ckgit/validation.hpp"
@@ -187,16 +188,23 @@ CommitPage WebRepository::commits(const std::string& id, const std::string& curs
   return {std::move(rows), more};
 }
 std::string utcDate(std::int64_t epoch) {
-  auto t = static_cast<std::time_t>(epoch); std::tm utc{}; char buffer[32]{};
-  if (!gmtime_r(&t, &utc) || !std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &utc)) return {};
-  return buffer;
+  if (epoch < 0 || epoch > static_cast<std::int64_t>(std::numeric_limits<std::time_t>::max())) return {};
+  const auto t = static_cast<std::time_t>(epoch);
+  std::tm utc{};
+  char buffer[16]{};
+  if (!gmtime_r(&t, &utc) || utc.tm_year < -1900 || utc.tm_year > 8099) return {};
+  if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &utc) != 10) return {};
+  return std::string(buffer, 10);
 }
 ActivityData WebRepository::activity(const std::string& id) const {
   auto rows = split(git({"log", "--format=%ct", "--max-count=" + std::to_string(kHistoryLimit + 1),
                          "--end-of-options", id, "--"}, 4 * 1024 * 1024).output, '\n');
   ActivityData data; data.truncated = rows.size() > kHistoryLimit;
   if (data.truncated) rows.resize(kHistoryLimit);
-  for (const auto& epoch : rows) ++data.counts[utcDate(number(epoch))];
+  for (const auto& epoch : rows) {
+    const auto day = utcDate(number(epoch));
+    if (!day.empty()) ++data.counts[day];
+  }
   return data;
 }
 CommitPage WebRepository::day(const std::string& id, const std::string& date) const {
@@ -217,7 +225,7 @@ ProcessResult WebRepository::diff(const WebCommit& c, bool stat) const {
   else args.push_back("-p");
   if (!c.parents.empty()) args.push_back(c.parents.front());
   args.push_back(c.id); args.push_back("--");
-  return git(std::move(args), stat ? 128 * 1024 : kMaximumDiffBytes, false, !stat);
+  return git(std::move(args), stat ? 128 * 1024 : kMaximumDiffBytes, false, true);
 }
 ProcessResult WebRepository::diff(const std::string& id, bool stat) const {
   return diff(commit(id), stat);
