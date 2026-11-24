@@ -102,6 +102,12 @@ void lockExclusive(int descriptor) {
   }
 }
 
+void lockShared(int descriptor) {
+  while (::flock(descriptor, LOCK_SH) != 0) {
+    if (errno != EINTR) fail("could not share-lock CI state");
+  }
+}
+
 void writeAll(int descriptor, std::string_view content) {
   std::size_t offset = 0;
   while (offset < content.size()) {
@@ -1091,11 +1097,14 @@ void releaseCiJob(const std::filesystem::path& state_root, std::string_view job_
   if (missing) return;
   Descriptor working_fd(openDirAt(ci_fd, "working", &missing));
   if (missing) return;
+  Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
+  Descriptor leases_fd(ensureDirAt(ci_fd, "leases"));
+  lockExclusive(spool_fd);
   const std::string name = std::string(job_id) + ".ini";
   if (::unlinkat(working_fd, name.c_str(), 0) != 0 && errno != ENOENT) fail("could not release a CI job");
-  Descriptor leases_fd(openDirAt(ci_fd, "leases", &missing));
-  if (missing) return;
   if (::unlinkat(leases_fd, name.c_str(), 0) != 0 && errno != ENOENT) fail("could not release a CI lease");
+  if (::fsync(working_fd) != 0 || ::fsync(leases_fd) != 0) fail("could not commit CI release");
+  reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
 }
 
 std::filesystem::path prepareCiRunDirectory(const std::filesystem::path& state_root,
@@ -1842,6 +1851,17 @@ CiRunnerRecord parseRunnerRecord(std::string_view name, std::string_view content
   return record;
 }
 
+std::optional<CiRunnerRecord> readRunnerRecordAt(int runners_fd, std::string_view name) {
+  try {
+    bool absent = false;
+    const std::string content = readCappedAt(runners_fd, std::string(name) + ".ini", 4096, &absent);
+    if (absent) return std::nullopt;
+    return parseRunnerRecord(name, content);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
 }  // namespace
 
 void writeCiRunnerRecord(const std::filesystem::path& state_root, const CiRunnerRecord& record) {
@@ -1852,7 +1872,27 @@ void writeCiRunnerRecord(const std::filesystem::path& state_root, const CiRunner
   Descriptor root_fd(openDir(root));
   Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
   Descriptor runners_fd(ensureDirAt(ci_fd, "runners"));
+  lockExclusive(runners_fd);
   atomicWriteAt(runners_fd, record.name + ".ini", serializeRunnerRecord(record));
+}
+
+bool updateCiRunnerRecord(const std::filesystem::path& state_root, std::string_view name,
+                          const std::function<bool(std::optional<CiRunnerRecord>&)>& mutate) {
+  if (!isValidClientId(name) || name == kCiPrimaryRunnerName) {
+    fail("refusing to update an invalid runner record");
+  }
+  const std::filesystem::path root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+  Descriptor runners_fd(ensureDirAt(ci_fd, "runners"));
+  lockExclusive(runners_fd);
+  std::optional<CiRunnerRecord> record = readRunnerRecordAt(runners_fd, name);
+  if (!mutate(record) || !record.has_value()) return false;
+  if (record->name != name || record->version.size() > 128) {
+    fail("refusing to write an invalid runner record");
+  }
+  atomicWriteAt(runners_fd, record->name + ".ini", serializeRunnerRecord(*record));
+  return true;
 }
 
 std::optional<CiRunnerRecord> loadCiRunnerRecord(const std::filesystem::path& state_root, std::string_view name) {
@@ -1865,10 +1905,8 @@ std::optional<CiRunnerRecord> loadCiRunnerRecord(const std::filesystem::path& st
     if (missing) return std::nullopt;
     Descriptor runners_fd(openDirAt(ci_fd, "runners", &missing));
     if (missing) return std::nullopt;
-    bool absent = false;
-    const std::string content = readCappedAt(runners_fd, std::string(name) + ".ini", 4096, &absent);
-    if (absent) return std::nullopt;
-    return parseRunnerRecord(name, content);
+    lockShared(runners_fd);
+    return readRunnerRecordAt(runners_fd, name);
   } catch (const std::exception&) {
     return std::nullopt;
   }
@@ -1884,10 +1922,11 @@ std::vector<CiRunnerRecord> loadCiRunnerRecords(const std::filesystem::path& sta
     if (missing) return records;
     Descriptor runners_fd(openDirAt(ci_fd, "runners", &missing));
     if (missing) return records;
+    lockShared(runners_fd);
     for (const std::string& file : listNames(runners_fd)) {
       if (!endsWith(file, ".ini")) continue;
       const std::string name = file.substr(0, file.size() - 4);
-      if (std::optional<CiRunnerRecord> record = loadCiRunnerRecord(state_root, name)) records.push_back(*record);
+      if (std::optional<CiRunnerRecord> record = readRunnerRecordAt(runners_fd, name)) records.push_back(*record);
     }
   } catch (const std::exception&) {
   }
@@ -1899,18 +1938,32 @@ std::vector<CiRunnerRecord> loadCiRunnerRecords(const std::filesystem::path& sta
 bool removeCiRunnerRecord(const std::filesystem::path& state_root, std::string_view name) {
   if (!isValidClientId(name)) return false;
   const std::filesystem::path root = validatedMetadataRoot(state_root);
-  std::error_code error;
-  return std::filesystem::remove(root / "ci" / "runners" / (std::string(name) + ".ini"), error);
+  Descriptor root_fd(openDir(root));
+  bool missing = false;
+  Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+  if (missing) return false;
+  Descriptor runners_fd(openDirAt(ci_fd, "runners", &missing));
+  if (missing) return false;
+  lockExclusive(runners_fd);
+  const std::string filename = std::string(name) + ".ini";
+  if (::unlinkat(runners_fd, filename.c_str(), 0) != 0) {
+    if (errno == ENOENT) return false;
+    fail("could not remove a runner record");
+  }
+  if (::fsync(runners_fd) != 0) fail("could not commit runner removal");
+  return true;
 }
 
 void noteCiRunnerSeen(const std::filesystem::path& state_root, std::string_view name, std::string_view version) {
   try {
-    CiRunnerRecord record;
-    if (std::optional<CiRunnerRecord> existing = loadCiRunnerRecord(state_root, name)) record = *existing;
-    record.name = std::string(name);
-    record.last_seen_epoch_seconds = currentEpoch();
-    if (!version.empty()) record.version = std::string(version.substr(0, 128));
-    writeCiRunnerRecord(state_root, record);
+    updateCiRunnerRecord(state_root, name, [&](std::optional<CiRunnerRecord>& existing) {
+      CiRunnerRecord record = existing.value_or(CiRunnerRecord{});
+      record.name = std::string(name);
+      record.last_seen_epoch_seconds = currentEpoch();
+      if (!version.empty()) record.version = std::string(version.substr(0, 128));
+      existing = std::move(record);
+      return true;
+    });
   } catch (const std::exception&) {
   }
 }

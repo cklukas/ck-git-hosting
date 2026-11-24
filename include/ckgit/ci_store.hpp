@@ -542,6 +542,10 @@ struct CiRunnerRecord {
 };
 
 void writeCiRunnerRecord(const std::filesystem::path& state_root, const CiRunnerRecord& record);
+// Atomically loads, mutates, and writes a runner record under an exclusive
+// lock on ci/runners/. Returns false without writing if mutate returns false.
+bool updateCiRunnerRecord(const std::filesystem::path& state_root, std::string_view name,
+                          const std::function<bool(std::optional<CiRunnerRecord>&)>& mutate);
 std::optional<CiRunnerRecord> loadCiRunnerRecord(const std::filesystem::path& state_root, std::string_view name);
 std::vector<CiRunnerRecord> loadCiRunnerRecords(const std::filesystem::path& state_root);
 // Removes a runner's record; false when there was none.

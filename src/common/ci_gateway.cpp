@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <optional>
@@ -136,6 +137,12 @@ CiPreparedJob preparedOrMinimal(const ServerConfig& config, const CiJobRequest& 
   // run): commit what the runner reported, publishing no release or site.
   CiPreparedJob minimal;
   minimal.job = job;
+  if (!job.parent_run_id.empty()) {
+    minimal.workflow.version = 2;
+    CiJob placeholder;
+    placeholder.name = job.workflow_job;
+    minimal.workflow.jobs.push_back(std::move(placeholder));
+  }
   return minimal;
 }
 
@@ -198,17 +205,37 @@ int claim(const ServerConfig& config, const std::string& runner, const CiRunnerC
       // Jobs that end without running are finished right here, on the main
       // host: a cancel while queued, no workflow, a ref that is no trigger.
       if (isCiCancelRequested(state, job.project_name, job.job_id)) {
+        struct JobReleaseGuard {
+          const std::filesystem::path& state;
+          const std::string& job_id;
+          ~JobReleaseGuard() {
+            try { releaseCiJob(state, job_id); } catch (const std::exception&) {}
+          }
+        } release_guard{state, job.job_id};
         recordCiOutcome(state, job, CiRunStatus::Cancelled, "cancelled before it started");
-        finalizeCiParentForChild(commitPolicyOf(config, job.project_name), job);
-        releaseCiJob(state, job.job_id);
+        try {
+          finalizeCiParentForChild(commitPolicyOf(config, job.project_name), job);
+        } catch (const std::exception& error) {
+          std::cerr << "ci workflow publication: " << error.what() << "\n";
+        }
         refresh(config, job.project_name);
         continue;
       }
       const CiPreparation preparation = prepareCiJob(repositoryOf(config, job.project_name), job);
       if (!preparation.prepared.has_value()) {
+        struct JobReleaseGuard {
+          const std::filesystem::path& state;
+          const std::string& job_id;
+          ~JobReleaseGuard() {
+            try { releaseCiJob(state, job_id); } catch (const std::exception&) {}
+          }
+        } release_guard{state, job.job_id};
         recordCiOutcome(state, job, preparation.status, preparation.detail);
-        finalizeCiParentForChild(commitPolicyOf(config, job.project_name), job);
-        releaseCiJob(state, job.job_id);
+        try {
+          finalizeCiParentForChild(commitPolicyOf(config, job.project_name), job);
+        } catch (const std::exception& error) {
+          std::cerr << "ci workflow publication: " << error.what() << "\n";
+        }
         refresh(config, job.project_name);
         continue;
       }
@@ -267,13 +294,15 @@ int put(const ServerConfig& config, const std::string& runner, const CiRunnerCom
   if (!kind.has_value()) return refuse(out, "unknown upload kind");
   try {
     const std::string chunk = readBounded(in, kMaximumCiUploadChunkBytes);
+    if (!renewCiLease(stateRoot(config), command.job_id, command.token, leaseSeconds(config))) {
+      return refuse(out, "lease-lost");
+    }
     const std::uint64_t cap = *kind == CiUploadKind::kPages
                                   ? static_cast<std::uint64_t>(kMaximumPagesSiteBytes)
                                   : config.ci_artifact_max_bytes.value_or(static_cast<unsigned long long>(256) << 20);
     const std::uint64_t held =
         appendCiStagedUpload(stateRoot(config), claim->job.project_name, claim->job.job_id, *kind, command.name,
                              command.total, command.sha256, command.offset, chunk, cap);
-    renewCiLease(stateRoot(config), command.job_id, command.token, leaseSeconds(config));
     writeAll(out, "ok " + std::to_string(held) + "\n");
     return 0;
   } catch (const std::exception& error) {
@@ -311,7 +340,22 @@ int finish(const ServerConfig& config, const std::string& runner, const CiRunner
     const auto policy = commitPolicyOf(config, job.project_name);
     const CiRunRecord stored = settled_child ? *prior :
         commitCiRun(policy, prepared, std::move(record), report.outputs);
-    finalizeCiParentForChild(policy, job);
+    struct ClaimReleaseGuard {
+      const std::filesystem::path& state;
+      const std::string& job_id;
+      const std::string& token;
+      bool active = true;
+      ~ClaimReleaseGuard() {
+        if (!active) return;
+        try { releaseCiClaim(state, job_id, token); } catch (const std::exception&) {}
+      }
+    } release_guard{state, job.job_id, claim->lease.token, true};
+    try {
+      finalizeCiParentForChild(policy, job);
+    } catch (const std::exception& error) {
+      std::cerr << "ci workflow publication: " << error.what() << "\n";
+    }
+    release_guard.active = false;
     releaseCiClaim(state, job.job_id, claim->lease.token);
     recordEvent(config, "ci-finished", job.project_name, runner);
     refresh(config, job.project_name);
@@ -349,6 +393,8 @@ class StreamSession {
       record_.commit_id = job_.commit_id;
       record_.status = CiRunStatus::Pending;
     }
+    record_.parent_run_id = job_.parent_run_id;
+    record_.workflow_job = job_.workflow_job;
     record_.runner = runner;
     record_.attempt = job_.attempt;
     run_dir_ = prepareCiRunDirectory(state_, job_.project_name, job_.job_id);
@@ -501,9 +547,22 @@ class StreamSession {
       if (index == record_.steps.size() && index < kMaximumCiSteps) {
         CiStepResult step;
         const std::string& exit_text = tokens[2];
-        const bool negative = !exit_text.empty() && exit_text.front() == '-';
-        step.exit_code = static_cast<int>(parse(negative ? exit_text.substr(1) : exit_text));
-        if (negative) step.exit_code = -step.exit_code;
+        std::int32_t signed_code = 0;
+        const auto [exit_end, exit_error] =
+            std::from_chars(exit_text.data(), exit_text.data() + exit_text.size(), signed_code);
+        if (!exit_text.empty() && exit_error == std::errc{} && exit_end == exit_text.data() + exit_text.size()) {
+          step.exit_code = static_cast<int>(signed_code);
+        } else if (!exit_text.empty() && exit_text.front() != '-' && exit_error == std::errc::result_out_of_range) {
+          std::uint32_t unsigned_code = 0;
+          const auto [u_end, u_error] =
+              std::from_chars(exit_text.data(), exit_text.data() + exit_text.size(), unsigned_code);
+          if (u_error != std::errc{} || u_end != exit_text.data() + exit_text.size()) {
+            throw std::runtime_error("malformed stream exit code");
+          }
+          step.exit_code = static_cast<int>(static_cast<std::int32_t>(unsigned_code));
+        } else {
+          throw std::runtime_error("malformed stream exit code");
+        }
         step.timed_out = tokens[3] == "1";
         step.output_truncated = tokens[4] == "1";
         const std::optional<std::string> name = fromHexOrDash(tokens[5], 256);

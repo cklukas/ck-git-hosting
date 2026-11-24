@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <poll.h>
 #include <signal.h>
@@ -1084,7 +1085,14 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     if (scratch.empty() || options.keep_scratch) return;
     std::error_code error;
     std::filesystem::remove_all(scratch, error);
+    scratch.clear();
   };
+  struct ScratchGuard {
+    const std::function<void()>& cleanup;
+    ~ScratchGuard() { cleanup(); }
+  };
+  const std::function<void()> scratch_cleanup = removeScratch;
+  ScratchGuard scratch_guard{scratch_cleanup};
   const auto finish = [&](CiRunStatus status, const std::string& detail) -> CiRunRecord {
     record.status = status;
     record.detail = firstLine(detail);
@@ -1527,7 +1535,11 @@ CiRunRecord LocalCiSink::finish(CiRunRecord record) {
   policy.artifact_max_retention_days = options_.artifact_max_retention_days;
   policy.artifact_max_bytes = options_.artifact_max_bytes;
   const auto stored = commitCiRun(policy, prepared_, std::move(record), outputs_, site_);
-  finalizeCiParentForChild(policy, prepared_.job);
+  try {
+    finalizeCiParentForChild(policy, prepared_.job);
+  } catch (const std::exception& error) {
+    std::cerr << "ck-ci-runnerd: workflow publication deferred: " << error.what() << "\n";
+  }
   return stored;
 }
 

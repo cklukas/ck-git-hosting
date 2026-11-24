@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <stdexcept>
 
 #include "ckgit/ci_results.hpp"
@@ -400,10 +401,23 @@ CiFinishReport parseCiFinishReport(std::string_view payload) {
       if (parts.size() != 4 || report.steps.size() >= kMaximumCiSteps) throw std::invalid_argument("malformed step");
       CiStepResult step;
       const std::string_view exit_text = parts[0];
-      const bool negative = !exit_text.empty() && exit_text.front() == '-';
-      const std::uint64_t magnitude = number(negative ? exit_text.substr(1) : exit_text, "exit code");
-      if (magnitude > 1000) throw std::invalid_argument("malformed exit code");
-      step.exit_code = negative ? -static_cast<int>(magnitude) : static_cast<int>(magnitude);
+      std::int32_t signed_code = 0;
+      const auto [exit_end, exit_error] =
+          std::from_chars(exit_text.data(), exit_text.data() + exit_text.size(), signed_code);
+      if (!exit_text.empty() && exit_error == std::errc{} && exit_end == exit_text.data() + exit_text.size()) {
+        step.exit_code = static_cast<int>(signed_code);
+      } else if (!exit_text.empty() && exit_text.front() != '-' && exit_error == std::errc::result_out_of_range) {
+        // Windows NTSTATUS / Win32 exit codes may arrive as unsigned 32-bit DWORDs (e.g. 0xC0000005).
+        std::uint32_t unsigned_code = 0;
+        const auto [u_end, u_error] =
+            std::from_chars(exit_text.data(), exit_text.data() + exit_text.size(), unsigned_code);
+        if (u_error != std::errc{} || u_end != exit_text.data() + exit_text.size()) {
+          throw std::invalid_argument("malformed exit code");
+        }
+        step.exit_code = static_cast<int>(static_cast<std::int32_t>(unsigned_code));
+      } else {
+        throw std::invalid_argument("malformed exit code");
+      }
       step.timed_out = parts[1] == "1";
       step.output_truncated = parts[2] == "1";
       const std::optional<std::string> name = fromHexOrDash(parts[3], 256);

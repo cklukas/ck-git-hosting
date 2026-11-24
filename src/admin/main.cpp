@@ -840,26 +840,29 @@ int runnerCommand(int argc, char* argv[]) {
       if (!server->control_socket.empty()) layout.control_socket = server->control_socket;
     }
     const std::string line = ckgit::renderAuthorizedKeyLine(name, readPublicKeyFile(*public_key), layout);
-    ckgit::CiRunnerRecord record;
-    if (const auto existing = ckgit::loadCiRunnerRecord(state_root, name)) record = *existing;
-    record.name = name;
-    record.enabled = true;
-    if (labels_text.has_value()) record.labels = labels;
-    ckgit::writeCiRunnerRecord(state_root, record);
+    ckgit::updateCiRunnerRecord(state_root, name, [&](std::optional<ckgit::CiRunnerRecord>& existing) {
+      ckgit::CiRunnerRecord record = existing.value_or(ckgit::CiRunnerRecord{});
+      record.name = name;
+      record.enabled = true;
+      if (labels_text.has_value()) record.labels = labels;
+      existing = std::move(record);
+      return true;
+    });
     std::cout << line;
     std::cerr << "ckgit-admin: registered runner " << name
               << "; append the line above to the ckgit account's authorized_keys (as root)\n";
     return 0;
   }
   if (action == "labels") {
-    const auto existing = ckgit::loadCiRunnerRecord(state_root, name);
-    if (!existing.has_value()) {
+    const bool updated = ckgit::updateCiRunnerRecord(state_root, name, [&](std::optional<ckgit::CiRunnerRecord>& existing) {
+      if (!existing.has_value()) return false;
+      existing->labels = labels;
+      return true;
+    });
+    if (!updated) {
       std::cerr << "ckgit-admin: no runner named " << name << "; register it with runner add first\n";
       return 1;
     }
-    ckgit::CiRunnerRecord record = *existing;
-    record.labels = labels;
-    ckgit::writeCiRunnerRecord(state_root, record);
     std::cout << name << ": labels " << (labels.empty() ? std::string("none") : ckgit::formatCiLabelList(labels))
               << " (and its name)\n";
     return 0;
@@ -872,12 +875,15 @@ int runnerCommand(int argc, char* argv[]) {
     std::cout << "removed runner " << name << "; delete its line from authorized_keys to revoke its key\n";
     return 0;
   }
-  ckgit::CiRunnerRecord record;
-  if (const auto existing = ckgit::loadCiRunnerRecord(state_root, name)) record = *existing;
-  record.name = name;
-  record.enabled = action == "enable";
-  ckgit::writeCiRunnerRecord(state_root, record);
-  std::cout << name << ": " << (record.enabled ? "enabled" : "disabled (finishes its current job, claims no new one)")
+  const bool enable = action == "enable";
+  ckgit::updateCiRunnerRecord(state_root, name, [&](std::optional<ckgit::CiRunnerRecord>& existing) {
+    ckgit::CiRunnerRecord record = existing.value_or(ckgit::CiRunnerRecord{});
+    record.name = name;
+    record.enabled = enable;
+    existing = std::move(record);
+    return true;
+  });
+  std::cout << name << ": " << (enable ? "enabled" : "disabled (finishes its current job, claims no new one)")
             << "\n";
   return 0;
 }

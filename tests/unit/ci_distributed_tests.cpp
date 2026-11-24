@@ -653,6 +653,12 @@ void testVersionOneJobStillClaims() {
   require(!ckgit::claimCiJob(fixture.state, mac_vm), "macOS VM must leave an unlabelled legacy job queued");
   require(!ckgit::loadCiClaim(fixture.state, id), "macOS VM rejection must not create a lease");
   require(!ckgit::ciRunnerMatches("macos-vm", {}, {}), "a runner named macos-vm is also opt-in");
+  for (const std::string opt_in : {"windows", "lpac", "hyperv-hcs", "macos", "macos-native", "macos-vm"}) {
+    require(!ckgit::ciRunnerMatches(opt_in, {}, {}), "runner named " + opt_in + " must not take unlabelled v1 jobs");
+    require(!ckgit::ciRunnerMatches("worker", {opt_in}, {}), "runner labelled " + opt_in + " must not take unlabelled v1 jobs");
+    require(ckgit::ciRunnerMatches("worker", {opt_in}, {opt_in}), "explicit runs_on matches " + opt_in);
+  }
+  require(ckgit::ciRunnerMatches("linux-box", {"linux", "arm64"}, {}), "POSIX Linux runner still takes unlabelled v1 jobs");
   auto explicit_windows = sampleJob(ckgit::generateCiId(), "refs/heads/windows");
   explicit_windows.runs_on = {"windows", "x64"};
   ckgit::enqueueCiJob(fixture.state, explicit_windows);
@@ -1187,6 +1193,26 @@ void testProtocolRoundTrips() {
   require(parsed.outputs.size() == 2 && parsed.outputs[0].release && parsed.outputs[0].retention_days == 5 &&
               parsed.outputs[1].note == "artifact exceeds the size cap",
           "the declared outputs round-trip");
+
+  // CI-02: full signed 32-bit and unsigned DWORD Windows crash exit codes.
+  ckgit::CiFinishReport win_crash;
+  win_crash.status = ckgit::CiRunStatus::Failure;
+  win_crash.started_epoch_seconds = 1234;
+  win_crash.detail = "windows crash";
+  win_crash.steps.push_back(ckgit::CiStepResult{"cmd-not-found", 9009, false, false});
+  win_crash.steps.push_back(ckgit::CiStepResult{"access-violation", -1073741819, false, false});
+  win_crash.steps.push_back(ckgit::CiStepResult{"min-int32", -2147483647 - 1, false, false});
+  const ckgit::CiFinishReport parsed_win = ckgit::parseCiFinishReport(ckgit::formatCiFinishReport(win_crash));
+  require(parsed_win.steps.size() == 3 && parsed_win.steps[0].exit_code == 9009 &&
+              parsed_win.steps[1].exit_code == -1073741819 && parsed_win.steps[2].exit_code == -2147483647 - 1,
+          "Windows Win32/NTSTATUS exit codes round-trip through finish protocol");
+  const ckgit::CiFinishReport unsigned_dword = ckgit::parseCiFinishReport(
+      "status=failure\nstarted_epoch=1234\ndetail_hex=78\nstep=3221225477,0,0,78\n");
+  require(unsigned_dword.steps.size() == 1 && unsigned_dword.steps[0].exit_code == -1073741819,
+          "unsigned DWORD 0xC0000005 parses cleanly as signed 32-bit exit code");
+  require(throws([]() {
+    ckgit::parseCiFinishReport("status=failure\nstarted_epoch=1234\ndetail_hex=78\nstep=99999999999,0,0,78\n");
+  }), "out-of-32-bit-range exit code is rejected");
 }
 
 // A bare repository demo.git under the fixture's repo root with one commit
@@ -1500,6 +1526,67 @@ void testGatewayFinishesSkippedJobs() {
           "it is recorded as skipped on the main host");
 }
 
+
+void testGatewayDistributedEdgeFixes() {
+  Fixture fixture;
+  const std::string commit = hostProject(fixture,
+                                         "version: 2\njobs:\n  - name: build\n    runs_on: [linux]\n"
+                                         "    steps:\n      - run: [true]\n  - name: test\n    needs: [build]\n"
+                                         "    runs_on: [linux]\n    steps:\n      - run: [true]\n");
+  ckgit::ServerConfig config;
+  config.repo_root = fixture.root / "repos";
+  config.state_root = fixture.state;
+  ckgit::CiRunnerRecord runner;
+  runner.name = "linux-worker";
+  runner.enabled = true;
+  runner.labels = {"linux"};
+  ckgit::writeCiRunnerRecord(fixture.state, runner);
+
+  auto parent = sampleJob(ckgit::generateCiId(), "refs/heads/main");
+  parent.commit_id = commit;
+  ckgit::enqueueCiWorkflow(fixture.state, config.repo_root / "demo.git", parent);
+  int code = 0;
+  const std::string claimed_text =
+      gateway(config, "linux-worker", "ckgit-runner 2 claim 0", "", fixture, &code);
+  require(code == 0, "first distributed child claims cleanly");
+  const auto claimed = ckgit::parseCiClaimResponse(claimed_text);
+  const std::string child_id = claimed->prepared.job.job_id;
+  const std::string tail = child_id + " " + claimed->token;
+
+  // CI-08: remove child's initial run.ini so StreamSession exercises its fallback path.
+  std::error_code ec;
+  std::filesystem::remove(fixture.state / "ci" / "runs" / "demo" / child_id / "run.ini", ec);
+  const std::string stream_reply = gateway(
+      config, "linux-worker", "ckgit-runner 2 stream " + tail,
+      "started 1700000000\nstep-start 0 " + ckgit::hexEncode("build") + "\nstep-end 0 0 0 0 " +
+          ckgit::hexEncode("build") + "\n",
+      fixture, &code);
+  require(code == 0 && stream_reply.find("ready\n") != std::string::npos, "stream fallback succeeds");
+  const auto streamed = ckgit::loadCiRun(fixture.state, "demo", child_id);
+  require(streamed && streamed->parent_run_id == parent.job_id && streamed->workflow_job == "build",
+          "StreamSession fallback preserves parent_run_id and workflow_job");
+
+  // CI-08: releaseCiJob reconciles workflow groups under lock; finish releases claim even if repo vanishes (CI-05).
+  std::filesystem::remove_all(fixture.root / "repos" / "demo.git", ec);
+  ckgit::CiFinishReport report;
+  report.status = ckgit::CiRunStatus::Success;
+  report.started_epoch_seconds = 1700000000;
+  report.detail = "ok";
+  report.steps.push_back(ckgit::CiStepResult{"build", 0, false, false});
+  const std::string finish_reply =
+      gateway(config, "linux-worker", "ckgit-runner 2 finish " + tail, ckgit::formatCiFinishReport(report), fixture, &code);
+  require(code == 0 && finish_reply == "ok success\n",
+          "finish succeeds cleanly even when repository vanished before parent finalization (got: " + finish_reply + ")");
+  require(!ckgit::loadCiClaim(fixture.state, child_id).has_value(),
+          "claim is always released after child commit even if repository is missing");
+
+  // CI-08: updateCiRunnerRecord preserves labels while noteCiRunnerSeen updates timestamp/version.
+  ckgit::noteCiRunnerSeen(fixture.state, "linux-worker", "0.11.0-test");
+  const auto after_seen = ckgit::loadCiRunnerRecord(fixture.state, "linux-worker");
+  require(after_seen && after_seen->labels == std::vector<std::string>({"linux"}) &&
+              after_seen->version == "0.11.0-test" && after_seen->enabled,
+          "noteCiRunnerSeen preserves runner labels and enabled state under lock");
+}
 
 // R4: a runner key's forced command names the gateway's configuration; a
 // device key's never does.
@@ -2109,6 +2196,7 @@ void testCiDistributed() {
   testProtocolVersionIsolation();
   testGatewayRun();
   testGatewayFinishesSkippedJobs();
+  testGatewayDistributedEdgeFixes();
   testRunnerKeyLine();
   testRunnerConfig();
   testRunnerNegotiation();

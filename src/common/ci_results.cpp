@@ -552,6 +552,8 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
 
 std::optional<CiRunRecord> finalizeCiParentForChild(const CiCommitPolicy& policy, const CiJobRequest& child) {
   if (child.parent_run_id.empty()) return std::nullopt;
+  std::error_code error;
+  if (policy.repository.empty() || !std::filesystem::is_directory(policy.repository, error)) return std::nullopt;
   auto parent = child;
   parent.job_id = child.parent_run_id;
   parent.parent_run_id.clear();
@@ -572,6 +574,8 @@ std::vector<std::string> recoverCiWorkflowResults(const CiCommitPolicy& defaults
     try {
       auto policy = defaults;
       policy.repository = repository_root / (parent.project_name + ".git");
+      std::error_code error;
+      if (!std::filesystem::is_directory(policy.repository, error)) continue;
       const auto prepared = prepareCiJob(policy.repository, parent, true);
       if (!prepared.prepared) fail(prepared.detail);
       finalizeCiWorkflowResults(policy, *prepared.prepared);

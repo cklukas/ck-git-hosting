@@ -106,7 +106,7 @@
 - **Details:** `DEBIAN/postinst` chowns `repos`, `state`, `ci-build`, and `pages` to `ckgit:ckgit`, but omits `/var/lib/ck-git-hosting/ci-cache`. `dpkg-deb --root-owner-group` packages it as `root:root 0700`, breaking every workflow with `cache:` on `.deb` installs.
 - **Fix:** Add `/var/lib/ck-git-hosting/ci-cache` to the `chown ckgit:ckgit` and `chmod 0700` lines in `packaging/build-deb.sh`.
 
-### `CI-02` `[ ]` `[P1]` Windows crash exit codes (>1000) break `parseCiFinishReport` on server and VM relay
+### `CI-02` `[x]` `[P1]` Windows crash exit codes (>1000) break `parseCiFinishReport` on server and VM relay
 - **Location:** `src/common/ci_runner_protocol.cpp:404-405` (`parseCiFinishReport`), `src/common/windows_ci_executor.cpp:289`, `src/ci-vm-windows/guest_executor.cpp:67`, `src/ci-vm-host-macos/result_relay.cpp:97`, `src/common/ci_gateway.cpp:290`
 - **Details:** `parseCiFinishReport` rejects any step exit code with `|exit_code| > 1000`. Unclamped Windows NTSTATUS / Win32 exit codes (e.g., `0xC0000005` / `-1073741819`, `9009`) cause the gateway/relay to reject the finish report, triggering retries and lease expiry instead of recording the failed step.
 - **Fix:** Allow full signed 32-bit `int` exit codes (or unsigned 32-bit DWORDs) in `parseCiFinishReport`, and add unit tests covering `9009` and `-1073741819`.
@@ -121,7 +121,7 @@
 - **Details:** Linux/macOS and Windows LPAC set `$PSNativeCommandUseErrorActionPreference=$true;` before running PowerShell steps, but Windows HCS guest omits it — allowing failed native commands to pass silently if a later command succeeds.
 - **Fix:** Prepend `$PSNativeCommandUseErrorActionPreference=$true;` consistently in `guest_executor.cpp:58`.
 
-### `CI-05` `[ ]` `[P1]` Unhandled `finalizeCiParentForChild` errors leak claims and scratch directories
+### `CI-05` `[x]` `[P1]` Unhandled `finalizeCiParentForChild` errors leak claims and scratch directories
 - **Location:** `src/common/ci_gateway.cpp:202-211, 310-315` (`claim`, `finish`), `src/common/ci_runner.cpp:1462-1463, 1290` (`LocalCiSink::finish`, `executeCiJob`)
 - **Details:** `ci_gateway.cpp:finish` calls `finalizeCiParentForChild` before `releaseCiClaim`; if it throws, the claim is never released and retries hit the same throw. In `LocalCiSink::finish`, an exception escapes `executeCiJob` before `removeScratch()`.
 - **Fix:** Release claims and clean scratch directories via RAII/scope guard regardless of parent-finalization exceptions, and handle deleted/modified repositories gracefully during parent finalization.
@@ -136,7 +136,7 @@
 - **Details:** Exceeding 256 processes or 16 GiB RAM sends an `"E..."` frame → `runMacNative` throws → uncaught in `executeStep`/`executeCiJob` → caught in `serveRemote` without calling `sink.finish()` or `sink.abandon()`, leaving the job stuck until lease expiry.
 - **Fix:** Catch resource-limit / supervisor errors inside `executeStep` and record them as a failed step with a descriptive message so `sink.finish()` settles the run immediately.
 
-### `CI-08` `[ ]` `[P1]` Store & gateway state-machine races (`StreamSession`, `releaseCiJob`, `put`, `noteCiRunnerSeen`)
+### `CI-08` `[x]` `[P1]` Store & gateway state-machine races (`StreamSession`, `releaseCiJob`, `put`, `noteCiRunnerSeen`)
 - **Location:** `src/common/ci_gateway.cpp:276, 343-351`, `src/common/ci_store.cpp:1085-1099, 1906-1916`
 - **Details:**
   - `StreamSession` fallback creates `record_` without `parent_run_id` / `workflow_job`, causing `reconcileWorkflowGroups` to throw `"distributed child record identity mismatch"` and stall `claimCiJob`.
@@ -145,7 +145,7 @@
   - `noteCiRunnerSeen` performs an unlocked read-modify-write that can overwrite concurrent `runner labels` or `runner disable` edits.
 - **Fix:** Populate distributed fields in `StreamSession`, lock and reconcile inside `releaseCiJob`, check `renewCiLease` in `put()`, and protect `noteCiRunnerSeen` with a runner-record lock.
 
-### `CI-09` `[ ]` `[P1]` Legacy unlabelled v1 workflow routing leaks onto `windows` / `macos-native` runners
+### `CI-09` `[x]` `[P1]` Legacy unlabelled v1 workflow routing leaks onto `windows` / `macos-native` runners
 - **Location:** `src/common/validation.cpp:190-201` (`ciRunnerMatches`)
 - **Details:** When `runs_on` is empty, `ciRunnerMatches` excludes runners with label `"windows"` or name/label `"macos-vm"`, but fails to exclude a runner named `"windows"` without an explicit `"windows"` label, a Windows runner labelled only `"lpac"`, or a macOS native runner labelled `"macos"`.
 - **Fix:** Exclude any runner whose name or labels include `"windows"`, `"lpac"`, `"hyperv-hcs"`, `"macos"`, `"macos-native"`, or `"macos-vm"` from unlabelled POSIX v1 jobs.
