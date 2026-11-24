@@ -9,7 +9,7 @@ description: How ckdocs finds pages, names and orders them, and builds the tabs,
   `source:` in `ckdocs.yml`, else `docs/` when it exists, else the
   repository root. Inside a Git work tree, only files Git actually tracks
   are considered, exactly like `git ls-files`: a gitignored directory (this
-  repository's own `docs/planning/`, for tracked instance) is never read,
+  repository's own `docs/planning/`, for instance) is never read,
   even though it exists on disk, so nothing you deliberately excluded from
   the repository leaks into a published site by accident. Outside a work
   tree (a release tarball, a CI sandbox's checkout), a plain directory walk

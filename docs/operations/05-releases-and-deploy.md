@@ -99,9 +99,10 @@ through the self-hosted channel described below; that is precisely the
    sandboxed build machinery and must not overlap. `--if-new` exits 0
    quietly when the selected release is already the one deployed, which is
    what an unattended periodic check would use to stay silent on every run
-   that has nothing to do. There is no such timer today -- this command runs
-   only when an administrator runs it by hand (see
-   [The trust boundary](#the-trust-boundary) for why that is deliberate).
+   that has nothing to do. By default this command runs only when an
+   administrator invokes it by hand; the packaged systemd timer is installed
+   disabled by default (see [Automatic deployment](#automatic-deployment) and
+   [The trust boundary](#the-trust-boundary)).
 
 6. **Verify** the running version independently of the deploy command's own
    report:
@@ -255,10 +256,18 @@ feature that a release introduces through a new key, add that key to
 [Configure the runner](ci-runner.md#configure-the-runner) and
 [installation](01-installation.md)) and restart the affected service.
 
-No release has shipped yet as of this writing, so there is no key-addition
-history to list here. Once releases exist, each one that adds a new
-`server.ini` key will be noted here by version, so upgrading past it is a
-one-line check rather than a full config diff.
+Key additions to `server.ini` across releases (all optional unless you enable
+the corresponding feature):
+
+- **`v0.2`–`v0.6`**: `ci_enabled`, `ci_build_root`, `ci_cache_root`,
+  `ci_max_concurrent`, and `ci_runner_labels` for native and distributed CI.
+- **`v0.7`–`v0.11`**: `pages_root`, `pages_http_port`, and `pages_public_url`
+  for static documentation hosting (`ck-pagesd`), plus `ssh_clone_target` for
+  dashboard clone snippets.
+
+When upgrading past a release that introduces a new key, add the desired key to
+`/etc/ck-git-hosting/server.ini` and restart the affected service rather than
+overwriting your existing conffile.
 
 ## Updating the client
 

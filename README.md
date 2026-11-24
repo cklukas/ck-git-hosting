@@ -2,13 +2,15 @@
 
 **Private Git hosting, multi-platform native CI/CD, and static documentation for your own server — in pure C++20, with no database, no containers, and no Node/Python runtime chain.**
 
-`ck-git-hosting` sits between bare-bones Git tools (`cgit`, `gitolite`) and heavyweight web forges (`GitLab`, `Gitea`). It turns a modest Linux machine such as a Raspberry Pi into a complete Git control plane over OpenSSH: multi-device checkout synchronization (`ckgit`), a zero-JS read-only web dashboard (`ck-git-hostingd`), pull-based sandboxed CI runners across Linux, Windows, and macOS (`ck-ci-runnerd`), durable release archives, and a single-binary static documentation generator and Pages server (`ckdocs` + `ck-pagesd`).
+`ck-git-hosting` sits between bare-bones Git tools (`cgit`, `gitolite`) and heavyweight web forges (`GitLab`, `Gitea`). It turns a modest Linux machine such as a Raspberry Pi into a complete Git control plane over OpenSSH: multi-device checkout synchronization (`ckgit`), a hardened web dashboard (`ck-git-hostingd`) that requires no JavaScript to browse, pull-based sandboxed CI runners across Linux, Windows, and macOS (`ck-ci-runnerd`), durable release archives, and a single-binary static documentation generator and Pages server (`ckdocs` + `ck-pagesd`).
 
+[Quickstart](docs/guides/quickstart.md) ·
 [Install the server](docs/operations/01-installation.md) ·
 [Set up a device](docs/guides/client-setup.md) ·
 [Install CI runners](docs/operations/runner-setup.md) ·
 [Explore the dashboard](docs/operations/08-web-dashboard.md) ·
-[Get started with ckdocs](docs/operations/07-docs-sites.md)
+[Get started with ckdocs](docs/operations/07-docs-sites.md) ·
+[Troubleshooting](docs/guides/troubleshooting.md)
 
 ![Dashboard file browser and rendered README](docs/images/web-files.png)
 
@@ -18,7 +20,7 @@
 - **Multi-device checkout awareness**: Standard Git hosts only know what was pushed. [`ckgit`](docs/guides/publish-and-sync.md) tracks where your working copies live across your laptop, workstation, and SBCs (`ckgit scan`, `ckgit status`, `ckgit sync`), surfaces uncommitted or unpushed work across devices, and syncs branches and tags without accidental force-pushes.
 - **Pull-only native CI across Linux, Windows, and macOS**: [Distributed runners](docs/operations/ci-remote-runners.md) pull jobs over restricted SSH forced commands with **zero listening ports on runner machines**. Builds run offline by default inside native OS sandboxes (Linux namespaces + resource limits, [Windows LPAC & Hyper-V HCS VMs](docs/operations/runner-windows.md), and [macOS Seatbelt](docs/operations/runner-macos-native.md)), stream live logs to the server, and automatically requeue if a portable runner sleeps or disconnects.
 - **One-binary documentation & Pages (`ckdocs`)**: [`ckdocs`](docs/operations/07-docs-sites.md) compiles repository Markdown, GFM alerts, 73 syntax-highlighted languages, TeX math, and 23 Mermaid/XY diagram types into a fast 3-column searchable static site — with no Node.js, Python, or plugin bit-rot.
-- **Hardened read-only web dashboard**: [`ck-git-hostingd`](docs/operations/08-web-dashboard.md) serves file trees, rendered READMEs, commit graphs, activity calendars, unified and side-by-side commit diffs, live CI logs, and [release downloads](docs/operations/releases.md) using server-rendered HTML/CSS under a strict `Content-Security-Policy` (`default-src 'none'`). All mutations stay behind OpenSSH keys.
+- **Hardened web dashboard**: [`ck-git-hostingd`](docs/operations/08-web-dashboard.md) serves file trees, rendered READMEs, commit graphs, activity calendars, unified and side-by-side commit diffs, live CI logs, and [release downloads](docs/operations/releases.md) using server-rendered HTML/CSS under a strict `Content-Security-Policy` (`default-src 'none'`). Browsing is read-only (`GET`/`HEAD`) with no JavaScript required; active CI run pages add an optional nonce-scoped SSE script for live log tailing and a single loopback-only `POST` action to request cancellation, while all Git and admin mutations stay behind OpenSSH keys.
 - **Deliberate scope**: Designed for solo developers, embedded/systems engineers, and high-trust teams on a LAN or VPN. By omitting web login accounts, issue trackers, and pull-request web forums, it runs effortlessly on a Raspberry Pi with near-zero maintenance.
 
 ## Start with a project

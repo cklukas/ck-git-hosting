@@ -151,32 +151,18 @@ as an error. Recorded workspaces support cleanup on the next start.
 The worker writes `--log`; the supervisor appends `.host.log` to that path.
 
 The opt-in `tests/integration/windows_service.ps1` test takes `-Runner`,
-`-FakeSsh` (the built `ckgit-process-tests.exe`) and an existing `-TestRoot`.
-It requires an administrator to create a disposable virtual-account service,
-checks the running worker's SID and executable, stops it, verifies workspace
-and process cleanup, and removes the service. The test passed on 2026-11-01;
-the persistent worker stopped in 0.262 seconds. The normal process suite and
-LPAC path-isolation regression also passed after the atomic Job Object change.
-Add `-ExerciseCrashRecovery` to exercise normal stop, worker termination,
-supervisor termination and a final normal stop using the same work root.
-Both crash/restart runs passed: no fixture processes survived, old sessions
-were recovered on restart, and the final stop removed all session directories.
-These are idle-runner tests with a protocol fixture, not active compiler tests.
-The same registration and crash-recovery fixture passed with the installed
-GitHub runner from commit `8cc509f`. A separate service test connected to the
-real host and built this repository's Windows installers under LPAC with the
-short build root; its four packages and source fingerprints were verified.
+`-FakeSsh` (the built `ckgit-process-tests.exe`), and an existing `-TestRoot`.
+Run as an administrator, it registers a disposable virtual-account service,
+verifies the running worker's SID and executable, tests clean stop and
+workspace cleanup, and removes the service. Add `-ExerciseCrashRecovery` to
+also verify recovery after abrupt worker or supervisor termination.
+
 ACL provisioning remains manual. For AllUsers upgrades, the installer stops
-running virtual-account services whose configured executable is exactly the
-runner in the installation directory, then restarts them. Setup exit code 20
-means the package was installed but at least one service did not restart;
-inspect the setup log and service logs. Tests cover idle services, an unrelated
-service and a disabled service that cannot restart. The active-compiler
-fixture completed a real retried LPAC job and verified its four packages.
-An idle installed service was then upgraded between different GitHub builds,
-restarted with its configuration intact, and completed another full LPAC build.
-A separate upload-stage upgrade returned the job and successfully retried it;
-the exact stop instant relative to an in-flight network request was not proven.
+running virtual-account services whose configured executable matches the runner
+in the installation directory, then restarts them. Setup exit code 20 means the
+package was installed but at least one service did not restart; inspect the
+setup log and service logs. Wait for active builds to finish before upgrading a
+production runner service.
 
 Use a dedicated runner identity with the
 server's restricted runner key, and pin the server's host key in `known_hosts`.
@@ -228,24 +214,12 @@ The repository's installer job uses the `windows-release` CMake preset
 there is no automatic fallback. Updating an existing runner requires staging
 the LPAC-compatible Ninja before using this workflow.
 
-The runner copies tools into its private `tool files` directory. The space
-makes CMake quote absolute tool paths: unquoted absolute executable paths in
-`cmd.exe` failed in LPAC, while quoted paths worked. An initial full
-ck-git-hosting Ninja build produced all three installers and the portable ZIP
-under an ordinary filtered UAC token (381 seconds; 301 source hashes and all
-four executable timestamps verified). A second full build with the integrated private tool-directory change
-and a build root without spaces passed in 361 seconds, with the same
-source/package/timestamp checks. Final staged-toolchain deployment is tracked
-in the validation record. Absolute `cd /D`
-commands still failed in the diagnostic; this is not a claim that arbitrary
-Windows build scripts work in LPAC. Do not broaden filesystem permissions.
-
-An additional ordinary-user and administrator diagnostic mapped the existing
-workspace to a temporary, randomly named DOS device without changing drive
-letters or filesystem ACLs. `GetLongPathNameW` succeeded through that alias,
-but `cmd.exe` rejected the device path as a UNC current directory. This does
-not solve Ninja compatibility. Both aliases and workspaces were removed; the
-experiment is not part of the runner.
+The runner copies tools into its private `tool files` directory. The space in
+that name causes CMake to quote absolute tool paths automatically, which
+avoids `cmd.exe` path-resolution failures inside LPAC without broadening
+filesystem permissions. Note that absolute `cd /D` commands in custom scripts
+can still fail when ancestor directories are hidden from the LPAC container;
+keep build scripts relative to the job workspace.
 
 The example configuration matches this staged directory layout:
 

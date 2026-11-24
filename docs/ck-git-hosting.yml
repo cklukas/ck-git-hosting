@@ -19,6 +19,7 @@ nav:
     page: README.md
   - title: Guides
     pages:
+      - docs/guides/quickstart.md
       - docs/guides/client-setup.md
       - docs/guides/publish-and-sync.md
       - docs/guides/clone-and-update.md
@@ -26,6 +27,7 @@ nav:
       - docs/operations/08-web-dashboard.md
       - docs/guides/ci-and-releases.md
       - docs/guides/watch-ci.md
+      - docs/guides/troubleshooting.md
   - title: Server
     pages:
       - docs/operations/01-installation.md

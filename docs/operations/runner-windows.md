@@ -24,14 +24,14 @@ issuing a lease.
 
 HCS is an opt-in backend. The installer supports a current-user installation
 without elevation; **creating and initializing the VM needs an elevated
-administrator PowerShell**, Hyper-V/HCS and the Hyper-V PowerShell module. The
-current HCS backend requires its image, workspace, source ISO and scratch paths
-on `V:`. Select a permanent image destination with sufficient space and a
+administrator PowerShell**, Hyper-V/HCS and the Hyper-V PowerShell module.
+Choose a fast local NTFS drive with sufficient free space (the examples below
+use `D:\ci-runner\...`) for the image destination, workspace, source ISO, and a
 separate existing private scratch folder. The supplied scripts refuse to reuse
-an existing destination. The current image expansion is restricted to Windows
-x64 Enterprise Evaluation at index 1; the first-boot tool currently accepts only
-its previously qualified license SHA-256, so other Windows images are not yet
-supported by this setup.
+an existing destination. Image expansion defaults to Windows x64 Enterprise
+Evaluation at index 1 (`-ImageIndex` overrides the WIM index when needed); review
+the extracted `windows-evaluation-license.rtf` and pass its SHA-256 explicitly
+to accept the license.
 
 The SDK disk must contain an operator-reviewed toolchain and a credential-free
 `guest-toolchain.ini`. First create a separate `guest-settings.ini` containing
@@ -52,16 +52,16 @@ the SHA-256 of the staged toolchain's `toolchain.sha256`, and `$isoHash` is the
 SHA-256 of the Windows ISO you have independently obtained and reviewed:
 
 ```powershell
-$hcs = 'V:\Programs\ck-git-runner\hcs'  # installed HCS scripts
-$scratch = 'V:\tmp\hcs-setup'             # create a private directory first
-$toolchain = 'V:\development\runner-toolchain'
+$hcs = 'C:\Program Files\ck-git-runner\hcs'  # installed HCS scripts
+$scratch = 'D:\ci-runner\tmp\hcs-setup'      # create a private directory first
+$toolchain = 'D:\ci-runner\runner-toolchain'
 $inventory = (Get-FileHash "$toolchain\toolchain.sha256" -Algorithm SHA256).Hash.ToLowerInvariant()
 & "$hcs\prepare-windows-vm-toolchain.ps1" -Source $toolchain `
-  -InventorySha256 $inventory -Destination 'V:\development\hcs-sdk' `
-  -Scratch $scratch -GuestSettings 'V:\development\guest-settings.ini'
+  -InventorySha256 $inventory -Destination 'D:\ci-runner\hcs-sdk' `
+  -Scratch $scratch -GuestSettings 'D:\ci-runner\guest-settings.ini'
 & "$hcs\setup-windows-hcs.ps1" -Phase Prepare `
-  -Iso 'V:\downloads\windows-enterprise-eval.iso' -IsoSha256 '<64 lowercase hex digits>' `
-  -Destination 'V:\development\hcs-base' -Scratch $scratch
+  -Iso 'D:\ci-runner\downloads\windows-enterprise-eval.iso' -IsoSha256 '<64 lowercase hex digits>' `
+  -Destination 'D:\ci-runner\hcs-base' -Scratch $scratch
 ```
 
 `Prepare` expands the selected image without booting it or accepting a license.
@@ -70,8 +70,8 @@ SHA-256. Only after you have accepted that exact license, run:
 
 ```powershell
 & "$hcs\setup-windows-hcs.ps1" -Phase Complete `
-  -Destination 'V:\development\hcs-base' -Scratch $scratch `
-  -SdkDisk 'V:\development\hcs-sdk\toolchain.vhdx' `
+  -Destination 'D:\ci-runner\hcs-base' -Scratch $scratch `
+  -SdkDisk 'D:\ci-runner\hcs-sdk\toolchain.vhdx' `
   -AcceptedLicenseSha256 '<the 64 lowercase hex digits you reviewed>' `
   -MemoryMB 8192 -Processors 4 -WorkDiskGiB 120 -MinimumFreeGiB 20
 ```

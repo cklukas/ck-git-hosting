@@ -109,9 +109,9 @@ make BUILD_ROOT=/tmp/ck BUILD_DIR=/tmp/ck/build all check
 sh packaging/build-deb.sh --build-dir /tmp/ck/build --output /tmp/ck/dist
 ```
 
-`--stage-only` writes the two package roots without `dpkg-deb`, which the
-test suite uses on a workstation. `CKGIT_MAINTAINER` overrides the
-`Maintainer` field.
+`--stage-only` writes the four package roots (`ck-git-hosting`, `ckgit`,
+`ck-git-runner`, and `ckdocs`) without `dpkg-deb`, which the test suite uses on
+a workstation. `CKGIT_MAINTAINER` overrides the `Maintainer` field.
 
 Without `--version`, a local build is stamped `0.1.0~YYYYMMDD.HHMM.<commit>`.
 dpkg orders `~` below anything, including the empty string, so this snapshot
@@ -143,7 +143,8 @@ sudo sh packaging/install.sh --build-dir . --yes
 ```
 
 The archive is built against Debian 13's glibc. Older distributions build
-from source with only Make and a C++20 compiler:
+from source with Make, a C++20 compiler, and CMake 3.24+ (for the vendored
+`libarchive` build):
 
 ```text
 make BUILD_ROOT=/tmp/ck BUILD_DIR=/tmp/ck/build all check
@@ -162,9 +163,8 @@ brew install --HEAD ckgit
 
 After every release the workflow's final job rewrites the formula's `url`,
 `sha256`, `homepage`, and `head` for that release and commits the change to
-the default branch, so `brew upgrade ckgit` follows releases. Until the first
-release only `--HEAD` installs succeed, because the placeholder checksum
-cannot match.
+the default branch, so `brew upgrade ckgit` follows releases automatically. Use
+`--HEAD` if you want to build directly from the tip of `master`.
 
 Without Homebrew, unpack `ckgit-V-macos-arm64.tar.gz` or the `x86_64`
 archive and copy `bin/ckgit` to a directory on `PATH`.

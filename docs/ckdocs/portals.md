@@ -56,14 +56,16 @@ welcome page's language and words.
 | `sites[].icon` | path | none | Optional selector icon, relative to the portal's root. The image is copied into the output and shown before the site's title. |
 | `sites[].redirect_from_root` | `true`/`false` | `false` | At most one site. Writes a redirect page at each of the site's old root-level page paths — see [Redirects](#redirects). |
 
-The portal's selector can also contain destinations that are not built by
-ckdocs. Configure them under `site.selector`; these entries appear after the
-generated sites and are separated from them in the dropdown:
+The site selector can also contain destinations that are not built by
+ckdocs. Configure them under `site.selector`; in a portal these entries appear
+after the generated sites and are separated from them in the dropdown, and in a
+standalone single-site build `site.selector.links` adds a site selector dropdown
+to the header on its own:
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `site.selector.icon_size` | integer, 12–48 | `20` | Size in CSS pixels for every selector icon. Icons are centered in a fixed square and contain-fit without distortion. |
-| `site.selector.links` | list of `{title, url, icon?}` | none | Up to 8 external destinations. `url` must be an absolute `http://` or `https://` URL. `icon`, when present, is a portal-root-relative image path. |
+| `site.selector.links` | list of `{title, url, icon?}` | none | Up to 8 external destinations. `url` must be an absolute `http://` or `https://` URL. `icon`, when present, is a root-relative image path copied into the output. |
 
 A site without `ref` and without `config` would read the portal's own
 `ckdocs.yml`, which lists `sites`, so such a site always needs a `config` of

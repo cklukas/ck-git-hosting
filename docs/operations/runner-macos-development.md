@@ -66,14 +66,14 @@ example, with all paths adjusted to existing directories on that volume:
 
 ```sh
 ckgit-admin runner macos-vm restore-info
-# Download the returned Apple URL to /Volumes/PRO-BLADE/tmp/ci-setup/restore.ipsw.
-ckgit-admin runner macos-vm install /Volumes/PRO-BLADE/tmp/ci-setup/restore.ipsw \
-  /Volumes/PRO-BLADE/tmp/ci-setup/base 128
-ckgit-admin runner macos-vm setup /Volumes/PRO-BLADE/tmp/ci-setup/base
-mkdir -m 700 /Volumes/PRO-BLADE/tmp/ci-setup/jobs
+# Download the returned Apple URL to /Volumes/CIWork/ci-setup/restore.ipsw.
+ckgit-admin runner macos-vm install /Volumes/CIWork/ci-setup/restore.ipsw \
+  /Volumes/CIWork/ci-setup/base 128
+ckgit-admin runner macos-vm setup /Volumes/CIWork/ci-setup/base
+mkdir -m 700 /Volumes/CIWork/ci-setup/jobs
 ckgit-admin runner macos-vm configure --config /path/to/runner.ini \
-  --base /Volumes/PRO-BLADE/tmp/ci-setup/base \
-  --work-root /Volumes/PRO-BLADE/tmp/ci-setup/jobs --min-free-gib 20
+  --base /Volumes/CIWork/ci-setup/base \
+  --work-root /Volumes/CIWork/ci-setup/jobs --min-free-gib 20
 ckgit-admin runner macos-vm status --config /path/to/runner.ini
 ```
 
@@ -131,9 +131,9 @@ read-only setup share. After installing the runner component, create a new share
 directory and boot the base with it:
 
 ```sh
-ckgit-admin runner macos-vm prepare-share /Volumes/PRO-BLADE/tmp/ci-setup/guest-share
-ckgit-admin runner macos-vm setup /Volumes/PRO-BLADE/tmp/ci-setup/base \
-  --setup-share /Volumes/PRO-BLADE/tmp/ci-setup/guest-share
+ckgit-admin runner macos-vm prepare-share /Volumes/CIWork/ci-setup/guest-share
+ckgit-admin runner macos-vm setup /Volumes/CIWork/ci-setup/base \
+  --setup-share /Volumes/CIWork/ci-setup/guest-share
 ```
 
 `prepare-share` copies the guest binary and installer from the same installed
@@ -141,19 +141,17 @@ runner component; it requires a new directory and does not overwrite an existing
 share. The VM sees this share read-only. Remove the share after guest setup when
 it is no longer needed.
 In the guest, create an **empty** work directory owned by the unprivileged CI
-user with mode 0700. For example, after creating an appropriate volume inside
-the guest:
+user with mode 0700. For example, inside the guest virtual disk:
 
 ```sh
-mkdir -m 700 /Volumes/PRO-BLADE/tmp/ckgit-vm-work
+mkdir -m 700 /var/tmp/ckgit-vm-work
 sudo /bin/sh '/Volumes/My Shared Files/install-vm-guest.sh' \
   '/Volumes/My Shared Files/ckgit-macos-vm-guest' ckgit \
-  /Volumes/PRO-BLADE/tmp/ckgit-vm-work
+  /var/tmp/ckgit-vm-work
 ```
 
-The paths under `/Volumes/PRO-BLADE` in this guest command refer to a volume
-**inside the virtual disk**, not a host volume. Select a suitable path for the
-guest and replace `ckgit` with its unprivileged build account. The installer
+Replace `/var/tmp/ckgit-vm-work` with any dedicated empty directory **inside
+the virtual disk** and `ckgit` with its unprivileged build account. The installer
 refuses to overwrite an existing guest service and installs a launch daemon;
 shut down the setup VM before testing a disposable clone. A synthetic offline
 job and artifact passed with this setup, but production qualification is still
@@ -162,7 +160,7 @@ the guest installer does not install Xcode or other toolchains.
 
 The operator may append non-secret `NAME=VALUE` bindings to the installer
 command for tools already installed **inside the guest**, for example
-`ORTHOMAP_OPENMVS_BIN=/opt/openmvs/bin`. These bindings are stored in the
+`MY_TOOL_BIN=/opt/my-tool/bin`. These bindings are stored in the
 root-owned guest launch configuration and passed to each job; workflow values
 cannot override them. Execution-control names such as `PATH`, `TMPDIR`,
 `CKGIT_*` and `DYLD_*` are refused. All jobs can read these values, so never
@@ -213,10 +211,10 @@ server=ckgit@main-host
 name=mac-vm-builder
 identity=/absolute/path/to/runner/id_ed25519
 known_hosts=/absolute/path/to/runner/known_hosts
-ci_build_root=/Volumes/PRO-BLADE/tmp/ckgit-vm-relay
+ci_build_root=/Volumes/CIWork/ckgit-vm-relay
 ci_allow_network=false
-ci_macos_vm_base=/Volumes/PRO-BLADE/tmp/ci-setup/base
-ci_macos_vm_work_root=/Volumes/PRO-BLADE/tmp/ci-setup/jobs
+ci_macos_vm_base=/Volumes/CIWork/ci-setup/base
+ci_macos_vm_work_root=/Volumes/CIWork/ci-setup/jobs
 ci_macos_vm_min_free_gib=20
 ```
 

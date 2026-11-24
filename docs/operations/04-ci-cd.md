@@ -86,11 +86,11 @@ jobs:
   a branch, tag, or commit you pin. No network is used and only same-server
   projects are allowed. Write `- name` for the default branch, or the two-line
   form below it to pin. The project may name itself only with a pinned `ref`,
-  to read another of its own branches. See below.
+  to read another of its own branches (see [Artifacts, sisters, and caches](ci-artifacts-and-cache.md)).
 - `cache:` lists persistent build caches (e.g. a ccache store) kept across runs.
   Each is a directory exported as `CKGIT_CACHE_<NAME>`, plus any variables bound
   with `env:`. Persistence needs `ci_cache_root` set on the server; without it a
-  declared cache still works, only per-run, so a workflow is portable. See below.
+  declared cache still works, only per-run, so a workflow is portable (see [Artifacts, sisters, and caches](ci-artifacts-and-cache.md)).
 
 The format is a strict, bounded subset of YAML — not GitHub Actions. Unknown
 keys, tabs for indentation, wrong types, or anything past the documented size
@@ -139,3 +139,19 @@ waits for the whole workflow. An unknown job fails explicitly. Omitting `--job`
 keeps the existing workflow-level command behavior. Named-job selection needs
 both the updated client and server; ordinary inspection still works against
 older servers.
+
+## Dependency admission (`ckgit-admin ci dependencies`)
+
+`ckgit-admin ci dependencies` manages operator-reviewed third-party toolchain
+and dependency approvals stored under the server's private state root (used
+with `dependency_admission=permit-v1` workflows):
+
+```sh
+sudo -u ckgit ckgit-admin ci dependencies list --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies show <id> --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies approve <id> --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies revoke <id> --config /etc/ck-git-hosting/server.ini
+```
+
+Dependency admission is an opt-in operator workflow; standard offline builds
+with pre-installed runner toolchains do not require it.

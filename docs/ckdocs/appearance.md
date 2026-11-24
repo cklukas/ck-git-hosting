@@ -8,8 +8,9 @@ description: What a ckdocs page is made of and how to change its look — header
 | Part | What it holds |
 |---|---|
 | Header | The brand (logo and name, leading to the home page — or, in a [portal](portals.md), to the welcome page — and the site selector), the tabs, the search button, the header links, the [language menu](translations.md) and the colour theme picker. |
-| Sidebar | The current tab's pages, then "On this page": the page's headings from level 2 to 3, or the levels its [front matter](front-matter.md) or [`toc`](configuration.md#ckdocsyml-reference) asks for. |
-| Main | Breadcrumbs, the page itself with its byline (author and date), its [tags](front-matter.md#tags), and previous/next links in reading order. |
+| Sidebar | The current tab's pages, plus "On this page" on viewports narrower than 1180 px. |
+| Outline | On wide viewports (`>= 1180 px`), "On this page" docks as a sticky third column on the right with scrollspy highlighting the current section (`aria-current="location"`), listing headings from level 2 to 3 (or the levels [front matter](front-matter.md) or [`toc`](configuration.md#ckdocsyml-reference) asks for). |
+| Main | Breadcrumbs, the page itself with `#` heading permalinks on `h2`–`h6` and its byline (author and date), its [tags](front-matter.md#tags), and previous/next links in reading order. |
 | Footer | The site's footer text, "Built with ckdocs", and links to the [site index](search.md#the-site-index) and to the page's [Markdown version](search.md#llmstxt-and-markdown-versions). |
 
 A page's `layout` (see [Page metadata](front-matter.md)) changes this: `page`
@@ -94,7 +95,8 @@ style one kind of page or one page alone. The page parts carry stable classes
 ## Diagrams and code
 
 A [Mermaid diagram](mermaid.md) carries two small buttons: one shows it in a
-full-window dialog (Escape closes it), the other opens the drawn SVG on its
+full-window dialog with zoom controls (`−`, `100%` fit reset, `+`, and
+Ctrl/Cmd-wheel zoom; Escape closes it), the other opens the drawn SVG on its
 own, which also works without scripting. Each [code block](code.md) gets a
 copy button when the reader points at it.
 

@@ -86,5 +86,6 @@ instead of refusing immediately), and confirms every daemon reports the
 release's commit before declaring success — not just that the services
 restarted. The packaged deployment timer is disabled by default; enabling it
 trusts tag publishers to trigger deployment. See
-[Packages, continuous integration, and releases](02-packages-and-releases.md)
-for the deployment implications and how the packages are built.
+[Releases and deployment](05-releases-and-deploy.md) for deployment workflow
+and rollback details, and [Packages, continuous integration, and releases](02-packages-and-releases.md)
+for how the packages are built.

@@ -40,6 +40,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_max_attempts=2                  # attempts before a job whose runner keeps getting lost is an error (1..10)
 # ci_allow_network=false             # true skips network isolation: the step shares the host's real network
 # ci_allow_degraded=false            # true allows running steps unsandboxed when Linux namespaces are unavailable
+# ci_runner_labels=linux,arm64       # comma-separated labels for the local runner (`runs_on:` matching)
 # ci_cache_root=/var/lib/ck-git-hosting/ci-cache   # persist `cache:` dirs (ccache, ...) across runs; unset = per-run
 # --- artifact retention (enforced by the runner's periodic sweep) ---
 # ci_artifact_retention_days=7       # default lifetime of an ephemeral artifact (1..3650)
@@ -67,8 +68,7 @@ it verbatim instead.
 
 A fresh install written with `packaging/install.sh` already sets
 `ci_build_root`. Confirm the daemon still parses the file after any edit
-(`--check` prints only the daemon's own keys, which is expected — it does not
-echo the CI keys):
+(`--check` prints the daemon, Pages, and runner-label keys it validates):
 
 ```text
 sudo ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
@@ -162,8 +162,9 @@ warning to that effect. When namespaces are available but the mount masking
 itself could not be established (a restrictive LSM, say), a separate warning
 names that specifically, since the namespace warning above does not fire in
 that case. Enable user namespaces, or do not enable CI for untrusted work, if
-that isolation matters to you. macOS builds of the runner always operate in
-this degraded mode; run production CI on Linux.
+that isolation matters to you. For native isolation on non-Linux remote
+runners, use the platform-specific sandboxes: [Windows LPAC / Hyper-V HCS](runner-windows.md),
+[macOS native Seatbelt](runner-macos-native.md), or [macOS Virtualization.framework VMs](runner-macos-development.md).
 
 ## Operate the service
 

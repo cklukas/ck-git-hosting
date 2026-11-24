@@ -40,8 +40,8 @@ Raw HTML is escaped except for a short attribute-free allow-list (`<kbd>`,
 links retain the selected branch or tag. Directory links also work without a
 trailing slash. Images, including SVG, load through an immutable protected raw
 route. Source views have line numbers, highlighted line links, optional
-wrapping, a **Commit history** link for the selected revision, and server-side syntax highlighting for C/C++, Python, shell, YAML,
-and JSON (fenced code blocks in Markdown get the same), with no JavaScript. On narrow screens, file navigation is collapsed behind Show files,
+wrapping, a **Commit history** link for the selected revision, and server-side syntax highlighting for 73 languages — including C/C++, Python, shell, YAML,
+JSON, Rust, Go, TypeScript, and SQL (fenced code blocks in Markdown get the same; see [ckdocs code blocks](../ckdocs/code.md)), with no JavaScript. On narrow screens, file navigation is collapsed behind Show files,
 and project/commit rows rearrange for reading. Empty projects explain how to
 start; missing files retain the project, revision picker, and parent links.
 Text and README source previews are limited to 512 KiB. The file preview
@@ -68,9 +68,14 @@ pages list up to 200 commits with a link to the tree at the end of that day.
 Activity and cursor traversal are bounded to 200000 commits. Limit notices
 identify abbreviated output; time and output failures return a bounded error.
 
-Every page works without JavaScript and shares one layout with inline CSS.
-HTTP requests perform no writes. There is no persistent index or SQLite
-database; standard bare Git repositories remain the source of truth.
+Every page works without JavaScript and shares one layout with inline CSS;
+active single-job CI run pages additionally attach a small nonce-scoped inline
+script for live SSE log tailing (falling back to meta-refresh when scripting is
+disabled). Browsing routes accept only `GET` and `HEAD`; the sole HTTP write is
+the loopback-only `POST /project/<id>/ci/<run>/cancel` action (guarded by a
+per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation). There is no
+persistent index or SQLite database; standard bare Git repositories remain the
+source of truth.
 
 ## Dashboard tunnel
 

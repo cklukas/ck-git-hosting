@@ -17,8 +17,11 @@ A step is exactly one of two execution forms:
   pipelines. `run: [make, all]` runs the `make` binary found on `PATH` with
   the single argument `all`.
 - **`run:` as a scalar, or `script:`** (almost always a `|` block for
-  anything beyond one line) is executed as `sh -ec '<text>'` inside the
-  sandbox. The shell is deliberate here — the sandbox is the isolation
+  anything beyond one line) is executed in a shell inside the sandbox — by
+  default `sh -ec '<text>'` on POSIX runners and PowerShell on Windows. In
+  `version: 2` workflows, a step may set `shell:` explicitly (for example
+  `sh`, `bash`, `powershell`, `pwsh`, or `cmd` where supported by the runner's
+  platform). The shell is deliberate here — the sandbox is the isolation
   boundary, not the absence of a shell — and this is the only place `$VAR`
   expansion, pipelines, or multiple commands are available.
 
@@ -54,7 +57,7 @@ itself adds:
 | Variable | Value |
 |---|---|
 | `PATH` | `/usr/local/bin:/usr/bin:/bin` |
-| `HOME` | the sandbox home directory (`/mnt/home`; see [§7](#filesystem)) |
+| `HOME` | the sandbox home directory (`/mnt/home`; see [Filesystem](#filesystem)) |
 | `TMPDIR` | the sandbox temp directory (`/mnt/tmp`) |
 | `LANG` | `C` |
 | `LC_ALL` | `C` |
@@ -83,8 +86,8 @@ variable from an earlier one:
    in the workflow's own `env:` can override a `CKGIT_SISTER_<NAME>` or
    `CKGIT_CACHE_<NAME>` export, or a cache's own bound variable names.
 
-A workflow's `env:`/job `env:` *can* override any of the five built-in
-defaults, including `PATH` and even `CKGIT_COMMIT`/`CKGIT_REF` themselves —
+A workflow's `env:`/job `env:` *can* override any of the eleven built-in
+defaults above, including `PATH` and even `CKGIT_COMMIT`/`CKGIT_REF` themselves —
 there is no protection against that. Values are always taken literally; the
 runner never expands `$VAR` or any other reference inside an `env:` value.
 
@@ -138,12 +141,17 @@ There is no memory limit and no CPU-time limit beyond the step's wall-clock
 timeout — the timeout and the output-byte cap are the operative bounds on
 runaway CPU and memory use, not a `setrlimit` on either directly.
 
-**Degraded mode.** On macOS, or on a Linux host where unprivileged user
-namespaces are unavailable, none of the above isolation is possible; steps
-run directly against the real scratch tree at its real physical path
-instead of `/mnt/...`, with full host network access and no masking. The
-dashboard and the daemon log make this visibility gap explicit rather than
-silently pretending the isolation happened; see
+**Other runner sandboxes and degraded mode.** Windows remote runners isolate
+steps in Less Privileged AppContainer (LPAC) sandboxes or Hyper-V HCS VMs
+([Windows runners](../operations/runner-windows.md)); macOS remote runners use
+Apple Seatbelt profiles ([macOS native runners](../operations/runner-macos-native.md))
+or Virtualization.framework VMs ([macOS VM runners](../operations/runner-macos-development.md)).
+On a Linux host where unprivileged user namespaces are unavailable (and
+`ci_allow_degraded=true` is explicitly enabled), steps run in degraded mode
+directly against the real scratch tree at its physical path instead of
+`/mnt/...`, with full host network access and no masking. The dashboard and the
+daemon log make this visibility gap explicit rather than silently pretending
+the isolation happened; see
 [Troubleshooting](../operations/06-ci-yml-reference.md#troubleshooting).
 
 ## Version-stamping recipe
@@ -155,7 +163,7 @@ without any Git history at all — for `mode: archive`, an older runner that
 produced a plain tree, or a source tarball built by hand — and this project's
 own `.ckgit/ci.yml` uses both:
 
-- **`CKGIT_COMMIT`** ([§6](#environment)) is the exact commit id, supplied
+- **`CKGIT_COMMIT`** ([Environment](#environment)) is the exact commit id, supplied
   by the runner directly — no git command needed inside the sandbox at all.
 - **`.ckgit/build-commit`**, a one-line file containing the `git archive`
   `export-subst` placeholder `$Format:%H$`, with the matching

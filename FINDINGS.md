@@ -539,7 +539,7 @@
 - **Details:** `ckdocs.yml` sets `ck-git-hosting.svg` as the `ckdocs` site icon instead of `docs/ckdocs/images/ckdocs.svg`. `docs/ck-git-hosting.yml` lists `runner-setup.md` and `runner-windows.md` under both `Server` and `CI`, breaking prev/next navigation and duplicating `llms.txt` entries.
 - **Fix:** Point `ckdocs.yml:31` at `docs/ckdocs/images/ckdocs.svg` and list each runner doc once in `docs/ck-git-hosting.yml`.
 
-### `CKD-15` `[ ]` `[P3]` `docs/ckdocs/pages.md` typo & outdated `ckdocs` docs
+### `CKD-15` `[x]` `[P3]` `docs/ckdocs/pages.md` typo & outdated `ckdocs` docs
 - **Location:** `docs/ckdocs/pages.md:12`, `docs/ckdocs/appearance.md:11, 96-98`, `docs/ckdocs/front-matter.md:188-190`, `docs/ckdocs/portals.md:59-67`, `docs/ckdocs/search.md:15`, `docs/ckdocs/limits.md:59-68`, `docs/ckdocs/getting-started.md:10-15`
 - **Details:** Typo `"for tracked instance"`; `appearance.md` omits 3-column sticky outline, scrollspy, `#` permalinks, and Mermaid zoom controls; `portals.md` omits standalone `site.selector`; `search.md` says script is `<3 KiB` (actually ~4.8 KiB); `limits.md` omits per-diagram Mermaid limits (`64 KiB`, `1024` lines, `4 MiB`, `100k × 100k` px); `getting-started.md` omits Windows `ckdocs.exe` packages and CMake 3.24+ source prerequisite.
 - **Fix:** Update all `docs/ckdocs/` pages to match `0.11.0+` behavior accurately.
@@ -563,46 +563,46 @@
 - **Details:** `yaml_subset.cpp` explicitly supports `|`, `|-`, `|+`, `>`, `>-`, `>+`.
 - **Fix:** Update the YAML subset table to accurately reflect supported block scalar styles.
 
-### `DOC-04` `[ ]` `[P2]` Overstated "zero-JS" and "GET+HEAD only / no HTTP writes" claims
+### `DOC-04` `[x]` `[P2]` Overstated "zero-JS" and "GET+HEAD only / no HTTP writes" claims
 - **Location:** `README.md:5, 21`, `docs/_portal.md:3`, `docs/reference/dashboard.md:71-72`, `docs/operations/manage-projects.md:51-53`
 - **Details:** Contradicts loopback `POST /project/<id>/ci/<run>/cancel` and the optional nonce-scoped SSE script for live CI log streaming (`docs/guides/watch-ci.md`).
 - **Fix:** State clearly: read-only on LAN (`GET`/`HEAD`, no JS required), with one loopback-only `POST` cancel action and optional nonce-scoped SSE live log tailing.
 
-### `DOC-05` `[ ]` `[P2]` `docs/reference/dashboard.md` still claims 5 highlighted languages (actually 73)
+### `DOC-05` `[x]` `[P2]` `docs/reference/dashboard.md` still claims 5 highlighted languages (actually 73)
 - **Location:** `docs/reference/dashboard.md:43-44`
 - **Fix:** Update to 73 languages (matching `src/common/highlight.cpp` and `docs/ckdocs/code.md`).
 
-### `DOC-06` `[ ]` `[P2]` Pre-release placeholder text & self-contradiction in release/deploy docs
+### `DOC-06` `[x]` `[P2]` Pre-release placeholder text & self-contradiction in release/deploy docs
 - **Location:** `docs/operations/05-releases-and-deploy.md:102, 258-261`, `docs/operations/02-packages-and-releases.md:112, 145-146, 165-167`
 - **Details:** Claims *"No release has shipped yet"*, *"There is no such timer today"* (contradicting lines 135–143 of the same file), *"Until the first release only `--HEAD` installs succeed"*, *"the two package roots"* (actually 4 packages), and omits CMake 3.24+ from build prerequisites.
 - **Fix:** Remove pre-release placeholders, reconcile timer docs, update package count to 4, and add real version/config upgrade history.
 
-### `DOC-07` `[ ]` `[P2]` Outdated `.ckgit/ci.yml` example and outdated macOS/Windows runner notes
+### `DOC-07` `[x]` `[P2]` Outdated `.ckgit/ci.yml` example and outdated macOS/Windows runner notes
 - **Location:** `docs/reference/ci-examples.md:71-109`, `docs/operations/ci-runner.md:164-165`, `docs/reference/ci-runtime.md:19-20, 86, 141-147`
 - **Details:** `ci-examples.md` still shows a v1 single-job `.ckgit/ci.yml`; `ci-runner.md` and `ci-runtime.md` omit `macos-native` and Windows LPAC/HCS backends, omit v2 `shell:`, and say *"five built-in defaults"* above an 11-variable table.
 - **Fix:** Sync examples and runtime reference with current v2 `.ckgit/ci.yml` and all supported runner backends.
 
-### `DOC-08` `[ ]` `[P2]` Missing `server.ini` keys and CLI subcommands in reference docs
+### `DOC-08` `[x]` `[P2]` Missing `server.ini` keys and CLI subcommands in reference docs
 - **Location:** `docs/operations/ci-runner.md:33-57`, `docs/reference/commands.md:18, 46-50, 77-78`
 - **Details:** `ci-runner.md` omits `ci_runner_labels`; `commands.md` omits `ckgit setup` options (`--scan-root`, `--git-program`, `--ssh-program`, `--config`), `--job NAME` on `ckgit ci`, `ck-git-runner check`, `ckgit-admin ci dependencies`, and `ckgit-admin runner macos-native`.
 - **Fix:** Add all missing keys and subcommands to the reference tables.
 
-### `DOC-09` `[ ]` `[P2]` Dangling `§` section numbers and stale internal cross-references
+### `DOC-09` `[x]` `[P2]` Dangling `§` section numbers and stale internal cross-references
 - **Location:** `docs/operations/06-ci-yml-reference.md:30, 129, 429-433`, `docs/reference/ci-runtime.md:57, 158`, `docs/reference/ci-examples.md:85`, `docs/operations/04-ci-cd.md:89, 93`, `docs/operations/01-installation.md:82`, `docs/operations/releases.md:82-84`, `docs/operations/pages-hosting.md:33`
 - **Details:** Leftover `§2`/`§4`/`§6`/`§7`/`§8`/`§10` pointers, broken `"See below."` pointers, mismatched `[04-ci-cd.md](ci-runner.md#...)` label, wrong release-deploy link, and raw C++ symbol `kMaximumPagesSiteBytes` instead of `"8 GiB"`.
 - **Fix:** Replace all `§` numbers and stale pointers with real Markdown links and human-readable units.
 
-### `DOC-10` `[ ]` `[P2]` `docs/reference/build-and-test.md` buries build instructions under 320 lines of dated logs
+### `DOC-10` `[x]` `[P2]` `docs/reference/build-and-test.md` buries build instructions under 320 lines of dated logs
 - **Location:** `docs/reference/build-and-test.md:6-327`, `docs/operations/ci-remote-runners.md:95-180, 231-249`
 - **Details:** Basic `## Compile and test` doesn't start until line 328, buried beneath dated October/November 2026 qualification logs and expired CI artifact hashes.
 - **Fix:** Move build/test instructions to the top of `build-and-test.md` and archive historical validation logs under `validation/` or a separate appendix.
 
-### `DOC-11` `[ ]` `[P2]` Hardcoded personal machine paths in public runner docs
+### `DOC-11` `[x]` `[P2]` Hardcoded personal machine paths in public runner docs
 - **Location:** `docs/operations/runner-macos-native.md:30-31, 40-53`, `docs/operations/runner-macos-development.md:69-76, 134-155, 165`, `docs/operations/runner-windows.md:28-29, 55-76`
 - **Details:** `/Volumes/S8T/tmp`, `/Volumes/PRO-BLADE/tmp`, `ORTHOMAP_OPENMVS_BIN`, and `V:` appear in public docs as requirements/defaults without clarifying generic paths.
 - **Fix:** Use neutral example paths (aligned with `CI-16`) and clearly mark platform-specific requirements.
 
-### `DOC-12` `[ ]` `[P3]` Missing end-user onboarding & operations guides
+### `DOC-12` `[x]` `[P3]` Missing end-user onboarding & operations guides
 - **Details:** No single end-to-end "Quickstart: zero to server + `~/.ssh/config` + first push + dashboard" page; no troubleshooting guide (SSH keys, `denyDeletes`, diverged branches, `ck-pagesd` inactive condition, `file://` search); no reverse-proxy TLS / LAN exposure guide; no operator documentation for `ckgit-admin ci dependencies`.
 - **Fix:** Add a Quickstart guide, a Troubleshooting guide, a Reverse-Proxy / TLS section (paired with `FEAT-09`), and document `ci dependencies` status clearly.
 

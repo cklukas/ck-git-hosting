@@ -60,6 +60,9 @@ A value over its bound in front matter is ignored with a warning; in
 
 | Bound | Value |
 |---|---|
+| Source size per diagram | 64 KiB, 1,024 lines |
+| Rendered dimensions per diagram | 100,000 × 100,000 px |
+| Rendered SVG size per diagram | 4 MiB |
 | Diagrams on one page | 128 |
 | Distinct diagrams in a site | 1,024 |
 | Diagrams the preview server keeps between rebuilds | 4,096 |

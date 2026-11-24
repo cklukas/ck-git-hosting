@@ -15,7 +15,7 @@ ckgit checkout migrate -h
 ckgit --version
 ckgit version
 
-ckgit setup [--server USER@HOST] [--client-id ID] [--web-host HOST] [--yes] [--overwrite] [--dry-run]
+ckgit setup [--config PATH] [--server USER@HOST] [--client-id ID] [--web-host HOST] [--scan-root DIR] [--git-program PATH] [--ssh-program PATH] [--yes] [--overwrite] [--dry-run]
 ckgit doctor [--web-host HOST] [--remote-port PORT] [--timeout SECONDS]
 ckgit projects [--json] [--uncloned] [--filter TEXT]
 ckgit scan ROOT [ROOT ...]
@@ -43,11 +43,11 @@ ckgit release list PROJECT [--json]
 ckgit release download PROJECT [--tag TAG] [--asset NAME] [--into DIR]
 ckgit ci status [--project NAME | --all [--enabled]] [--json]
 ckgit ci list [--project NAME] [--limit N] [--json]
-ckgit ci show RUN [--project NAME] [--json]
-ckgit ci log RUN [STEP] [--project NAME] [--follow]
-ckgit ci watch [RUN] [--project NAME] [--interval SECONDS]
-ckgit ci artifacts RUN [--project NAME] [--json]
-ckgit ci download RUN NAME [--project NAME] [--into DIR]
+ckgit ci show RUN [--project NAME] [--job NAME] [--json]
+ckgit ci log RUN [STEP] [--project NAME] [--job NAME] [--follow]
+ckgit ci watch [RUN] [--project NAME] [--job NAME] [--interval SECONDS]
+ckgit ci artifacts RUN [--project NAME] [--job NAME] [--json]
+ckgit ci download RUN NAME [--project NAME] [--job NAME] [--into DIR]
 ckgit ci cancel RUN [--project NAME] [--dry-run] [--yes]
 ckgit ci lint [PATH] [--rev REV]
 ckgit completion bash
@@ -66,15 +66,18 @@ ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
 ckgit-admin ci runs NAME --config SERVER-CONFIG
 ckgit-admin ci log NAME RUN [STEP] [--follow] --config SERVER-CONFIG
 ckgit-admin ci cancel NAME RUN --config SERVER-CONFIG
+ckgit-admin ci dependencies list|show|approve|revoke ... --config SERVER-CONFIG
 ckgit-admin runner add NAME --public-key FILE --config SERVER-CONFIG [--shell PATH] [--labels LABEL[,LABEL...]]
 ckgit-admin runner labels NAME LABEL[,LABEL...]|- --config SERVER-CONFIG
 ckgit-admin runner list|enable NAME|disable NAME|remove NAME --config SERVER-CONFIG
+ckgit-admin runner macos-native ...
 ck-git-hostingd --repo-root ROOT --control-socket PATH [--state-root ROOT] [--hook-directory PATH] [--http-port PORT] [--check]
 ck-git-hostingd --config /etc/ck-git-hosting/server.ini [--check]
 ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root ROOT] [--runner-config FILE [--runner-program PATH]]
 ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini [--once]
 ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1 ...'
 ck-git-runner serve --remote --config /etc/ck-git-hosting/runner.ini [--once]
+ck-git-runner check --config /etc/ck-git-hosting/runner.ini
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
 ck-pagesd serve --config /etc/ck-git-hosting/server.ini
 ck-pagesd check --config /etc/ck-git-hosting/server.ini
@@ -104,9 +107,7 @@ Pages publishes only from its builds. `create` and `publish` choose it once;
 `ckgit default-branch` shows it for the paired project (or `--project NAME`),
 and `ckgit default-branch BRANCH` previews and, after confirmation or `--yes`,
 points it at another branch that already exists on the server. On the server,
-`ckgit-admin default-branch NAME BRANCH` does the same as the service account;
-it is also the way to select a branch whose name contains `/`, which the
-restricted SSH channel does not carry.
+`ckgit-admin default-branch NAME BRANCH` does the same as the service account.
 
 `ckgit open` opens the dashboard page of the project the current checkout (or
 `--repo PATH`) is paired with, through the same tunnel as `ckgit web`: the

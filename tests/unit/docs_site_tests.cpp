@@ -465,8 +465,8 @@ void testThisRepository() {
             "the ckdocs manual is not part of the ck-git-hosting site");
     const auto& guides = hosting.nav[1].children;
     require(!guides.empty() && guides[0].page.has_value() &&
-                hosting.pages[*guides[0].page].source == "docs/guides/client-setup.md",
-            "the user guides begin with client setup");
+                hosting.pages[*guides[0].page].source == "docs/guides/quickstart.md",
+            "the user guides begin with quickstart");
 
     const auto& manual = portal.sites[1].model;
     require(manual.title == "ckdocs" && manual.pages[manual.home].source == "docs/ckdocs/README.md" &&

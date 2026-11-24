@@ -69,20 +69,22 @@ all — the two outcomes are mutually exclusive per run, driven entirely by
 whether the triggering ref was a tag.
 
 **This project's own workflow, annotated** — the real, in-repository
-`.ckgit/ci.yml` this project builds, tests, and releases itself with:
+`.ckgit/ci.yml` (`version: 2`) this project builds, tests, and releases itself with:
 
 ```yaml
-version: 1
+version: 2
 on:
   branches: [master]
   tags: [v*]
 jobs:
   - name: build-test-package
+    runs_on: [linux]
     steps:
       - name: build
         script: |
           # computes a version string from CKGIT_COMMIT or .ckgit/build-commit
-          # (see §8), then: make BUILD_ROOT=... CKGIT_BUILD_VERSION=... all
+          # (see Version-stamping recipe in ci-runtime.md), then:
+          # make BUILD_ROOT=... CKGIT_BUILD_VERSION=... all
       - name: check
         script: |
           # make ... check -- the unit binary plus every tests/integration/*.sh
@@ -99,11 +101,23 @@ jobs:
       # release record
       name: packages
       paths: [dist]
+  - name: windows-installers
+    runs_on: [windows, x64, lpac]
+    steps:
+      - name: build-and-package
+        shell: powershell
+        script: |
+          # builds native Windows binaries, MSI/portable ZIP installers, and runs tests
+    artifacts:
+      name: windows-installers
+      paths: [dist-windows]
 pages:
   path: public
 ```
 
-The full workflow is in the repository's `.ckgit/ci.yml`. Its four steps
-share state through the runner's `$TMPDIR`. The `packages` artifact holds
-the release files; `release` is a reserved artifact name. The `pages:`
-block publishes documentation after a successful default-branch build.
+The full workflow is in the repository's `.ckgit/ci.yml`. Linux steps share
+state through the runner's `$TMPDIR`; the Windows job runs independently on a
+labelled Windows runner and produces `windows-installers`. On tag pushes, both
+jobs must succeed before their artifacts are published together as a durable
+release (`release` is a reserved artifact name). The `pages:` block publishes
+documentation after a successful default-branch build.

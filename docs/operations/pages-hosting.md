@@ -30,7 +30,7 @@ removes its sites.
 > the new default branch, so push to that branch afterwards.
 
 If the steps pass but publishing the site fails — for example the site exceeds
-`kMaximumPagesSiteBytes` — the **run is marked failed** (with the reason in its
+the 8 GiB site limit — the **run is marked failed** (with the reason in its
 detail) rather than reporting success while the live site silently stays on the
 previous version. Keep generated caches (a Sphinx `.doctrees` directory, say)
 out of the published directory so they do not count against the size limit.
@@ -61,13 +61,51 @@ the IP there). True per-project subdomains (`http://<project>.pages.<host>/`)
 need a LAN resolver with a wildcard entry, such as `dnsmasq`, and are a later
 option — the port form needs no DNS at all.
 
-`ck-pagesd` serves read-only static files across an 8-worker bounded thread
+`ck-pagesd` serves read-only static files across a 16-worker bounded thread
 pool with 64 KiB chunked streaming, zero-copy `HEAD` inspection, strong `ETag`
 and `If-None-Match` (`304 Not Modified`) revalidation, and immutable cache
 headers for content-hashed diagram SVGs. It resolves each path without
 following symlinks, and runs under a tight sandbox with no write access and no
 access to the control socket, the repositories, or the metadata store. Firewall
 `pages_http_port` to the intended subnet.
+
+### Reverse-proxy TLS and LAN exposure
+
+Keep `ck-git-hostingd` bound to `127.0.0.1` (accessed over `ckgit web` SSH
+tunnels) unless you front it with an authenticating TLS reverse proxy on your
+LAN/VPN; do **not** expose `ck-git-hostingd` directly on a public interface.
+
+For HTTPS access to published Pages sites, terminate TLS in Caddy or nginx on
+the server and proxy to `ck-pagesd`, then set `pages_public_url` in
+`/etc/ck-git-hosting/server.ini` so dashboard links point at the HTTPS origin:
+
+```text
+# /etc/ck-git-hosting/server.ini
+pages_http_port=8421
+pages_public_url=https://pages.example.lan
+```
+
+Example Caddy site block:
+
+```caddyfile
+pages.example.lan {
+  reverse_proxy 127.0.0.1:8421
+}
+```
+
+Example nginx `location` block:
+
+```nginx
+server {
+  listen 443 ssl http2;
+  server_name pages.example.lan;
+  location / {
+    proxy_pass http://127.0.0.1:8421;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+}
+```
 
 **Trust note:** a site's JavaScript is as trusted as whoever can push to the
 project — it runs in the visitor's browser, the same property GitHub Pages has.

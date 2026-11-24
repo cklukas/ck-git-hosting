@@ -186,7 +186,8 @@ Navigation groups also provide native dropdown menus in the header. A theme
 picker shows one compact icon for the current preference. Opening it reveals
 system, sun, and moon choices, with the selected preference highlighted. The
 choice is stored locally when available; the home image and diagrams follow it. Mermaid
-figures offer compact icon controls for an expanded native dialog (Escape
-closes it) and opening the SVG. Icons have tooltips and accessible labels;
+figures offer compact icon controls for an expanded native dialog with zoom
+controls (`−`, `100%`, `+`, and Ctrl/Cmd-wheel; Escape closes it) and opening
+the SVG. Icons have tooltips and accessible labels;
 the SVG link also works without scripting. Search accepts the usual Ctrl/Cmd+K
 shortcut. These controls ship inline with the site and load no external code.

@@ -27,29 +27,30 @@ an SSH account. Prefer a dedicated service account over an interactive login.
 
 Build `ckgit-admin`, `ck-ci-runnerd` and `ckgit-macos-native` together. They
 must be in the same directory for setup. Choose an existing, traversable
-parent directory beneath a mounted `/Volumes/S8T/tmp` (preferred) or
-`/Volumes/PRO-BLADE/tmp`. The job work directory must be new or empty. A missing
-volume is an error; setup never falls back to the system disk. Keep the SSH
-key and broker home outside the job work directory.
+parent directory on a local disk or mounted external APFS volume (for example
+`/Volumes/CIWork/tmp/ckgit-native-jobs`). The job work directory must be new or
+empty. For paths under `/Volumes/<Name>`, setup verifies that the volume is
+mounted and refuses a stale mount-point directory. Keep the SSH key and broker
+home outside the job work directory.
 
 ## Preview and install
 
-With paths and account names adjusted to the installation:
+With paths and account names adjusted to your machine:
 
 ```sh
-export TMPDIR=/Volumes/S8T/tmp/native-setup-task
+export TMPDIR=/Volumes/CIWork/tmp/native-setup-task
 mkdir -p "$TMPDIR"
 ckgit-admin runner macos-native setup \
   --config /absolute/path/to/runner.ini \
   --broker-user ckgitrunner \
-  --work-root /Volumes/S8T/tmp/ckgit-native-jobs \
+  --work-root /Volumes/CIWork/tmp/ckgit-native-jobs \
   --toolchain /Applications/Xcode.app/Contents \
   --dry-run
 
 sudo ckgit-admin runner macos-native setup \
   --config /absolute/path/to/runner.ini \
   --broker-user ckgitrunner \
-  --work-root /Volumes/S8T/tmp/ckgit-native-jobs \
+  --work-root /Volumes/CIWork/tmp/ckgit-native-jobs \
   --toolchain /Applications/Xcode.app/Contents
 ```
 
@@ -143,7 +144,7 @@ script tests the admin route, real account/service installation, and recovery:
 ```sh
 sudo /bin/sh tests/integration/macos_native.sh \
   /absolute/path/to/build/bin existing-unprivileged-user \
-  /Volumes/S8T/tmp/unique-native-qualification-task
+  /Volumes/CIWork/tmp/unique-native-qualification-task
 ```
 
 It creates an isolated test installation, never starts its SSH broker, and
