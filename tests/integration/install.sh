@@ -138,7 +138,8 @@ repo_root=/srv/ck-git-hosting/repos
 control_socket=/run/ck-git-hosting/control.sock
 state_root=/var/lib/ck-git-hosting/state
 hook_directory=/usr/lib/ck-git-hosting/hooks
-http_port=8420' ] || fail "unexpected --check output: $check_output"
+http_port=8420
+pages_root=/var/lib/ck-git-hosting/pages' ] || fail "unexpected --check output: $check_output"
 
 # Reinstalling preserves administrator-owned files.
 printf '# customized by the administrator\n' >>"$server_ini"

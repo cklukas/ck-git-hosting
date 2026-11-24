@@ -142,7 +142,12 @@ SH
 chmod 0700 "$test_root/bin/ssh" "$test_root/bin/git"
 PATH="$test_root/bin:$PATH"
 export PATH
-doctor() { "$CKGIT" doctor --config "$test_root/config/client.ini" --timeout 2 "$@"; }
+doctor() {
+  case " $* " in
+    *" --timeout "*) "$CKGIT" doctor --config "$test_root/config/client.ini" "$@" ;;
+    *) "$CKGIT" doctor --config "$test_root/config/client.ini" --timeout 2 "$@" ;;
+  esac
+}
 capture doctor
 [ "$result" -eq 0 ] || fail "$output"
 contains "$output" 'OK   Configuration:'

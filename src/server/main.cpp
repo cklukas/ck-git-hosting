@@ -1151,13 +1151,12 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         }
         const auto existing = index.readCiRun(route.project, route.run_id);
         if (!existing) throw ckgit::WebError(404, "CI run was not found.");
-        if (!ckgit::ciRunStatusIsActive(existing->status)) {
-          throw ckgit::WebError(409, "CI run has already finished.");
+        if (ckgit::ciRunStatusIsActive(existing->status)) {
+          if (!index.requestCiCancel(route.project, route.run_id)) {
+            throw ckgit::WebError(409, "CI run could not be cancelled.");
+          }
+          index.refreshMetadata(route.project);
         }
-        if (!index.requestCiCancel(route.project, route.run_id)) {
-          throw ckgit::WebError(404, "CI run was not found.");
-        }
-        index.refreshMetadata(route.project);
         response.status = 303;
         response.location = "/project/" + route.project + "/ci/" + route.run_id;
         response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
