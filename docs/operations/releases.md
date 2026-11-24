@@ -15,18 +15,24 @@ retention sweep never touches them. A tag triggers a release when it matches
   message as the release notes, with every asset's size, checksum, and a
   download link.
 - A failed tag build publishes nothing.
-- Deleting the tag removes its release and every asset; deleting the project
-  removes them too. There is no expiry and no admin step — pushing and deleting
-  tags is the whole workflow.
+- Deleting the tag on the server removes its release and every asset; deleting the project
+  removes them too. Because hosted repositories enforce `receive.denyDeletes=true` to prevent
+  accidental remote deletion over SSH, tag deletion is an administrator action on the server.
 
 For an annotated tag, the release listing currently identifies the tag object
 in its `commit` field; peel it with `git rev-parse TAG^{commit}` when the
 underlying commit ID is needed.
 
-```text
+```sh
 git tag -a v1.0.0 -m 'Release 1.0'      # annotate for release notes
-git push origin v1.0.0                   # build and publish the release
-git push origin :refs/tags/v1.0.0        # delete the tag -> delete the release
+git push ckgit v1.0.0                   # build and publish the release (or: ckgit sync)
+```
+
+To remove a release tag on the server (as the `ckgit` service account):
+
+```sh
+sudo -u ckgit git --git-dir /srv/ck-git-hosting/repos/myproject.git update-ref -d refs/tags/v1.0.0
+sudo -u ckgit rm -rf /var/lib/ck-git-hosting/state/releases/myproject/v1.0.0
 ```
 
 Download a release asset the same way as a CI artifact:

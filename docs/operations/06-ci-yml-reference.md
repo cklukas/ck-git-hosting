@@ -73,10 +73,13 @@ exact same subset — one syntax, two schemas.
   (`"..."`).
 - Exactly four backslash escapes inside a double-quoted scalar: `\\`, `\"`,
   `\n`, `\t`. Any other escape (`\r`, `\u...`, `\/`, ...) is rejected.
-- `|` literal block scalars for multi-line `script:` bodies. The body is
-  every following line indented deeper than the `script:` key; the first
-  non-blank such line sets the base indent, and a later line indented less
-  than that is rejected.
+- Block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`) for multi-line values such as
+  `script:` bodies. `|` preserves line breaks literally; `>` folds lines at the
+  base indentation with a space while keeping blank lines and more-indented
+  lines verbatim. Chomping defaults to clip (one trailing newline), `-` strips
+  trailing newlines, and `+` keeps all trailing newlines. The body is every
+  following line indented deeper than the key; the first non-blank such line
+  sets the base indent, and a later line indented less than that is rejected.
 - `#` comments: a `#` starts a comment only outside quotes and outside flow
   brackets, and only at the start of a line or immediately after a space —
   `value#not-a-comment` keeps the `#`, `value # comment` strips it.
@@ -87,12 +90,9 @@ exact same subset — one syntax, two schemas.
 - **Tabs for indentation** — `"tabs may not be used for indentation"`.
 - **Bare carriage returns** — a CR must be followed by LF. Regular Windows
   CRLF line endings are accepted and normalize to LF in script blocks.
-- **`>` folded block style, and `|-`/`|+`/`>-`/`>+` chomping indicators** —
-  none of these are recognized as block-style syntax at all; only the exact
-  token `|` triggers block-literal parsing. `script: >` or `script: |-`
-  parse as an ordinary one-or-two-character plain scalar (the literal text
-  `>` or `|-`) instead, which then almost always fails downstream as
-  nonsensical shell.
+- **Explicit block indentation indicators** (`|2`, `>2`, `|-2`) — only the bare
+  style and chomping tokens (`|`, `|-`, `|+`, `>`, `>-`, `>+`) trigger block
+  scalar parsing; indentation numbers are not recognized.
 - **Duplicate keys** in the same mapping, and **unknown keys** anywhere the
   schema defines a fixed set (see the schema table below) — both rejected
   outright, never silently overwritten or ignored.

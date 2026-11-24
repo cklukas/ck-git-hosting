@@ -68,6 +68,11 @@ struct DocsUiText {
   std::string diagram_open = "Open diagram";
   std::string diagram_expand = "Expand diagram";
   std::string diagram_close = "Close diagram";
+  std::string diagram_zoom_out = "Zoom out";
+  std::string diagram_zoom_reset = "Reset zoom";
+  std::string diagram_zoom_in = "Zoom in";
+  std::string search_no_results = "No matching pages";
+  std::string search_unavailable = "Search index unavailable";
   std::string markdown_version = "Read this page as plain Markdown";
   std::string llms_index = "Read the documentation index for agents";
 };

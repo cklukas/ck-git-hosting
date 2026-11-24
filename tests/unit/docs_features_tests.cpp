@@ -378,10 +378,17 @@ void testTranslations() {
               !fs::exists(site / "de/llms.txt"),
           "a translation's site index leads to the one llms.txt, with its own language's title");
 
-  // Without fallback a translation holds only its own pages.
-  write(root / "ckdocs.yml", "version: 1\nsite:\n  title: Docs\ni18n:\n  locales:\n    - lang: de\n      fallback: false\n");
+  // Without fallback a translation holds only its own pages, even when the
+  // default language declares an explicit nav: (untranslated items are pruned).
+  write(root / "ckdocs.yml",
+        "version: 1\nsite:\n  title: Docs\nnav:\n  - page: docs/README.md\n"
+        "  - title: Guide\n    pages:\n      - docs/a.md\n      - docs/b.md\n"
+        "  - title: UntranslatedOnly\n    pages:\n      - docs/b.md\n"
+        "i18n:\n  locales:\n    - lang: de\n      fallback: false\n");
   const auto strict = ckgit::loadDocsSite(root, ckgit::readDocsConfig(root), nullptr);
-  require(strict.translations[0].pages.size() == 2 && !hasPage(strict.translations[0], "docs/b.md"), "fallback: false");
+  require(strict.translations[0].pages.size() == 2 && !hasPage(strict.translations[0], "docs/b.md") &&
+              strict.translations[0].nav.size() == 2,
+          "fallback: false with explicit nav prunes untranslated entries and empty sections");
   // A translation needs its tree; a default page must not sit in its directory.
   write(root / "ckdocs.yml", "version: 1\nsite:\n  title: Docs\ni18n:\n  locales:\n    - lang: fr\n");
   require(contains(loadError(root), "locale 'fr': source directory 'docs/fr' does not exist"), "a missing translation tree");
@@ -462,6 +469,62 @@ void testTreeConfinement() {
   require(contains(refused, "site.logo 'docs/linked/secret.txt' is not a regular file"), "a logo behind a link is refused");
 }
 
+void testDocsP1Regressions() {
+  // CKD-01: standalone site.selector.links[].icon copied & relative on nested pages.
+  {
+    Scratch scratch;
+    const auto& root = scratch.root;
+    write(root / "ckdocs.yml",
+          "version: 1\nsite:\n  title: Docs\n"
+          "  selector:\n    links:\n      - title: External\n        url: https://example.test/\n        icon: images/ext.svg\n"
+          "search: true\n");
+    write(root / "images/ext.svg", "<svg/>");
+    write(root / "docs/README.md", "# Home\n");
+    write(root / "docs/sub/page.md", "---\nsidebar: false\n---\n# Nested\n\n## Section\n\nText.\n");
+    const auto model = ckgit::loadDocsSite(root, ckgit::readDocsConfig(root), nullptr);
+    const auto site = root / "site";
+    ckgit::buildDocsSite(model, site, ckgit::DocsBuildOptions{}, nullptr);
+    require(fs::exists(site / "images/ext.svg"), "CKD-01: standalone selector icon copied into output");
+    const auto home = slurp(site / "index.html");
+    const auto nested = slurp(site / "sub/page.html");
+    require(contains(home, "src=\"images/ext.svg\""), "CKD-01: root page selector icon src");
+    require(contains(nested, "src=\"../images/ext.svg\""), "CKD-01: nested page selector icon relative src");
+    // CKD-02, CKD-03, CKD-04, CKD-06 shell/script markers.
+    require(contains(nested, ".page.has-outline.outline-only") && contains(nested, "outline-only"),
+            "CKD-02: outline-only sidebar collapse present");
+    require(contains(home, "data-diagram-zoom-out=\"Zoom out\"") &&
+                contains(home, "data-diagram-zoom-reset=\"Reset zoom\"") &&
+                contains(home, "data-diagram-zoom-in=\"Zoom in\"") &&
+                contains(home, ".diagram-dialog img{margin:auto;"),
+            "CKD-03: localized zoom labels and non-clipping dialog CSS");
+    require(contains(home, "__ckdocsAbort") && contains(home, "role=\"listbox\"") &&
+                contains(home, "data-empty-label=") && contains(home, "encPath("),
+            "CKD-04 & CKD-06: AbortController and accessible encoded search");
+  }
+  // CKD-07: portal hreflang URLs use portal config.url without double-prefixing.
+  {
+    Scratch scratch;
+    const auto& root = scratch.root;
+    write(root / "ckdocs.yml",
+          "version: 1\nsite:\n  title: Portal\n  url: https://portal.test/\n"
+          "sites:\n  - id: main\n    title: Main\n    config: main.yml\n");
+    write(root / "main.yml",
+          "version: 1\nsite:\n  title: Main\n  url: https://stale.example/main/\nsource: docs\n"
+          "i18n:\n  locales:\n    - lang: de\n");
+    write(root / "docs/README.md", "# Home\n");
+    write(root / "docs/a.md", "# A\n");
+    write(root / "docs/de/README.md", "# Start\n");
+    write(root / "docs/de/a.md", "# A (DE)\n");
+    const auto portal = ckgit::loadDocsPortal(root, ckgit::readDocsConfig(root), ckgit::DocsPortalOptions{}, nullptr);
+    ckgit::buildDocsPortal(portal, root / "site", ckgit::DocsBuildOptions{}, nullptr);
+    const auto de_a = slurp(root / "site/main/de/a.html");
+    require(contains(de_a, "<link rel=\"alternate\" hreflang=\"en\" href=\"https://portal.test/main/a.html\">") &&
+                contains(de_a, "<link rel=\"alternate\" hreflang=\"de\" href=\"https://portal.test/main/de/a.html\">") &&
+                contains(de_a, "<link rel=\"alternate\" hreflang=\"x-default\" href=\"https://portal.test/main/a.html\">"),
+            "CKD-07: portal hreflang resolves against portal site.url");
+  }
+}
+
 }  // namespace
 
 void testDocsFeatures() {
@@ -473,4 +536,5 @@ void testDocsFeatures() {
   testTranslations();
   testPortalSites();
   testTreeConfinement();
+  testDocsP1Regressions();
 }

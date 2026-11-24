@@ -449,8 +449,15 @@ function showError(text){
 function swap(){
   fetch(location.href,{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()}).then(function(html){
     var doc=new DOMParser().parseFromString(html,'text/html'),x=window.scrollX,y=window.scrollY;
+    if(window.__ckdocsAbort){try{window.__ckdocsAbort.abort();}catch(e){}}
+    window.__ckdocsAbort=window.AbortController?new AbortController():null;
     document.title=doc.title;
-    var fresh=doc.head.querySelectorAll('style,link[rel=stylesheet]'),stale=document.head.querySelectorAll('style,link[rel=stylesheet]');
+    var lang=doc.documentElement.getAttribute('lang');
+    if(lang)document.documentElement.setAttribute('lang',lang);else document.documentElement.removeAttribute('lang');
+    var dir=doc.documentElement.getAttribute('dir');
+    if(dir)document.documentElement.setAttribute('dir',dir);else document.documentElement.removeAttribute('dir');
+    var headSel='style,link[rel=stylesheet],link[rel=icon],link[rel=alternate],link[rel=describedby],meta[name]';
+    var fresh=doc.head.querySelectorAll(headSel),stale=document.head.querySelectorAll(headSel);
     for(var i=0;i<fresh.length;i++)document.head.appendChild(document.importNode(fresh[i],true));
     for(var j=0;j<stale.length;j++)stale[j].parentNode.removeChild(stale[j]);
     var body=document.importNode(doc.body,true),scripts=body.querySelectorAll('script');
@@ -855,12 +862,23 @@ int run(const std::string& command_name, int argc, char** argv) {
       portal_options.drafts = options.drafts;
       portal = ckgit::loadDocsPortal(root, config, portal_options, &problems);
       watch.trees.push_back(root);  // every site's tree and configuration lives below it
+      for (const auto& [ref, directory] : ref_trees) watch.trees.push_back(directory);
     } else {
       model = ckgit::loadDocsSite(root, config, &problems);
       watch.trees.push_back(model->source.empty() ? root : root / model->source);
+      for (const auto& locale : config.locales) {
+        if (!locale.source.empty()) watch.trees.push_back(root / locale.source);
+      }
       for (const auto& page : model->pages) watch.files.push_back(root / page.source);
+      for (const auto& translation : model->translations) {
+        for (const auto& page : translation.pages) watch.files.push_back(root / page.source);
+      }
       if (!config.logo.empty()) watch.files.push_back(root / config.logo);
+      if (!config.favicon.empty()) watch.files.push_back(root / config.favicon);
       if (!config.stylesheet.empty()) watch.files.push_back(root / config.stylesheet);
+      for (const auto& link : config.selector.links) {
+        if (!link.icon.empty()) watch.files.push_back(root / link.icon);
+      }
     }
 
     ckgit::DocsBuildReport report;

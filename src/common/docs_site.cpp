@@ -1498,20 +1498,31 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, std::vect
     }
   };
   // A translation without a nav of its own follows the default language's,
-  // each page swapped for its translation (or its fallback).
+  // each page swapped for its translation (or its fallback). When fallback is
+  // disabled, untranslated pages (and sections left empty) are pruned instead
+  // of causing a fatal missing-page error.
   std::vector<DocsNavEntry> nav = config.nav;
   if (original != nullptr && nav.empty() && !original->config.nav.empty()) {
+    const bool prune_untranslated = locale != nullptr && !locale->fallback;
     const auto map = [&](auto&& self, std::vector<DocsNavEntry>& entries) -> void {
+      std::vector<DocsNavEntry> kept;
+      kept.reserve(entries.size());
       for (auto& entry : entries) {
         if (!entry.page.empty()) {
           const auto translation = joinPath(model.source, treeRelative(entry.page, original->source));
           const bool is_home = entry.page == original->pages[original->home].source;
           if (is_home) entry.page = model.pages[model.home].source;
           else if (by_source.count(translation) != 0) entry.page = model.pages[by_source[translation]].source;
-          else if (by_source.count(entry.page) == 0) entry.page = translation;  // reported below as missing
+          else if (by_source.count(entry.page) != 0) {}
+          else if (prune_untranslated) entry.page.clear();
+          else entry.page = translation;  // reported below as missing
         }
         self(self, entry.pages);
+        if (!prune_untranslated || !entry.page.empty() || !entry.pages.empty()) {
+          kept.push_back(std::move(entry));
+        }
       }
+      entries = std::move(kept);
     };
     nav = original->config.nav;
     map(map, nav);
@@ -2081,6 +2092,7 @@ struct SiteContext {
   std::string logo_output;        // site-relative path of the copied logo, or ""
   std::string favicon_output;     // site-relative path of the copied browser icon, or ""
   std::string stylesheet_output;  // site-relative path of the copied stylesheet, or ""
+  std::vector<std::string> selector_link_icons;  // standalone site.selector.links[].icon outputs
   std::vector<std::vector<MarkdownHeading>> outlines;  // per page, filled while rendering
   std::string prefix;                   // where the site sits in the output: "" or "<id>/" (and "<lang>/" for a translation)
   const PortalShell* portal = nullptr;  // set when the site is one of a portal's
@@ -2101,7 +2113,8 @@ std::string renderSiteSelector(const DocsPortalModel& portal, std::optional<std:
 // A standalone site can still expose related published sites in the same
 // left-side selector.  Unlike a portal selector these entries are all
 // external, so there is no current site entry or generated-site separator.
-std::string renderStandaloneSiteSelector(const DocsConfig& config, const DocsUiText& ui);
+std::string renderStandaloneSiteSelector(const DocsConfig& config, const std::vector<std::string>& icon_outputs,
+                                         std::string_view from_dir, const DocsUiText& ui);
 
 // Header links, as configured.
 std::string renderHeaderLinks(const std::vector<DocsLink>& links, const DocsUiText& ui);
@@ -2337,7 +2350,7 @@ std::string renderLanguageMenu(const SiteContext& context, const std::string& co
 // (translated, not standing in), plus x-default for the default language.
 std::string renderAlternates(const SiteContext& context, const std::string& counterpart, std::string_view portal_dir) {
   const DocsSiteModel& root = *context.languages;
-  const std::string& base = root.config.url;
+  const std::string& base = context.portal != nullptr ? context.portal->portal->config.url : root.config.url;
   std::string out;
   const auto link = [&](const DocsSiteModel& site, const std::string& prefix, std::string_view hreflang) {
     bool translated = false;
@@ -2434,8 +2447,9 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   if (page != nullptr && !page->page_class.empty()) body_class += " " + page->page_class;
   out += "</head><body class=\"" + escapeHtml(body_class) + "\" data-copy-label=\"" + escapeHtml(ui.copy_code) +
          "\" data-copied-label=\"" + escapeHtml(ui.copied) + "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) +
-         "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\"><a class=\"skip-link\" href=\"#main-content\">" +
-         escapeHtml(ui.skip_to_content) + "</a>";
+         "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\" data-diagram-zoom-out=\"" + escapeHtml(ui.diagram_zoom_out) +
+         "\" data-diagram-zoom-reset=\"" + escapeHtml(ui.diagram_zoom_reset) + "\" data-diagram-zoom-in=\"" + escapeHtml(ui.diagram_zoom_in) +
+         "\"><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
 
   // Header: brand (the portal's, in a portal), the site selector, tabs, links.
   if (portal != nullptr) {
@@ -2452,7 +2466,9 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     out += "<header class=\"site\"><a class=\"brand\" href=\"" + url(model.pages[model.home].output) + "\">";
     if (!context.logo_output.empty()) out += "<img src=\"" + url(context.logo_output) + "\" alt=\"\">";
     out += escapeHtml(model.config.brand.empty() ? model.title : model.config.brand) + "</a>";
-    if (!model.config.selector.links.empty()) out += renderStandaloneSiteSelector(model.config, ui);
+    if (!model.config.selector.links.empty()) {
+      out += renderStandaloneSiteSelector(model.config, context.selector_link_icons, from_dir, ui);
+    }
   }
   out += "<nav class=\"tabs\" aria-label=\"" + escapeHtml(ui.sections) + "\">";
   for (const auto& item : model.nav) {
@@ -2482,9 +2498,10 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
            "\" aria-expanded=\"false\" aria-controls=\"ckdocs-search\" hidden><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">"
            "<circle cx=\"10.5\" cy=\"10.5\" r=\"6.5\"/><path d=\"m16 16 5 5\"/></svg></button>"
            "<input type=\"search\" id=\"ckdocs-search\" name=\"q\" placeholder=\"" + escapeHtml(ui.search) +
-           "\" aria-label=\"" + escapeHtml(ui.search_label) + "\" autocomplete=\"off\" spellcheck=\"false\" hidden data-index=\"" +
+           "\" aria-label=\"" + escapeHtml(ui.search_label) + "\" autocomplete=\"off\" spellcheck=\"false\" data-empty-label=\"" +
+           escapeHtml(ui.search_no_results) + "\" data-error-label=\"" + escapeHtml(ui.search_unavailable) + "\" hidden data-index=\"" +
            url(std::string(kDocsSearchIndexPage)) + "\">"
-           "<div id=\"ckdocs-search-results\" class=\"search-results\" hidden></div>"
+           "<div id=\"ckdocs-search-results\" class=\"search-results\" role=\"listbox\" aria-live=\"polite\" hidden></div>"
            "<noscript><a href=\"" + url(std::string(kDocsSiteIndexPage)) + "\">" + escapeHtml(ui.site_index) + "</a></noscript>"
            "</form><script>" + std::string(kDocsSearchScript) + "</script>";
   }
@@ -2640,15 +2657,19 @@ std::string renderSiteSelector(const DocsPortalModel& portal, std::optional<std:
   return out + "</ul></nav></details>";
 }
 
-std::string renderStandaloneSiteSelector(const DocsConfig& config, const DocsUiText& ui) {
+std::string renderStandaloneSiteSelector(const DocsConfig& config, const std::vector<std::string>& icon_outputs,
+                                         std::string_view from_dir, const DocsUiText& ui) {
   std::string out = "<details class=\"site-select\" style=\"--site-select-icon-size:" +
                     std::to_string(config.selector.icon_size) + "px\"><summary>" +
                     escapeHtml(config.brand.empty() ? config.title : config.brand) +
                     "</summary><nav aria-label=\"" + escapeHtml(ui.documentation_sites) + "\"><ul>";
-  for (const auto& link : config.selector.links) {
-    const std::string icon = link.icon.empty() ? std::string() :
-        "<img class=\"site-select-icon\" src=\"" + escapeHtml(link.icon) +
-        "\" alt=\"\" aria-hidden=\"true\">";
+  for (std::size_t index = 0; index < config.selector.links.size(); ++index) {
+    const auto& link = config.selector.links[index];
+    const std::string& placed = index < icon_outputs.size() ? icon_outputs[index] : std::string();
+    const std::string icon = placed.empty()
+                                 ? std::string()
+                                 : "<img class=\"site-select-icon\" src=\"" + escapeHtml(relativeUrl(from_dir, placed)) +
+                                       "\" alt=\"\" aria-hidden=\"true\">";
     out += "<li><a href=\"" + escapeHtml(link.url) + "\" rel=\"noopener\">" + icon +
            escapeHtml(link.title) + "</a></li>";
   }
@@ -2873,21 +2894,24 @@ std::string searchPageEntryJson(const std::string& title, const std::string& url
 // partial one) until the whole file fits kMaximumDocsSearchIndexBytes.
 // *kept is the number of entries actually kept.
 std::string buildSearchIndexJson(const std::vector<std::string>& page_entries, std::size_t* kept) {
-  const auto render = [&](std::size_t count) {
-    std::string json = "{\"version\":1,\"pages\":[";
-    for (std::size_t index = 0; index < count; ++index) {
-      if (index) json += ',';
-      json += page_entries[index];
-    }
-    json += "]}";
-    return json;
-  };
-  std::size_t count = page_entries.size();
-  std::string json = render(count);
-  while (json.size() > kMaximumDocsSearchIndexBytes && count > 0) {
-    --count;
-    json = render(count);
+  static constexpr std::string_view kPrefix = "{\"version\":1,\"pages\":[";
+  static constexpr std::string_view kSuffix = "]}";
+  std::size_t total = kPrefix.size() + kSuffix.size();
+  std::size_t count = 0;
+  for (const auto& entry : page_entries) {
+    const std::size_t extra = (count > 0 ? 1 : 0) + entry.size();
+    if (total + extra > kMaximumDocsSearchIndexBytes) break;
+    total += extra;
+    ++count;
   }
+  std::string json;
+  json.reserve(total);
+  json.append(kPrefix);
+  for (std::size_t index = 0; index < count; ++index) {
+    if (index) json += ',';
+    json += page_entries[index];
+  }
+  json.append(kSuffix);
   *kept = count;
   return json;
 }
@@ -3149,6 +3173,13 @@ void renderSite(const DocsSiteModel& model, OutputTree& tree, const std::string&
   if (!model.config.logo.empty()) context.logo_output = addAsset(model.config.logo, "site.logo");
   if (!model.config.favicon.empty()) context.favicon_output = addAsset(model.config.favicon, "site.favicon");
   if (!model.config.stylesheet.empty()) context.stylesheet_output = addAsset(model.config.stylesheet, "site.stylesheet");
+  if (portal == nullptr && !model.config.selector.links.empty()) {
+    context.selector_link_icons.reserve(model.config.selector.links.size());
+    for (const auto& link : model.config.selector.links) {
+      context.selector_link_icons.push_back(
+          link.icon.empty() ? std::string() : addAsset(link.icon, "site.selector.links[].icon"));
+    }
+  }
 
   const auto writeFile = [&](const std::string& site_path, const std::string& content) { tree.write(prefix + site_path, content); };
 

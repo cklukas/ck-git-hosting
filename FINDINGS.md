@@ -461,32 +461,32 @@
 
 ## 6. `ckdocs` Static Site Generator Bugs, UX & Accessibility (`CKD-*`)
 
-### `CKD-01` `[ ]` `[P1]` Standalone `site.selector.links[].icon` is never copied and breaks on nested pages
+### `CKD-01` `[x]` `[P1]` Standalone `site.selector.links[].icon` is never copied and breaks on nested pages
 - **Location:** `src/common/docs_site.cpp:2455, 2643-2656, 3149-3151`
 - **Details:** `renderSite()` never calls `addAsset()` for standalone `selector.links[].icon` (only `buildDocsPortal()` does), and `renderStandaloneSiteSelector()` emits raw `link.icon` instead of `relativeUrl(from_dir, icon_output)`.
 - **Fix:** Register standalone selector icons via `addAsset()` and render their `relativeUrl`.
 
-### `CKD-02` `[ ]` `[P1]` Empty 220px left sidebar column on `sidebar: false` / unlisted pages at `>=1180px`
+### `CKD-02` `[x]` `[P1]` Empty 220px left sidebar column on `sidebar: false` / unlisted pages at `>=1180px`
 - **Location:** `src/common/docs_site.cpp:2501-2528`, `include/ckgit/docs_theme.hpp:163-172`
 - **Details:** When a page has no sidebar nav (`sidebar: false` or unlisted) but has `toc: true`, `kDocsUiScript` moves `nav.outline` out of `aside.sidebar` into column 3 and adds `.has-outline`, leaving an empty 220px `<aside class="sidebar"></aside>` in column 1.
 - **Fix:** Remove or collapse `aside.sidebar` (or omit `.sidebar` grid column) when `aside.sidebar` has no remaining child elements after moving `nav.outline`.
 
-### `CKD-03` `[ ]` `[P1]` Mermaid expanded-dialog zoom clips top/left edges & breaks `100%` fit reset
+### `CKD-03` `[x]` `[P1]` Mermaid expanded-dialog zoom clips top/left edges & breaks `100%` fit reset
 - **Location:** `include/ckgit/docs_theme.hpp:97, 198-212`
 - **Details:** `.diagram-dialog picture` uses flexbox `align-items:center; justify-content:center; overflow:auto`, which clips the top and left edges out of the scrollable area when zoomed past `100%`. Clicking `100%` sets `img.style.height='auto'`, breaking fit-to-viewport on tall diagrams. Zoom buttons also lack `aria-label`, `title`, and `DocsUiText` localization.
 - **Fix:** Use `margin: auto` on the `<img>` inside a non-centering scroll container (or `safe center`), restore `height: 100%; width: auto; object-fit: contain` when scale == `100%`, and localize button labels.
 
-### `CKD-04` `[ ]` `[P1]` `ckdocs serve` live-reload `swap()` leaks listeners and breaks `Ctrl+K` / `Escape`
+### `CKD-04` `[x]` `[P1]` `ckdocs serve` live-reload `swap()` leaks listeners and breaks `Ctrl+K` / `Escape`
 - **Location:** `src/ckdocs/main.cpp:446-462`
 - **Details:** Replacing `document.body` and re-running inline `<script>` blocks attaches duplicate `document`/`window` listeners on every hot reload without detaching old ones; also fails to update `<html lang>`/`dir` and `<head>` meta tags.
 - **Fix:** Use an `AbortController` (stored on `window.__ckdocsAbort`) torn down before re-executing scripts on `swap()`, and sync `<html lang>`/`dir` and `<title>`.
 
-### `CKD-05` `[ ]` `[P1]` `ckdocs serve` file watcher misses `favicon`, selector icons, external i18n trees, and `--ref-tree`
+### `CKD-05` `[x]` `[P1]` `ckdocs serve` file watcher misses `favicon`, selector icons, external i18n trees, and `--ref-tree`
 - **Location:** `src/ckdocs/main.cpp:853-860`
 - **Details:** Single-site watch omits `config.favicon`, `selector.links[].icon`, and `i18n.locales[].source` outside `model->source`; portal mode omits `--ref-tree REF=DIR` paths.
 - **Fix:** Add all referenced asset files, locale source trees, and `--ref-tree` directories to the watch set.
 
-### `CKD-06` `[ ]` `[P1]` Search index links unencoded; landing pages unsearchable by title; O(N²) truncation
+### `CKD-06` `[x]` `[P1]` Search index links unencoded; landing pages unsearchable by title; O(N²) truncation
 - **Location:** `include/ckgit/docs_theme.hpp:238-324`, `src/common/docs_site.cpp:2875-2893, 3361, 3374-3379`
 - **Details:**
   - `page.output` and `s.anchor` are concatenated raw into `link.href` (breaks on spaces/`%`/`#`/`?`).
@@ -496,7 +496,7 @@
   - `buildSearchIndexJson()` re-serializes the full multi-MiB JSON on every trim iteration (O(N²)).
 - **Fix:** Percent-encode output/anchor paths, allow title-only matching on landing pages, close dropdown on same-page `Enter`, show "No results" / fetch error state with ARIA roles, and track serialized byte size incrementally.
 
-### `CKD-07` `[ ]` `[P1]` i18n `hreflang` URLs broken in portals & `fallback: false` + explicit `nav` fatal trap
+### `CKD-07` `[x]` `[P1]` i18n `hreflang` URLs broken in portals & `fallback: false` + explicit `nav` fatal trap
 - **Location:** `src/common/docs_site.cpp:1503-1518, 2338-2354`
 - **Details:** `renderAlternates()` reads `root.config.url` instead of `portal->portal->config.url` (degrading to relative URLs or double-prefixing `<id>/`). Locales with `fallback: false` inheriting explicit default `nav:` throw a fatal `siteError` on untranslated entries instead of pruning them.
 - **Fix:** Resolve canonical base URL from the portal config when inside a portal, and skip untranslated nav entries cleanly when `fallback: false`.
@@ -548,17 +548,17 @@
 
 ## 7. Documentation Drift, Contradictions & Onboarding Friction (`DOC-*`)
 
-### `DOC-01` `[ ]` `[P1]` `README.md` falsely advertises `?diff=split` (returns `404`) and `cgroups`
+### `DOC-01` `[x]` `[P1]` `README.md` falsely advertises `?diff=split` (returns `404`) and `cgroups`
 - **Location:** `README.md:19, 21` vs. `src/common/web/dashboard.cpp:121`, `src/common/http_router.cpp:125`, `src/common/ci_runner.cpp`
 - **Details:** Side-by-side diff is a pure-CSS checkbox (`#diff-split`), not `?diff=split` (any `?` returns `404`). Linux CI uses namespaces + `RLIMIT_CORE`/`RLIMIT_FSIZE`, with zero `cgroup` usage.
 - **Fix:** Correct both claims in `README.md`.
 
-### `DOC-02` `[ ]` `[P1]` `docs/operations/releases.md` instructs `git push origin :refs/tags/...` which fails
+### `DOC-02` `[x]` `[P1]` `docs/operations/releases.md` instructs `git push origin :refs/tags/...` which fails
 - **Location:** `docs/operations/releases.md:28-29` vs. `src/common/repository_store.cpp:144`
 - **Details:** Uses `origin` instead of `ckgit` and instructs remote tag deletion, which `receive.denyDeletes=true` blocks on every hosted repo.
 - **Fix:** Document the real remote name (`ckgit`) and the actual admin procedure for deleting a tag/release.
 
-### `DOC-03` `[ ]` `[P1]` `docs/operations/06-ci-yml-reference.md` falsely claims `>` and `|-`/`|+` YAML scalars are rejected
+### `DOC-03` `[x]` `[P1]` `docs/operations/06-ci-yml-reference.md` falsely claims `>` and `|-`/`|+` YAML scalars are rejected
 - **Location:** `docs/operations/06-ci-yml-reference.md:90-95` vs. `src/common/yaml_subset.cpp:197-198, 249`
 - **Details:** `yaml_subset.cpp` explicitly supports `|`, `|-`, `|+`, `>`, `>-`, `>+`.
 - **Fix:** Update the YAML subset table to accurately reflect supported block scalar styles.
