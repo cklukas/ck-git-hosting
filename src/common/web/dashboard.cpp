@@ -305,7 +305,13 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     response.body = renderProjectDetail(project); return response;
   }
   if (route.kind != RouteKind::kRaw && (empty || (project.indexing && project.head_id.empty()))) {
-    response.status = empty ? 404 : 503;
+    if (project.indexing && project.head_id.empty()) {
+      response.status = 503;
+    } else if (route.kind == RouteKind::kBlob || route.kind == RouteKind::kSource ||
+               route.kind == RouteKind::kCommit || route.kind == RouteKind::kDay ||
+               (route.kind == RouteKind::kTree && !route.path.empty())) {
+      response.status = 404;
+    }
     response.body = renderProjectDetail(project);
     return response;
   }

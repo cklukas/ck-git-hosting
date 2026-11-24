@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/process.hpp"
+#include "ckgit/validation.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -238,4 +240,50 @@ void testCliHelp() {
     require(completion.standard_output.find("--dashboard-url") == std::string::npos,
             "a hidden option should not appear in completion");
   }
+
+  // CLI-12: doctor --timeout validation, duplicate single-value options, ci help accuracy, zsh _files guard.
+  expectError({"doctor", "--timeout", "0"}, "--timeout must be a number from 1 to 60", " doctor");
+  expectError({"doctor", "--timeout", "61"}, "--timeout must be a number from 1 to 60", " doctor");
+  require(!ckgit::prepareClientInvocation({"doctor", "--timeout", "15"}).exit_code,
+          "doctor --timeout should accept values between 1 and 60");
+  expectError({"publish", "--config", "/tmp/a", "--config", "/tmp/b"},
+              "--config may be given only once", " publish");
+  const auto ci_help = ckgit::clientHelp({"ci"});
+  require(ci_help.find("rerun") == std::string::npos &&
+              ci_help.find("trigger") == std::string::npos &&
+              ci_help.find("secrets") == std::string::npos,
+          "ci help must not advertise nonexistent commands");
+  const auto missing_sub = ckgit::prepareClientInvocation({"ci", "--project", "status"});
+  require(missing_sub.exit_code == 2 &&
+              missing_sub.standard_error.find("--project requires NAME") != std::string::npos,
+          "ci --project status should report missing option value rather than treating status as value");
+  const auto zsh_comp = ckgit::prepareClientInvocation({"completion", "zsh"});
+  require(zsh_comp.standard_output.find("if ((in_help)); then") != std::string::npos &&
+              zsh_comp.standard_output.find("if [[ $PREFIX != -* && $in_help == 0 ]]; then _files; fi") != std::string::npos,
+          "zsh completion should restrict help completion to subcommands and guard _files");
+
+  // CLI-13: branch validation & shared SSH target validator.
+  require(!ckgit::isValidBranchName("@"), "bare @ is not a valid branch name");
+  require(!ckgit::isValidBranchName(".hidden"), "leading-dot branch component is invalid");
+  require(!ckgit::isValidBranchName("a/.hidden"), "nested leading-dot branch component is invalid");
+  require(ckgit::isValidBranchName("feature/v1.0"), "normal slash-bearing branch is valid");
+  require(ckgit::isValidSshTarget("git@example.com") && ckgit::isValidSshTarget("my-host") &&
+              ckgit::isValidSshTarget("admin@192.168.1.10"),
+          "valid SSH targets should be accepted");
+  require(!ckgit::isValidSshTarget("-bad") && !ckgit::isValidSshTarget("user@-bad") &&
+              !ckgit::isValidSshTarget("a@@b") && !ckgit::isValidSshTarget("host/path") &&
+              !ckgit::isValidSshTarget(".leading") && !ckgit::isValidSshTarget("trailing."),
+          "malformed or option-like SSH targets should be rejected");
+
+  // CLI-14: runProcess rejects embedded NUL bytes.
+  bool rejected_nul = false;
+  try {
+    std::string bad = "echo";
+    bad.push_back('\0');
+    bad += "x";
+    (void)ckgit::runProcess({bad}, std::chrono::milliseconds(1000), 1024);
+  } catch (const std::invalid_argument&) {
+    rejected_nul = true;
+  }
+  require(rejected_nul, "runProcess should reject embedded NUL bytes in arguments");
 }

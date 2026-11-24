@@ -28,6 +28,18 @@ struct Handle {
   void close() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(std::exchange(value, nullptr)); }
 };
 
+void duplicateStdHandleOrNul(DWORD which, Handle& target, bool read_access, const char* context) {
+  const auto source = GetStdHandle(which);
+  if (source && source != INVALID_HANDLE_VALUE &&
+      DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &target.value, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+    return;
+  }
+  SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+  target.value = CreateFileW(L"NUL", read_access ? GENERIC_READ : GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+  if (target.value == INVALID_HANDLE_VALUE) fail(context);
+}
+
 void verifyLpacAccess(HANDLE token) {
   // TokenIsLessPrivilegedAppContainer is present in the SDK but the Win32
   // query returns ERROR_INVALID_PARAMETER on supported Windows builds.
@@ -148,8 +160,7 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
   Handle error;
   HANDLE stderr_handle = write.value;
   if (options.inherit_stderr) {
-    if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(),
-                         &error.value, 0, TRUE, DUPLICATE_SAME_ACCESS)) fail("duplicate stderr");
+    duplicateStdHandleOrNul(STD_ERROR_HANDLE, error, false, "duplicate stderr");
     stderr_handle = error.value;
   }
   std::vector<HANDLE> inherited{input.value, write.value};
@@ -515,8 +526,8 @@ int execProcess(const std::vector<std::string>& requested) {
   const std::array<DWORD, 3> identifiers{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
   std::array<HANDLE, 3> inherited{};
   for (std::size_t i = 0; i < standard.size(); ++i) {
-    if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(identifiers[i]), GetCurrentProcess(),
-        &standard[i].value, 0, TRUE, DUPLICATE_SAME_ACCESS)) fail("duplicate shim standard handle");
+    duplicateStdHandleOrNul(identifiers[i], standard[i], identifiers[i] == STD_INPUT_HANDLE,
+                            "duplicate shim standard handle");
     inherited[i] = standard[i].value;
   }
   Attributes attributes;
@@ -579,8 +590,8 @@ struct ProcessStream::State {
 };
 ProcessStream::ProcessStream(const std::vector<std::string>& requested) : state_(std::make_unique<State>()) {
   const auto arguments = selectedProcessArguments(requested);
+  if (arguments.empty() || arguments.front().empty()) throw std::invalid_argument("empty stream command");
   auto command = commandLine(arguments);
-  if (arguments.empty()) throw std::invalid_argument("empty stream command");
   const auto application = executable(arguments.front());
   Handle token;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) fail("query stream owner");
@@ -618,8 +629,7 @@ ProcessStream::ProcessStream(const std::vector<std::string>& requested) : state_
   Handle child_output, child_error;
   if (!CreatePipe(&state_->output.value, &child_output.value, &security, 0) ||
       !SetHandleInformation(state_->output.value, HANDLE_FLAG_INHERIT, 0)) fail("create stream output");
-  if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(),
-      &child_error.value, 0, TRUE, DUPLICATE_SAME_ACCESS)) fail("duplicate stream stderr");
+  duplicateStdHandleOrNul(STD_ERROR_HANDLE, child_error, false, "duplicate stream stderr");
   std::array<HANDLE, 3> inherited{child_input.value, child_output.value, child_error.value};
   Attributes attributes;
   if (!UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,

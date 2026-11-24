@@ -33,7 +33,7 @@ namespace {
 // Children currently owned by runProcess, visible to the async-signal-safe
 // forwarding handler. Four HTTP workers, one index worker and the control
 // thread can spawn concurrently; leave room for administrative child calls.
-constexpr std::size_t kActiveChildSlots = 16;
+constexpr std::size_t kActiveChildSlots = 64;
 std::atomic<pid_t> active_children[kActiveChildSlots]{};
 
 void registerActiveChild(pid_t child) {
@@ -142,6 +142,11 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   const auto& options = selected_options ? *selected_options : requested_options;
   if (arguments.empty() || arguments.front().empty()) {
     throw std::invalid_argument("cannot run an empty command");
+  }
+  for (const auto& argument : arguments) {
+    if (argument.find('\0') != std::string::npos) {
+      throw std::invalid_argument("NUL in process argument");
+    }
   }
 
   std::vector<std::string> environment;
@@ -263,7 +268,11 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
           pipe_open = false;
         }
         if (!child_reaped) {
-          waitpid(child, &child_status, 0);
+          pid_t done = -1;
+          do {
+            done = waitpid(child, &child_status, 0);
+          } while (done < 0 && errno == EINTR);
+          if (done < 0) child_status = 0;
           child_reaped = true;
         }
         break;
@@ -340,6 +349,8 @@ ManagedProcess::ManagedProcess(const std::vector<std::string>& requested) : stat
     argv.push_back(const_cast<char*>(argument.c_str()));
   }
   argv.push_back(nullptr);
+  const long open_max = sysconf(_SC_OPEN_MAX);
+  const int close_limit = open_max > 3 ? static_cast<int>(std::min<long>(open_max, 65536)) : 4096;
   const auto child = fork();
   if (child < 0) throw std::runtime_error("could not start background process");
   if (child == 0) {
@@ -347,6 +358,7 @@ ManagedProcess::ManagedProcess(const std::vector<std::string>& requested) : stat
     const int input = open("/dev/null", O_RDONLY);
     if (input < 0 || dup2(input, STDIN_FILENO) < 0) _exit(127);
     if (input != STDIN_FILENO) close(input);
+    for (int fd = STDERR_FILENO + 1; fd < close_limit; ++fd) close(fd);
     execvp(argv.front(), argv.data());
     _exit(127);
   }
@@ -378,8 +390,9 @@ void ManagedProcess::stop() noexcept {
   } catch (...) {}
   signalProcessTree(state_->child, SIGKILL, true);
   int status = 0;
-  while (waitpid(state_->child, &status, 0) < 0 && errno == EINTR) {}
-  state_->exit = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + SIGKILL;
+  pid_t done = -1;
+  do { done = waitpid(state_->child, &status, 0); } while (done < 0 && errno == EINTR);
+  state_->exit = done < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + SIGKILL;
   unregisterActiveChild(state_->child);
 }
 
@@ -387,6 +400,11 @@ int spawnAttachedProcess(const std::vector<std::string>& requested) {
   const auto arguments = selectedProcessArguments(requested);
   if (arguments.empty() || arguments.front().empty()) {
     throw std::invalid_argument("cannot run an empty command");
+  }
+  for (const auto& argument : arguments) {
+    if (argument.find('\0') != std::string::npos) {
+      throw std::invalid_argument("NUL in process argument");
+    }
   }
   std::vector<char*> argv;
   argv.reserve(arguments.size() + 1);

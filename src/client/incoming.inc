@@ -317,7 +317,7 @@ int incomingOne(const ckgit::RepositoryAudit& original, const std::string& proje
       std::cout << "  Downloading from server ...\n" << std::flush;
       const TransferSshGuard ssh_guard(audit.path);
       const auto result = ckgit::runProcess(command, transferOptions());
-      if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
+      if (result.exit_code != 0 || result.timed_out) {
         throw std::runtime_error("fetch failed; working files and local branches were not updated (" +
                                  describeProcessFailure(result, kTransferTimeout) + ")");
       }

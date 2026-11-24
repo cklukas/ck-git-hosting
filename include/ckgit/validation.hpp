@@ -11,6 +11,9 @@
 
 namespace ckgit {
 bool isValidSshCloneTarget(std::string_view value);
+// An SSH host alias or user@host target (max 255 bytes, no leading '-', no
+// leading/trailing '.' on the host part, ASCII letters/digits/._-).
+bool isValidSshTarget(std::string_view value);
 
 
 // First-release repository names are deliberately a narrow, portable subset.

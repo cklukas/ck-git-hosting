@@ -70,16 +70,7 @@ bool isValidRemoteName(std::string_view value) {
 }
 
 bool isValidWebHost(std::string_view value) {
-  if (value.empty() || value.size() > 255) return false;
-  const auto at = value.find('@');
-  const auto safe = [](std::string_view part, bool host) {
-    return !part.empty() && part.front() != '-' &&
-        std::all_of(part.begin(), part.end(), [host](unsigned char c) {
-          return std::isalnum(c) != 0 || c == '-' || c == '_' || (host && c == '.');
-        });
-  };
-  return (at == std::string_view::npos || safe(value.substr(0, at), false)) &&
-      safe(value.substr(at == std::string_view::npos ? 0 : at + 1), true);
+  return isValidSshTarget(value);
 }
 
 [[noreturn]] void configError(const std::filesystem::path& path, std::size_t line,

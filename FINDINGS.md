@@ -423,7 +423,7 @@
 - **Details:** Non-blocking `connect()` on Linux `AF_UNIX` returns `EAGAIN` (not `EINPROGRESS`) when the listen backlog is full, throwing immediately; `MSG_NOSIGNAL` is used without `#ifdef` / `SO_NOSIGPIPE` guard for macOS/BSD.
 - **Fix:** Treat `EAGAIN` identically to `EINPROGRESS` with bounded retry/poll, and guard `MSG_NOSIGNAL` / set `SO_NOSIGPIPE`.
 
-### `CLI-11` `[ ]` `[P2]` Client command bugs: trailing slash in `clone`, `web` exit code, `incoming` truncation, `ci show`/`log`/`lint`
+### `CLI-11` `[x]` `[P2]` Client command bugs: trailing slash in `clone`, `web` exit code, `incoming` truncation, `ci show`/`log`/`lint`
 - **Location:** `src/client/main.cpp:1203, 2453-2456`, `src/client/incoming.inc:321`, `src/client/ci.inc:463, 651-684, 846-867`, `src/client/open.inc:45-52, 94`
 - **Details:**
   - `ckgit clone proj /tmp/proj/` fails because `parent_path()` returns `/tmp/proj`.
@@ -435,7 +435,7 @@
   - `openPagePath` overwrites `error` on second `weakly_canonical`.
 - **Fix:** Normalize trailing slashes in `clone`, return non-zero on unexpected tunnel exit, handle `output_truncated` and `Pending` wait cleanly, strip `\r` in `readLintWorkflow`, and check both `weakly_canonical` calls.
 
-### `CLI-12` `[ ]` `[P2]` `cli_help.cpp` parser, help text, dead fallbacks, and zsh completion defects
+### `CLI-12` `[x]` `[P2]` `cli_help.cpp` parser, help text, dead fallbacks, and zsh completion defects
 - **Location:** `src/common/cli_help.cpp:119, 225, 483-552, 670-686, 712-726`, `src/client/main.cpp:1180-1873`
 - **Details:**
   - Help text (`cli_help.cpp:225`) advertises nonexistent `ckgit-admin` `rerun`/`trigger`/`secrets` commands.
@@ -445,12 +445,12 @@
   - Stale fallback usage strings in `src/client/main.cpp:1180-1873` falsely show `--config` as required.
 - **Fix:** Fix subcommand option scanning, reject duplicate single-value flags, validate `--timeout` as `{1, 60}`, fix zsh completion, align help text with real commands, and delete dead fallback usage strings.
 
-### `CLI-13` `[ ]` `[P2]` `validation.cpp` branch-name gaps & four divergent SSH target validators
+### `CLI-13` `[x]` `[P2]` `validation.cpp` branch-name gaps & four divergent SSH target validators
 - **Location:** `src/common/validation.cpp:10-22, 101-129`, `src/common/client_config.cpp:45-62`, `src/common/cli_help.cpp:406-418`, `src/client/main.cpp:2186-2199`
 - **Details:** `isValidBranchName` misses bare `"@"` and leading-dot components (`.foo`, `a/.b`); four separate SSH target validators disagree slightly.
 - **Fix:** Tighten `isValidBranchName` and consolidate SSH target validation into one shared helper in `validation.cpp`.
 
-### `CLI-14` `[ ]` `[P2]` POSIX & Windows process-spawning edge cases (`process.cpp`, `process_windows.cpp`)
+### `CLI-14` `[x]` `[P2]` POSIX & Windows process-spawning edge cases (`process.cpp`, `process_windows.cpp`)
 - **Location:** `src/common/process.cpp:36, 221, 266, 343-355, 381-382, 393`, `src/common/process_windows.cpp:151, 518, 583, 621`
 - **Details:**
   - POSIX `runProcess` timeout `waitpid` does not retry `EINTR` (can leak zombie and return exit `0`); `runProcess`/`spawnAttachedProcess` don't reject embedded `\0` in args; `ManagedProcess` lacks `CLOEXEC` and reports exit `0` on `ECHILD`; `active_children` drops tracking above 16 children.

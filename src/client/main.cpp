@@ -1240,19 +1240,25 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
     } else if (!positional_only && arguments[index] == "--config" && index + 1 < arguments.size()) {
       config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else if (!positional_only && !arguments[index].empty() && arguments[index].front() == '-') {
-      std::cerr << "ckgit: usage: ckgit clone --config PATH NAME [DESTINATION]\n";
+      std::cerr << "ckgit: usage: ckgit clone [--config PATH] NAME [DESTINATION]\n";
       return kUsage;
     } else {
       positional.push_back(arguments[index]);
     }
   }
   if (positional.empty() || positional.size() > 2 || !ckgit::isValidProjectName(positional.front())) {
-    std::cerr << "ckgit: usage: ckgit clone --config PATH NAME [DESTINATION]\n";
+    std::cerr << "ckgit: usage: ckgit clone [--config PATH] NAME [DESTINATION]\n";
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  const std::filesystem::path destination =
-      ckgit::pathFromUtf8(positional.size() == 2 ? positional[1] : positional[0]);
+  std::string raw_destination = positional.size() == 2 ? positional[1] : positional[0];
+  while (raw_destination.size() > 1 && (raw_destination.back() == '/' || raw_destination.back() == '\\')) {
+#ifdef _WIN32
+    if (raw_destination.size() == 3 && raw_destination[1] == ':') break;
+#endif
+    raw_destination.pop_back();
+  }
+  const std::filesystem::path destination = ckgit::pathFromUtf8(raw_destination);
   if (destination.empty()) {
     std::cerr << "ckgit: clone destination is required\n";
     return kUsage;
@@ -1347,13 +1353,13 @@ int createCommand(const std::vector<std::string>& arguments) {
                !project_name.has_value()) {
       project_name.emplace(arguments[index]);
     } else {
-      std::cerr << "ckgit: usage: ckgit create --config PATH NAME [--default-branch BRANCH]\n";
+      std::cerr << "ckgit: usage: ckgit create [--config PATH] NAME [--default-branch BRANCH]\n";
       return kUsage;
     }
   }
   if (!project_name.has_value() || !ckgit::isValidProjectName(*project_name) ||
       !ckgit::isValidBranchName(branch)) {
-    std::cerr << "ckgit: usage: ckgit create --config PATH NAME [--default-branch BRANCH]\n";
+    std::cerr << "ckgit: usage: ckgit create [--config PATH] NAME [--default-branch BRANCH]\n";
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
@@ -1685,7 +1691,7 @@ int publishCommand(const std::vector<std::string>& arguments) {
     } else if (!arguments[index].empty() && arguments[index].front() != '-' && !repository_path.has_value()) {
       repository_path = ckgit::pathFromUtf8(arguments[index]);
     } else {
-      std::cerr << "ckgit: usage: ckgit publish --config PATH [--name NAME] [--branch NAME ...] [--no-tags] "
+      std::cerr << "ckgit: usage: ckgit publish [--config PATH] [--name NAME] [--branch NAME ...] [--no-tags] "
                    "[--replace-checkout] [--yes] [--dry-run] [REPOSITORY-OR-FOLDER]\n";
       return kUsage;
     }
@@ -1797,7 +1803,7 @@ int registerCommand(const std::vector<std::string>& arguments) {
     } else if (arguments[index] == "--replace-checkout") {
       replace_checkout = true;
     } else {
-      std::cerr << "ckgit: usage: ckgit register --config PATH [--repo PATH] [--replace-checkout]\n";
+      std::cerr << "ckgit: usage: ckgit register [--config PATH] [--repo PATH] [--replace-checkout]\n";
       return kUsage;
     }
   }
@@ -1932,7 +1938,7 @@ int syncCommand(const std::vector<std::string>& arguments) {
     } else if (arguments[index] == "--replace-checkout") {
       replace_checkout = true;
     } else {
-      std::cerr << "ckgit: usage: ckgit sync --config PATH [--repo PATH] [--scan] [--replace-checkout] [--dry-run]\n";
+      std::cerr << "ckgit: usage: ckgit sync [--config PATH] [--repo PATH] [--scan] [--replace-checkout] [--dry-run]\n";
       return kUsage;
     }
   }
@@ -2249,18 +2255,7 @@ class DoctorSignals {
 };
 
 bool isValidSshTarget(std::string_view target) {
-  const std::size_t at = target.find('@');
-  const std::string_view user = at == std::string_view::npos ? std::string_view{} : target.substr(0, at);
-  const std::string_view host = at == std::string_view::npos ? target : target.substr(at + 1);
-  const auto safe = [](std::string_view value, bool allow_dot) {
-    return !value.empty() && value.size() <= 255 && value.front() != '-' &&
-           std::all_of(value.begin(), value.end(), [allow_dot](unsigned char character) {
-             return std::isalnum(character) != 0 || character == '-' || character == '_' ||
-                    (allow_dot && character == '.');
-           });
-  };
-  return (at == std::string_view::npos || safe(user, false)) && safe(host, true) &&
-         target.find('@', at == std::string_view::npos ? 0 : at + 1) == std::string_view::npos;
+  return ckgit::isValidSshTarget(target);
 }
 
 net::Socket loopbackSocket() {
@@ -2545,7 +2540,8 @@ int webCommand(const std::vector<std::string>& arguments, const std::string& pag
     }
     if (childHasExited(child, &status)) {
       std::cerr << "ckgit: the tunnel was closed by ssh\n";
-      return childExitCode(status) == 0 ? 0 : childExitCode(status);
+      const int code = childExitCode(status);
+      return code == 0 ? 1 : code;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }

@@ -460,7 +460,7 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   const std::uint64_t now = report.server_epoch_seconds;
   const auto display = ckgit::ciRunDisplayAt(run, now);
   const bool workflow = jobs && !jobs->jobs.empty();
-  const bool running_step = display.name == "running" && jobs && !workflow;
+  const bool running_step = display.name == "running" && !workflow;
   if (options.json) {
     std::cout << "{\"schema_version\":1,\"project\":\"" << *project << "\",\"server_epoch\":" << now
               << ",\"run\":" << ciRunJson(run, run.steps.size(), now) << ",\"detail\":\"" << jsonText(run.detail)
@@ -652,7 +652,25 @@ int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
     std::uint64_t offset = 0;
     bool ended = false;
     while (true) {
-      const auto chunk = fetchCiLogChunk(config, *project, run_id, step, offset);
+      ckgit::CiLogChunk chunk;
+      try {
+        chunk = fetchCiLogChunk(config, *project, run_id, step, offset);
+      } catch (const ControlReplyError& error) {
+        if (options.follow && error.code() == "nolog") {
+          report = fetchCiRun(config, *project, run_id);
+          const bool live = ckgit::ciRunDisplayAt(report.run, report.server_epoch_seconds).active;
+          if (live && step == report.run.steps.size()) {
+            std::this_thread::sleep_for(kCiLogFollowInterval);
+            continue;
+          }
+          if (!explicit_step && !live && report.run.steps.empty()) {
+            std::cerr << "ckgit: run " << run_id << " ran no steps (" << ckgit::ciRunStatusName(report.run.status)
+                      << (report.run.detail.empty() ? "" : ": " + terminalText(report.run.detail)) << ")\n";
+            return 1;
+          }
+        }
+        throw;
+      }
       std::cout.write(chunk.bytes.data(), static_cast<std::streamsize>(chunk.bytes.size()));
       std::cout.flush();
       offset += chunk.bytes.size();
@@ -841,6 +859,15 @@ std::pair<std::string, std::string> readLintWorkflow(const CiOptions& options) {
   std::string top_line = top.output.substr(0, top.output.find('\n'));
   while (!top_line.empty() && top_line.back() == '\r') top_line.pop_back();
   const std::filesystem::path repository = ckgit::pathFromUtf8(top_line);
+  const auto stripCr = [](std::string text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+      if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+      out.push_back(text[i]);
+    }
+    return out;
+  };
   if (!options.rev.has_value()) {
     const std::filesystem::path workflow = repository / ".ckgit" / "ci.yml";
     std::ifstream file(workflow, std::ios::binary);
@@ -848,7 +875,7 @@ std::pair<std::string, std::string> readLintWorkflow(const CiOptions& options) {
     std::string content(ckgit::kMaximumCiWorkflowBytes + 1, '\0');
     file.read(content.data(), static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<std::size_t>(file.gcount()));
-    return {content, ckgit::pathToUtf8(workflow)};
+    return {stripCr(std::move(content)), ckgit::pathToUtf8(workflow)};
   }
   const auto commit = ckgit::runProcess(
       {"git", "-C", ckgit::pathToUtf8(repository), "rev-parse", "--verify", "--quiet", *options.rev + "^{commit}"});
@@ -862,11 +889,14 @@ std::pair<std::string, std::string> readLintWorkflow(const CiOptions& options) {
   blob_options.output_limit = ckgit::kMaximumCiWorkflowBytes + 1;
   const auto blob = ckgit::runProcess(
       {"git", "-C", ckgit::pathToUtf8(repository), "cat-file", "blob", commit_id + ":.ckgit/ci.yml"}, blob_options);
+  if (blob.timed_out) {
+    throw std::runtime_error("reading .ckgit/ci.yml at " + *options.rev + " timed out");
+  }
   if (blob.exit_code != 0 && !blob.output_truncated) {
     throw std::runtime_error("commit " + commit_id.substr(0, 12) + " (" + *options.rev +
                              ") has no .ckgit/ci.yml; a push of it would be recorded as skipped");
   }
-  return {blob.output, ".ckgit/ci.yml at " + *options.rev + " (" + commit_id.substr(0, 12) + ")"};
+  return {stripCr(blob.output), ".ckgit/ci.yml at " + *options.rev + " (" + commit_id.substr(0, 12) + ")"};
 }
 
 // Shows the lines around a parse error that names one, `(line N)`.

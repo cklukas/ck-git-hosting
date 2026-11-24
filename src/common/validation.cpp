@@ -21,6 +21,23 @@ bool isValidSshCloneTarget(std::string_view value) {
   return safe(value.substr(0, at)) && safe(value.substr(at + 1));
 }
 
+bool isValidSshTarget(std::string_view value) {
+  if (value.empty() || value.size() > 255) return false;
+  const auto at = value.find('@');
+  if (at != std::string_view::npos && value.find('@', at + 1) != std::string_view::npos) return false;
+  const auto safe = [](std::string_view part, bool host) {
+    if (part.empty() || part.size() > 255 || part.front() == '-') return false;
+    if (host && (part.front() == '.' || part.back() == '.')) return false;
+    return std::all_of(part.begin(), part.end(), [host](unsigned char byte) {
+      return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+             (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' ||
+             (host && byte == '.');
+    });
+  };
+  if (at == std::string_view::npos) return safe(value, true);
+  return safe(value.substr(0, at), false) && safe(value.substr(at + 1), true);
+}
+
 
 namespace {
 
@@ -104,7 +121,7 @@ bool isValidSha256Hex(std::string_view digest) {
 }
 
 bool isValidBranchName(std::string_view branch) {
-  if (branch.empty() || branch.size() > 255 || branch.front() == '-' || branch.front() == '/' ||
+  if (branch.empty() || branch == "@" || branch.size() > 255 || branch.front() == '-' || branch.front() == '/' ||
       branch.back() == '/' || branch.back() == '.' || branch.find("..") != std::string_view::npos ||
       branch.find("@{") != std::string_view::npos || branch.find("//") != std::string_view::npos) {
     return false;
@@ -121,7 +138,7 @@ bool isValidBranchName(std::string_view branch) {
     const std::size_t slash = branch.find('/', start);
     const std::string_view component =
         branch.substr(start, slash == std::string_view::npos ? branch.size() - start : slash - start);
-    if (component.empty() || component == "." ||
+    if (component.empty() || component.front() == '.' ||
         (component.size() >= 5 && component.substr(component.size() - 5) == ".lock")) {
       return false;
     }
