@@ -5,6 +5,8 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -49,16 +51,57 @@ void runGitOrThrow(const std::vector<std::string>& command, std::string_view act
   }
 }
 
-class ScopedUmask {
- public:
-  ScopedUmask() : old_mask_(umask(0027)) {}
-  ~ScopedUmask() { umask(old_mask_); }
+void applyHostedRepositoryModes(const std::filesystem::path& repository) {
+  if (chmod(repository.c_str(), 0750) != 0) {
+    throw std::runtime_error("could not set repository mode: " + std::string(std::strerror(errno)));
+  }
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(repository)) {
+    const auto status = entry.symlink_status();
+    if (std::filesystem::is_symlink(status)) {
+      throw std::runtime_error("unexpected symbolic link in newly created repository");
+    }
+    const mode_t mode = std::filesystem::is_directory(status) ? 0750 : 0640;
+    if (chmod(entry.path().c_str(), mode) != 0) {
+      throw std::runtime_error("could not set repository entry mode: " + std::string(std::strerror(errno)));
+    }
+  }
+}
 
-  ScopedUmask(const ScopedUmask&) = delete;
-  ScopedUmask& operator=(const ScopedUmask&) = delete;
+bool renameExclusiveAt(int from_dir, const char* from_name, int to_dir, const char* to_name) {
+#if defined(__APPLE__)
+  return renameatx_np(from_dir, from_name, to_dir, to_name, RENAME_EXCL) == 0;
+#elif defined(__linux__)
+  if (renameat2(from_dir, from_name, to_dir, to_name, RENAME_NOREPLACE) == 0) return true;
+  if (errno != ENOSYS && errno != EINVAL) return false;
+  if (mkdirat(to_dir, to_name, 0700) != 0) return false;
+  if (renameat(from_dir, from_name, to_dir, to_name) != 0) {
+    const int saved = errno;
+    unlinkat(to_dir, to_name, AT_REMOVEDIR);
+    errno = saved;
+    return false;
+  }
+  return true;
+#else
+  if (mkdirat(to_dir, to_name, 0700) != 0) return false;
+  if (renameat(from_dir, from_name, to_dir, to_name) != 0) {
+    const int saved = errno;
+    unlinkat(to_dir, to_name, AT_REMOVEDIR);
+    errno = saved;
+    return false;
+  }
+  return true;
+#endif
+}
 
- private:
-  mode_t old_mask_;
+struct StagedRepository {
+  std::filesystem::path path;
+  bool published = false;
+  ~StagedRepository() {
+    if (!published && !path.empty()) {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  }
 };
 
 std::optional<std::filesystem::path> validatedHookDirectory(
@@ -133,23 +176,57 @@ std::filesystem::path createBareRepository(const std::filesystem::path& root,
     return repository;
   }
 
-  ScopedUmask restrictive_umask;
-  runGitOrThrow({"git", "init", "--bare", "--initial-branch=" + std::string(default_branch),
-                 repository.string()},
-                "create bare repository");
-  if (chmod(repository.c_str(), 0750) != 0) {
-    throw std::runtime_error("could not set repository mode: " +
-                             std::string(std::strerror(errno)));
+  // Stage initialization in a private sibling directory and publish atomically
+  // so a failure never leaves a half-configured bare repository behind and
+  // process-global umask() is never mutated in a multi-threaded daemon.
+  const auto parent = repository.parent_path();
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  StagedRepository staged;
+  for (unsigned sequence = 0; sequence < 1000; ++sequence) {
+    const auto candidate = parent / (".ckgit-create-" + std::to_string(getpid()) + "-" +
+                                     std::to_string(stamp) + "-" + std::to_string(sequence));
+    if (mkdir(candidate.c_str(), 0700) == 0) {
+      staged.path = candidate;
+      break;
+    }
+    if (errno != EEXIST) {
+      throw std::runtime_error("could not create repository staging directory: " +
+                               std::string(std::strerror(errno)));
+    }
   }
-  runGitOrThrow({"git", "-C", repository.string(), "config", "receive.denyDeletes", "true"},
+  if (staged.path.empty()) {
+    throw std::runtime_error("could not allocate repository staging directory");
+  }
+  runGitOrThrow({"git", "init", "--bare", "--initial-branch=" + std::string(default_branch),
+                 staged.path.string()},
+                "create bare repository");
+  runGitOrThrow({"git", "-C", staged.path.string(), "config", "receive.denyDeletes", "true"},
                 "configure receive.denyDeletes");
-  runGitOrThrow({"git", "-C", repository.string(), "config", "receive.denyNonFastForwards", "true"},
+  runGitOrThrow({"git", "-C", staged.path.string(), "config", "receive.denyNonFastForwards", "true"},
                 "configure receive.denyNonFastForwards");
-  runGitOrThrow({"git", "-C", repository.string(), "config", "receive.advertisePushOptions", "false"},
+  runGitOrThrow({"git", "-C", staged.path.string(), "config", "receive.advertisePushOptions", "false"},
                 "disable receive push options");
   if (hooks.has_value()) {
-    runGitOrThrow({"git", "-C", repository.string(), "config", "core.hooksPath", hooks->string()},
+    runGitOrThrow({"git", "-C", staged.path.string(), "config", "core.hooksPath", hooks->string()},
                   "configure post-receive hook path");
+  }
+  applyHostedRepositoryModes(staged.path);
+  const int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (parent_fd < 0) {
+    throw std::runtime_error("could not open repository root for publication");
+  }
+  const std::string staged_name = staged.path.filename().string();
+  const std::string target_name = repository.filename().string();
+  if (!renameExclusiveAt(parent_fd, staged_name.c_str(), parent_fd, target_name.c_str())) {
+    const int saved = errno;
+    close(parent_fd);
+    throw std::runtime_error("could not publish bare repository: " + std::string(std::strerror(saved)));
+  }
+  staged.published = true;
+  const int synced = fsync(parent_fd);
+  close(parent_fd);
+  if (synced != 0) {
+    throw std::runtime_error("could not sync repository root after creation");
   }
   return repository;
 }
@@ -259,8 +336,9 @@ std::filesystem::path removeProject(const std::filesystem::path& repo_root,
   } else if (errno != ENOENT) {
     throw std::runtime_error("could not inspect repository trash");
   }
-  const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+  const auto raw_seconds = std::chrono::duration_cast<std::chrono::seconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
+  const std::uint64_t seconds = raw_seconds < 0 ? 0u : static_cast<std::uint64_t>(raw_seconds);
   const std::string prefix = std::string(project_name) + ".git." + std::to_string(seconds);
   std::filesystem::path destination;
   for (unsigned sequence = 0; sequence < 1000000; ++sequence) {
@@ -295,13 +373,8 @@ std::filesystem::path removeProject(const std::filesystem::path& repo_root,
       throw std::runtime_error("repository changed while preparing removal");
     }
     const std::string destination_name = destination.filename().string();
-    // Reserve the destination so concurrent removers cannot choose the same
-    // name. The directory becomes the retained repository after the rename.
-    if (mkdirat(trash_descriptor, destination_name.c_str(), 0700) != 0) {
-      throw std::runtime_error("repository trash destination already exists");
-    }
-    if (renameat(root_descriptor, repository_name.c_str(), trash_descriptor, destination_name.c_str()) != 0) {
-      unlinkat(trash_descriptor, destination_name.c_str(), AT_REMOVEDIR);
+    // Atomically move without pre-creating an empty placeholder directory.
+    if (!renameExclusiveAt(root_descriptor, repository_name.c_str(), trash_descriptor, destination_name.c_str())) {
       throw std::runtime_error("could not move repository to trash");
     }
     if (fsync(root_descriptor) != 0 || fsync(trash_descriptor) != 0) {

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -68,6 +69,7 @@ void recordRuntimeComponent(const std::filesystem::path& state_root, const std::
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) return;
+    ::chmod(dir.c_str(), 0700);
     std::ostringstream body;
     body << "version=" << sanitizeVersion(version) << "\n"
          << "pid=" << static_cast<long>(::getpid()) << "\n"
@@ -82,6 +84,7 @@ void recordRuntimeComponent(const std::filesystem::path& state_root, const std::
       out.write(text.data(), static_cast<std::streamsize>(text.size()));
       if (!out) return;
     }
+    ::chmod(staging.c_str(), 0600);
     std::filesystem::rename(staging, dir / (name + ".txt"), ec);
     if (ec) std::filesystem::remove(staging, ec);
   } catch (const std::exception&) {

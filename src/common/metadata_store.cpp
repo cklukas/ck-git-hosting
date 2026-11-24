@@ -235,6 +235,84 @@ class Descriptor {
   int value_;
 };
 
+bool isFullReportedPath(std::string_view path) {
+  return path.find('/') != std::string_view::npos || path.find('\\') != std::string_view::npos;
+}
+
+std::vector<CheckoutMetadata> loadCheckoutMetadataLocked(int root, std::string_view project_name) {
+  bool missing = false;
+  const Descriptor checkouts(openPrivateDirectoryAt(root, "checkouts", &missing));
+  if (missing) return {};
+  const Descriptor project(openPrivateDirectoryAt(checkouts, project_name, &missing));
+  if (missing) return {};
+  const int scan_descriptor = dup(project);
+  DIR* entries = scan_descriptor < 0 ? nullptr : fdopendir(scan_descriptor);
+  if (entries == nullptr) {
+    if (scan_descriptor >= 0) close(scan_descriptor);
+    throw std::runtime_error("could not scan checkout metadata");
+  }
+  std::vector<CheckoutMetadata> records;
+  try {
+    while (dirent* entry = readdir(entries)) {
+      const std::string_view filename(entry->d_name);
+      constexpr std::string_view suffix{".ini"};
+      if (filename.size() <= suffix.size() || filename.substr(filename.size() - suffix.size()) != suffix) {
+        continue;
+      }
+      const std::string_view client = filename.substr(0, filename.size() - suffix.size());
+      if (!isValidClientId(client)) {
+        throw std::runtime_error("checkout metadata filename is invalid");
+      }
+      records.push_back(parseRecord(readRecordAt(project, filename), project_name, client));
+    }
+    closedir(entries);
+  } catch (...) {
+    closedir(entries);
+    throw;
+  }
+  std::sort(records.begin(), records.end(), [](const CheckoutMetadata& left, const CheckoutMetadata& right) {
+    return left.client_id < right.client_id;
+  });
+  return records;
+}
+
+void atomicReplacePrivateFileAt(int directory, std::string_view filename, std::string_view content,
+                                std::string_view description) {
+  int temporary = -1;
+  std::string temporary_name;
+  try {
+    for (unsigned int attempt = 0; attempt < 64; ++attempt) {
+      temporary_name = ".staging-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
+      temporary = openat(directory, temporary_name.c_str(),
+                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, kPrivateFileMode);
+      if (temporary >= 0) break;
+      if (errno != EEXIST) {
+        throw std::runtime_error("could not create staging file for " + std::string(description));
+      }
+    }
+    if (temporary < 0) {
+      throw std::runtime_error("could not allocate staging file for " + std::string(description));
+    }
+    writeAll(temporary, content);
+    if (fsync(temporary) != 0) {
+      throw std::runtime_error("could not sync staging file for " + std::string(description));
+    }
+    if (close(temporary) != 0) {
+      temporary = -1;
+      throw std::runtime_error("could not close staging file for " + std::string(description));
+    }
+    temporary = -1;
+    const std::string target(filename);
+    if (renameat(directory, temporary_name.c_str(), directory, target.c_str()) != 0 || fsync(directory) != 0) {
+      throw std::runtime_error("could not atomically publish " + std::string(description));
+    }
+  } catch (...) {
+    if (temporary >= 0) close(temporary);
+    if (!temporary_name.empty()) unlinkat(directory, temporary_name.c_str(), 0);
+    throw;
+  }
+}
+
 void lockMetadata(int descriptor, int operation) {
   while (flock(descriptor, operation) != 0) {
     if (errno != EINTR) throw std::runtime_error("could not lock metadata state");
@@ -415,10 +493,12 @@ void registerCheckout(const std::filesystem::path& state_root, std::string_view 
       !isValidCheckoutPathToken(encoded_path)) {
     throw std::invalid_argument("invalid checkout metadata");
   }
+  const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
+  lockMetadata(root, LOCK_EX);
   std::string stored_path(encoded_path);
   if (!replace) {
-    for (const auto& existing : loadCheckoutMetadata(state_root, project_name)) {
-      const auto requested = decodeCheckoutPathToken(encoded_path);
+    const auto requested = decodeCheckoutPathToken(encoded_path);
+    for (const auto& existing : loadCheckoutMetadataLocked(root, project_name)) {
       if (existing.client_id != client_id || !requested.has_value()) {
         continue;
       }
@@ -427,70 +507,19 @@ void registerCheckout(const std::filesystem::path& state_root, std::string_view 
                                std::string(project_name));
       }
       // A name-only report of the same folder must not erase a full path the
-      // host reported earlier; the more specific form is kept.
-      if (requested->find('/') == std::string::npos && existing.reported_path.find('/') != std::string::npos) {
+      // host reported earlier (POSIX or Windows); the more specific form is kept.
+      if (!isFullReportedPath(*requested) && isFullReportedPath(existing.reported_path)) {
         stored_path = encodeCheckoutPath(existing.reported_path);
       }
     }
   }
-  int root = openPrivateDirectory(validatedMetadataRoot(state_root));
-  lockMetadata(root, LOCK_EX);
-  int checkouts = -1;
-  int project = -1;
-  int temporary = -1;
+  const Descriptor checkouts(ensurePrivateDirectoryAt(root, "checkouts"));
+  const Descriptor project(ensurePrivateDirectoryAt(checkouts, project_name));
   const std::string client_filename = std::string(client_id) + ".ini";
-  std::string temporary_name;
-  try {
-    checkouts = ensurePrivateDirectoryAt(root, "checkouts");
-    project = ensurePrivateDirectoryAt(checkouts, project_name);
-    const std::string record = "schema_version=1\nclient_id=" + std::string(client_id) + "\nproject=" +
-        std::string(project_name) + "\npath_hex=" + stored_path + "\nlast_seen_epoch=" +
-        std::to_string(currentEpochSeconds()) + "\n";
-    for (unsigned int attempt = 0; attempt < 32; ++attempt) {
-      temporary_name = ".staging-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
-      temporary = openat(project, temporary_name.c_str(),
-                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, kPrivateFileMode);
-      if (temporary >= 0) {
-        break;
-      }
-      if (errno != EEXIST) {
-        throw std::runtime_error("could not create checkout metadata staging file");
-      }
-    }
-    if (temporary < 0) {
-      throw std::runtime_error("could not allocate checkout metadata staging file");
-    }
-    writeAll(temporary, record);
-    if (fsync(temporary) != 0) {
-      throw std::runtime_error("could not sync checkout metadata staging file");
-    }
-    if (close(temporary) != 0) {
-      temporary = -1;
-      throw std::runtime_error("could not sync checkout metadata staging file");
-    }
-    temporary = -1;
-    if (renameat(project, temporary_name.c_str(), project, client_filename.c_str()) != 0 || fsync(project) != 0) {
-      throw std::runtime_error("could not atomically publish checkout metadata");
-    }
-    close(project);
-    close(checkouts);
-    close(root);
-  } catch (...) {
-    if (temporary >= 0) {
-      close(temporary);
-    }
-    if (project >= 0 && !temporary_name.empty()) {
-      unlinkat(project, temporary_name.c_str(), 0);
-    }
-    if (project >= 0) {
-      close(project);
-    }
-    if (checkouts >= 0) {
-      close(checkouts);
-    }
-    close(root);
-    throw;
-  }
+  const std::string record = "schema_version=1\nclient_id=" + std::string(client_id) + "\nproject=" +
+      std::string(project_name) + "\npath_hex=" + stored_path + "\nlast_seen_epoch=" +
+      std::to_string(currentEpochSeconds()) + "\n";
+  atomicReplacePrivateFileAt(project, client_filename, record, "checkout metadata");
 }
 
 std::vector<CheckoutMetadata> loadCheckoutMetadata(const std::filesystem::path& state_root,
@@ -498,65 +527,9 @@ std::vector<CheckoutMetadata> loadCheckoutMetadata(const std::filesystem::path& 
   if (!isValidProjectName(project_name)) {
     throw std::invalid_argument("invalid project name for checkout metadata");
   }
-  const int root = openPrivateDirectory(validatedMetadataRoot(state_root));
-  int checkouts = -1;
-  int project = -1;
-  DIR* entries = nullptr;
-  try {
-    bool missing = false;
-    checkouts = openPrivateDirectoryAt(root, "checkouts", &missing);
-    if (missing) {
-      close(root);
-      return {};
-    }
-    project = openPrivateDirectoryAt(checkouts, project_name, &missing);
-    if (missing) {
-      close(checkouts);
-      close(root);
-      return {};
-    }
-    const int scan_descriptor = dup(project);
-    if (scan_descriptor < 0 || (entries = fdopendir(scan_descriptor)) == nullptr) {
-      if (scan_descriptor >= 0) {
-        close(scan_descriptor);
-      }
-      throw std::runtime_error("could not scan checkout metadata");
-    }
-    std::vector<CheckoutMetadata> records;
-    while (dirent* entry = readdir(entries)) {
-      const std::string_view filename(entry->d_name);
-      constexpr std::string_view suffix{".ini"};
-      if (filename.size() <= suffix.size() || filename.substr(filename.size() - suffix.size()) != suffix) {
-        continue;
-      }
-      const std::string_view client = filename.substr(0, filename.size() - suffix.size());
-      if (!isValidClientId(client)) {
-        throw std::runtime_error("checkout metadata filename is invalid");
-      }
-      records.push_back(parseRecord(readRecordAt(project, filename), project_name, client));
-    }
-    closedir(entries);
-    entries = nullptr;
-    close(project);
-    close(checkouts);
-    close(root);
-    std::sort(records.begin(), records.end(), [](const CheckoutMetadata& left, const CheckoutMetadata& right) {
-      return left.client_id < right.client_id;
-    });
-    return records;
-  } catch (...) {
-    if (entries != nullptr) {
-      closedir(entries);
-    }
-    if (project >= 0) {
-      close(project);
-    }
-    if (checkouts >= 0) {
-      close(checkouts);
-    }
-    close(root);
-    throw;
-  }
+  const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
+  lockMetadata(root, LOCK_SH);
+  return loadCheckoutMetadataLocked(root, project_name);
 }
 
 std::vector<RegisteredCheckout> loadClientCheckouts(const std::filesystem::path& state_root,
@@ -564,59 +537,27 @@ std::vector<RegisteredCheckout> loadClientCheckouts(const std::filesystem::path&
   if (!isValidClientId(client_id)) {
     throw std::invalid_argument("invalid client for checkout metadata");
   }
-  const int root = openPrivateDirectory(validatedMetadataRoot(state_root));
-  int checkouts = -1;
-  DIR* entries = nullptr;
-  try {
-    bool missing = false;
-    checkouts = openPrivateDirectoryAt(root, "checkouts", &missing);
-    if (missing) {
-      close(root);
-      return {};
+  const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
+  lockMetadata(root, LOCK_SH);
+  bool missing = false;
+  const Descriptor checkouts(openPrivateDirectoryAt(root, "checkouts", &missing));
+  if (missing) return {};
+  auto projects = directoryNames(checkouts);
+  for (const auto& name : projects) {
+    if (!isValidProjectName(name)) {
+      throw std::runtime_error("checkout metadata directory name is invalid");
     }
-    const int scan_descriptor = dup(checkouts);
-    if (scan_descriptor < 0 || (entries = fdopendir(scan_descriptor)) == nullptr) {
-      if (scan_descriptor >= 0) {
-        close(scan_descriptor);
-      }
-      throw std::runtime_error("could not scan checkout metadata");
-    }
-    std::vector<std::string> projects;
-    while (dirent* entry = readdir(entries)) {
-      const std::string_view name(entry->d_name);
-      if (name == "." || name == "..") {
-        continue;
-      }
-      if (!isValidProjectName(name)) {
-        throw std::runtime_error("checkout metadata directory name is invalid");
-      }
-      projects.emplace_back(name);
-    }
-    closedir(entries);
-    entries = nullptr;
-    close(checkouts);
-    checkouts = -1;
-    close(root);
-    std::sort(projects.begin(), projects.end());
-    std::vector<RegisteredCheckout> records;
-    for (const auto& project : projects) {
-      for (const auto& checkout : loadCheckoutMetadata(state_root, project)) {
-        if (checkout.client_id == client_id) {
-          records.push_back(RegisteredCheckout{project, checkout.reported_path, checkout.last_seen_epoch_seconds});
-        }
-      }
-    }
-    return records;
-  } catch (...) {
-    if (entries != nullptr) {
-      closedir(entries);
-    }
-    if (checkouts >= 0) {
-      close(checkouts);
-    }
-    close(root);
-    throw;
   }
+  std::sort(projects.begin(), projects.end());
+  std::vector<RegisteredCheckout> records;
+  for (const auto& project : projects) {
+    for (const auto& checkout : loadCheckoutMetadataLocked(root, project)) {
+      if (checkout.client_id == client_id) {
+        records.push_back(RegisteredCheckout{project, checkout.reported_path, checkout.last_seen_epoch_seconds});
+      }
+    }
+  }
+  return records;
 }
 
 void appendStateEvent(const std::filesystem::path& state_root, std::string_view kind,
@@ -742,15 +683,9 @@ void removeProjectMetadata(const std::filesystem::path& state_root,
     for (const auto& event : parseEvents(readPrivateFileAt(events, name, kMaximumEventLogBytes, "server event log"))) {
       if (event.project_name != project_name) retained += serializeEvent(event);
     }
-    const Descriptor log(openat(events, name.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
-    if (log < 0) throw std::runtime_error("could not open server event log for cleanup");
-    verifyPrivateRegularFile(log, kMaximumEventLogBytes, "server event log");
-    // All readers and writers share the state-directory lock, so an in-place
-    // rewrite is never observed partially and needs no temporary file.
-    writeAll(log, retained);
-    if (ftruncate(log, static_cast<off_t>(retained.size())) != 0 || fsync(log) != 0) {
-      throw std::runtime_error("could not scrub project events");
-    }
+    // Atomically stage and rename so a crash mid-scrub never leaves a
+    // half-truncated event log behind.
+    atomicReplacePrivateFileAt(events, name, retained, "server event log");
   }
   if (events >= 0 && fsync(events) != 0) throw std::runtime_error("could not sync project event cleanup");
   if (fsync(root) != 0) throw std::runtime_error("could not sync project metadata cleanup");

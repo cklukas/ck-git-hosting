@@ -68,6 +68,16 @@ git -C "$test_root/seed" push -q "$test_root/repos/detached.git" main
 detached=$(git -C "$test_root/repos/detached.git" commit-tree "$first^{tree}" -p "$first" -m 'Detached hosted HEAD')
 printf '%s\n' "$detached" >"$test_root/repos/detached.git/HEAD"
 
+# BKP-01: live server runtime status (even at 0755) and v2 CI groups/dependencies
+# must not break backup; ephemeral runtime/ is excluded from the backup.
+mkdir -p "$test_root/state/runtime" "$test_root/state/ci/groups" "$test_root/state/ci/dependencies/alpha"
+chmod 0755 "$test_root/state/runtime"
+printf 'version=0.11.0\npid=1\nstarted=1\n' >"$test_root/state/runtime/ck-git-hostingd.txt"
+chmod 0644 "$test_root/state/runtime/ck-git-hostingd.txt"
+chmod 0700 "$test_root/state/ci" "$test_root/state/ci/groups" "$test_root/state/ci/dependencies" "$test_root/state/ci/dependencies/alpha"
+printf 'schema_version=1\n' >"$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"
+chmod 0600 "$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"
+
 # Read-only previews validate before asking to write. Piped invocation without
 # --yes remains a preview, and --dry-run always wins over --yes.
 capture admin backup --output "$test_root/backup" --dry-run --yes
@@ -159,4 +169,9 @@ succeeded
 [ -d "$test_root/repos/--config.git" ] || fail 'option-like project could not be restored'
 capture "$CKGIT_ADMIN" verify-backup "$test_root/backup"
 succeeded
+[ ! -e "$test_root/backup/state/runtime" ] || fail 'ephemeral runtime directory was copied into backup'
+[ -f "$test_root/backup/state/ci/groups/00000000000000000001-abcdabcd.ini" ] || fail 'ci/groups missing from backup'
+capture "$CKGIT_ADMIN" verify-backup "$test_root/backup" --allow-legacy-fsck
+succeeded
+contains "$command_output" 'warning: --allow-legacy-fsck enabled'
 printf 'recovery command journeys passed\n'

@@ -2318,6 +2318,8 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
   Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
   Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
   lockExclusive(spool_fd);
+  Descriptor working(ensureDirAt(ci_fd, "working"));
+  Descriptor leases(ensureDirAt(ci_fd, "leases"));
   bool missing = false;
   Descriptor groups(openDirAt(ci_fd, "groups", &missing));
   if (!missing) {
@@ -2327,15 +2329,12 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
       if (missing) continue;
       const auto group = parseWorkflowGroup(bytes);
       if (group.parent.project_name != project_name) continue;
-      Descriptor working(ensureDirAt(ci_fd, "working"));
-      Descriptor leases(ensureDirAt(ci_fd, "leases"));
       for (const auto& child : group.children) {
         // Revocation makes a running child stop at its next heartbeat and
         // prevents it from publishing after the project has been deleted.
         for (const int directory : {static_cast<int>(working), static_cast<int>(leases)}) {
           if (::unlinkat(directory, (child.job_id + ".ini").c_str(), 0) != 0 && errno != ENOENT)
             fail("could not revoke deleted project's child lease");
-          if (::fsync(directory) != 0) fail("could not commit child lease revocation");
         }
         if (::unlinkat(spool_fd, (child.job_id + ".ini").c_str(), 0) != 0 && errno != ENOENT)
           fail("could not remove deleted project's queued child");
@@ -2343,12 +2342,44 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
       if (::unlinkat(groups, file.c_str(), 0) != 0 && errno != ENOENT)
         fail("could not remove deleted project's workflow journal");
     }
-    if (::fsync(groups) != 0 || ::fsync(spool_fd) != 0) fail("could not commit workflow removal");
+    if (::fsync(groups) != 0) fail("could not commit workflow removal");
   }
+  // Also purge standalone (v1) queued and active jobs and revoke their leases.
+  for (const auto& file : listNames(spool_fd)) {
+    if (!endsWith(file, ".ini")) continue;
+    const auto job = readJobAt(spool_fd, file);
+    if (!job || job->project_name != project_name) continue;
+    if (::unlinkat(spool_fd, file.c_str(), 0) != 0 && errno != ENOENT)
+      fail("could not remove deleted project's queued job");
+    if (::unlinkat(leases, file.c_str(), 0) != 0 && errno != ENOENT)
+      fail("could not remove deleted project's lease");
+  }
+  for (const auto& file : listNames(working)) {
+    if (!endsWith(file, ".ini")) continue;
+    const auto job = readJobAt(working, file);
+    if (!job || job->project_name != project_name) continue;
+    if (::unlinkat(leases, file.c_str(), 0) != 0 && errno != ENOENT)
+      fail("could not revoke deleted project's active lease");
+    if (::unlinkat(working, file.c_str(), 0) != 0 && errno != ENOENT)
+      fail("could not remove deleted project's active job");
+  }
+  if (::fsync(leases) != 0 || ::fsync(working) != 0 || ::fsync(spool_fd) != 0)
+    fail("could not commit CI queue removal");
   std::error_code error;
   std::filesystem::remove_all(root / "ci" / "runs" / std::string(project_name), error);
   std::filesystem::remove(root / "ci" / "projects" / (std::string(project_name) + ".ini"), error);
   std::filesystem::remove_all(root / "releases" / std::string(project_name), error);
+  // Remove any per-project CI dependency review records under lock.
+  bool deps_missing = false;
+  Descriptor deps(openDirAt(ci_fd, "dependencies", &deps_missing));
+  if (!deps_missing) {
+    bool proj_deps_missing = false;
+    Descriptor proj_deps(openDirAt(deps, std::string(project_name), &proj_deps_missing));
+    if (!proj_deps_missing) {
+      lockExclusive(proj_deps);
+      std::filesystem::remove_all(root / "ci" / "dependencies" / std::string(project_name), error);
+    }
+  }
 }
 
 }  // namespace ckgit

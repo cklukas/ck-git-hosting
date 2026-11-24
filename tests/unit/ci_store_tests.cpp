@@ -650,6 +650,64 @@ void testLogChunkTailing() {
           "an absent step log reads as std::nullopt");
 }
 
+void testRemoveProjectCiPurgesStandaloneAndDependencies() {
+  StoreFixture fixture;
+  ckgit::setProjectCiEnabled(fixture.state, "demo", true);
+  ckgit::setProjectCiEnabled(fixture.state, "other", true);
+
+  ckgit::CiJobRequest active_job;
+  active_job.job_id = "00000000000000000600-1111aaaa";
+  active_job.project_name = "demo";
+  active_job.ref = "refs/heads/main";
+  active_job.commit_id = std::string(40, '1');
+  active_job.client_id = "mac";
+  active_job.auto_cancel = false;
+  ckgit::enqueueCiJob(fixture.state, active_job);
+
+  ckgit::CiJobRequest queued_job = active_job;
+  queued_job.job_id = "00000000000000000601-2222bbbb";
+  queued_job.commit_id = std::string(40, '2');
+  ckgit::enqueueCiJob(fixture.state, queued_job);
+
+  ckgit::CiJobRequest other_job = active_job;
+  other_job.job_id = "00000000000000000602-3333cccc";
+  other_job.project_name = "other";
+  ckgit::enqueueCiJob(fixture.state, other_job);
+
+  ckgit::CiClaimOptions claim_opts;
+  claim_opts.runner = "uconsole";
+  claim_opts.lease_seconds = 90;
+  const auto claimed = ckgit::claimCiJob(fixture.state, claim_opts);
+  require(claimed.has_value() && claimed->job.job_id == active_job.job_id,
+          "first standalone demo job is claimed with a lease");
+
+  const auto dep_dir = fixture.state / "ci" / "dependencies" / "demo";
+  std::filesystem::create_directories(dep_dir);
+  require(chmod((fixture.state / "ci" / "dependencies").c_str(), 0700) == 0 &&
+              chmod(dep_dir.c_str(), 0700) == 0,
+          "dependency review fixture directory created private");
+  {
+    std::ofstream lock(dep_dir / "lock.yml");
+    lock << "version: 1\n";
+  }
+  require(chmod((dep_dir / "lock.yml").c_str(), 0600) == 0, "dependency lock file private");
+
+  ckgit::removeProjectCi(fixture.state, "demo");
+
+  require(!std::filesystem::exists(fixture.state / "ci" / "spool" / (queued_job.job_id + ".ini")),
+          "standalone queued job for removed project is deleted");
+  require(!std::filesystem::exists(fixture.state / "ci" / "working" / (active_job.job_id + ".ini")),
+          "standalone working job for removed project is deleted");
+  require(!std::filesystem::exists(fixture.state / "ci" / "leases" / (active_job.job_id + ".ini")),
+          "standalone lease for removed project is revoked");
+  require(!ckgit::renewCiLease(fixture.state, active_job.job_id, claimed->lease.token, 90),
+          "revoked standalone lease cannot be renewed");
+  require(!std::filesystem::exists(dep_dir),
+          "per-project CI dependency review directory is removed");
+  require(std::filesystem::exists(fixture.state / "ci" / "spool" / (other_job.job_id + ".ini")),
+          "unrelated project's queued job is preserved");
+}
+
 }  // namespace
 
 void testCiStore() {
@@ -675,4 +733,5 @@ void testCiStore() {
   testSchemaVersionOneBackCompat();
   testCancelMarkerLifecycle();
   testLogChunkTailing();
+  testRemoveProjectCiPurgesStandaloneAndDependencies();
 }

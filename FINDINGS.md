@@ -59,12 +59,12 @@
 
 ## 2. Backup, Recovery, Metadata & Repository Stores (`BKP-*`)
 
-### `BKP-01` `[ ]` `[P0]` `ckgit-admin backup` fails on every live server (`runtime`, `ci/groups`, `ci/dependencies`)
+### `BKP-01` `[x]` `[P0]` `ckgit-admin backup` fails on every live server (`runtime`, `ci/groups`, `ci/dependencies`)
 - **Location:** `src/common/recovery.cpp:332-392` (`validateState`), `src/common/recovery.cpp:495` (`backupHostedRepositories`), `src/common/runtime_status.cpp:47-90` (`recordRuntimeComponent`), `packaging/build-deb.sh:192`
 - **Details:** `validateState` rejects any top-level entry in `state_root` other than `checkouts`, `projects`, `events`, `ci`, `releases`. However, `ck-git-hostingd`, `ck-ci-runnerd`, and `ck-pagesd` all write `state_root/runtime/<daemon>.txt` (and `build-deb.sh:192` creates `state/runtime` with mode `0755`, violating `requirePrivateTree`). Inside `state_root/ci`, `validateState` rejects `groups` (v2 multi-job workflows) and `dependencies` (dependency reviews).
 - **Fix:** Exclude ephemeral `state/runtime/` from backups (or tolerate it safely without requiring backup/restore), allow `ci/groups` and `ci/dependencies` in `validateState`, fix `state/runtime` mode to `0700` where appropriate (or handle its expected permissions explicitly), and add an integration test backing up a live server that has run v2 CI and recorded runtime status.
 
-### `BKP-02` `[ ]` `[P1]` Unpaired locks, TOCTOU races, and in-place event rewrite in `metadata_store.cpp`
+### `BKP-02` `[x]` `[P1]` Unpaired locks, TOCTOU races, and in-place event rewrite in `metadata_store.cpp`
 - **Location:** `src/common/metadata_store.cpp:418-437` (`registerCheckout`), `496-620` (`loadCheckoutMetadata`, `loadClientCheckouts`), `740-754` (`removeProjectMetadata`)
 - **Details:**
   - `loadCheckoutMetadata` and `loadClientCheckouts` never acquire `LOCK_SH` on `state_root`, racing with `removeProjectMetadata` / `forgetCheckout` (`openat` throws on concurrent unlink instead of skipping `ENOENT`).
@@ -73,7 +73,7 @@
   - `removeProjectMetadata` rewrites event logs in-place (`writeAll` + `ftruncate`); a crash between them corrupts the log permanently.
 - **Fix:** Acquire `LOCK_SH` on reads and move conflict checking inside `LOCK_EX`; check both `'/'` and `'\\'` (or drive prefix) for full paths; rewrite event logs atomically via temp file + `fsync` + `renameat`.
 
-### `BKP-03` `[ ]` `[P1]` Backup/restore CI lock omission, partial-restore staging trap, and permission mismatch
+### `BKP-03` `[x]` `[P1]` Backup/restore CI lock omission, partial-restore staging trap, and permission mismatch
 - **Location:** `src/common/recovery.cpp:198-219, 312-314, 415-433, 454, 488-497, 559-581`
 - **Details:**
   - `backupHostedRepositories` locks `repo_root` and `state_root`, but does not acquire `ci/spool` or `ci/dependencies` locks, allowing live CI mutations mid-`copyTree`.
@@ -82,17 +82,17 @@
   - `publishDirectory` and `removeProject` `mkdir` + `rename` over an empty directory, exposing a brief empty-repo window to unlocked readers.
 - **Fix:** Lock CI queues during backup, stage restores in a sibling/parent temp dir or clean up on failure, check `chmod` returns and restore `0750`/`0640` permissions recursively, and avoid pre-creating an empty target directory before atomic `rename`.
 
-### `BKP-04` `[ ]` `[P1]` `createBareRepository` partial-creation leak & thread-unsafe `ScopedUmask`
+### `BKP-04` `[x]` `[P1]` `createBareRepository` partial-creation leak & thread-unsafe `ScopedUmask`
 - **Location:** `src/common/repository_store.cpp:52-62` (`ScopedUmask`), `136-154` (`createBareRepository`), `262-265` (`removeProject`)
 - **Details:** `createBareRepository` leaves a bare repo without `receive.denyDeletes`/`receive.denyNonFastForwards`/`core.hooksPath` if any step after `git init --bare` fails. `ScopedUmask` mutates process-global `umask()` inside multi-threaded `ck-git-hostingd`. `removeProject` does not guard negative epoch timestamps.
 - **Fix:** Stage bare repo initialization in a hidden temporary directory and rename atomically once configured; replace `ScopedUmask` with explicit `chmod`/`open` modes; clamp epoch timestamps to `>= 0`.
 
-### `BKP-05` `[ ]` `[P1]` `removeProjectCi` leaks standalone v1 jobs, active leases, and dependency reviews
+### `BKP-05` `[x]` `[P1]` `removeProjectCi` leaks standalone v1 jobs, active leases, and dependency reviews
 - **Location:** `src/common/ci_store.cpp:2314-2352` (`removeProjectCi`), `src/admin/main.cpp:441`
 - **Details:** `removeProjectCi` only unlinks `spool/`, `working/`, and `leases/` entries referenced by v2 `ci/groups/*.ini`. Standalone v1 jobs remain queued/leased, and `state/ci/dependencies/<project>` is left behind.
 - **Fix:** Scan `spool/`, `working/`, and `leases/` directly by project field (under the spool lock) and remove `ci/dependencies/<project>` during project removal.
 
-### `BKP-06` `[ ]` `[P2]` `git fsck --full --strict` in backup/restore has no override for legacy valid repos
+### `BKP-06` `[x]` `[P2]` `git fsck --full --strict` in backup/restore has no override for legacy valid repos
 - **Location:** `src/common/recovery.cpp:283, 309, 484, 543, 572, 618`
 - **Details:** Historical third-party repositories with benign legacy fsck warnings (e.g., `zeroPaddedFilemode`) cannot be backed up or restored without modifying Git history.
 - **Fix:** Support an explicit opt-in `--allow-legacy-fsck` flag (or configurable `fsck.<msgId>=warn` list) with clear warning output.
@@ -101,7 +101,7 @@
 
 ## 3. CI/CD Engine, Multi-OS Runners, Packaging & Build (`CI-*`)
 
-### `CI-01` `[ ]` `[P0]` Debian server `.deb` package leaves `/var/lib/ck-git-hosting/ci-cache` owned by `root:root` (`0700`)
+### `CI-01` `[x]` `[P0]` Debian server `.deb` package leaves `/var/lib/ck-git-hosting/ci-cache` owned by `root:root` (`0700`)
 - **Location:** `packaging/build-deb.sh:187-192, 405`, `packaging/install.sh:85, 162, 240`
 - **Details:** `DEBIAN/postinst` chowns `repos`, `state`, `ci-build`, and `pages` to `ckgit:ckgit`, but omits `/var/lib/ck-git-hosting/ci-cache`. `dpkg-deb --root-owner-group` packages it as `root:root 0700`, breaking every workflow with `cache:` on `.deb` installs.
 - **Fix:** Add `/var/lib/ck-git-hosting/ci-cache` to the `chown ckgit:ckgit` and `chmod 0700` lines in `packaging/build-deb.sh`.

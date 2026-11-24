@@ -249,12 +249,24 @@ int testRecovery() {
   writeFile(ci_run / "run.ini", "schema_version=1\n");
   privateDirectory(ci_run / "steps");
   writeFile(ci_run / "steps" / "0.log", "ci log fixture\n");
+  // BKP-01: v2 CI groups and dependency reviews are valid durable CI state;
+  // live daemon runtime status (even at mode 0755) is ephemeral and must be
+  // excluded from backups rather than failing backup validation.
+  privateDirectory(source.state_root / "ci" / "groups");
+  writeFile(source.state_root / "ci" / "groups" / "00000000000000000002-abcdabcd.ini", "schema_version=1\n");
+  privateDirectory(source.state_root / "ci" / "dependencies");
+  privateDirectory(source.state_root / "ci" / "dependencies" / "alpha");
+  writeFile(source.state_root / "ci" / "dependencies" / "alpha" / "lock.yml", "version: 1\n");
 
   const std::vector<std::string> projects{"alpha", "empty"};
   const auto original_refs = refs(alpha);
   const auto original_head = head(alpha);
   const auto original_config = readFile(alpha / "config");
   const auto original_state = contents(source.state_root);
+  fs::create_directory(source.state_root / "runtime");
+  require(chmod((source.state_root / "runtime").c_str(), 0755) == 0, "simulate 0755 live runtime dir");
+  writeFile(source.state_root / "runtime" / "ck-git-hostingd.txt", "version=0.11.0\npid=1\nstarted=1\n", 0644);
+  const auto original_state_with_runtime = contents(source.state_root);
   require(original_refs.find("refs/archive/saved") != std::string::npos &&
               original_refs.find("refs/tags/release/v1") != std::string::npos,
           "fixture contains custom refs and annotated tags");
@@ -263,7 +275,7 @@ int testRecovery() {
   const auto preview = fixture.root / "preview-backup";
   require(ckgit::backupHostedRepositories(source, preview, true).projects == projects && !fs::exists(preview),
           "backup preview lists every project without creating output");
-  require(contents(source.state_root) == original_state && readFile(alpha / "config") == original_config,
+  require(contents(source.state_root) == original_state_with_runtime && readFile(alpha / "config") == original_config,
           "backup preview preserves source metadata and repository configuration");
 
   const auto backup = fixture.root / "backup";
@@ -280,13 +292,15 @@ int testRecovery() {
           "backup preserves an empty repository and its unborn default branch");
   require(readFile(backup / "configs/alpha.config") == original_config,
           "original configuration is preserved byte-for-byte as a separate review artifact");
-  require(contents(backup / "state") == original_state,
-          "backup preserves private checkouts, every event archive, and derived metadata");
+  require(contents(backup / "state") == original_state && !fs::exists(backup / "state" / "runtime"),
+          "backup preserves private checkouts, event archives, CI groups/dependencies, and excludes ephemeral runtime/");
   require(fs::exists(backup / "state" / "ci" / "runs" / "alpha" /
                      "00000000000000000001-abcdabcd" / "run.ini") &&
-              fs::exists(backup / "state" / "ci" / "projects" / "alpha.ini"),
-          "backup captures CI run records and per-project opt-in under the state root");
-  require(contents(source.state_root) == original_state && refs(alpha) == original_refs &&
+              fs::exists(backup / "state" / "ci" / "projects" / "alpha.ini") &&
+              fs::exists(backup / "state" / "ci" / "groups" / "00000000000000000002-abcdabcd.ini") &&
+              fs::exists(backup / "state" / "ci" / "dependencies" / "alpha" / "lock.yml"),
+          "backup captures CI run records, workflow groups, dependency reviews, and per-project opt-in under the state root");
+  require(contents(source.state_root) == original_state_with_runtime && refs(alpha) == original_refs &&
               readFile(alpha / "config") == original_config,
           "backup does not rewrite the source repository or metadata");
   require(!fs::exists(fixture.root / "untrusted-hook-ran"), "backup does not execute source hooks");
@@ -345,7 +359,7 @@ int testRecovery() {
   rejected([&] { ckgit::backupHostedRepositories(source, fixture.root / "invalid-state-backup"); },
            "copied state must pass its strict metadata schema before backup succeeds");
   writeFile(record, original_record);
-  require(contents(source.state_root) == original_state, "rejected backups do not rewrite source metadata");
+  require(contents(source.state_root) == original_state_with_runtime, "rejected backups do not rewrite source metadata");
 
   const auto overlap_target = destination(fixture.root / "overlap-target", target_hooks);
   const auto backup_before_overlap = contents(backup);
@@ -392,6 +406,17 @@ int testRecovery() {
           "restore keeps original metadata timestamps, private paths, and old archives");
   requireSafeRepository(restored.repo_root / "alpha.git", target_hooks);
   requireSafeRepository(restored.repo_root / "empty.git", target_hooks);
+  {
+    // BKP-03: restored repository internal directories/files match 0750/0640.
+    struct stat objects_st {};
+    struct stat head_st {};
+    require(lstat((restored.repo_root / "alpha.git" / "objects").c_str(), &objects_st) == 0 &&
+                (objects_st.st_mode & 0777) == 0750,
+            "restored repository internal directories carry 0750 mode");
+    require(lstat((restored.repo_root / "alpha.git" / "HEAD").c_str(), &head_st) == 0 &&
+                (head_st.st_mode & 0777) == 0640,
+            "restored repository internal files carry 0640 mode");
+  }
   require(!fs::exists(fixture.root / "untrusted-hook-ran"), "verification and restore do not execute backed-up hooks");
 
   const auto collision_state = contents(restored.state_root);
@@ -473,5 +498,47 @@ int testRecovery() {
   require(refs(removed) == removed_refs && contents(source.state_root) == state_after_removal &&
               !fs::exists(fixture.root / "untrusted-hook-ran"),
           "rejected trash operations preserve every source and never run archived hooks");
+
+  // BKP-06: strict fsck rejects a legacy commit quirk by default, while opt-in
+  // allow_legacy_fsck=true allows backup, verification, and restore.
+  {
+    const auto legacy_source = destination(fixture.root / "legacy-source");
+    const auto legacy_repo = ckgit::createBareRepository(legacy_source.repo_root, "legacy", "main");
+    const auto blob_oid = git(legacy_repo, {"hash-object", "-w", "--stdin"});
+    // Build a commit with a legacy badTimezone (+000) via hash-object --literally.
+    const auto tree_spec = "100644 blob " + blob_oid + "\tfile.txt\n";
+    const auto tree_file = fixture.root / "legacy-tree";
+    writeFile(tree_file, tree_spec);
+    ckgit::ProcessOptions mktree_opts;
+    mktree_opts.input_file = tree_file;
+    const auto mktree_res = ckgit::runProcess({"git", "-C", legacy_repo.string(), "mktree"}, mktree_opts);
+    require(mktree_res.exit_code == 0, "create tree for legacy fsck fixture");
+    auto tree_oid = mktree_res.output;
+    while (!tree_oid.empty() && (tree_oid.back() == '\n' || tree_oid.back() == '\r')) tree_oid.pop_back();
+    const auto commit_file = fixture.root / "legacy-commit";
+    writeFile(commit_file, "tree " + tree_oid + "\nauthor Legacy <a@b.test> 1700000000 +000\n"
+                           "committer Legacy <a@b.test> 1700000000 +000\n\nlegacy timezone\n");
+    ckgit::ProcessOptions commit_opts;
+    commit_opts.input_file = commit_file;
+    const auto commit_res = ckgit::runProcess(
+        {"git", "-C", legacy_repo.string(), "hash-object", "-t", "commit", "-w", "--literally", "--stdin"}, commit_opts);
+    require(commit_res.exit_code == 0, "write legacy commit object");
+    auto commit_oid = commit_res.output;
+    while (!commit_oid.empty() && (commit_oid.back() == '\n' || commit_oid.back() == '\r')) commit_oid.pop_back();
+    git(legacy_repo, {"update-ref", "refs/heads/main", commit_oid});
+    const auto legacy_backup = fixture.root / "legacy-backup";
+    rejected([&] { ckgit::backupHostedRepositories(legacy_source, legacy_backup, false, false); },
+             "strict backup rejects legacy fsck quirks by default");
+    require(ckgit::backupHostedRepositories(legacy_source, legacy_backup, false, true).projects ==
+                std::vector<std::string>{"legacy"},
+            "allow_legacy_fsck permits backing up a legacy repository");
+    rejected([&] { ckgit::verifyBackup(legacy_backup, false); },
+             "strict verifyBackup still rejects legacy fsck quirks by default");
+    require(ckgit::verifyBackup(legacy_backup, true).projects == std::vector<std::string>{"legacy"},
+            "allow_legacy_fsck verifies the legacy backup");
+    const auto legacy_restored = destination(fixture.root / "legacy-restored", target_hooks);
+    require(ckgit::restoreBackup(legacy_restored, legacy_backup, false, true) == std::vector<std::string>{"legacy"},
+            "allow_legacy_fsck restores the legacy backup");
+  }
   return 0;
 }

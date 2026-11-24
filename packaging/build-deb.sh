@@ -184,12 +184,12 @@ case "$1" in
       useradd --system --user-group --home-dir /var/lib/ck-git-hosting --no-create-home \
         --shell /bin/sh --comment 'ck-git-hosting service' ckgit
     fi
-    chown ckgit:ckgit /srv/ck-git-hosting/repos /var/lib/ck-git-hosting /var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/pages
+    chown ckgit:ckgit /srv/ck-git-hosting/repos /var/lib/ck-git-hosting /var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/ci-cache /var/lib/ck-git-hosting/pages
     chmod 0750 /srv/ck-git-hosting/repos /var/lib/ck-git-hosting
-    chmod 0700 /var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/pages
+    chmod 0700 /var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/ci-cache /var/lib/ck-git-hosting/pages
     # Each daemon records its running version here at startup. Pre-create it so
     # ck-pagesd, whose sandbox grants write to only this one directory, can too.
-    install -d -m 0755 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
+    install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
     chown root:ckgit /etc/ck-git-hosting/server.ini
     chmod 0640 /etc/ck-git-hosting/server.ini
     if [ ! -e /etc/ck-git-hosting/authorized_keys ]; then

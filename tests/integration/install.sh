@@ -121,6 +121,11 @@ grep -q '^    PermitTTY no$' "$dropin"
 has_mode "$staging/var/lib/ck-git-hosting/state" 0700 || fail "state root must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/ci-build" 0700 || fail "CI build root must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/ci-cache" 0700 || fail "CI cache root must be mode 0700"
+has_mode "$staging/var/lib/ck-git-hosting/state/runtime" 0700 || fail "runtime status dir must be mode 0700"
+grep -q 'chown ckgit:ckgit .*/var/lib/ck-git-hosting/ci-cache' "$packaging/build-deb.sh" ||
+  fail "build-deb.sh postinst does not chown ci-cache to ckgit:ckgit"
+grep -q 'chmod 0700 .*/var/lib/ck-git-hosting/ci-cache' "$packaging/build-deb.sh" ||
+  fail "build-deb.sh postinst does not chmod 0700 ci-cache"
 has_mode "$staging/var/lib/ck-git-hosting/pages" 0700 || fail "pages root must be mode 0700"
 has_mode "$staging/srv/ck-git-hosting/repos" 0750 || fail "repository root must be mode 0750"
 has_mode "$server_ini" 0640 || fail "server.ini must be mode 0640"

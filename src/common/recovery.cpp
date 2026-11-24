@@ -9,11 +9,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -165,23 +168,35 @@ std::string hexPath(std::string_view path) {
   return result;
 }
 
-std::vector<fs::path> treeEntries(const fs::path& root) {
+void setModeOrThrow(const fs::path& path, mode_t mode) {
+  if (chmod(path.c_str(), mode) != 0) {
+    throw std::runtime_error("could not set permissions on " + path.string() + ": " + std::strerror(errno));
+  }
+}
+
+std::vector<fs::path> treeEntries(const fs::path& root, bool skip_runtime = false) {
   directory(root);
   std::vector<fs::path> result;
-  for (const auto& entry : fs::recursive_directory_iterator(root)) {
-    const auto status = entry.symlink_status();
-    if ((!fs::is_regular_file(status) && !fs::is_directory(status)) || entry.path().string().size() > 8192) {
-      throw std::runtime_error("recovery rejects symlinks and special files: " + entry.path().string());
+  for (auto iterator = fs::recursive_directory_iterator(root);
+       iterator != fs::recursive_directory_iterator(); ++iterator) {
+    const auto relative = iterator->path().lexically_relative(root);
+    if (skip_runtime && relative == "runtime") {
+      if (fs::is_directory(iterator->symlink_status())) iterator.disable_recursion_pending();
+      continue;
     }
-    result.push_back(entry.path().lexically_relative(root));
+    const auto status = iterator->symlink_status();
+    if ((!fs::is_regular_file(status) && !fs::is_directory(status)) || iterator->path().string().size() > 8192) {
+      throw std::runtime_error("recovery rejects symlinks and special files: " + iterator->path().string());
+    }
+    result.push_back(relative);
     if (result.size() > kEntryLimit) throw std::runtime_error("recovery file count exceeds its safety limit");
   }
   std::sort(result.begin(), result.end());
   return result;
 }
 
-void requirePrivateTree(const fs::path& root) {
-  auto entries = treeEntries(root);
+void requirePrivateTree(const fs::path& root, bool skip_runtime = false) {
+  auto entries = treeEntries(root, skip_runtime);
   entries.emplace_back();
   for (const auto& relative : entries) {
     struct stat status {};
@@ -192,15 +207,15 @@ void requirePrivateTree(const fs::path& root) {
   }
 }
 
-void copyTree(const fs::path& source, const fs::path& destination) {
-  const auto entries = treeEntries(source);
+void copyTree(const fs::path& source, const fs::path& destination, bool skip_runtime = false) {
+  const auto entries = treeEntries(source, skip_runtime);
   fs::create_directory(destination);
-  chmod(destination.c_str(), 0700);
+  setModeOrThrow(destination, 0700);
   for (const auto& relative : entries) {
     const auto from = source / relative, to = destination / relative;
     if (fs::is_directory(fs::symlink_status(from))) {
       fs::create_directory(to);
-      chmod(to.c_str(), 0700);
+      setModeOrThrow(to, 0700);
     } else {
       // Not fs::copy_file: its libstdc++ implementation always creates the
       // destination at a deliberately restrictive intermediate mode (no
@@ -216,7 +231,7 @@ void copyTree(const fs::path& source, const fs::path& destination) {
       std::ofstream out(to, std::ios::binary | std::ios::trunc);
       if (size_error || !empty) out << in.rdbuf();
       if (!in || !out) throw std::runtime_error("could not copy recovery file: " + to.string());
-      chmod(to.c_str(), 0600);
+      setModeOrThrow(to, 0600);
     }
   }
 }
@@ -278,9 +293,23 @@ std::string fingerprint(const fs::path& repository) {
          git(repository, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)"});
 }
 
-void mirror(const fs::path& source, const fs::path& destination) {
+void fsckRepository(const fs::path& repository, bool allow_legacy_fsck) {
+  if (!allow_legacy_fsck) {
+    git(repository, {"fsck", "--full", "--strict", "--no-reflogs"});
+    return;
+  }
+  git(repository, {"-c", "fsck.zeroPaddedFilemode=warn",
+                   "-c", "fsck.badTimezone=warn",
+                   "-c", "fsck.missingSpaceBeforeDate=warn",
+                   "-c", "fsck.badName=warn",
+                   "-c", "fsck.badEmail=warn",
+                   "-c", "fsck.duplicateEntries=warn",
+                   "fsck", "--full", "--no-reflogs"});
+}
+
+void mirror(const fs::path& source, const fs::path& destination, bool allow_legacy_fsck) {
   const auto before = fingerprint(source);
-  git(source, {"fsck", "--full", "--strict", "--no-reflogs"});
+  fsckRepository(source, allow_legacy_fsck);
   git(source, {"clone", "--mirror", "--no-local", "--no-hardlinks", "--no-recurse-submodules", "--", source.string(), destination.string()});
   // Git's transport transfers symbolic refs as their resolved tips. Preserve
   // their names and link targets explicitly in the independent mirror too.
@@ -306,12 +335,12 @@ void mirror(const fs::path& source, const fs::path& destination) {
     throw std::runtime_error("repository changed or some hosted refs were hidden during backup; retry with Git writes stopped");
   }
   configure(destination);
-  git(destination, {"fsck", "--full", "--strict", "--no-reflogs"});
+  fsckRepository(destination, allow_legacy_fsck);
   for (const auto& relative : treeEntries(destination)) {
     const auto path = destination / relative;
-    chmod(path.c_str(), fs::is_directory(path) ? 0700 : 0600);
+    setModeOrThrow(path, fs::is_directory(path) ? 0700 : 0600);
   }
-  chmod(destination.c_str(), 0700);
+  setModeOrThrow(destination, 0700);
 }
 
 std::vector<std::string> projects(const fs::path& root) {
@@ -329,10 +358,13 @@ std::vector<std::string> projects(const fs::path& root) {
   return names;
 }
 
-void validateState(const fs::path& state, const std::vector<std::string>& names) {
-  requirePrivateTree(state);
+void validateState(const fs::path& state, const std::vector<std::string>& names, bool allow_runtime = false) {
+  requirePrivateTree(state, allow_runtime);
   for (const auto& entry : fs::directory_iterator(state)) {
     const auto name = entry.path().filename().string();
+    if (allow_runtime && name == "runtime" && fs::is_directory(entry.symlink_status())) {
+      continue;
+    }
     if ((name != "checkouts" && name != "projects" && name != "events" && name != "ci" &&
          name != "releases") ||
         !fs::is_directory(entry.symlink_status())) {
@@ -371,7 +403,7 @@ void validateState(const fs::path& state, const std::vector<std::string>& names)
     const auto name = entry.path().filename().string();
     if (!fs::is_directory(entry.symlink_status()) ||
         (name != "spool" && name != "working" && name != "runs" && name != "projects" && name != "leases" &&
-         name != "runners")) {
+         name != "runners" && name != "groups" && name != "dependencies")) {
       throw std::runtime_error("unsupported CI metadata entry: " + name);
     }
   }
@@ -413,24 +445,52 @@ void absentDestination(const fs::path& path) {
 }
 
 void publishDirectory(const fs::path& source, const fs::path& destination) {
-  // Reserve the absent destination before rename; never overwrite an existing
-  // project, including an empty directory or symbolic link.
-  if (mkdir(destination.c_str(), 0700) != 0) throw std::runtime_error("recovery destination already exists or cannot be reserved: " + destination.string());
+  // Atomically publish without overwriting an existing entry or exposing a
+  // transient empty directory to unlocked readers.
+#if defined(__APPLE__)
+  if (renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) != 0) {
+    throw std::runtime_error("could not publish verified recovery data: " + destination.string());
+  }
+#elif defined(__linux__)
+  if (renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0) return;
+  if (errno != ENOSYS && errno != EINVAL) {
+    throw std::runtime_error("could not publish verified recovery data: " + destination.string());
+  }
+  if (mkdir(destination.c_str(), 0700) != 0) {
+    throw std::runtime_error("recovery destination already exists or cannot be reserved: " + destination.string());
+  }
   if (rename(source.c_str(), destination.c_str()) != 0) {
     rmdir(destination.c_str());
     throw std::runtime_error("could not publish verified recovery data: " + destination.string());
   }
+#else
+  if (mkdir(destination.c_str(), 0700) != 0) {
+    throw std::runtime_error("recovery destination already exists or cannot be reserved: " + destination.string());
+  }
+  if (rename(source.c_str(), destination.c_str()) != 0) {
+    rmdir(destination.c_str());
+    throw std::runtime_error("could not publish verified recovery data: " + destination.string());
+  }
+#endif
+}
+
+void setRestoredRepositoryModes(const fs::path& repository) {
+  for (const auto& relative : treeEntries(repository)) {
+    const auto path = repository / relative;
+    setModeOrThrow(path, fs::is_directory(path) ? 0750 : 0640);
+  }
+  setModeOrThrow(repository, 0750);
 }
 
 void install(const RecoveryPaths& paths, Stage& stage, const std::vector<std::string>& names,
-             const std::optional<fs::path>& metadata) {
+             const std::optional<fs::path>& metadata, Stage* state_stage = nullptr) {
   std::vector<std::pair<fs::path,fs::path>> installed;
   try {
     for (const auto& name : names) {
       const auto from = stage.path() / "repositories" / (name + ".git"), to = paths.repo_root / (name + ".git");
+      setRestoredRepositoryModes(from);
       publishDirectory(from, to);
       installed.emplace_back(from, to);
-      if (chmod(to.c_str(), 0750) != 0) throw std::runtime_error("could not set restored repository mode");
     }
     std::vector<fs::path> metadata_entries;
     if (metadata.has_value()) for (const auto& entry : fs::directory_iterator(*metadata)) metadata_entries.push_back(entry.path());
@@ -449,9 +509,19 @@ void install(const RecoveryPaths& paths, Stage& stage, const std::vector<std::st
       rolled_back = rolled_back && !rollback_error;
     }
     // Keep the verified copies on failure: a Git writer might have reached a
-    // briefly installed repository before rollback. Never discard its objects.
+    // briefly installed repository before rollback. Only retain state_stage
+    // inside state_root if rollback failed; otherwise let ~Stage() clean it so
+    // state_root stays empty and a retry can succeed.
     stage.keep();
-    throw std::runtime_error(std::string(error.what()) + (rolled_back ? "; installation rolled back; recovery data retained at " : "; rollback needs manual attention; recovery data retained at ") + stage.path().string());
+    std::string retained = stage.path().string();
+    if (!rolled_back && state_stage != nullptr) {
+      state_stage->keep();
+      retained += " and " + state_stage->path().string();
+    }
+    throw std::runtime_error(std::string(error.what()) +
+                             (rolled_back ? "; installation rolled back; recovery data retained at "
+                                          : "; rollback needs manual attention; recovery data retained at ") +
+                             retained);
   }
 }
 
@@ -466,7 +536,8 @@ std::optional<std::string> trashProject(std::string_view entry) {
 }
 }  // namespace
 
-BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs::path& output, bool dry_run) {
+BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs::path& output,
+                                       bool dry_run, bool allow_legacy_fsck) {
   const auto paths = validatedPaths(requested);
   const auto parent = directory(output.has_parent_path() ? output.parent_path() : fs::path("."));
   if (output.filename().empty() || output.filename() == "." || output.filename() == "..") throw std::runtime_error("backup output must name a new directory");
@@ -478,34 +549,53 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
   if (dry_run) {
     // Public readers take their own state locks; do not hold a second state
     // descriptor's exclusive lock while invoking them during read-only preview.
-    validateState(paths.state_root, names);
+    validateState(paths.state_root, names, /*allow_runtime=*/true);
     for (const auto& name : names) {
       fingerprint(paths.repo_root / (name + ".git"));
-      git(paths.repo_root / (name + ".git"), {"fsck", "--full", "--strict", "--no-reflogs"});
+      fsckRepository(paths.repo_root / (name + ".git"), allow_legacy_fsck);
     }
     return {names, 0, 0};
   }
   const DirectoryLock state_lock(paths.state_root);
+  // Also serialize against live CI queue/workflow and dependency review writers
+  // whose locks live on ci/spool and ci/dependencies/<project>.
+  std::optional<DirectoryLock> ci_spool_lock;
+  const auto ci_spool = paths.state_root / "ci" / "spool";
+  if (entryExists(ci_spool) && fs::is_directory(fs::symlink_status(ci_spool))) {
+    ci_spool_lock.emplace(ci_spool);
+  }
+  std::vector<std::unique_ptr<DirectoryLock>> ci_dep_locks;
+  const auto ci_deps = paths.state_root / "ci" / "dependencies";
+  if (entryExists(ci_deps) && fs::is_directory(fs::symlink_status(ci_deps))) {
+    std::vector<fs::path> dep_projects;
+    for (const auto& entry : fs::directory_iterator(ci_deps)) {
+      if (fs::is_directory(entry.symlink_status())) dep_projects.push_back(entry.path());
+    }
+    std::sort(dep_projects.begin(), dep_projects.end());
+    for (const auto& project_dir : dep_projects) {
+      ci_dep_locks.push_back(std::make_unique<DirectoryLock>(project_dir));
+    }
+  }
   const PrivateMask mask;
   Stage stage(parent);
   fs::create_directory(stage.path() / "repositories");
   fs::create_directory(stage.path() / "configs");
   std::map<std::string,std::string> before;
   for (const auto& name : names) before.emplace(name, fingerprint(paths.repo_root / (name + ".git")));
-  requirePrivateTree(paths.state_root);
-  copyTree(paths.state_root, stage.path() / "state");
-  validateState(stage.path() / "state", names);
+  requirePrivateTree(paths.state_root, /*skip_runtime=*/true);
+  copyTree(paths.state_root, stage.path() / "state", /*skip_runtime=*/true);
+  validateState(stage.path() / "state", names, /*allow_runtime=*/false);
   for (const auto& name : names) {
     const auto source = paths.repo_root / (name + ".git");
     writeFile(stage.path() / "configs" / (name + ".config"), readFile(source / "config"));
-    mirror(source, stage.path() / "repositories" / (name + ".git"));
+    mirror(source, stage.path() / "repositories" / (name + ".git"), allow_legacy_fsck);
   }
   for (const auto& [name, snapshot] : before) {
     if (fingerprint(paths.repo_root / (name + ".git")) != snapshot) throw std::runtime_error("hosted refs, HEAD, or config changed during backup; retry with Git writes stopped");
   }
   BackupSummary result{names, 0, 0};
   writeFile(stage.path() / "manifest.sha256", manifest(stage.path(), &result));
-  static_cast<void>(verifyBackup(stage.path()));
+  static_cast<void>(verifyBackup(stage.path(), allow_legacy_fsck));
   syncTree(stage.path());
   publishDirectory(stage.path(), destination);
   stage.keep();
@@ -513,7 +603,7 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
   return result;
 }
 
-BackupSummary verifyBackup(const fs::path& requested) {
+BackupSummary verifyBackup(const fs::path& requested, bool allow_legacy_fsck) {
   const auto root = directory(requested);
   requirePrivateTree(root);
   for (const auto& entry : fs::directory_iterator(root)) {
@@ -540,15 +630,16 @@ BackupSummary verifyBackup(const fs::path& requested) {
       if (entryExists(repository / unsafe)) throw std::runtime_error("backup mirror depends on external, shallow, or grafted history");
     }
     fingerprint(repository);
-    git(repository, {"fsck", "--full", "--strict", "--no-reflogs"});
+    fsckRepository(repository, allow_legacy_fsck);
   }
   if (!configs.empty()) throw std::runtime_error("backup contains unmatched original configurations");
   validateState(root / "state", result.projects);
   return result;
 }
 
-std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs::path& backup, bool dry_run) {
-  const auto summary = verifyBackup(backup);
+std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs::path& backup,
+                                       bool dry_run, bool allow_legacy_fsck) {
+  const auto summary = verifyBackup(backup, allow_legacy_fsck);
   const auto paths = validatedPaths(requested);
   const auto source = directory(backup);
   if (below(paths.repo_root, source) || below(paths.state_root, source)) {
@@ -565,11 +656,11 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   copyTree(directory(backup) / "state", stage.path() / "state");
   copyTree(directory(backup) / "configs", stage.path() / "configs");
   writeFile(stage.path() / "manifest.sha256", readFile(directory(backup) / "manifest.sha256"));
-  if (verifyBackup(stage.path()).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
+  if (verifyBackup(stage.path(), allow_legacy_fsck).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
   for (const auto& name : summary.projects) {
     const auto repository = stage.path() / "repositories" / (name + ".git");
     configure(repository, paths.hook_directory);
-    git(repository, {"fsck", "--full", "--strict", "--no-reflogs"});
+    fsckRepository(repository, allow_legacy_fsck);
   }
   syncTree(stage.path());
   // Metadata may reside on a different filesystem from repositories. Its
@@ -577,8 +668,7 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   Stage state_stage(paths.state_root);
   copyTree(stage.path() / "state", state_stage.path() / "state");
   syncTree(state_stage.path());
-  try { install(paths, stage, summary.projects, state_stage.path() / "state"); }
-  catch (...) { state_stage.keep(); throw; }
+  install(paths, stage, summary.projects, state_stage.path() / "state", &state_stage);
   return summary.projects;
 }
 
@@ -600,7 +690,8 @@ std::vector<TrashedRepository> listTrashedRepositories(const RecoveryPaths& requ
 }
 
 fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_view entry,
-                                  const std::optional<std::string>& name, bool dry_run) {
+                                  const std::optional<std::string>& name, bool dry_run,
+                                  bool allow_legacy_fsck) {
   const auto original = trashProject(entry);
   if (!original.has_value() || (name.has_value() && !isValidProjectName(*name))) throw std::runtime_error("invalid trash entry or restored project name");
   const auto paths = validatedPaths(requested);
@@ -615,12 +706,12 @@ fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_vi
   if (std::find(existing_metadata.begin(), existing_metadata.end(), project) != existing_metadata.end()) throw std::runtime_error("restored name already has metadata; resolve that collision before restoring Git");
   const DirectoryLock state_lock(paths.state_root);
   fingerprint(source);
-  git(source, {"fsck", "--full", "--strict", "--no-reflogs"});
+  fsckRepository(source, allow_legacy_fsck);
   if (dry_run) return destination;
   const PrivateMask mask;
   Stage stage(paths.repo_root);
   fs::create_directory(stage.path() / "repositories");
-  mirror(source, stage.path() / "repositories" / (project + ".git"));
+  mirror(source, stage.path() / "repositories" / (project + ".git"), allow_legacy_fsck);
   configure(stage.path() / "repositories" / (project + ".git"), paths.hook_directory);
   syncTree(stage.path());
   install(paths, stage, {project}, std::nullopt);

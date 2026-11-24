@@ -369,6 +369,13 @@ void testCheckoutMetadata() {
     ckgit::registerCheckout(state_root, "project", "mac-studio", ckgit::encodeCheckoutPath("/Users/me/git/project-worktree"));
     expect(ckgit::loadCheckoutMetadata(state_root, "project")[1].reported_path == "/Users/me/git/project-worktree",
            "a full path that ends in the registered folder name refreshes the same main checkout");
+    ckgit::registerCheckout(state_root, "project", "win-box", ckgit::encodeCheckoutPath("C:\\Users\\me\\project-worktree"));
+    ckgit::registerCheckout(state_root, "project", "win-box", ckgit::encodeCheckoutPath("project-worktree"));
+    {
+      const auto after_win = ckgit::loadClientCheckouts(state_root, "win-box");
+      expect(after_win.size() == 1 && after_win.front().reported_path == "C:\\Users\\me\\project-worktree",
+             "a basename-only report never overwrites a Windows full checkout path");
+    }
     expect(ckgit::sameReportedCheckout("work", "/a/b/work") && ckgit::sameReportedCheckout("/a/b/work/", "/a/b/work") &&
                !ckgit::sameReportedCheckout("/a/work", "/b/work") && !ckgit::sameReportedCheckout("work", "other"),
            "reported checkouts compare by folder name only across privacy modes");
