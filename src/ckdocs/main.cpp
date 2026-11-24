@@ -329,8 +329,9 @@ constexpr std::string_view kLiveEventsPath = "/__ckdocs/events";
 bool readServeHeaders(net::Socket fd, std::string* out) {
   char buffer[4096];
   while (out->find("\r\n\r\n") == std::string::npos) {
-    if (out->size() > kMaximumServeRequestBytes) return false;
-    const auto received = net::read(fd, buffer, sizeof(buffer));
+    if (out->size() >= kMaximumServeRequestBytes) return false;
+    const std::size_t room = std::min(sizeof(buffer), kMaximumServeRequestBytes - out->size());
+    const auto received = net::read(fd, buffer, room);
     if (received < 0 && net::interrupted()) continue;
     if (received <= 0) return false;
     out->append(buffer, static_cast<std::size_t>(received));
@@ -350,10 +351,11 @@ bool writeServeAll(net::Socket fd, std::string_view data) {
 }
 
 void sendServeResponse(net::Socket fd, int status, std::string_view reason, std::string_view content_type,
-                       std::string_view body, bool head_only) {
+                       std::string_view body, bool head_only, std::string_view extra_headers = {}) {
   const std::string headers = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) +
                               "\r\nContent-Type: " + std::string(content_type) +
                               "\r\nContent-Length: " + std::to_string(body.size()) +
+                              std::string(extra_headers) +
                               "\r\nX-Content-Type-Options: nosniff"
                               "\r\nReferrer-Policy: no-referrer"
                               "\r\nCache-Control: no-cache"
@@ -362,10 +364,11 @@ void sendServeResponse(net::Socket fd, int status, std::string_view reason, std:
   if (!head_only) writeServeAll(fd, body);
 }
 
-void sendServeError(net::Socket fd, int status, std::string_view reason, bool head_only) {
+void sendServeError(net::Socket fd, int status, std::string_view reason, bool head_only,
+                    std::string_view extra_headers = {}) {
   const std::string body =
       "<!doctype html><meta charset=utf-8><title>" + std::to_string(status) + "</title><p>" + std::string(reason) + "</p>\n";
-  sendServeResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only);
+  sendServeResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only, extra_headers);
 }
 
 std::string jsonString(std::string_view value) {
@@ -498,13 +501,14 @@ std::string helloEvent(const LiveState& live) {
 bool handleServeConnection(net::Socket fd, const fs::path& site, LiveState* live) {
   std::string raw;
   if (!readServeHeaders(fd, &raw)) return false;
-  const std::optional<ckgit::HttpRequest> request = ckgit::parseReadOnlyHttpRequest(raw);
+  const std::optional<ckgit::HttpRequest> request =
+      ckgit::parseReadOnlyHttpRequest(raw, ckgit::HttpTargetMode::kStaticSite);
   if (!request.has_value()) {
     sendServeError(fd, 400, "Bad Request", false);
     return false;
   }
   if (request->method == ckgit::HttpMethod::kPost) {
-    sendServeError(fd, 405, "Method Not Allowed", false);
+    sendServeError(fd, 405, "Method Not Allowed", false, "\r\nAllow: GET, HEAD");
     return false;
   }
   const bool head_only = request->method == ckgit::HttpMethod::kHead;

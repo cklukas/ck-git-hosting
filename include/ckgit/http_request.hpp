@@ -11,6 +11,13 @@ namespace ckgit {
 
 enum class HttpMethod { kGet, kHead, kPost };
 
+// Controls request-target validation strictness:
+// - kStrict: dashboard canonical route validation (default, used by ck-git-hostingd)
+// - kStaticSite: RFC 3986 percent-encoded path validation for static file servers
+//   (ck-pagesd and ckdocs serve), allowing lowercase hex escapes, encoded unreserved
+//   bytes, and URI sub-delims while still forbidding controls and backslashes.
+enum class HttpTargetMode { kStrict, kStaticSite };
+
 struct HttpRequest {
   HttpMethod method;
   std::string target;
@@ -31,11 +38,16 @@ struct HttpRequest {
 };
 
 // Parses the complete header block for the deliberately small, one-request
-// HTTP/1.1 surface. Only a canonical, bodyless GET, HEAD, or POST request is
+// HTTP/1.1 or HTTP/1.0 surface. Only a bodyless GET, HEAD, or POST request is
 // valid (a POST must still declare Content-Length: 0 — the surface carries no
-// request bodies); callers pass exactly one header block, including its final
+// request bodies); callers pass at least one complete header block ending with
 // CRLFCRLF.
-std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request);
+std::optional<HttpRequest> parseReadOnlyHttpRequest(
+    std::string_view request, HttpTargetMode target_mode = HttpTargetMode::kStrict);
+
+// RFC 9110 §8.8.3.2 weak comparison for If-None-Match (supports "*", comma-
+// separated entity-tag lists, quoted strings, and W/ weak tags).
+bool httpEtagMatches(std::string_view if_none_match, std::string_view etag);
 
 // True when `origin` is a strict loopback HTTP origin (http://127.0.0.1[:port],
 // http://localhost[:port], or http://[::1][:port] with no userinfo, path, or

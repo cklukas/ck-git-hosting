@@ -814,8 +814,15 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
       ckgit::parseHttpRoute(response.location).kind != ckgit::RouteKind::kNotFound) {
     headers += "Location: " + response.location + "\r\n";
   }
-  const std::uint64_t content_length = response.status == 304 ? 0 : (file ? file->size() : response.body.size());
-  headers += "Connection: close\r\nContent-Length: " + std::to_string(content_length) + "\r\n\r\n";
+  if (response.status == 405 && !response.allow.empty()) {
+    headers += "Allow: " + response.allow + "\r\n";
+  }
+  headers += "Connection: close\r\n";
+  if (response.status != 304) {
+    const std::uint64_t content_length = file ? file->size() : response.body.size();
+    headers += "Content-Length: " + std::to_string(content_length) + "\r\n";
+  }
+  headers += "\r\n";
   auto idleDeadline = [&] { return std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(30)); };
   if (!sendHttpBytes(descriptor, headers, file ? idleDeadline() : deadline) || head_only || response.status == 304) return;
   if (!file) { sendHttpBytes(descriptor, response.body, deadline); return; }
@@ -981,7 +988,8 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
   const auto header_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5));
   while (request.size() < 16384 && request.find("\r\n\r\n") == std::string::npos) {
     if (!waitHttp(descriptor, POLLIN, header_deadline)) return;
-    const ssize_t received = recv(descriptor, buffer.data(), buffer.size(), MSG_DONTWAIT);
+    const std::size_t room = std::min(buffer.size(), static_cast<std::size_t>(16384) - request.size());
+    const ssize_t received = recv(descriptor, buffer.data(), room, MSG_DONTWAIT);
     if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
     if (received <= 0) return;
     request.append(buffer.data(), static_cast<std::size_t>(received));
@@ -1179,6 +1187,9 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
     } else {
       response.status = error.status;
       response.body = ckgit::pageLayout("Repository view unavailable", "<h1>Repository view unavailable</h1><p>" + ckgit::htmlEscape(error.what()) + "</p>");
+    }
+    if (error.status == 405) {
+      response.allow = route.kind == ckgit::RouteKind::kCiCancel ? "POST" : "GET, HEAD";
     }
   } catch (const std::exception&) {
     download.reset();

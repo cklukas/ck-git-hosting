@@ -219,37 +219,37 @@
 
 ## 4. HTTP Servers, Router, `ProjectIndex`, Dashboard & Markdown (`WEB-*`)
 
-### `WEB-01` `[ ]` `[P1]` Corrupted `200 OK` response on mid-stream read error in `ck-pagesd`
+### `WEB-01` `[x]` `[P1]` Corrupted `200 OK` response on mid-stream read error in `ck-pagesd`
 - **Location:** `src/pages-server/main.cpp:166-174` (`handle`), `src/common/site_file.cpp:92-107` (`streamSiteFile`), `src/common/tree_file.cpp:171-186`
 - **Details:** If `read()` fails or the file shrinks after `200 OK` headers are written, `streamSiteFile` returns `false` and `handle()` appends a raw `HTTP/1.1 404 Not Found` response inside the active `200 OK` body.
 - **Fix:** Track `bool headers_sent` in `handle()`; only send `404` when `!headers_sent`, otherwise close the socket immediately.
 
-### `WEB-02` `[ ]` `[P1]` Percent-encoded URLs fail with `400 Bad Request` on `ck-pagesd`
+### `WEB-02` `[x]` `[P1]` Percent-encoded URLs fail with `400 Bad Request` on `ck-pagesd`
 - **Location:** `src/common/http_request.cpp:57-65` (`isSafeTarget`), `src/common/http_router.cpp:20-24, 93-119`, `src/common/site_file.cpp:112-138`
 - **Details:** `isSafeTarget()` falls back to dashboard `decodePathSegment()`, which rejects lowercase hex escapes (`%c3%a9`, `%2f`), percent-encoded unreserved bytes (`%7E`), and URLs combining `%`-encoding with valid sub-delims (`photo%20(1).png`), making `site_file.cpp:114`'s lowercase `hexNibble` dead code.
 - **Fix:** Use a Pages-aware safe target check (or allow lowercase hex and URI sub-delims in `isSafeTarget` while keeping strict canonical validation inside `parseHttpRoute`).
 
-### `WEB-03` `[ ]` `[P1]` Broken directory / trailing-slash redirects on `ck-pagesd`
+### `WEB-03` `[x]` `[P1]` Broken directory / trailing-slash redirects on `ck-pagesd`
 - **Location:** `src/pages-server/main.cpp:137-152` (`handle`), `src/common/site_file.cpp:18-34` (`splitSiteComponents`)
 - **Details:** `/<project>` serves `index.html` with `200 OK` instead of redirecting to `/<project>/` (breaking all relative assets/links). `/<project>/sub` returns `404` when `sub/index.html` exists instead of redirecting to `/<project>/sub/`.
 - **Fix:** Emit `308 Permanent Redirect` (or `301`) with `Location: /<project>/` and `/<project>/sub/` when the requested path resolves to a directory containing `index.html`.
 
-### `WEB-04` `[ ]` `[P1]` Broken immutable cache headers for `ckdocs` Mermaid SVGs in `ck-pagesd`
+### `WEB-04` `[x]` `[P1]` Broken immutable cache headers for `ckdocs` Mermaid SVGs in `ck-pagesd`
 - **Location:** `src/pages-server/main.cpp:145-146` (`handle`) vs. `src/common/docs_site.cpp:3168`
 - **Details:** `ck-pagesd` checks `path.find("assets/diagram-")`, whereas `ckdocs` writes content-hashed SVGs to `_ckdocs-mermaid/<sha256>.svg`. No `ckdocs` diagram ever gets `immutable`. (Also update stale comment at `pages-server/main.cpp:46-47`.)
 - **Fix:** Match `_ckdocs-mermaid/` (and keep `assets/diagram-` for backward compatibility) when setting `public, max-age=31536000, immutable`.
 
-### `WEB-05` `[ ]` `[P1]` Case-sensitive MIME lookup in `ck-pagesd`
+### `WEB-05` `[x]` `[P1]` Case-sensitive MIME lookup in `ck-pagesd`
 - **Location:** `src/common/site_file.cpp:42-63` (`pagesContentType`)
 - **Details:** Does not lowercase the file extension (unlike `rawContentType` in `web/repository.cpp:226`), serving `.PNG`, `.JPG`, `.HTML`, `.SVG`, `.PDF` as `application/octet-stream`.
 - **Fix:** Lowercase the extension before MIME table lookup.
 
-### `WEB-06` `[ ]` `[P1]` Header-read buffer overshoot causes false `400 Bad Request` on valid ~15–16 KiB headers
+### `WEB-06` `[x]` `[P1]` Header-read buffer overshoot causes false `400 Bad Request` on valid ~15–16 KiB headers
 - **Location:** `src/server/main.cpp:1001-1008`, `src/pages-server/main.cpp:64-74`, `src/common/http_request.cpp:70-77`
 - **Details:** Both servers read 1–4 KiB chunks while `size < 16384`, allowing the buffer to reach 17–20 KiB; `parseReadOnlyHttpRequest` checks `request.size() > 16384` *before* locating `\r\n\r\n`.
 - **Fix:** Cap each `read()` to `kMaximumRequestBytes - buffer.size()` and validate header size up to `\r\n\r\n`.
 
-### `WEB-07` `[ ]` `[P1]` RFC 9110 `If-None-Match`, `304 Not Modified`, `405 Allow`, and `HTTP/1.0` issues
+### `WEB-07` `[x]` `[P1]` RFC 9110 `If-None-Match`, `304 Not Modified`, `405 Allow`, and `HTTP/1.0` issues
 - **Location:** `src/pages-server/main.cpp:122-125, 153-161`, `src/server/main.cpp:817-818, 1024, 1107`, `src/common/web/dashboard.cpp:104-117`, `src/common/http_request.cpp:103, 174-176`
 - **Details:**
   - `ck-pagesd` uses exact string equality for `If-None-Match` (fails on `*`, comma lists, `W/` weak ETags); `dashboard.cpp:etagMatches` lacks `W/` weak comparison; multiple `If-None-Match` header lines overwrite instead of combining.

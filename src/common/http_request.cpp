@@ -54,9 +54,35 @@ std::string_view trimOptionalWhitespace(std::string_view value) {
   return value;
 }
 
-bool isSafeTarget(std::string_view target) {
-  return !target.empty() && target.size() <= kMaximumRouteBytes && target.front() == '/' &&
-         std::all_of(target.begin(), target.end(), [](unsigned char character) {
+bool isSafeTarget(std::string_view target, HttpTargetMode mode) {
+  if (target.empty() || target.size() > kMaximumRouteBytes || target.front() != '/') {
+    return false;
+  }
+  if (mode == HttpTargetMode::kStaticSite) {
+    for (std::size_t index = 0; index < target.size(); ++index) {
+      const unsigned char character = target[index];
+      if (character < 0x21 || character > 0x7e || character == '\\' ||
+          character == '#' || character == '?') {
+        return false;
+      }
+      if (character == '%') {
+        if (index + 2 >= target.size()) return false;
+        const auto hex = [](unsigned char c) {
+          return (c >= '0' && c <= '9') ? (c - '0')
+               : (c >= 'A' && c <= 'F') ? (c - 'A' + 10)
+               : (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : -1;
+        };
+        const int high = hex(target[index + 1]);
+        const int low = hex(target[index + 2]);
+        if (high < 0 || low < 0) return false;
+        const unsigned char decoded = static_cast<unsigned char>((high << 4) | low);
+        if (decoded < 0x20 || decoded == 0x7f || decoded == '\\') return false;
+        index += 2;
+      }
+    }
+    return true;
+  }
+  return std::all_of(target.begin(), target.end(), [](unsigned char character) {
            return character >= 0x21 && character <= 0x7e && character != '\\' &&
                   character != '#' && character != '?';
          }) && (target.find('%') == std::string_view::npos ||
@@ -66,12 +92,12 @@ bool isSafeTarget(std::string_view target) {
 
 }  // namespace
 
-std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request) {
-  if (request.size() < 4 || request.size() > kMaximumRequestBytes) {
+std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, HttpTargetMode target_mode) {
+  if (request.size() < 4) {
     return std::nullopt;
   }
   const std::size_t header_end = request.find("\r\n\r\n");
-  if (header_end == std::string_view::npos) {
+  if (header_end == std::string_view::npos || header_end + 4 > kMaximumRequestBytes) {
     return std::nullopt;
   }
   request = request.substr(0, header_end + 4);
@@ -99,8 +125,12 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request) {
   const std::size_t second_space = first_space == std::string_view::npos ? std::string_view::npos :
                                    request_line.find(' ', first_space + 1);
   if (first_space == std::string_view::npos || second_space == std::string_view::npos ||
-      request_line.find(' ', second_space + 1) != std::string_view::npos ||
-      request_line.substr(second_space + 1) != "HTTP/1.1") {
+      request_line.find(' ', second_space + 1) != std::string_view::npos) {
+    return std::nullopt;
+  }
+  const std::string_view version = request_line.substr(second_space + 1);
+  const bool http10 = version == "HTTP/1.0";
+  if (!http10 && version != "HTTP/1.1") {
     return std::nullopt;
   }
   const std::string_view method_text = request_line.substr(0, first_space);
@@ -112,7 +142,7 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request) {
   // router and the pages server working on the path.
   const std::size_t query_or_fragment = target.find_first_of("?#");
   if (query_or_fragment != std::string_view::npos) target = target.substr(0, query_or_fragment);
-  if (!isSafeTarget(target)) {
+  if (!isSafeTarget(target, target_mode)) {
     return std::nullopt;
   }
   const std::optional<HttpMethod> method = method_text == "GET" ? std::optional<HttpMethod>(HttpMethod::kGet)
@@ -177,14 +207,58 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request) {
     } else if (equalsIgnoreCase(name, "last-event-id")) {
       last_event_id = std::string(value);
     } else if (equalsIgnoreCase(name, "if-none-match")) {
-      if_none_match = std::string(value);
+      if (!value.empty()) {
+        if (!if_none_match.empty()) if_none_match += ", ";
+        if_none_match.append(value);
+      }
     }
     position = line_end + 2;
   }
-  if (!host_seen) {
+  if (!http10 && !host_seen) {
     return std::nullopt;
   }
   return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match};
+}
+
+bool httpEtagMatches(std::string_view if_none_match, std::string_view etag) {
+  if (if_none_match.empty() || etag.empty()) return false;
+  const auto stripWeak = [](std::string_view tag) {
+    if (tag.size() >= 2 && tag[0] == 'W' && tag[1] == '/') tag.remove_prefix(2);
+    return tag;
+  };
+  const std::string_view target = stripWeak(trimOptionalWhitespace(etag));
+  if (target.size() < 2 || target.front() != '"' || target.back() != '"') return false;
+  std::size_t pos = 0;
+  while (pos < if_none_match.size()) {
+    while (pos < if_none_match.size() &&
+           (if_none_match[pos] == ' ' || if_none_match[pos] == '\t' || if_none_match[pos] == ',')) {
+      ++pos;
+    }
+    if (pos >= if_none_match.size()) break;
+    if (if_none_match[pos] == '*') {
+      std::size_t end = pos + 1;
+      while (end < if_none_match.size() && (if_none_match[end] == ' ' || if_none_match[end] == '\t')) ++end;
+      if (end == if_none_match.size() || if_none_match[end] == ',') return true;
+      pos = end;
+      continue;
+    }
+    const std::size_t start = pos;
+    if (pos + 1 < if_none_match.size() && if_none_match[pos] == 'W' && if_none_match[pos + 1] == '/') {
+      pos += 2;
+    }
+    if (pos < if_none_match.size() && if_none_match[pos] == '"') {
+      ++pos;
+      while (pos < if_none_match.size() && if_none_match[pos] != '"') ++pos;
+      if (pos >= if_none_match.size()) break;
+      ++pos;
+      if (stripWeak(if_none_match.substr(start, pos - start)) == target) return true;
+    } else {
+      const std::size_t comma = if_none_match.find(',', pos);
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+    }
+  }
+  return false;
 }
 
 namespace {

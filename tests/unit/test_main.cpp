@@ -327,6 +327,45 @@ void testHttpRequestParser() {
              !ckgit::isSameLoopbackOrigin("https://127.0.0.1:8420", "127.0.0.1:8420") &&
              !ckgit::isSameLoopbackOrigin("http://127.0.0.1:0", "127.0.0.1:0"),
          "cross-port, userinfo, trailing-junk, and scheme-mismatched Origin values are rejected");
+
+  // WEB-02: kStaticSite accepts lowercase hex, encoded unreserved bytes, and sub-delims.
+  expect(ckgit::parseReadOnlyHttpRequest("GET /demo/caf%c3%a9.html HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                                         ckgit::HttpTargetMode::kStaticSite).has_value() &&
+             ckgit::parseReadOnlyHttpRequest("GET /demo/%7Euser/photo%20(1).png HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                                             ckgit::HttpTargetMode::kStaticSite).has_value() &&
+             !ckgit::parseReadOnlyHttpRequest("GET /demo/%00.html HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                                              ckgit::HttpTargetMode::kStaticSite).has_value() &&
+             !ckgit::parseReadOnlyHttpRequest("GET /demo/%5cevil.html HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                                              ckgit::HttpTargetMode::kStaticSite).has_value(),
+         "kStaticSite target validation accepts standard RFC 3986 percent-encoding while blocking controls/backslashes");
+
+  // WEB-06: header block up to 16 KiB parses even if trailing pipelined bytes follow.
+  const std::string base_req = "GET / HTTP/1.1\r\nHost: example.test\r\nX-Pad: ";
+  const std::string max_req = base_req + std::string(16384 - base_req.size() - 4, 'a') + "\r\n\r\n";
+  expect(max_req.size() == 16384 &&
+             ckgit::parseReadOnlyHttpRequest(max_req).has_value() &&
+             ckgit::parseReadOnlyHttpRequest(max_req + "GET /next HTTP/1.1\r\nHost: x\r\n\r\n").has_value() &&
+             !ckgit::parseReadOnlyHttpRequest(base_req + std::string(16384 - base_req.size() - 3, 'a') + "\r\n\r\n").has_value(),
+         "header block boundary at 16384 bytes is exact and tolerates trailing bytes after CRLFCRLF");
+
+  // WEB-07: HTTP/1.0, combined If-None-Match headers, and RFC 9110 weak ETag comparison.
+  const auto http10 = ckgit::parseReadOnlyHttpRequest("GET / HTTP/1.0\r\n\r\n");
+  expect(http10.has_value() && http10->method == ckgit::HttpMethod::kGet && http10->target == "/",
+         "HTTP/1.0 without Host header is accepted");
+  const auto multi_inm = ckgit::parseReadOnlyHttpRequest(
+      "GET / HTTP/1.1\r\nHost: example.test\r\nIf-None-Match: \"a\"\r\nIf-None-Match: W/\"b\"\r\n\r\n");
+  expect(multi_inm.has_value() && multi_inm->if_none_match == "\"a\", W/\"b\"",
+         "multiple If-None-Match headers are combined");
+  expect(ckgit::httpEtagMatches("\"abc\"", "\"abc\"") &&
+             ckgit::httpEtagMatches("W/\"abc\"", "\"abc\"") &&
+             ckgit::httpEtagMatches("\"abc\"", "W/\"abc\"") &&
+             ckgit::httpEtagMatches("*", "\"abc\"") &&
+             ckgit::httpEtagMatches("\"x,y\", W/\"abc\", \"z\"", "\"abc\"") &&
+             ckgit::httpEtagMatches("\"x,y\", \"z\"", "\"x,y\"") &&
+             !ckgit::httpEtagMatches("w/\"abc\"", "\"abc\"") &&
+             !ckgit::httpEtagMatches("\"other\"", "\"abc\"") &&
+             !ckgit::httpEtagMatches("", "\"abc\""),
+         "RFC 9110 weak ETag matching handles *, comma lists, quoted commas, and W/ prefixes");
 }
 
 void testCheckoutMetadata() {

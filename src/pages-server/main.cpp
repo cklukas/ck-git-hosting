@@ -7,6 +7,7 @@
 // from the daemon's control socket, admin surface, and metadata store. It only
 // ever reads regular files under pages_root and never executes anything.
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -43,8 +44,8 @@ volatile std::sig_atomic_t g_stop = 0;
 void onStop(int) { g_stop = 1; }
 
 constexpr std::size_t kMaximumRequestBytes = 16 * 1024;
-// Matches kMaximumPagesFileBytes; a served file is read fully into memory, so
-// this also bounds per-request memory. 1 GiB comfortably serves large PDFs.
+// Matches kMaximumPagesFileBytes; files are streamed in bounded 64 KiB chunks.
+// 1 GiB comfortably serves large PDFs without holding them in memory.
 constexpr std::size_t kMaximumServedBytes = static_cast<std::size_t>(1) << 30;   // 1 GiB per file
 
 int usage(std::ostream& out, int code) {
@@ -64,8 +65,9 @@ int usage(std::ostream& out, int code) {
 bool readHeaders(int fd, std::string* out) {
   char buffer[4096];
   while (out->find("\r\n\r\n") == std::string::npos) {
-    if (out->size() > kMaximumRequestBytes) return false;
-    const ssize_t received = ::read(fd, buffer, sizeof(buffer));
+    if (out->size() >= kMaximumRequestBytes) return false;
+    const std::size_t room = std::min(sizeof(buffer), kMaximumRequestBytes - out->size());
+    const ssize_t received = ::read(fd, buffer, room);
     if (received < 0 && errno == EINTR) continue;
     if (received <= 0) return false;
     out->append(buffer, static_cast<std::size_t>(received));
@@ -86,11 +88,13 @@ bool writeAll(int fd, std::string_view data) {
 
 std::string responseHeaders(int status, std::string_view reason, std::string_view content_type,
                             std::uintmax_t content_length, std::string_view etag = {},
-                            std::string_view cache_control = "no-cache") {
+                            std::string_view cache_control = "no-cache",
+                            std::string_view extra_headers = {}) {
   std::string headers = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) + "\r\n";
   if (!content_type.empty()) headers += "Content-Type: " + std::string(content_type) + "\r\n";
   headers += "Content-Length: " + std::to_string(content_length) + "\r\n";
   if (!etag.empty()) headers += "ETag: " + std::string(etag) + "\r\n";
+  if (!extra_headers.empty()) headers += std::string(extra_headers);
   headers += "X-Content-Type-Options: nosniff"
              "\r\nReferrer-Policy: no-referrer"
              "\r\nCache-Control: " + std::string(cache_control) +
@@ -99,28 +103,35 @@ std::string responseHeaders(int status, std::string_view reason, std::string_vie
 }
 
 void sendResponse(int fd, int status, std::string_view reason, std::string_view content_type,
-                  std::string_view body, bool head_only) {
-  const std::string headers = responseHeaders(status, reason, content_type, body.size());
+                  std::string_view body, bool head_only, std::string_view extra_headers = {}) {
+  const std::string headers = responseHeaders(status, reason, content_type, body.size(), {}, "no-cache", extra_headers);
   if (!writeAll(fd, headers)) return;
   if (!head_only) writeAll(fd, body);
 }
 
-void sendError(int fd, int status, std::string_view reason, bool head_only) {
+void sendError(int fd, int status, std::string_view reason, bool head_only, std::string_view extra_headers = {}) {
   const std::string body = "<!doctype html><meta charset=utf-8><title>" + std::to_string(status) +
                            "</title><p>" + std::string(reason) + "</p>\n";
-  sendResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only);
+  sendResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only, extra_headers);
+}
+
+void sendRedirect(int fd, std::string_view location, bool head_only) {
+  const std::string body = "<!doctype html><meta charset=utf-8><title>308</title><p>Permanent Redirect</p>\n";
+  sendResponse(fd, 308, "Permanent Redirect", "text/html; charset=utf-8", body, head_only,
+               "Location: " + std::string(location) + "\r\n");
 }
 
 void handle(int fd, const std::filesystem::path& pages_root) {
   std::string raw;
   if (!readHeaders(fd, &raw)) return;
-  const std::optional<ckgit::HttpRequest> request = ckgit::parseReadOnlyHttpRequest(raw);
+  const std::optional<ckgit::HttpRequest> request =
+      ckgit::parseReadOnlyHttpRequest(raw, ckgit::HttpTargetMode::kStaticSite);
   if (!request.has_value()) {
     sendError(fd, 400, "Bad Request", false);
     return;
   }
   if (request->method == ckgit::HttpMethod::kPost) {
-    sendError(fd, 405, "Method Not Allowed", false);
+    sendError(fd, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n");
     return;
   }
   const bool head_only = request->method == ckgit::HttpMethod::kHead;
@@ -142,15 +153,33 @@ void handle(int fd, const std::filesystem::path& pages_root) {
     sendError(fd, 404, "Not Found", head_only);
     return;
   }
+  // WEB-03: redirect directory paths without a trailing slash so relative
+  // assets and links inside index.html resolve against the directory.
+  if (slash == std::string_view::npos) {
+    if (ckgit::inspectCurrentPage(pages_root, project, "", kMaximumServedBytes).has_value()) {
+      sendRedirect(fd, "/" + std::string(project) + "/", head_only);
+    } else {
+      sendError(fd, 404, "Not Found", head_only);
+    }
+    return;
+  }
   const std::string_view cache_control =
-      path.find("assets/diagram-") != std::string_view::npos ? "public, max-age=31536000, immutable" : "no-cache";
+      (path.find("_ckdocs-mermaid/") != std::string_view::npos ||
+       path.find("assets/diagram-") != std::string_view::npos)
+          ? "public, max-age=31536000, immutable"
+          : "no-cache";
   const std::optional<ckgit::PageFileMeta> meta =
       ckgit::inspectCurrentPage(pages_root, project, path, kMaximumServedBytes);
   if (!meta.has_value()) {
+    if (!path.empty() && path.back() != '/' &&
+        ckgit::inspectCurrentPage(pages_root, project, std::string(path) + "/", kMaximumServedBytes).has_value()) {
+      sendRedirect(fd, std::string(target) + "/", head_only);
+      return;
+    }
     sendError(fd, 404, "Not Found", head_only);
     return;
   }
-  if (!meta->etag.empty() && request->if_none_match == meta->etag) {
+  if (!meta->etag.empty() && ckgit::httpEtagMatches(request->if_none_match, meta->etag)) {
     const std::string not_modified = "HTTP/1.1 304 Not Modified\r\nETag: " + meta->etag +
                                      "\r\nX-Content-Type-Options: nosniff"
                                      "\r\nReferrer-Policy: no-referrer"
@@ -163,13 +192,15 @@ void handle(int fd, const std::filesystem::path& pages_root) {
     writeAll(fd, responseHeaders(200, "OK", meta->content_type, meta->size, meta->etag, cache_control));
     return;
   }
+  bool headers_sent = false;
   const bool streamed = ckgit::streamCurrentPage(
       pages_root, project, path, kMaximumServedBytes,
       [&](const ckgit::PageFileMeta& opened) {
+        headers_sent = true;
         return writeAll(fd, responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control));
       },
       [&](std::string_view chunk) { return writeAll(fd, chunk); });
-  if (!streamed) {
+  if (!streamed && !headers_sent) {
     sendError(fd, 404, "Not Found", false);
   }
 }

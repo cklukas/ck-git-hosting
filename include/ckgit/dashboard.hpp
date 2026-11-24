@@ -19,6 +19,7 @@ struct DashboardResponse {
   // its nonce'd inline script and a same-origin EventSource connection.
   std::string csp;
   std::string etag;
+  std::string allow;
 };
 DashboardResponse renderDashboard(const Route& route, const ProjectSummary& project,
                                    const std::filesystem::path& repository,

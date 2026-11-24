@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <sstream>
 #include "ckgit/highlight.hpp"
+#include "ckgit/http_request.hpp"
 #include "ckgit/markdown.hpp"
 #include "ckgit/web_renderer.hpp"
 #include "tree.hpp"
@@ -102,18 +103,7 @@ std::pair<std::size_t, std::size_t> parseHunkStart(std::string_view line) {
   return {old_start, new_start};
 }
 bool etagMatches(std::string_view header, std::string_view etag) {
-  if (header.empty() || etag.empty()) return false;
-  std::size_t pos = 0;
-  while (pos < header.size()) {
-    const auto comma = header.find(',', pos);
-    auto token = header.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
-    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.remove_prefix(1);
-    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.remove_suffix(1);
-    if (token == "*" || token == etag) return true;
-    if (comma == std::string_view::npos) break;
-    pos = comma + 1;
-  }
-  return false;
+  return httpEtagMatches(header, etag);
 }
 std::string renderDiff(const ProcessResult& diff) {
   std::string out;

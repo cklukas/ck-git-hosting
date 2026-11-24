@@ -41,7 +41,12 @@ std::string makeSiteEtag(std::string_view version_tag, std::uintmax_t size) {
 }
 std::string pagesContentType(std::string_view name) {
   const auto dot = name.rfind('.');
-  const std::string_view ext = dot == std::string_view::npos ? std::string_view{} : name.substr(dot + 1);
+  const std::string_view raw_ext = dot == std::string_view::npos ? std::string_view{} : name.substr(dot + 1);
+  std::string ext;
+  ext.reserve(raw_ext.size());
+  for (const unsigned char ch : raw_ext) {
+    ext.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+  }
   if (ext == "html" || ext == "htm") return "text/html; charset=utf-8";
   if (ext == "css") return "text/css; charset=utf-8";
   if (ext == "js" || ext == "mjs") return "text/javascript; charset=utf-8";

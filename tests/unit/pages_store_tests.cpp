@@ -130,6 +130,11 @@ void testRemoveProjectPages() {
 void testContentType() {
   require(ckgit::pagesContentType("a.js").rfind("text/javascript", 0) == 0, "js");
   require(ckgit::pagesContentType("a.png") == "image/png", "png");
+  require(ckgit::pagesContentType("PHOTO.PNG") == "image/png", "uppercase PNG");
+  require(ckgit::pagesContentType("IMG.JpG") == "image/jpeg", "mixed-case JPG");
+  require(ckgit::pagesContentType("DOC.PDF") == "application/pdf", "uppercase PDF");
+  require(ckgit::pagesContentType("INDEX.HTML") == "text/html; charset=utf-8", "uppercase HTML");
+  require(ckgit::pagesContentType("DIAGRAM.SVG") == "image/svg+xml", "uppercase SVG");
   require(ckgit::pagesContentType("a.unknownext") == "application/octet-stream", "unknown falls back");
 }
 
