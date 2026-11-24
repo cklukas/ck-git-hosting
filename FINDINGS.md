@@ -111,12 +111,12 @@
 - **Details:** `parseCiFinishReport` rejects any step exit code with `|exit_code| > 1000`. Unclamped Windows NTSTATUS / Win32 exit codes (e.g., `0xC0000005` / `-1073741819`, `9009`) cause the gateway/relay to reject the finish report, triggering retries and lease expiry instead of recording the failed step.
 - **Fix:** Allow full signed 32-bit `int` exit codes (or unsigned 32-bit DWORDs) in `parseCiFinishReport`, and add unit tests covering `9009` and `-1073741819`.
 
-### `CI-03` `[ ]` `[P1]` 90-second default lease expires during slow `git fetch` or `tar` artifact packing
+### `CI-03` `[x]` `[P1]` 90-second default lease expires during slow `git fetch` or `tar` artifact packing
 - **Location:** `include/ckgit/ci_store.hpp:263` (`kCiDefaultLeaseSeconds`), `src/common/ci_runner.cpp:635-728, 756, 1067, 1105`, `src/ci-vm-host-macos/result_relay.cpp:195-197`, `src/common/ci_remote.cpp:284-291`
 - **Details:** `executeCiJob` calls the 2-arg `source.checkout(...)` without passing `should_continue`, so no heartbeats or cancel checks occur during main/sister clones (up to 1800s). `packToFile`/`packArtifact` runs `tar` up to 300s with no heartbeats. On macOS VM, guest `"poll"` frames call `sink.tick()`, which skips `maybeHeartbeat(false)`.
 - **Fix:** Pass `should_continue` + periodic heartbeat callbacks to `source.checkout`, `packToFile`/`packArtifact`, and `RemoteCiSink::tick()` (or call `sink.heartbeat()` on VM `"poll"` frames).
 
-### `CI-04` `[ ]` `[P1]` Windows HCS guest omits `$PSNativeCommandUseErrorActionPreference=$true`
+### `CI-04` `[x]` `[P1]` Windows HCS guest omits `$PSNativeCommandUseErrorActionPreference=$true`
 - **Location:** `src/ci-vm-windows/guest_executor.cpp:58` vs. `src/common/ci_runner.cpp:1195`, `src/common/windows_ci_executor.cpp:258`
 - **Details:** Linux/macOS and Windows LPAC set `$PSNativeCommandUseErrorActionPreference=$true;` before running PowerShell steps, but Windows HCS guest omits it — allowing failed native commands to pass silently if a later command succeeds.
 - **Fix:** Prepend `$PSNativeCommandUseErrorActionPreference=$true;` consistently in `guest_executor.cpp:58`.
@@ -126,12 +126,12 @@
 - **Details:** `ci_gateway.cpp:finish` calls `finalizeCiParentForChild` before `releaseCiClaim`; if it throws, the claim is never released and retries hit the same throw. In `LocalCiSink::finish`, an exception escapes `executeCiJob` before `removeScratch()`.
 - **Fix:** Release claims and clean scratch directories via RAII/scope guard regardless of parent-finalization exceptions, and handle deleted/modified repositories gracefully during parent finalization.
 
-### `CI-06` `[ ]` `[P1]` Transient lease loss terminates Windows HCS and macOS VM runner daemons
+### `CI-06` `[x]` `[P1]` Transient lease loss terminates Windows HCS and macOS VM runner daemons
 - **Location:** `src/ci-vm-windows/executor.cpp:77`, `src/ci-runner-windows/main.cpp:173`, `src/ci-vm-host-macos/run_job.cpp:74`, `src/ci-runner/main.cpp:564`
 - **Details:** Both VM executors throw on `sink.leaseLost()` *after* confirmed VM teardown; the runner daemon `main()` treats the exception as fatal (`return 1`) and exits instead of continuing the claim loop like Linux/LPAC.
 - **Fix:** Return cleanly (not throw) after confirmed VM teardown on `leaseLost()`, logging a warning and returning to the claim loop.
 
-### `CI-07` `[ ]` `[P1]` macOS native step resource-limit errors escape `executeCiJob` without reporting failure
+### `CI-07` `[x]` `[P1]` macOS native step resource-limit errors escape `executeCiJob` without reporting failure
 - **Location:** `src/ci-native-macos/main.cpp:372, 381`, `src/common/macos_native.cpp:63`, `src/common/ci_runner.cpp:442, 1202`, `src/ci-runner/main.cpp:562`
 - **Details:** Exceeding 256 processes or 16 GiB RAM sends an `"E..."` frame → `runMacNative` throws → uncaught in `executeStep`/`executeCiJob` → caught in `serveRemote` without calling `sink.finish()` or `sink.abandon()`, leaving the job stuck until lease expiry.
 - **Fix:** Catch resource-limit / supervisor errors inside `executeStep` and record them as a failed step with a descriptive message so `sink.finish()` settles the run immediately.

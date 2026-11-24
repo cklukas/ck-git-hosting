@@ -167,7 +167,9 @@ int serve(const fs::path& config_path, bool once, bool check_only, const std::fu
     try {
       const auto record = hcs ? ckgit::executeWindowsHcsJob(job->prepared, execution, *images, source, sink)
                               : ckgit::executeWindowsCiJob(job->prepared, execution, toolchain, source, sink);
-      std::cout << "Finished " << id << ' ' << (sink.abandoned() ? "handed back" : ckgit::ciRunStatusName(record.status)) << '\n';
+      std::cout << "Finished " << id << ' '
+                << (sink.abandoned() ? "handed back" : sink.leaseLost() ? "lease lost" : ckgit::ciRunStatusName(record.status))
+                << '\n';
     } catch (const std::exception& error) {
       std::cerr << "Job " << id << " reporting failed: " << error.what() << '\n';
       if (hcs) return 1; // Includes unconfirmed teardown: never claim again.

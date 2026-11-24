@@ -564,7 +564,9 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
 #endif
       record = ckgit::executeCiJob(job->prepared, execution, source, sink, &sandbox);
       std::cout << "ck-ci-runnerd: " << job->prepared.job.project_name << " " << run_id << " "
-                << (sink.abandoned() ? std::string("handed back") : std::string(ckgit::ciRunStatusName(record.status)))
+                << (sink.abandoned() ? std::string("handed back")
+                    : sink.leaseLost() ? std::string("lease lost")
+                                       : std::string(ckgit::ciRunStatusName(record.status)))
                 << "\n";
     } catch (const std::exception& run_error) {
       std::cerr << "ck-ci-runnerd: run failed for " << run_id << ": " << run_error.what() << "\n";

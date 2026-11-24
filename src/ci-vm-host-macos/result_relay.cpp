@@ -193,7 +193,7 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
         record.steps.push_back(std::move(step)); active_step = false;
         sink.stepFinished(record, record.steps.size() - 1); ack();
       } else if ((part[0] == "heartbeat" || part[0] == "poll") && part.size() == 1 && started) {
-        if (part[0] == "heartbeat") sink.heartbeat(record); else sink.tick();
+        sink.heartbeat(record);
         ack();
       } else if (part[0] == "progress" && part.size() == 2 && started) {
         record.detail = unhex(part[1], kMaximumCiDetailBytes); sink.progress(record); ack();

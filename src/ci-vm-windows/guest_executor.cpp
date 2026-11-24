@@ -55,7 +55,7 @@ CiRunRecord executeWindowsVmGuestJob(const CiVmAssignment& assigned,const Runner
    if(job.ref.starts_with("refs/heads/"))environment["CKGIT_BRANCH"]=job.ref.substr(11);if(job.ref.starts_with("refs/tags/"))environment["CKGIT_TAG"]=job.ref.substr(10);
    for(const auto& step:ci_job.steps){
     if(!continuing())return finish(CiRunStatus::Cancelled,"cancelled before guest step");
-    auto command=step.argv;if(step.usesShell()){auto shell=step.shell.empty()?"pwsh":step.shell;if(shell=="sh")command={shell,"-ec",step.script};else command={shell,"-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; & {\n"+step.script+"\n}; if (!$?) { exit 1 }; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"};}
+    auto command=step.argv;if(step.usesShell()){auto shell=step.shell.empty()?"pwsh":step.shell;if(shell=="sh")command={shell,"-ec",step.script};else command={shell,"-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; & {\n"+step.script+"\n}; if (!$?) { exit 1 }; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"};}
     command.at(0)=pathToUtf8(resolve(command.at(0)));sink.stepStarted(record,index);ProcessOptions options;options.timeout=std::chrono::seconds(policy.timeout_seconds);options.output_limit=0;options.should_continue=continuing;
     // The service's environment is a guest-only allowlist. Remove it all from
     // this child before applying the declared job environment.

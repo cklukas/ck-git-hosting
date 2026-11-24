@@ -110,10 +110,8 @@ int main(int argc, char** argv) {
     if (during_result.status != ckgit::CiRunStatus::Cancelled || !during.completed || !fs::is_empty(root / "work"))
       throw std::runtime_error("source staging cancellation was not finalized and cleaned");
     Sink lost; lost.cancelled = true; lost.lost = true;
-    bool lost_rejected = false;
-    try { (void)ckgit::runCiMacosVmJob(job, policy, source, lost, options); }
-    catch (const std::exception&) { lost_rejected = true; }
-    if (!lost_rejected || lost.completed || !fs::is_empty(root / "work"))
+    const auto lost_result = ckgit::runCiMacosVmJob(job, policy, source, lost, options);
+    if (lost_result.status != ckgit::CiRunStatus::Error || lost.completed || !fs::is_empty(root / "work"))
       throw std::runtime_error("lost lease published a cancellation or left a workspace");
     Sink boot_cancel; boot_cancel.cancel_when_ready = root / "mock-helper-ready";
     if (setenv("CKGIT_TEST_VM_STALL_READY", boot_cancel.cancel_when_ready.c_str(), 1) != 0)
@@ -126,11 +124,10 @@ int main(int argc, char** argv) {
     Sink shutdown_lost; shutdown_lost.lose_when_stopped = root / "mock-helper-stopped";
     if (setenv("CKGIT_TEST_VM_STOP_MARKER", shutdown_lost.lose_when_stopped.c_str(), 1) != 0)
       throw std::runtime_error("cannot set shutdown lease fixture");
-    bool shutdown_rejected = false;
-    try { (void)ckgit::runCiMacosVmJob(job, policy, source, shutdown_lost, options); }
-    catch (const std::exception&) { shutdown_rejected = true; }
+    const auto shutdown_lost_result = ckgit::runCiMacosVmJob(job, policy, source, shutdown_lost, options);
     unsetenv("CKGIT_TEST_VM_STOP_MARKER");
-    if (!shutdown_rejected || !shutdown_lost.lost || shutdown_lost.completed || !fs::is_empty(root / "work"))
+    if (shutdown_lost_result.status != ckgit::CiRunStatus::Error || !shutdown_lost.lost ||
+        shutdown_lost.completed || !fs::is_empty(root / "work"))
       throw std::runtime_error("shutdown lease loss published a result or left a workspace");
     Sink heartbeat_error; heartbeat_error.fail_heartbeat_when_stopped = root / "mock-heartbeat-failure";
     if (setenv("CKGIT_TEST_VM_STOP_MARKER", heartbeat_error.fail_heartbeat_when_stopped.c_str(), 1) != 0)

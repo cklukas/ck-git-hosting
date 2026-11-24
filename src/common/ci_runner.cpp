@@ -479,8 +479,16 @@ struct StepOutcome {
   bool truncated = false;
   bool spawn_failed = false;
   bool cancelled = false;
+  std::string error_detail;
   std::optional<CiExecutionReport> execution;
 };
+
+std::string firstLine(const std::string& text) {
+  const std::size_t newline = text.find('\n');
+  std::string line = newline == std::string::npos ? text : text.substr(0, newline);
+  if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
+  return line;
+}
 
 // Progress callbacks a running step reports through, polled roughly once a
 // second between output reads. `heartbeat` advances the run's liveness stamp;
@@ -502,26 +510,37 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
 #ifdef __APPLE__
   if (options.macos_native_socket) {
     auto last_heartbeat = std::chrono::steady_clock::now();
-    const auto result = runMacNative(*options.macos_native_socket, cwd.parent_path(), argv, env,
-        options.timeout_seconds, options.max_log_bytes,
-        [&](std::string_view bytes) { sink.appendLog(step_index, bytes); }, hooks.cancel_requested,
-        [&] {
-          if (hooks.tick) hooks.tick();
-          if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(1)) {
-            last_heartbeat = std::chrono::steady_clock::now();
-            if (hooks.heartbeat) hooks.heartbeat();
-          }
-        });
-    outcome.exit_code = result.exit_code; outcome.cancelled = result.cancelled;
-    outcome.timed_out = result.timed_out; outcome.truncated = result.truncated;
+    try {
+      const auto result = runMacNative(*options.macos_native_socket, cwd.parent_path(), argv, env,
+          options.timeout_seconds, options.max_log_bytes,
+          [&](std::string_view bytes) { sink.appendLog(step_index, bytes); }, hooks.cancel_requested,
+          [&] {
+            if (hooks.tick) hooks.tick();
+            if (std::chrono::steady_clock::now() - last_heartbeat >= std::chrono::seconds(1)) {
+              last_heartbeat = std::chrono::steady_clock::now();
+              if (hooks.heartbeat) hooks.heartbeat();
+            }
+          });
+      outcome.exit_code = result.exit_code; outcome.cancelled = result.cancelled;
+      outcome.timed_out = result.timed_out; outcome.truncated = result.truncated;
 #if defined(__arm64__) || defined(__aarch64__)
-    const std::string architecture = "arm64";
+      const std::string architecture = "arm64";
 #else
-    const std::string architecture = "x64";
+      const std::string architecture = "x64";
 #endif
-    if (result.exit_code != 126)
-      outcome.execution = CiExecutionReport{"macos", architecture, "seatbelt", "denied", 0, 0, options.timeout_seconds};
-    return outcome;
+      if (result.exit_code != 126)
+        outcome.execution = CiExecutionReport{"macos", architecture, "seatbelt", "denied", 0, 0, options.timeout_seconds};
+      return outcome;
+    } catch (const std::exception& error) {
+      // Resource limits (e.g. 256 processes / 16 GiB RAM) and supervisor errors
+      // arrive as exceptions from runMacNative. Record them as a failed step so
+      // executeCiJob settles the run immediately instead of abandoning the lease.
+      const std::string message = firstLine(error.what());
+      sink.appendLog(step_index, "macos-native: " + message + "\n");
+      outcome.exit_code = -1;
+      outcome.error_detail = message;
+      return outcome;
+    }
   }
 #endif
   int pipe_fd[2];
@@ -778,13 +797,6 @@ bool safeOutputPath(const std::filesystem::path& root, const std::filesystem::pa
     if (error || std::filesystem::is_symlink(status) || !std::filesystem::exists(status)) return false;
   }
   return true;
-}
-
-std::string firstLine(const std::string& text) {
-  const std::size_t newline = text.find('\n');
-  std::string line = newline == std::string::npos ? text : text.substr(0, newline);
-  if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
-  return line;
 }
 
 // Packs one job's declared artifact from the checkout into `bundle` (an
@@ -1123,6 +1135,17 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
   report.filesystem_masked = report.namespaces_available && probeFilesystemMask();
   if (sandbox != nullptr) *sandbox = report;
 
+  auto last_setup_heartbeat = std::chrono::steady_clock::now();
+  const auto checkoutContinue = [&]() {
+    sink.tick();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_setup_heartbeat >= std::chrono::seconds(1)) {
+      last_setup_heartbeat = now;
+      sink.heartbeat(record);
+    }
+    return !sink.leaseLost() && !sink.cancelRequested();
+  };
+
   try {
     // Publish the run as Running before any slow setup (checkout, sisters,
     // caches) so the dashboard shows it immediately.
@@ -1134,9 +1157,12 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     std::filesystem::remove_all(scratch, error);
     std::filesystem::create_directories(scratch / "src", error);
     if (error) throw std::runtime_error("could not create the scratch workspace");
-    source.checkout(CiCheckoutRequest{job.project_name, job.commit_id, workflow.checkout, job.ref}, scratch / "src");
+    source.checkout(CiCheckoutRequest{job.project_name, job.commit_id, workflow.checkout, job.ref}, scratch / "src",
+                    checkoutContinue);
   } catch (const std::exception& error) {
     removeScratch();
+    if (sink.leaseLost()) return finish(CiRunStatus::Error, "lease lost");
+    if (sink.cancelRequested()) return finish(CiRunStatus::Cancelled, "cancelled during setup");
     return finish(CiRunStatus::Error, std::string("setup: ") + error.what());
   }
   sink.heartbeat(record);
@@ -1172,11 +1198,13 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
       std::error_code error;
       std::filesystem::create_directories(destination, error);
       if (error) throw std::runtime_error("could not create the sister workspace for '" + sister.name + "'");
-      source.checkout(CiCheckoutRequest{sister.name, sister.commit, sister.checkout, {}}, destination);
+      source.checkout(CiCheckoutRequest{sister.name, sister.commit, sister.checkout, {}}, destination, checkoutContinue);
       run_env.push_back(sisterEnvName(sister.name) + "=" + (visible_root / sister.name).string());
     }
   } catch (const std::exception& error) {
     removeScratch();
+    if (sink.leaseLost()) return finish(CiRunStatus::Error, "lease lost");
+    if (sink.cancelRequested()) return finish(CiRunStatus::Cancelled, "cancelled during sister checkout");
     return finish(CiRunStatus::Error, std::string("sisters: ") + error.what());
   }
   sink.heartbeat(record);
@@ -1295,6 +1323,14 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         stop = true;
         break;
       }
+      if (!outcome.error_detail.empty()) {
+        status = outcome.error_detail.find("limit exceeded") != std::string::npos
+                     ? CiRunStatus::Failure
+                     : CiRunStatus::Error;
+        detail = "step '" + result.name + "': " + outcome.error_detail;
+        stop = true;
+        break;
+      }
       if (outcome.spawn_failed) {
         status = CiRunStatus::Error;
         detail = "could not start step '" + result.name + "'";
@@ -1372,6 +1408,11 @@ LocalCiSource::LocalCiSource(std::filesystem::path repository, std::string proje
     : repository_(std::move(repository)), project_name_(std::move(project_name)) {}
 
 void LocalCiSource::checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) {
+  checkout(request, destination, {});
+}
+
+void LocalCiSource::checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination,
+                             const std::function<bool()>& should_continue) {
   if (!isValidProjectName(request.project)) throw std::runtime_error("invalid checkout request");
   const std::filesystem::path repository =
       request.project == project_name_ ? repository_ : repository_.parent_path() / (request.project + ".git");
@@ -1379,7 +1420,7 @@ void LocalCiSource::checkout(const CiCheckoutRequest& request, const std::filesy
   // repository's upload-pack is allowed to serve any reachable commit by hash,
   // so the run gets exactly its commit even after the branch moved on.
   cloneCiCheckout("file://" + std::filesystem::absolute(repository).string(), request, destination, {},
-                  "git -c uploadpack.allowAnySHA1InWant=true upload-pack");
+                  "git -c uploadpack.allowAnySHA1InWant=true upload-pack", should_continue);
 }
 
 LocalCiSink::LocalCiSink(const CiRunnerOptions& options, const CiPreparedJob& prepared)

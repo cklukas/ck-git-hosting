@@ -7,6 +7,7 @@
 #include "ckgit/macos_vm_workspace.hpp"
 #include <chrono>
 #include <exception>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 
@@ -44,6 +45,23 @@ CiRunRecord runCiMacosVmJob(const CiPreparedJob& assignment, const CiRemotePolic
     workspace.removeAfterConfirmedStop(shutdownHeartbeat);
     shutdownHeartbeat();
     if (shutdown_heartbeat_failure) std::rethrow_exception(shutdown_heartbeat_failure);
+    // Once the VM is confirmed stopped and its clone deleted, a lost lease is
+    // transient and must not terminate the runner daemon or publish a result.
+    if (sink.leaseLost()) {
+      std::cerr << "ck-ci-runnerd: VM job " << assignment.job.job_id
+                << " lost its lease; VM stopped and workspace removed\n";
+      CiRunRecord lost;
+      lost.run_id = assignment.job.job_id;
+      lost.project_name = assignment.job.project_name;
+      lost.ref = assignment.job.ref;
+      lost.commit_id = assignment.job.commit_id;
+      lost.parent_run_id = assignment.job.parent_run_id;
+      lost.workflow_job = assignment.job.workflow_job;
+      lost.attempt = assignment.job.attempt;
+      lost.status = CiRunStatus::Error;
+      lost.detail = "this runner lost its lease on the job; it was requeued";
+      return lost;
+    }
     // A cancellation before the guest is ready is an ordinary terminal job
     // outcome. A lost lease takes precedence and must never publish a result.
     if (!guest_ready && !sink.leaseLost() && sink.cancelRequested()) {
@@ -71,7 +89,13 @@ CiRunRecord runCiMacosVmJob(const CiPreparedJob& assignment, const CiRemotePolic
   workspace.removeAfterConfirmedStop(shutdownHeartbeat);
   shutdownHeartbeat();
   if (shutdown_heartbeat_failure) std::rethrow_exception(shutdown_heartbeat_failure);
-  if (sink.leaseLost()) throw std::runtime_error("VM job lease lost during shutdown");
+  if (sink.leaseLost()) {
+    std::cerr << "ck-ci-runnerd: VM job " << assignment.job.job_id
+              << " lost its lease during shutdown; VM stopped and workspace removed\n";
+    record.status = CiRunStatus::Error;
+    record.detail = "this runner lost its lease on the job; it was requeued";
+    return record;
+  }
   if (sink.cancelRequested() && record.status != CiRunStatus::Cancelled) {
     record.status = CiRunStatus::Cancelled;
     record.detail = "cancelled before the VM result was committed";

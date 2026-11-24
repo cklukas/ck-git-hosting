@@ -274,6 +274,7 @@ void RemoteCiSink::readReplies() {
 }
 
 void RemoteCiSink::maybeHeartbeat(bool force) {
+  if (!connected_) return;
   const auto now = std::chrono::steady_clock::now();
   const auto every = std::chrono::seconds(std::max(5u, job_.policy.lease_seconds / 6));
   if (!force && now - last_heartbeat_ < every) return;
@@ -286,6 +287,7 @@ void RemoteCiSink::tick() {
       std::chrono::steady_clock::now() - last_connect_attempt_ >= std::chrono::seconds(2))) {
     connect();
   }
+  maybeHeartbeat(false);
   readReplies();
   flush(false);
 }

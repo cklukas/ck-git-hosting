@@ -984,6 +984,86 @@ void testPidNamespaceKillsDetachedDescendant() {
           "PID namespace kills detached setsid descendants when the step exits");
 }
 
+// CI-03 & CI-07: executeCiJob forwards should_continue heartbeats/cancel checks
+// into source.checkout (main and sister), and catches macOS native supervisor
+// errors inside executeStep so sink.finish() settles the run immediately.
+void testCheckoutHeartbeatsAndMacNativeErrorSettled() {
+  struct RecordingSink final : ckgit::CiResultSink {
+    bool cancel = false;
+    int ticks = 0;
+    bool finished = false;
+    std::string step_log;
+    void runStarted(const ckgit::CiRunRecord&) override {}
+    void stepStarted(const ckgit::CiRunRecord&, std::size_t) override {}
+    void appendLog(std::size_t, std::string_view bytes) override { step_log.append(bytes); }
+    void stepFinished(const ckgit::CiRunRecord&, std::size_t) override {}
+    void heartbeat(const ckgit::CiRunRecord&) override {}
+    void tick() override { ++ticks; }
+    void progress(const ckgit::CiRunRecord&) override {}
+    bool cancelRequested() override { return cancel; }
+    bool leaseLost() override { return false; }
+    ckgit::CiArtifactRecord putArtifact(const ckgit::CiArtifact&, const std::filesystem::path&,
+                                        const std::string&, bool) override {
+      return {};
+    }
+    void putPagesSite(const std::filesystem::path&) override {}
+    ckgit::CiRunRecord finish(ckgit::CiRunRecord record) override {
+      finished = true;
+      return record;
+    }
+  };
+  struct CheckoutingSource final : ckgit::CiSourceProvider {
+    bool saw_continue = false;
+    bool trigger_cancel = false;
+    RecordingSink* sink = nullptr;
+    void checkout(const ckgit::CiCheckoutRequest&, const std::filesystem::path&) override {}
+    void checkout(const ckgit::CiCheckoutRequest&, const std::filesystem::path&,
+                  const std::function<bool()>& should_continue) override {
+      saw_continue = static_cast<bool>(should_continue);
+      if (should_continue) {
+        if (trigger_cancel && sink != nullptr) sink->cancel = true;
+        if (!should_continue()) throw std::runtime_error("checkout cancelled");
+      }
+    }
+  };
+
+  RunnerFixture fixture;
+  ckgit::CiPreparedJob prepared;
+  prepared.job.job_id = ckgit::generateCiId();
+  prepared.job.project_name = "demo";
+  prepared.job.ref = "refs/heads/main";
+  prepared.job.commit_id = std::string(40, 'a');
+  prepared.workflow = ckgit::parseCiWorkflow(
+      "version: 1\njobs:\n  - name: build\n    steps:\n      - run: [true]\n");
+
+  ckgit::CiExecutionOptions exec;
+  exec.runner = "test";
+  exec.build_root = fixture.root / "exec-build";
+
+  // CI-03: checkout receives should_continue and honours cancellation cleanly.
+  RecordingSink cancel_sink;
+  CheckoutingSource cancel_source;
+  cancel_source.trigger_cancel = true;
+  cancel_source.sink = &cancel_sink;
+  const ckgit::CiRunRecord cancelled = ckgit::executeCiJob(prepared, exec, cancel_source, cancel_sink);
+  require(cancel_source.saw_continue && cancel_sink.ticks > 0,
+          "executeCiJob passes heartbeat/cancel callback into source.checkout");
+  require(cancel_sink.finished && cancelled.status == ckgit::CiRunStatus::Cancelled,
+          "cancellation during checkout settles immediately as Cancelled");
+
+#ifdef __APPLE__
+  // CI-07: macOS native supervisor error is caught in executeStep and settled via sink.finish().
+  RecordingSink native_sink;
+  CheckoutingSource ok_source;
+  exec.macos_native_socket = fixture.root / "no-such-native-supervisor.sock";
+  const ckgit::CiRunRecord native_err = ckgit::executeCiJob(prepared, exec, ok_source, native_sink);
+  require(native_sink.finished && native_err.status == ckgit::CiRunStatus::Error &&
+              native_err.steps.size() == 1 && native_err.steps[0].exit_code == -1 &&
+              native_sink.step_log.find("macos-native:") != std::string::npos,
+          "macOS native supervisor errors settle immediately instead of escaping executeCiJob");
+#endif
+}
+
 void testCiRunner() {
   testSuccess();
   testFailureStops();
@@ -1015,4 +1095,5 @@ void testCiRunner() {
   testPrepareOnMainHost();
   testCheckoutIsShallowClone();
   testCheckoutTagAndSisterDepth();
+  testCheckoutHeartbeatsAndMacNativeErrorSettled();
 }

@@ -7,6 +7,7 @@
 #include "ckgit/archive.hpp"
 #include "ckgit/path_utf8.hpp"
 #include <chrono>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 namespace ckgit {
@@ -74,7 +75,12 @@ CiRunRecord executeWindowsHcsJob(const CiPreparedJob& prepared,const CiExecution
  if(vm && !vm->stop([&]{pulse();return true;}))throw std::runtime_error("HCS shutdown unconfirmed; workspace retained, runner must stop");
  vm.reset();WindowsVmImages::cleanup(root,disks.id);
  record.started_epoch_seconds=host_started;record.finished_epoch_seconds=record.heartbeat_epoch_seconds=epoch();
- if(sink.leaseLost())throw std::runtime_error("HCS job lease lost; VM stopped and no terminal result written");
+ if(sink.leaseLost()){
+  std::cerr<<"ck-ci-runner-windows: HCS job "<<record.run_id<<" lost its lease; VM stopped and workspace removed\n";
+  record.status=CiRunStatus::Error;
+  record.detail="this runner lost its lease on the job; it was requeued";
+  return record;
+ }
  return sink.finish(record);
 }
 }

@@ -284,6 +284,8 @@ class LocalCiSource : public CiSourceProvider {
  public:
   LocalCiSource(std::filesystem::path repository, std::string project_name);
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) override;
+  void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination,
+                const std::function<bool()>& should_continue) override;
 
  private:
   std::filesystem::path repository_;
