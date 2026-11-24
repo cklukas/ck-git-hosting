@@ -31,9 +31,9 @@ class IncomingGitEnvironment {
       // audits capture stderr together with porcelain output, so suppress this
       // notice for every Git child, without discarding existing config pairs.
       unsigned count = 0;
-      const char* configured = std::getenv("GIT_CONFIG_COUNT");
-      if (configured != nullptr && *configured != '\0') {
-        const std::string value(configured);
+      const auto configured = getEnvUtf8("GIT_CONFIG_COUNT");
+      if (configured.has_value() && !configured->empty()) {
+        const std::string& value = *configured;
         const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
         if (error != std::errc{} || end != value.data() + value.size() || count > 10000) {
           throw std::runtime_error("invalid GIT_CONFIG_COUNT; inspect the Git environment before retrying");
@@ -50,8 +50,7 @@ class IncomingGitEnvironment {
   ~IncomingGitEnvironment() { restore(); }
  private:
   void set(const std::string& name, const std::string& value) {
-    const char* previous = std::getenv(name.c_str());
-    environment_.emplace_back(name, previous == nullptr ? std::nullopt : std::optional<std::string>(previous));
+    environment_.emplace_back(name, getEnvUtf8(name.c_str()));
     if (setenv(name.c_str(), value.c_str(), 1) != 0) throw std::runtime_error("could not configure safe Git inspection");
   }
   void restore() const {
@@ -65,7 +64,7 @@ class IncomingGitEnvironment {
 
 ckgit::ProcessResult incomingGit(const std::filesystem::path& path,
                                  std::initializer_list<std::string> arguments) {
-  std::vector<std::string> command{"git", "--no-optional-locks", "-C", path.string()};
+  std::vector<std::string> command{"git", "--no-optional-locks", "-C", ckgit::pathToUtf8(path)};
   command.insert(command.end(), arguments.begin(), arguments.end());
   return ckgit::runProcess(command, kIncomingInspectionTimeout, kTransferOutputLimit);
 }
@@ -108,7 +107,7 @@ class IncomingIdentity {
     if (!root_identity_->matches(path_) || !git_identity_->matches(git_path_) || !common_identity_->matches(common_path_) ||
         std::filesystem::canonical(common) != common_path_ ||
         incomingOutput(incomingGit(path_, {"rev-parse", "--absolute-git-dir"}),
-                       "could not recheck checkout metadata") != git_path_.string()) {
+                       "could not recheck checkout metadata") != ckgit::pathToUtf8(git_path_)) {
       throw std::runtime_error("checkout identity changed during the operation; inspect its location and retry");
     }
   }
@@ -239,7 +238,7 @@ void requireDirectIncomingRefs(const std::filesystem::path& path, const std::vec
 
 int incomingOne(const ckgit::RepositoryAudit& original, const std::string& project,
                 const ckgit::ClientConfig& config, IncomingOptions options, bool update) {
-  std::cout << "Project " << project << " ← " << config.server << "\n  checkout: " << original.path.string() << "\n";
+  std::cout << "Project " << project << " ← " << config.server << "\n  checkout: " << ckgit::pathToUtf8(original.path) << "\n";
   try {
     const IncomingIdentity identity(original);
     identity.verify();
@@ -307,7 +306,7 @@ int incomingOne(const ckgit::RepositoryAudit& original, const std::string& proje
       // Explicit URL and destination refspecs avoid remote.<name>.fetch and
       // remote-specific pruning settings. The empty refmap also suppresses
       // opportunistic updates from any configured fetch mappings.
-      std::vector<std::string> command{"git", "-C", audit.path.string(), "-c", "fetch.prune=false",
+      std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(audit.path), "-c", "fetch.prune=false",
           "-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune", "--no-prune-tags",
           "--no-recurse-submodules", "--no-auto-maintenance", "--refmap="};
       if (isatty(STDERR_FILENO) != 0) command.push_back("--progress");
@@ -384,8 +383,8 @@ int incomingCommand(const std::vector<std::string>& arguments, bool update) {
     if ((argument == "--config" || argument == "--repo" || argument == "--project" ||
          (!update && argument == "--branch")) && index + 1 < arguments.size()) {
       const auto value = arguments[++index];
-      if (argument == "--config") options.config_path = value;
-      else if (argument == "--repo") options.repository = value;
+      if (argument == "--config") options.config_path = ckgit::pathFromUtf8(value);
+      else if (argument == "--repo") options.repository = ckgit::pathFromUtf8(value);
       else if (argument == "--project" && ckgit::isValidProjectName(value)) options.project = value;
       else if (argument == "--branch" && ckgit::isValidBranchName(value)) options.branches.push_back(value);
       else {

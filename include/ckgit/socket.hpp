@@ -49,6 +49,7 @@ inline void reuse(Socket fd) {
   const int enabled = 1;
   setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
 }
+inline void noSigpipe(Socket) {}
 #else
 using Socket = int;
 using Poll = pollfd;
@@ -78,11 +79,24 @@ inline void reuse(Socket fd) {
   const int enabled = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
 }
+inline void noSigpipe(Socket fd) {
+#ifdef SO_NOSIGPIPE
+  const int enabled = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#else
+  (void)fd;
+#endif
+}
 #endif
 inline auto read(Socket fd, char* buffer, std::size_t size) {
   return ::recv(fd, buffer, static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), 0);
 }
 inline auto write(Socket fd, const char* buffer, std::size_t size) {
-  return ::send(fd, buffer, static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), 0);
+#ifdef MSG_NOSIGNAL
+  constexpr int flags = MSG_NOSIGNAL;
+#else
+  constexpr int flags = 0;
+#endif
+  return ::send(fd, buffer, static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), flags);
 }
 }

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -59,15 +60,42 @@
 
 namespace {
 namespace net = ckgit::net;
+std::optional<std::string> getEnvUtf8(const char* name) {
+#ifdef _WIN32
+  const wchar_t* value = _wgetenv(ckgit::utf8ToWide(name).c_str());
+  if (value == nullptr) return std::nullopt;
+  return ckgit::wideToUtf8(value);
+#else
+  const char* value = std::getenv(name);
+  if (value == nullptr) return std::nullopt;
+  return std::string(value);
+#endif
+}
 #ifdef _WIN32
 constexpr int STDIN_FILENO = 0, STDOUT_FILENO = 1, STDERR_FILENO = 2;
 int isatty(int descriptor) { return _isatty(descriptor); }
 int setenv(const char* name, const char* value, int overwrite) {
-  if (!overwrite && std::getenv(name)) return 0;
+  if (!overwrite && getEnvUtf8(name).has_value()) return 0;
   return _wputenv_s(ckgit::utf8ToWide(name).c_str(), ckgit::utf8ToWide(value).c_str());
 }
 int unsetenv(const char* name) { return _wputenv_s(ckgit::utf8ToWide(name).c_str(), L""); }
 #endif
+
+std::string shellQuote(std::string_view value) {
+  std::string quoted = "'";
+#ifdef _WIN32
+  for (const char c : value) quoted += c == '\'' ? "''" : std::string(1, c);
+#else
+  for (const char c : value) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+#endif
+  return quoted + "'";
+}
+
+std::string posixShellQuote(std::string_view value) {
+  std::string quoted = "'";
+  for (const char c : value) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+  return quoted + "'";
+}
 
 // Only this client opts into process tool selection. Config parsing in other
 // programs remains pure, and sandbox launches never consult this scope.
@@ -108,20 +136,37 @@ std::filesystem::path canonicalSelectionPath(const ckgit::ClientConfig& config);
 // Git's transport ssh gets the same non-interactive, keepalive settings as
 // the control channel unless the user already configured a command; a dead
 // connection then fails within minutes instead of holding the lock for hours.
-constexpr const char* kTransferSshCommand =
-    "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6";
+// Resolving the absolute ssh executable ensures Git (including Git for Windows
+// with MSYS2) invokes the same OpenSSH binary and agent as controlRpc/doctor.
+constexpr const char* kTransferSshOptions =
+    " -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6";
+
+std::string buildTransferSshCommand() {
+  std::string executable = "ssh";
+  try {
+    executable = ckgit::resolveProcessExecutable("ssh");
+  } catch (const std::exception&) {
+    executable = "ssh";
+  }
+#ifdef _WIN32
+  std::replace(executable.begin(), executable.end(), '\\', '/');
+#endif
+  const std::string program = executable == "ssh" ? executable : posixShellQuote(executable);
+  return program + kTransferSshOptions;
+}
 
 class TransferSshGuard {
  public:
   explicit TransferSshGuard(const std::filesystem::path& repository) {
-    if (std::getenv("GIT_SSH_COMMAND") != nullptr || std::getenv("GIT_SSH") != nullptr) {
+    if (getEnvUtf8("GIT_SSH_COMMAND").has_value() || getEnvUtf8("GIT_SSH").has_value()) {
       return;
     }
-    const auto configured = ckgit::runProcess({"git", "-C", repository.string(), "config", "--get", "core.sshCommand"});
+    const auto configured = ckgit::runProcess({"git", "-C", ckgit::pathToUtf8(repository), "config", "--get", "core.sshCommand"});
     if (configured.exit_code == 0 && !configured.output.empty()) {
       return;
     }
-    if (setenv("GIT_SSH_COMMAND", kTransferSshCommand, 1) == 0) {
+    const std::string command = buildTransferSshCommand();
+    if (setenv("GIT_SSH_COMMAND", command.c_str(), 1) == 0) {
       applied_ = true;
     }
   }
@@ -156,7 +201,7 @@ struct PushScope {
 // and tags are all pushed unless the caller limited the scope explicitly.
 std::vector<std::string> pushCommand(const std::filesystem::path& repository, const std::string& remote_name,
                                      bool dry_run, const PushScope& scope = PushScope{}) {
-  std::vector<std::string> command{"git", "-C", repository.string(), "push", "--porcelain", "--atomic"};
+  std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(repository), "push", "--porcelain", "--atomic"};
   if (dry_run) {
     command.push_back("--dry-run");
   } else if (isatty(STDERR_FILENO) != 0) {
@@ -224,7 +269,7 @@ std::map<std::string, std::filesystem::path> fetchRegisteredCheckouts(const ckgi
     const std::string project(line.substr(0, space));
     const auto path = ckgit::decodeCheckoutPathToken(line.substr(space + 1));
     if (!ckgit::isValidProjectName(project) || !path.has_value() || path->empty() ||
-        !checkouts.emplace(project, *path).second) {
+        !checkouts.emplace(project, ckgit::pathFromUtf8(*path)).second) {
       throw std::runtime_error("registered checkout reply contains unsafe data");
     }
     start = newline + 1;
@@ -317,29 +362,29 @@ std::string registrationPlan(const ckgit::ClientConfig& config, const ckgit::Rep
   std::string result = "  main checkout on this device: ";
   if (selected != local.end()) {
     if (samePath(selected->second, audit.path)) {
-      result += "keep " + audit.path.string();
+      result += "keep " + ckgit::pathToUtf8(audit.path);
     } else {
-      result += (replace ? "replace " : "BLOCKED: already ") + selected->second.string();
-      result += replace ? " with " + audit.path.string() : "; use --replace-checkout to select this folder";
+      result += (replace ? "replace " : "BLOCKED: already ") + ckgit::pathToUtf8(selected->second);
+      result += replace ? " with " + ckgit::pathToUtf8(audit.path) : "; use --replace-checkout to select this folder";
     }
   } else if (remote != registered.end() &&
              !(remote->second.is_absolute() ? samePath(remote->second, audit.path)
-                 : ckgit::sameReportedCheckout(remote->second.string(), reportedPathForRegistration(audit, config)))) {
-    result += (replace ? "replace legacy registration " : "BLOCKED: legacy registration ") + remote->second.string();
-    result += replace ? " with " + audit.path.string() : "; use --replace-checkout to select this folder";
+                 : ckgit::sameReportedCheckout(ckgit::pathToUtf8(remote->second), reportedPathForRegistration(audit, config)))) {
+    result += (replace ? "replace legacy registration " : "BLOCKED: legacy registration ") + ckgit::pathToUtf8(remote->second);
+    result += replace ? " with " + ckgit::pathToUtf8(audit.path) : "; use --replace-checkout to select this folder";
   } else {
-    result += "manage " + audit.path.string() + " privately for ordinary sync";
+    result += "manage " + ckgit::pathToUtf8(audit.path) + " privately for ordinary sync";
   }
   const auto report = reportedPathForRegistration(audit, config);
   result += "\n  server checkout report: " + report;
   result += config.expose_full_paths ? " (full path)" : " (basename only; absolute path stays on this device)";
   if (remote == registered.end()) {
     result += "; create report";
-  } else if (ckgit::sameReportedCheckout(remote->second.string(), report)) {
-    result += remote->second.string() == report ? "; refresh report" : "; update previous report " + remote->second.string();
+  } else if (ckgit::sameReportedCheckout(ckgit::pathToUtf8(remote->second), report)) {
+    result += ckgit::pathToUtf8(remote->second) == report ? "; refresh report" : "; update previous report " + ckgit::pathToUtf8(remote->second);
   } else {
-    result += replace ? "; replace previous report " + remote->second.string()
-                      : "; BLOCKED by previous report " + remote->second.string();
+    result += replace ? "; replace previous report " + ckgit::pathToUtf8(remote->second)
+                      : "; BLOCKED by previous report " + ckgit::pathToUtf8(remote->second);
   }
   result += '\n';
   return result;
@@ -350,7 +395,7 @@ void printTransferPlan(const ckgit::ClientConfig& config, const ckgit::Repositor
                        const std::string& default_branch, bool replace, bool verbose,
                        const std::map<std::string, std::filesystem::path>& registered) {
   std::cout << "Project " << project << " → " << config.server << "\n"
-            << "  source folder: " << audit.path.string() << "\n"
+            << "  source folder: " << ckgit::pathToUtf8(audit.path) << "\n"
             << "  default branch: " << (creating ? default_branch + " (new project)" : "unchanged on server") << "\n"
             << describePlan(plan, verbose)
             << "  uncommitted content excluded: " << (audit.changed_entries_truncated ? "at least " : "")
@@ -382,8 +427,8 @@ bool ensureMainCheckout(const ckgit::ClientConfig& config, const std::string& pr
   const auto local = ckgit::loadCanonicalCheckouts(canonicalSelectionPath(config));
   const auto selected = local.find(project);
   if (selected != local.end() && !samePath(selected->second, audit.path)) {
-    std::cerr << "ckgit: " << project << " already has a main checkout on this device: " << selected->second.string()
-              << "; " << audit.path.string() << " was not used.\n"
+    std::cerr << "ckgit: " << project << " already has a main checkout on this device: " << ckgit::pathToUtf8(selected->second)
+              << "; " << ckgit::pathToUtf8(audit.path) << " was not used.\n"
               << "       Use --replace-checkout to make this folder the main checkout.\n";
     return false;
   }
@@ -395,14 +440,14 @@ bool ensureMainCheckout(const ckgit::ClientConfig& config, const std::string& pr
   // full path is compared exactly; only two bare names compare by name.
   const bool same = existing->second.is_absolute()
                         ? samePath(existing->second, audit.path)
-                        : ckgit::sameReportedCheckout(existing->second.string(), reportedPathForRegistration(audit, config));
+                        : ckgit::sameReportedCheckout(ckgit::pathToUtf8(existing->second), reportedPathForRegistration(audit, config));
   if (same) {
     return true;
   }
-  std::cerr << "ckgit: " << project << " is already published from " << existing->second.string()
-            << " on this host; " << audit.path.string() << " was not used.\n"
+  std::cerr << "ckgit: " << project << " is already published from " << ckgit::pathToUtf8(existing->second)
+            << " on this host; " << ckgit::pathToUtf8(audit.path) << " was not used.\n"
             << "       Sync the main checkout instead, or run again with --replace-checkout to make "
-            << audit.path.string() << " the main checkout for " << project << ".\n";
+            << ckgit::pathToUtf8(audit.path) << " the main checkout for " << project << ".\n";
   return false;
 }
 
@@ -496,7 +541,7 @@ std::filesystem::path resolveConfigPath(const std::optional<std::filesystem::pat
   const auto fallback = defaultClientConfigPath();
   std::error_code error;
   if (!std::filesystem::is_regular_file(fallback, error)) {
-    throw std::runtime_error("no client configuration at " + fallback.string() + "; pass --config PATH");
+    throw std::runtime_error("no client configuration at " + ckgit::pathToUtf8(fallback) + "; pass --config PATH");
   }
   return fallback;
 }
@@ -537,7 +582,7 @@ ProjectCheckouts groupPairedCheckouts(const std::vector<ckgit::RepositoryAudit>&
     if (project.has_value()) {
       groups[*project].push_back(&audit);
     } else if (invalid) {
-      std::cerr << "ckgit: " << audit.path.string() << ": configured remote is unsafe or ambiguous\n";
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": configured remote is unsafe or ambiguous\n";
       *attention = true;
     }
   }
@@ -562,7 +607,25 @@ const ckgit::RepositoryAudit* proposeCanonicalCheckout(const std::vector<const c
 }
 
 bool samePath(const std::filesystem::path& left, const std::filesystem::path& right) {
-  return left.lexically_normal() == right.lexically_normal();
+  std::error_code error;
+  if (std::filesystem::equivalent(left, right, error) && !error) {
+    return true;
+  }
+  const auto norm_left = ckgit::pathToUtf8(left.lexically_normal());
+  const auto norm_right = ckgit::pathToUtf8(right.lexically_normal());
+#ifdef _WIN32
+  if (norm_left.size() != norm_right.size()) return false;
+  for (std::size_t index = 0; index < norm_left.size(); ++index) {
+    const auto a = static_cast<unsigned char>(norm_left[index]);
+    const auto b = static_cast<unsigned char>(norm_right[index]);
+    const char ca = a == '/' ? '\\' : static_cast<char>(std::tolower(a));
+    const char cb = b == '/' ? '\\' : static_cast<char>(std::tolower(b));
+    if (ca != cb) return false;
+  }
+  return true;
+#else
+  return norm_left == norm_right;
+#endif
 }
 
 // Chooses the one checkout automatic sync may use for a project, or explains
@@ -577,7 +640,7 @@ const ckgit::RepositoryAudit* chooseAutomaticCheckout(
         return audit;
       }
     }
-    *reason = "selected main checkout " + selected->second.string() + " is unavailable; " +
+    *reason = "selected main checkout " + ckgit::pathToUtf8(selected->second) + " is unavailable; " +
               std::to_string(checkouts.size()) + " other checkout(s) skipped";
     return nullptr;
   }
@@ -587,7 +650,7 @@ const ckgit::RepositoryAudit* chooseAutomaticCheckout(
   *reason = "duplicate checkouts; automatic sync skipped until `ckgit checkout set-canonical " + project +
             " PATH` selects one";
   if (const auto* proposed = proposeCanonicalCheckout(checkouts)) {
-    *reason += " (proposed: " + proposed->path.string() + ")";
+    *reason += " (proposed: " + ckgit::pathToUtf8(proposed->path) + ")";
   }
   return nullptr;
 }
@@ -626,7 +689,7 @@ ManagedInventory managedInventory(const ckgit::ClientConfig& config) {
   }
   for (auto& [project, checkout] : result.projects) {
     if (!checkout.path.is_absolute()) {
-      checkout.problem = "legacy registration " + checkout.path.string() +
+      checkout.problem = "legacy registration " + ckgit::pathToUtf8(checkout.path) +
           " needs a local path; run ckgit checkout migrate to find it under configured scan roots, "
           "or checkout set-canonical " + project + " PATH";
     } else {
@@ -662,7 +725,7 @@ void printManagedScope(const ManagedInventory& inventory, const ckgit::ClientCon
 }
 
 void printUnavailableCheckout(const std::string& project, const ManagedCheckout& checkout) {
-  std::cout << project << "\n  main checkout on this device: " << checkout.path.string()
+  std::cout << project << "\n  main checkout on this device: " << ckgit::pathToUtf8(checkout.path)
             << "\n  unavailable: " << checkout.problem << "\n";
 }
 
@@ -682,7 +745,7 @@ void printUsage(std::ostream& output) {
 }
 
 void printConfig(const std::filesystem::path& path, bool explicit_path, const ckgit::ClientConfig& config) {
-  std::cout << "config=" << path.string() << (explicit_path ? " (--config)" : " (default)") << "\n"
+  std::cout << "config=" << ckgit::pathToUtf8(path) << (explicit_path ? " (--config)" : " (default)") << "\n"
             << "client_id=" << config.client_id << "\n"
             << "display_name=" << config.display_name << "\n"
             << "server=" << config.server << "\n"
@@ -693,7 +756,7 @@ void printConfig(const std::filesystem::path& path, bool explicit_path, const ck
             << "remote_name=" << config.remote_name << "\n"
             << "public_path_mode=" << (config.expose_full_paths ? "full" : "basename") << "\n";
   for (const auto& root : config.scan_roots) {
-    std::cout << "scan_root=" << root.string() << "\n";
+    std::cout << "scan_root=" << ckgit::pathToUtf8(root) << "\n";
   }
   for (const auto& exclusion : config.exclusions) {
     std::cout << "exclude=" << exclusion << "\n";
@@ -736,7 +799,7 @@ const char* transportName(ckgit::RemoteTransport transport) {
 }
 
 void printTextAudit(const ckgit::RepositoryAudit& audit) {
-  std::cout << audit.path.string() << "\n"
+  std::cout << ckgit::pathToUtf8(audit.path) << "\n"
             << "  head: "
             << (audit.detached_head ? "detached-or-unborn" : audit.current_branch) << "\n"
             << "  worktree: " << (audit.changed_entries == 0 ? "clean" : "dirty (")
@@ -754,7 +817,7 @@ void printJsonAudit(const ckgit::RepositoryAudit& audit, bool first) {
   if (!first) {
     std::cout << ",";
   }
-  std::cout << "\n    {\"path\":\"" << jsonEscape(audit.path.string()) << "\","
+  std::cout << "\n    {\"path\":\"" << jsonEscape(ckgit::pathToUtf8(audit.path)) << "\","
             << "\"head\":";
   if (audit.detached_head) {
     std::cout << "null";
@@ -790,12 +853,12 @@ int scan(const std::vector<std::string>& arguments) {
         std::cerr << "ckgit: --config requires a path\n";
         return kUsage;
       }
-      config_path.emplace(arguments[index]);
+      config_path = ckgit::pathFromUtf8(arguments[index]);
     } else if (!argument.empty() && argument.front() == '-') {
       std::cerr << "ckgit: unknown scan option: " << argument << "\n";
       return kUsage;
     } else {
-      roots.emplace_back(argument);
+      roots.push_back(ckgit::pathFromUtf8(argument));
     }
   }
   std::vector<std::string> exclusions;
@@ -825,7 +888,7 @@ int scan(const std::vector<std::string>& arguments) {
     try {
       audited.push_back(ckgit::inspectDiscoveredRepository(path));
     } catch (const std::exception& error) {
-      warnings.push_back(path.string() + ": " + error.what());
+      warnings.push_back(ckgit::pathToUtf8(path) + ": " + error.what());
     }
   }
 
@@ -862,7 +925,7 @@ int configCommand(const std::vector<std::string>& arguments) {
   }
   for (std::size_t index = 1; index < arguments.size(); ++index) {
     if (arguments[index] == "--config" && index + 1 < arguments.size()) {
-      config_path = arguments[++index];
+      config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else {
       std::cerr << "ckgit: invalid config show option; see ckgit config show --help\n";
       return kUsage;
@@ -974,9 +1037,9 @@ PairedStatus collectPairedStatus(const ckgit::RepositoryAudit& audit, const ckgi
 // The detailed form: one block per checkout (--repo, and --verbose).
 void printPairedStatusBlock(const PairedStatus& status) {
   if (status.project.empty() || status.state == PairedStatus::State::kProblem) {
-    std::cout << status.path.string() << "\n  pairing: " << status.problem << "\n";
+    std::cout << ckgit::pathToUtf8(status.path) << "\n  pairing: " << status.problem << "\n";
   } else {
-    std::cout << status.path.string() << "\n"
+    std::cout << ckgit::pathToUtf8(status.path) << "\n"
               << "  project: " << status.project << "\n"
               << "  paired remote: " << status.remote_url << "\n"
               << "  refs: " << status.equal << " equal, " << status.local_only << " local-only, "
@@ -999,7 +1062,7 @@ StatusTableRow statusTableRow(const PairedStatus& status, const std::string& fal
   StatusTableRow row;
   row.name = status.project.empty() ? fallback_name : status.project;
   row.kind = status.state;
-  row.checkout = status.path.string();
+  row.checkout = ckgit::pathToUtf8(status.path);
   row.attention = status.attention;
   switch (status.state) {
     case PairedStatus::State::kInSync: row.state = "✓ in sync"; break;
@@ -1083,7 +1146,7 @@ int statusCommand(const std::vector<std::string>& arguments) {
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
       const auto option = arguments[index++];
-      (option == "--config" ? config_path : repository_path) = arguments[index];
+      (option == "--config" ? config_path : repository_path) = ckgit::pathFromUtf8(arguments[index]);
     } else if (arguments[index] == "--scan") {
       scan = true;
     } else if (arguments[index] == "--verbose") {
@@ -1109,7 +1172,7 @@ int statusCommand(const std::vector<std::string>& arguments) {
           printUnavailableCheckout(project, checkout);
         } else {
           rows.push_back({project, PairedStatus::State::kProblem, "! missing", checkout.problem,
-                          checkout.path.string(), true});
+                          ckgit::pathToUtf8(checkout.path), true});
         }
         continue;
       }
@@ -1153,10 +1216,10 @@ int statusCommand(const std::vector<std::string>& arguments) {
       if (detailed) {
         printPairedStatusBlock(status);
       } else {
-        rows.push_back(statusTableRow(status, audit.path.filename().string()));
+        rows.push_back(statusTableRow(status, ckgit::pathToUtf8(audit.path.filename())));
       }
     } catch (const std::exception& error) {
-      std::cerr << "ckgit: " << path.string() << ": " << error.what() << "\n";
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
       attention = true;
     }
   }
@@ -1175,7 +1238,7 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
     if (!positional_only && arguments[index] == "--") {
       positional_only = true;
     } else if (!positional_only && arguments[index] == "--config" && index + 1 < arguments.size()) {
-      config_path.emplace(arguments[++index]);
+      config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else if (!positional_only && !arguments[index].empty() && arguments[index].front() == '-') {
       std::cerr << "ckgit: usage: ckgit clone --config PATH NAME [DESTINATION]\n";
       return kUsage;
@@ -1188,7 +1251,8 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  const std::filesystem::path destination = positional.size() == 2 ? positional[1] : positional[0];
+  const std::filesystem::path destination =
+      ckgit::pathFromUtf8(positional.size() == 2 ? positional[1] : positional[0]);
   if (destination.empty()) {
     std::cerr << "ckgit: clone destination is required\n";
     return kUsage;
@@ -1226,7 +1290,7 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
   if (isatty(STDERR_FILENO) != 0) {
     clone_command.push_back("--progress");
   }
-  clone_command.insert(clone_command.end(), {"--", remote_url, destination.string()});
+  clone_command.insert(clone_command.end(), {"--", remote_url, ckgit::pathToUtf8(destination)});
   const TransferSshGuard ssh_guard(parent);
   const auto result = ckgit::runProcess(clone_command, transferOptions());
   if (result.exit_code != 0 || result.timed_out) {
@@ -1235,35 +1299,28 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
     return 1;
   }
   const auto audit = ckgit::inspectDiscoveredRepository(destination);
-  std::cout << "Cloned " << positional.front() << " to " << audit.path.string() << "\n";
+  std::cout << "Cloned " << positional.front() << " to " << ckgit::pathToUtf8(audit.path) << "\n";
   const bool has_other_main = existing_local != local.end()
       ? !samePath(existing_local->second, audit.path)
       : existing_remote != registered.end() &&
           (!existing_remote->second.is_absolute() || !samePath(existing_remote->second, audit.path));
-  const auto quote = [](std::string_view value) {
-    std::string quoted = "'";
-    for (const char character : value) {
-      quoted += character == '\'' ? "'\\''" : std::string(1, character);
-    }
-    return quoted + "'";
-  };
   if (has_other_main) {
     const auto& existing = existing_local != local.end() ? existing_local->second : existing_remote->second;
-    std::cout << "This is a secondary copy; the existing main checkout selection remains " << existing.string() << ".\n";
+    std::cout << "This is a secondary copy; the existing main checkout selection remains " << ckgit::pathToUtf8(existing) << ".\n";
     if (!existing.is_absolute()) {
       std::cout << "Its local path is unresolved; use checkout migrate to restore that legacy selection.\n";
     }
     std::cout << "To make this the main checkout on this device, run:\n  ckgit checkout set-canonical --config "
-              << quote(resolveConfigPath(config_path).string()) << " " << positional.front() << " "
-              << quote(audit.path.string()) << "\n";
+              << shellQuote(ckgit::pathToUtf8(resolveConfigPath(config_path))) << " " << positional.front() << " "
+              << shellQuote(ckgit::pathToUtf8(audit.path)) << "\n";
     return 0;
   }
   std::string failure_reason;
   if (!registerRemoteCheckout(audit, config, positional.front(), &failure_reason)) {
     std::cerr << "ckgit: clone succeeded, but checkout management failed: " << failure_reason
               << ". To select this as the main checkout when the server is available, run:\n"
-              << "  ckgit checkout set-canonical --config " << quote(resolveConfigPath(config_path).string())
-              << " " << positional.front() << " " << quote(audit.path.string()) << "\n";
+              << "  ckgit checkout set-canonical --config " << shellQuote(ckgit::pathToUtf8(resolveConfigPath(config_path)))
+              << " " << positional.front() << " " << shellQuote(ckgit::pathToUtf8(audit.path)) << "\n";
     return kPartial;
   }
   std::cout << "Managed as the main checkout on this device; ordinary ckgit sync will upload its committed changes.\n";
@@ -1282,7 +1339,7 @@ int createCommand(const std::vector<std::string>& arguments) {
                index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (arguments[index - 1] == "--config") {
-        config_path.emplace(value);
+        config_path = ckgit::pathFromUtf8(value);
       } else {
         branch = value;
       }
@@ -1329,7 +1386,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
       return tip.name == "refs/heads/" + branch;
     });
     if (!exists) {
-      std::cerr << "ckgit: --branch " << branch << " does not exist in " << audit.path.string() << "\n";
+      std::cerr << "ckgit: --branch " << branch << " does not exist in " << ckgit::pathToUtf8(audit.path) << "\n";
       return kUsage;
     }
   }
@@ -1350,7 +1407,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
   const auto registered = registeredCheckoutsOrWarn(config);
   const auto plan = planPublish(audit, config, project, scope, !remote_exists);
   std::cout << "Would " << (remote_exists ? "push to" : "create and push to") << " " << remote_url
-            << " from " << audit.path.string() << "\n";
+            << " from " << ckgit::pathToUtf8(audit.path) << "\n";
   printTransferPlan(config, audit, project, plan, !remote_exists, default_branch, replace_checkout, verbose, registered);
   if (!ensureMainCheckout(config, project, audit, replace_checkout, registered)) {
     return 1;
@@ -1388,12 +1445,12 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     const auto create_result = controlRpc(config, "create", {project, default_branch});
     if (create_result.exit_code != 0 || create_result.timed_out || create_result.output_truncated ||
         create_result.output != "ok created\n") {
-      std::cerr << "ckgit: " << audit.path.string() << ": remote project creation failed ("
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": remote project creation failed ("
                 << describeProcessFailure(create_result, kControlTimeout) << "); local repository was unchanged\n";
       return 1;
     }
     const auto add_result = ckgit::runProcess(
-        {"git", "-C", audit.path.string(), "remote", "add", config.remote_name, remote_url});
+        {"git", "-C", ckgit::pathToUtf8(audit.path), "remote", "add", config.remote_name, remote_url});
     if (add_result.exit_code != 0 || add_result.timed_out || add_result.output_truncated) {
       std::cerr << "ckgit: remote project was created but the local remote could not be added\n";
       return 1;
@@ -1410,7 +1467,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false, scope),
                                                transferOptions());
     if (push_result.exit_code != 0 || push_result.timed_out) {
-      std::cerr << "ckgit: " << audit.path.string() << ": non-destructive publish push failed ("
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": non-destructive publish push failed ("
                 << describeProcessFailure(push_result, kTransferTimeout)
                 << "); the project and the " << config.remote_name << " remote exist.\n"
                 << "Retry with ckgit publish --yes from inside this repository; "
@@ -1424,7 +1481,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
               << " but could not refresh checkout registration: " << registration_failure << "\n";
     return kPartial;
   }
-  std::cout << "Published " << project << " from " << audit.path.string() << "\n";
+  std::cout << "Published " << project << " from " << ckgit::pathToUtf8(audit.path) << "\n";
   return 0;
 }
 
@@ -1487,14 +1544,14 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       bool invalid = false;
       const auto paired = pairedProjectForAudit(audit, config, &invalid);
       if (paired.has_value() || invalid) {
-        std::cout << "Skipping " << path.string() << ": "
+        std::cout << "Skipping " << ckgit::pathToUtf8(path) << ": "
                   << (invalid ? "configured remote points elsewhere or is ambiguous"
                               : "already published as " + *paired + "; use ckgit sync") << "\n";
         ++skipped;
         attention = attention || invalid;
         continue;
       }
-      if (!ckgit::isValidProjectName(path.filename().string())) {
+      if (!ckgit::isValidProjectName(ckgit::pathToUtf8(path.filename()))) {
         throw std::runtime_error("folder name is not a valid project name; publish it individually with --name");
       }
       if (!hasCommittedCurrentBranch(audit)) {
@@ -1509,7 +1566,7 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       }
       candidates.push_back(std::move(audit));
     } catch (const std::exception& error) {
-      std::cerr << "ckgit: skipping " << path.string() << ": " << error.what() << "\n";
+      std::cerr << "ckgit: skipping " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
       ++skipped;
       attention = true;
     }
@@ -1519,23 +1576,23 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
   if (!candidates.empty()) {
     const auto published = fetchPublishedProjects(config);
     std::erase_if(candidates, [&](const ckgit::RepositoryAudit& audit) {
-      if (!published.contains(audit.path.filename().string())) {
+      if (!published.contains(ckgit::pathToUtf8(audit.path.filename()))) {
         return false;
       }
-      std::cout << "Skipping " << audit.path.string() << ": project name already exists on the server\n";
+      std::cout << "Skipping " << ckgit::pathToUtf8(audit.path) << ": project name already exists on the server\n";
       ++skipped;
       return true;
     });
   }
   if (candidates.empty()) {
     std::cout << "No unpublished projects to publish in the immediate subdirectories of "
-              << std::filesystem::canonical(folder).string() << ".\n";
+              << ckgit::pathToUtf8(std::filesystem::canonical(folder)) << ".\n";
     return attention ? kPartial : 0;
   }
   const auto registered = registeredCheckoutsOrWarn(config);
   std::cout << "Unpublished projects to publish to " << config.server << ":\n";
   for (const auto& audit : candidates) {
-    const auto project = audit.path.filename().string();
+    const auto project = ckgit::pathToUtf8(audit.path.filename());
     const bool current_in_scope = scope.branches.empty() ||
         std::find(scope.branches.begin(), scope.branches.end(), audit.current_branch) != scope.branches.end();
     const auto default_branch = current_in_scope ? audit.current_branch : scope.branches.front();
@@ -1574,13 +1631,13 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
           })) {
         throw std::runtime_error("repository changed after the preview; run publish again to review");
       }
-      if (publishRepository(config, current, current.path.filename().string(), scope, true, false, true, verbose) == 0) {
+      if (publishRepository(config, current, ckgit::pathToUtf8(current.path.filename()), scope, true, false, true, verbose) == 0) {
         ++succeeded;
       } else {
         attention = true;
       }
     } catch (const std::exception& error) {
-      std::cerr << "ckgit: " << candidate.path.string() << ": " << error.what() << "\n";
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(candidate.path) << ": " << error.what() << "\n";
       attention = true;
     }
   }
@@ -1603,7 +1660,7 @@ int publishCommand(const std::vector<std::string>& arguments) {
         index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (arguments[index - 1] == "--config") {
-        config_path.emplace(value);
+        config_path = ckgit::pathFromUtf8(value);
       } else if (arguments[index - 1] == "--branch") {
         if (!ckgit::isValidBranchName(value)) {
           std::cerr << "ckgit: --branch needs a valid branch name\n";
@@ -1626,7 +1683,7 @@ int publishCommand(const std::vector<std::string>& arguments) {
     } else if (arguments[index] == "--replace-checkout") {
       replace_checkout = true;
     } else if (!arguments[index].empty() && arguments[index].front() != '-' && !repository_path.has_value()) {
-      repository_path.emplace(arguments[index]);
+      repository_path = ckgit::pathFromUtf8(arguments[index]);
     } else {
       std::cerr << "ckgit: usage: ckgit publish --config PATH [--name NAME] [--branch NAME ...] [--no-tags] "
                    "[--replace-checkout] [--yes] [--dry-run] [REPOSITORY-OR-FOLDER]\n";
@@ -1658,7 +1715,7 @@ int publishCommand(const std::vector<std::string>& arguments) {
                 << " identified by remote " << config.remote_name << "; omit --name to publish that project.\n";
       return kUsage;
     }
-    const auto project = paired.value_or(requested_name.value_or(audit.path.filename().string()));
+    const auto project = paired.value_or(requested_name.value_or(ckgit::pathToUtf8(audit.path.filename())));
     return publishRepository(config, audit, project, scope, confirmed && !dry_run, replace_checkout, false, verbose);
   } catch (const std::exception& error) {
     std::cerr << "ckgit: cannot publish: " << error.what() << "\n";
@@ -1686,7 +1743,8 @@ std::optional<std::string> pairedProjectForAudit(const ckgit::RepositoryAudit& a
 
 std::string reportedPathForRegistration(const ckgit::RepositoryAudit& audit,
                                         const ckgit::ClientConfig& config) {
-  return config.expose_full_paths ? audit.path.string() : audit.path.filename().string();
+  return config.expose_full_paths ? ckgit::pathToUtf8(audit.path)
+                                  : ckgit::pathToUtf8(audit.path.filename());
 }
 
 bool registerRemoteCheckout(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
@@ -1732,9 +1790,9 @@ int registerCommand(const std::vector<std::string>& arguments) {
         index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (arguments[index - 1] == "--config") {
-        config_path.emplace(value);
+        config_path = ckgit::pathFromUtf8(value);
       } else {
-        repository_path.emplace(value);
+        repository_path = ckgit::pathFromUtf8(value);
       }
     } else if (arguments[index] == "--replace-checkout") {
       replace_checkout = true;
@@ -1758,7 +1816,7 @@ int registerCommand(const std::vector<std::string>& arguments) {
   bool invalid_remote = false;
   const auto project = pairedProjectForAudit(audit, config, &invalid_remote);
   if (!project.has_value()) {
-    std::cerr << "ckgit: " << audit.path.string() << ": "
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": "
               << (invalid_remote ? "configured remote has an unrecognized or ambiguous URL"
                                  : "registration requires an exactly matched configured remote") << "\n";
     return 1;
@@ -1778,7 +1836,7 @@ int syncOne(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& conf
   bool invalid_remote = false;
   const auto project = pairedProjectForAudit(audit, config, &invalid_remote);
   if (!project.has_value()) {
-    std::cerr << "ckgit: " << audit.path.string() << ": "
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": "
               << (invalid_remote ? "configured remote has an unrecognized or ambiguous URL"
                                  : "sync requires an exactly matched configured remote") << "\n";
     return 1;
@@ -1798,30 +1856,30 @@ int syncOne(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& conf
   const auto preflight_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, true),
                                                   kTransferTimeout, kTransferOutputLimit);
   if (preflight_result.exit_code != 0 || preflight_result.timed_out || preflight_result.output_truncated) {
-    std::cerr << "ckgit: " << audit.path.string()
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path)
               << ": sync preflight rejected a non-destructive atomic update ("
               << describeProcessFailure(preflight_result, kTransferTimeout) << ")\n";
     return kPartial;
   }
   std::cout << "  Git preflight: ref updates permitted without force; server hooks run on upload.\n";
   if (dry_run) {
-    std::cout << "Preview only for " << audit.path.string() << "; no refs or checkout management changed.\n";
+    std::cout << "Preview only for " << ckgit::pathToUtf8(audit.path) << "; no refs or checkout management changed.\n";
     return 0;
   }
   std::string registration_failure;
   if (!registerRemoteCheckout(audit, config, *project, &registration_failure, replace_checkout)) {
-    std::cerr << "ckgit: " << audit.path.string()
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path)
               << ": checkout registration failed; no refs were pushed: " << registration_failure << "\n";
     return kPartial;
   }
   const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false), transferOptions());
   if (push_result.exit_code != 0 || push_result.timed_out) {
-    std::cerr << "ckgit: " << audit.path.string() << ": sync push failed after preflight ("
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": sync push failed after preflight ("
               << describeProcessFailure(push_result, kTransferTimeout)
               << "); no fallback force push was attempted\n";
     return kPartial;
   }
-  std::cout << "Synced " << audit.path.string() << " (uploaded committed changes; no download)\n";
+  std::cout << "Synced " << ckgit::pathToUtf8(audit.path) << " (uploaded committed changes; no download)\n";
   return 0;
 }
 
@@ -1861,9 +1919,9 @@ int syncCommand(const std::vector<std::string>& arguments) {
     if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (arguments[index - 1] == "--config") {
-        config_path.emplace(value);
+        config_path = ckgit::pathFromUtf8(value);
       } else {
-        repository_path.emplace(value);
+        repository_path = ckgit::pathFromUtf8(value);
       }
     } else if (arguments[index] == "--dry-run") {
       dry_run = true;
@@ -1923,7 +1981,7 @@ int syncCommand(const std::vector<std::string>& arguments) {
       try {
         audits.push_back(ckgit::inspectDiscoveredRepository(path));
       } catch (const std::exception& error) {
-        std::cerr << "warning: " << path.string() << ": " << error.what() << "\n";
+        std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
         partial = true;
       }
     }
@@ -1967,12 +2025,12 @@ int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::str
       attention = true;
       continue;
     }
-    std::cout << project << "\n  main       " << checkout.path.string() << checkoutMarkers(*checkout.audit)
+    std::cout << project << "\n  main       " << ckgit::pathToUtf8(checkout.path) << checkoutMarkers(*checkout.audit)
               << (checkout.legacy ? " [legacy registration; private path saved on next sync]" : " [private local inventory]")
               << "\n";
     const auto report = inventory.reported.find(project);
     if (report != inventory.reported.end()) {
-      std::cout << "  reported to server: " << report->second.string() << "\n";
+      std::cout << "  reported to server: " << ckgit::pathToUtf8(report->second) << "\n";
     }
   }
   if (scan) {
@@ -1997,10 +2055,10 @@ int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::str
         if (selected) {
           continue;
         }
-        std::cout << "  " << *project << "  " << audit.path.string() << checkoutMarkers(audit)
+        std::cout << "  " << *project << "  " << ckgit::pathToUtf8(audit.path) << checkoutMarkers(audit)
                   << " [additional copy; not selected for ordinary sync]\n";
       } catch (const std::exception& error) {
-        std::cerr << "warning: " << path.string() << ": " << error.what() << "\n";
+        std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
         attention = true;
       }
     }
@@ -2033,14 +2091,14 @@ int checkoutMigrate(const ckgit::ClientConfig& config, bool dry_run) {
       try {
         discovered.push_back(ckgit::inspectDiscoveredRepository(path));
       } catch (const std::exception& error) {
-        std::cerr << "warning: " << path.string() << ": " << error.what() << "\n";
+        std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
         partial = true;
       }
     }
   }
   for (const auto& [project, checkout] : inventory.projects) {
     if (!checkout.legacy) {
-      std::cout << "Already managed " << project << " from " << checkout.path.string() << "\n";
+      std::cout << "Already managed " << project << " from " << ckgit::pathToUtf8(checkout.path) << "\n";
       partial = partial || !checkout.audit.has_value();
       continue;
     }
@@ -2060,7 +2118,7 @@ int checkoutMigrate(const ckgit::ClientConfig& config, bool dry_run) {
       std::cout << project << ": " << (candidates.empty() ? "no matching local checkout" : "ambiguous matching checkouts")
                 << "; no private selection changed.\n";
       for (const auto* audit : candidates) {
-        std::cout << "  " << audit->path.string() << "\n";
+        std::cout << "  " << ckgit::pathToUtf8(audit->path) << "\n";
       }
       std::cout << "Select it explicitly with ckgit checkout set-canonical " << project
                 << " PATH, or configure scan_root and retry checkout migrate.\n";
@@ -2071,7 +2129,7 @@ int checkoutMigrate(const ckgit::ClientConfig& config, bool dry_run) {
     if (!dry_run) {
       ckgit::saveCanonicalCheckout(canonicalSelectionPath(config), project, path);
     }
-    std::cout << (dry_run ? "Would manage " : "Managed ") << project << " from " << path.string()
+    std::cout << (dry_run ? "Would manage " : "Managed ") << project << " from " << ckgit::pathToUtf8(path)
               << " (absolute path stays on this device)\n";
   }
   return partial ? kPartial : 0;
@@ -2089,7 +2147,7 @@ int checkoutSetCanonical(const ckgit::ClientConfig& config, const std::string& p
   bool invalid = false;
   const auto paired = pairedProjectForAudit(audit, config, &invalid);
   if (!paired.has_value() || *paired != project) {
-    std::cerr << "ckgit: " << audit.path.string() << " is not a checkout paired with " << project << "\n";
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << " is not a checkout paired with " << project << "\n";
     return 1;
   }
   std::string failure_reason;
@@ -2098,7 +2156,7 @@ int checkoutSetCanonical(const ckgit::ClientConfig& config, const std::string& p
               << failure_reason << "\n";
     return kPartial;
   }
-  std::cout << "Selected " << audit.path.string() << " as the main checkout on this device for " << project
+  std::cout << "Selected " << ckgit::pathToUtf8(audit.path) << " as the main checkout on this device for " << project
             << "; ordinary sync and sync --scan use this same selection\n";
   return 0;
 }
@@ -2113,7 +2171,7 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
     if (!positional_only && arguments[index] == "--") {
       positional_only = true;
     } else if (!positional_only && arguments[index] == "--config" && index + 1 < arguments.size()) {
-      config_path.emplace(arguments[++index]);
+      config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else if (!positional_only && arguments[index] == "--scan") {
       scan = true;
     } else if (!positional_only && arguments[index] == "--dry-run") {
@@ -2148,7 +2206,7 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
   if (migrate) {
     return checkoutMigrate(config, dry_run);
   }
-  return checkoutSetCanonical(config, positional[1], positional[2]);
+  return checkoutSetCanonical(config, positional[1], ckgit::pathFromUtf8(positional[2]));
 }
 
 volatile std::sig_atomic_t tunnel_stop_requested = 0;
@@ -2259,18 +2317,39 @@ unsigned short pickLocalPort(const std::optional<unsigned short>& requested) {
 
 net::Socket connectLoopback(unsigned short port, int timeout_milliseconds) {
   const auto descriptor = loopbackSocket();
+  net::noSigpipe(descriptor);
   if (!net::nonblocking(descriptor, true)) { net::close(descriptor); return net::invalid; }
   const auto address = loopbackAddress(port);
-  if (connect(descriptor, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_milliseconds);
+  while (connect(descriptor, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+    if (net::interrupted()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        net::close(descriptor);
+        return net::invalid;
+      }
+      continue;
+    }
     if (!net::connecting()) {
       net::close(descriptor);
       return net::invalid;
     }
-    net::Poll ready{descriptor, POLLOUT, 0};
-    if (net::poll(&ready, 1, timeout_milliseconds) <= 0 || !net::connected(descriptor)) {
-      net::close(descriptor);
-      return net::invalid;
+    while (true) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now()).count();
+      if (remaining <= 0) {
+        net::close(descriptor);
+        return net::invalid;
+      }
+      net::Poll ready{descriptor, POLLOUT, 0};
+      const int polled = net::poll(&ready, 1, static_cast<int>(remaining));
+      if (polled < 0 && net::interrupted()) continue;
+      if (polled <= 0 || !net::connected(descriptor)) {
+        net::close(descriptor);
+        return net::invalid;
+      }
+      break;
     }
+    break;
   }
   if (!net::nonblocking(descriptor, false)) { net::close(descriptor); return net::invalid; }
   return descriptor;
@@ -2285,14 +2364,21 @@ std::optional<std::string> probeDashboard(unsigned short port) {
   }
   net::timeout(descriptor, 3);
   const std::string request = "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-  if (net::write(descriptor, request.data(), request.size()) != static_cast<std::ptrdiff_t>(request.size())) {
-    net::close(descriptor);
-    return std::nullopt;
+  std::size_t sent = 0;
+  while (sent < request.size()) {
+    const auto written = net::write(descriptor, request.data() + sent, request.size() - sent);
+    if (written < 0 && net::interrupted()) continue;
+    if (written <= 0) {
+      net::close(descriptor);
+      return std::nullopt;
+    }
+    sent += static_cast<std::size_t>(written);
   }
   std::string reply;
   char buffer[256];
   while (reply.find("\r\n") == std::string::npos && reply.size() < 1024) {
     const auto received = net::read(descriptor, buffer, sizeof(buffer));
+    if (received < 0 && net::interrupted()) continue;
     if (received <= 0) {
       break;
     }
@@ -2364,7 +2450,7 @@ int webCommand(const std::vector<std::string>& arguments, const std::string& pag
       const std::string value = arguments[++index];
       unsigned short port = 0;
       if (argument == "--config") {
-        config_path.emplace(value);
+        config_path = ckgit::pathFromUtf8(value);
       } else if (argument == "--project") {
         project = value;
       } else if (!parsePort(value, &port)) {
@@ -2560,12 +2646,137 @@ DashboardTarget parseDashboardUrl(const std::string& url) {
   return DashboardTarget{host, static_cast<unsigned short>(port)};
 }
 
-// Fetches `target` from host:port over one plain HTTP/1.1 request and returns
-// the body, which must be exactly `expected_bytes` long -- the caller already
-// knows the size from the release listing, so this doubles as a
-// transfer-integrity check without needing to parse Content-Length.
-std::string fetchHttpBody(const std::string& host, unsigned short port, const std::string& target,
-                          std::uint64_t expected_bytes) {
+struct UniqueStagingFile {
+#ifdef _WIN32
+  HANDLE handle{INVALID_HANDLE_VALUE};
+#else
+  int fd{-1};
+#endif
+  std::filesystem::path path;
+  bool keep{false};
+
+  ~UniqueStagingFile() {
+    closeHandle();
+    if (!keep && !path.empty()) {
+      std::error_code ignore;
+      std::filesystem::remove(path, ignore);
+    }
+  }
+
+  void closeHandle() {
+#ifdef _WIN32
+    if (handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+      handle = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+#endif
+  }
+
+  void writeAll(const char* data, std::size_t size) {
+    std::size_t offset = 0;
+    while (offset < size) {
+#ifdef _WIN32
+      DWORD written = 0;
+      const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size - offset, 1u << 20));
+      if (!WriteFile(handle, data + offset, chunk, &written, nullptr) || written == 0) {
+        throw std::runtime_error("could not write " + ckgit::pathToUtf8(path));
+      }
+      offset += static_cast<std::size_t>(written);
+#else
+      const ssize_t written = ::write(fd, data + offset, size - offset);
+      if (written < 0 && errno == EINTR) continue;
+      if (written <= 0) {
+        throw std::runtime_error("could not write " + ckgit::pathToUtf8(path));
+      }
+      offset += static_cast<std::size_t>(written);
+#endif
+    }
+  }
+
+  void flushAndClose() {
+#ifdef _WIN32
+    if (handle != INVALID_HANDLE_VALUE) {
+      if (!FlushFileBuffers(handle)) {
+        throw std::runtime_error("could not flush " + ckgit::pathToUtf8(path));
+      }
+      if (!CloseHandle(handle)) {
+        handle = INVALID_HANDLE_VALUE;
+        throw std::runtime_error("could not close " + ckgit::pathToUtf8(path));
+      }
+      handle = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fd >= 0) {
+      if (::fsync(fd) != 0) {
+        throw std::runtime_error("could not flush " + ckgit::pathToUtf8(path));
+      }
+      const int closing = fd;
+      fd = -1;
+      if (::close(closing) != 0) {
+        throw std::runtime_error("could not close " + ckgit::pathToUtf8(path));
+      }
+    }
+#endif
+  }
+};
+
+std::string randomStagingSuffix() {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::random_device device;
+  std::mt19937_64 generator((static_cast<std::uint64_t>(device()) << 32) ^ static_cast<std::uint64_t>(device()));
+  const std::uint64_t value = generator();
+  std::string hex(16, '0');
+  for (int index = 15; index >= 0; --index) {
+    hex[static_cast<std::size_t>(index)] = kHex[(value >> ((15 - index) * 4)) & 0xf];
+  }
+  return hex;
+}
+
+UniqueStagingFile createUniqueStagingFile(const std::filesystem::path& into_dir, const std::string& file_name) {
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const std::filesystem::path candidate =
+        into_dir / ckgit::pathFromUtf8("." + file_name + ".partial." + randomStagingSuffix());
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      UniqueStagingFile file;
+      file.handle = handle;
+      file.path = candidate;
+      return file;
+    }
+    if (GetLastError() == ERROR_FILE_EXISTS) continue;
+    throw std::runtime_error("could not create staging file in " + ckgit::pathToUtf8(into_dir));
+#else
+    const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      UniqueStagingFile file;
+      file.fd = fd;
+      file.path = candidate;
+      return file;
+    }
+    if (errno == EEXIST) continue;
+    throw std::runtime_error("could not create staging file in " + ckgit::pathToUtf8(into_dir) + ": " +
+                             std::strerror(errno));
+#endif
+  }
+  throw std::runtime_error("could not allocate a unique staging file in " + ckgit::pathToUtf8(into_dir));
+}
+
+bool isHttp200Status(std::string_view status_line) {
+  return status_line == "HTTP/1.1 200" || status_line.starts_with("HTTP/1.1 200 ") ||
+         status_line == "HTTP/1.0 200" || status_line.starts_with("HTTP/1.0 200 ");
+}
+
+// Streams `target` from host:port straight into `staging` while computing
+// SHA-256 incrementally and checking the exact expected byte count.
+std::string streamHttpBodyToStagingFile(const std::string& host, unsigned short port, const std::string& target,
+                                        std::uint64_t expected_bytes, UniqueStagingFile& staging) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -2579,7 +2790,12 @@ std::string fetchHttpBody(const std::string& host, unsigned short port, const st
   for (const addrinfo* candidate = resolved; candidate != nullptr; candidate = candidate->ai_next) {
     descriptor = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
     if (descriptor == net::invalid) continue;
-    if (connect(descriptor, candidate->ai_addr, static_cast<net::Length>(candidate->ai_addrlen)) == 0) break;
+    net::noSigpipe(descriptor);
+    int rc = -1;
+    do {
+      rc = connect(descriptor, candidate->ai_addr, static_cast<net::Length>(candidate->ai_addrlen));
+    } while (rc != 0 && net::interrupted());
+    if (rc == 0) break;
     net::close(descriptor);
     descriptor = net::invalid;
   }
@@ -2587,119 +2803,131 @@ std::string fetchHttpBody(const std::string& host, unsigned short port, const st
   if (descriptor == net::invalid) {
     throw std::runtime_error("could not connect to " + host + ":" + std::to_string(port));
   }
+  struct SocketGuard {
+    net::Socket fd;
+    ~SocketGuard() {
+      if (fd != net::invalid) net::close(fd);
+    }
+  } socket_guard{descriptor};
   net::timeout(descriptor, 30);
   const std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
   std::size_t sent = 0;
   while (sent < request.size()) {
     const auto written = net::write(descriptor, request.data() + sent, request.size() - sent);
+    if (written < 0 && net::interrupted()) continue;
     if (written <= 0) {
-      net::close(descriptor);
       throw std::runtime_error("could not send the request to " + host);
     }
     sent += static_cast<std::size_t>(written);
   }
 
+  constexpr std::size_t kMaximumHeaderBytes = 16384;
   std::string buffer;
   char chunk[8192];
   std::size_t header_end = std::string::npos;
   while (header_end == std::string::npos) {
     const auto received = net::read(descriptor, chunk, sizeof(chunk));
+    if (received < 0 && net::interrupted()) continue;
     if (received <= 0) {
-      net::close(descriptor);
       throw std::runtime_error("connection closed before the response headers arrived");
     }
     buffer.append(chunk, static_cast<std::size_t>(received));
-    if (buffer.size() > 16384) {
-      net::close(descriptor);
+    header_end = buffer.find("\r\n\r\n");
+    if ((header_end == std::string::npos && buffer.size() > kMaximumHeaderBytes) ||
+        (header_end != std::string::npos && header_end > kMaximumHeaderBytes)) {
       throw std::runtime_error("response headers exceed the expected size");
     }
-    header_end = buffer.find("\r\n\r\n");
   }
   const std::string_view status_line(buffer.data(), buffer.find("\r\n"));
-  if (status_line.rfind("HTTP/1.1 200", 0) != 0) {
-    net::close(descriptor);
+  if (!isHttp200Status(status_line)) {
     throw std::runtime_error("server returned " + std::string(status_line));
   }
 
-  std::string body = buffer.substr(header_end + 4);
-  while (body.size() < expected_bytes) {
+  ckgit::Sha256 hash;
+  std::uint64_t written_bytes = 0;
+  const auto consume = [&](const char* data, std::size_t length) {
+    if (length == 0) return;
+    if (written_bytes + static_cast<std::uint64_t>(length) > expected_bytes) {
+      throw std::runtime_error("asset is larger than the size listed for it");
+    }
+    staging.writeAll(data, length);
+    hash.add(std::string_view(data, length));
+    written_bytes += static_cast<std::uint64_t>(length);
+  };
+
+  const std::size_t body_offset = header_end + 4;
+  if (body_offset < buffer.size()) {
+    consume(buffer.data() + body_offset, buffer.size() - body_offset);
+  }
+  buffer.clear();
+  buffer.shrink_to_fit();
+
+  while (written_bytes < expected_bytes) {
     const auto received = net::read(descriptor, chunk, sizeof(chunk));
+    if (received < 0 && net::interrupted()) continue;
     if (received < 0) {
-      net::close(descriptor);
       throw std::runtime_error("could not read the response body");
     }
     if (received == 0) break;
-    if (body.size() + static_cast<std::size_t>(received) > expected_bytes) {
-      net::close(descriptor);
-      throw std::runtime_error("asset is larger than the size listed for it");
-    }
-    body.append(chunk, static_cast<std::size_t>(received));
+    consume(chunk, static_cast<std::size_t>(received));
   }
-  net::close(descriptor);
-  if (body.size() != expected_bytes) {
+  if (written_bytes != expected_bytes) {
     throw std::runtime_error("asset size mismatch: expected " + std::to_string(expected_bytes) +
-                             " bytes, got " + std::to_string(body.size()));
+                             " bytes, got " + std::to_string(written_bytes));
   }
-  return body;
+  staging.flushAndClose();
+  return hash.finish();
 }
 
-// Fetches one dashboard download of exactly `bytes` bytes: from the hidden
-// --dashboard-url test seam when given, otherwise through a short-lived tunnel
-// over the administrator's ordinary SSH login, as `ckgit web` opens it.
-std::string fetchDashboardDownload(const ckgit::ClientConfig& config, const std::optional<std::string>& dashboard_url,
-                                   const std::string& target, std::uint64_t bytes) {
-  if (dashboard_url.has_value()) {
-    const auto url_target = parseDashboardUrl(*dashboard_url);
-    return fetchHttpBody(url_target.host, url_target.port, target, bytes);
-  }
-  std::string body;
-  withDashboardTunnel(config, [&](unsigned short port) { body = fetchHttpBody("127.0.0.1", port, target, bytes); });
-  return body;
-}
-
-// Checks a downloaded bundle against the sha256 its listing recorded, then
-// installs it as into_dir/file_name through a staged rename, so a failed or
-// tampered transfer never replaces anything. An empty expected digest (a
-// bundle recorded before checksums) installs with a warning. Returns the
-// installed path, or std::nullopt after reporting why nothing was written.
-std::optional<std::filesystem::path> installVerifiedDownload(const std::filesystem::path& into_dir,
-                                                             const std::string& file_name, const std::string& body,
-                                                             const std::string& expected_sha256,
-                                                             const std::string& label) {
-  const std::string digest = ckgit::sha256Hex(body);
-  if (!expected_sha256.empty() && digest != expected_sha256) {
-    std::cerr << "ckgit: downloaded " << label << " sha256 mismatch (expected " << expected_sha256 << ", got "
-              << digest << "); refusing to write it\n";
-    return std::nullopt;
-  }
-  if (expected_sha256.empty()) {
-    std::cerr << "ckgit: warning: " << label << " has no recorded sha256; downloaded content was not verified\n";
-  }
-  const std::filesystem::path destination = into_dir / file_name;
-  const std::filesystem::path staging = into_dir / ("." + file_name + ".partial");
-  {
-    std::ofstream out(staging, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      std::cerr << "ckgit: could not create " << staging.string() << "\n";
+// Downloads one verified asset directly into a unique staging file inside
+// `into_dir`, checks its SHA-256 against `expected_sha256`, and atomically
+// renames it to `into_dir / file_name`. Returns the installed path, or
+// std::nullopt after printing why nothing was written.
+std::optional<std::filesystem::path> downloadVerifiedDashboardAsset(
+    const ckgit::ClientConfig& config, const std::optional<std::string>& dashboard_url,
+    const std::string& target, std::uint64_t expected_bytes, const std::filesystem::path& into_dir,
+    const std::string& file_name, const std::string& expected_sha256, const std::string& label) {
+  try {
+    UniqueStagingFile staging = createUniqueStagingFile(into_dir, file_name);
+    std::string digest;
+    if (dashboard_url.has_value()) {
+      const auto url_target = parseDashboardUrl(*dashboard_url);
+      digest = streamHttpBodyToStagingFile(url_target.host, url_target.port, target, expected_bytes, staging);
+    } else {
+      withDashboardTunnel(config, [&](unsigned short port) {
+        digest = streamHttpBodyToStagingFile("127.0.0.1", port, target, expected_bytes, staging);
+      });
+    }
+    if (!expected_sha256.empty() && digest != expected_sha256) {
+      std::cerr << "ckgit: downloaded " << label << " sha256 mismatch (expected " << expected_sha256 << ", got "
+                << digest << "); refusing to write it\n";
       return std::nullopt;
     }
-    out.write(body.data(), static_cast<std::streamsize>(body.size()));
-    if (!out) {
-      std::error_code ignore;
-      std::filesystem::remove(staging, ignore);
-      std::cerr << "ckgit: could not write " << staging.string() << "\n";
+    if (expected_sha256.empty()) {
+      std::cerr << "ckgit: warning: " << label << " has no recorded sha256; downloaded content was not verified\n";
+    }
+    const std::filesystem::path destination = into_dir / ckgit::pathFromUtf8(file_name);
+#ifdef _WIN32
+    if (!MoveFileExW(staging.path.c_str(), destination.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      std::cerr << "ckgit: could not install " << ckgit::pathToUtf8(destination) << "\n";
       return std::nullopt;
     }
-  }
-  std::error_code rename_error;
-  std::filesystem::rename(staging, destination, rename_error);
-  if (rename_error) {
-    std::error_code ignore;
-    std::filesystem::remove(staging, ignore);
-    std::cerr << "ckgit: could not install " << destination.string() << ": " << rename_error.message() << "\n";
+#else
+    std::error_code rename_error;
+    std::filesystem::rename(staging.path, destination, rename_error);
+    if (rename_error) {
+      std::cerr << "ckgit: could not install " << ckgit::pathToUtf8(destination) << ": "
+                << rename_error.message() << "\n";
+      return std::nullopt;
+    }
+#endif
+    staging.keep = true;
+    return destination;
+  } catch (const std::exception& error) {
+    std::cerr << "ckgit: " << error.what() << "\n";
     return std::nullopt;
   }
-  return destination;
 }
 
 // `ckgit release list PROJECT`: the releases control response as text or,
@@ -2714,7 +2942,7 @@ int releaseListCommand(const std::vector<std::string>& arguments) {
     if (!positional_only && argument == "--") {
       positional_only = true;
     } else if (!positional_only && argument == "--config" && index + 1 < arguments.size()) {
-      config_path = arguments[++index];
+      config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else if (!positional_only && argument == "--json") {
       json = true;
     } else if (!positional_only && !argument.empty() && argument.front() == '-') {
@@ -2793,10 +3021,10 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
                 argument == "--dashboard-url") &&
                index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
-      if (argument == "--config") config_path = value;
+      if (argument == "--config") config_path = ckgit::pathFromUtf8(value);
       else if (argument == "--tag") tag_filter = value;
       else if (argument == "--asset") asset_filter = value;
-      else if (argument == "--into") into_dir = value;
+      else if (argument == "--into") into_dir = ckgit::pathFromUtf8(value);
       else dashboard_url = value;
     } else if (!positional_only && !argument.empty() && argument.front() == '-') {
       std::cerr << "ckgit: invalid release download option: " << argument << "\n";
@@ -2859,22 +3087,16 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
   }
   std::error_code directory_error;
   if (!std::filesystem::is_directory(into_dir, directory_error)) {
-    std::cerr << "ckgit: --into " << into_dir.string() << " is not a directory\n";
+    std::cerr << "ckgit: --into " << ckgit::pathToUtf8(into_dir) << " is not a directory\n";
     return 1;
   }
   const std::string target = "/project/" + project + "/releases/" + release->tag + "/" + asset->name;
-  std::string body;
-  try {
-    body = fetchDashboardDownload(config, dashboard_url, target, asset->bytes);
-  } catch (const std::exception& error) {
-    std::cerr << "ckgit: " << error.what() << "\n";
-    return 1;
-  }
-  const auto destination = installVerifiedDownload(into_dir, asset->name + ".tar", body, asset->sha256,
-                                                   "release " + release->tag + " asset " + asset->name);
+  const auto destination = downloadVerifiedDashboardAsset(
+      config, dashboard_url, target, asset->bytes, into_dir, asset->name + ".tar", asset->sha256,
+      "release " + release->tag + " asset " + asset->name);
   if (!destination.has_value()) return 1;
-  std::cout << "Downloaded " << release->tag << "/" << asset->name << " to " << destination->string() << " ("
-            << body.size() << " bytes, sha256 " << (asset->sha256.empty() ? "unverified" : "verified") << ").\n";
+  std::cout << "Downloaded " << release->tag << "/" << asset->name << " to " << ckgit::pathToUtf8(*destination) << " ("
+            << asset->bytes << " bytes, sha256 " << (asset->sha256.empty() ? "unverified" : "verified") << ").\n";
   return 0;
 }
 
@@ -2895,7 +3117,7 @@ int versionCommand(const std::vector<std::string>& arguments) {
     const auto& option = arguments[index];
     if (option == "--config") {
       if (index + 1 == arguments.size()) { std::cerr << "ckgit: --config requires a value\n"; return kUsage; }
-      requested = arguments[++index];
+      requested = ckgit::pathFromUtf8(arguments[++index]);
     } else {
       std::cerr << "ckgit: unknown version option: " << option << "\nTry 'ckgit help version'.\n";
       return kUsage;
@@ -2947,6 +3169,15 @@ int versionCommand(const std::vector<std::string>& arguments) {
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t* argv[]) {
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+  for (const DWORD handle_id : {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
+    const HANDLE handle = GetStdHandle(handle_id);
+    DWORD mode = 0;
+    if (handle != INVALID_HANDLE_VALUE && handle != nullptr && GetConsoleMode(handle, &mode)) {
+      SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+  }
 #else
 int main(int argc, char* argv[]) {
 #endif

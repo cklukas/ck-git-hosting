@@ -43,7 +43,7 @@ int projectsCommand(const std::vector<std::string>& arguments) {
   bool json = false, uncloned = false;
   std::string filter;
   for (std::size_t i = 0; i < arguments.size(); ++i) {
-    if (arguments[i] == "--config" && i + 1 < arguments.size()) config_path = arguments[++i];
+    if (arguments[i] == "--config" && i + 1 < arguments.size()) config_path = ckgit::pathFromUtf8(arguments[++i]);
     else if (arguments[i] == "--filter" && i + 1 < arguments.size()) filter = arguments[++i];
     else if (arguments[i] == "--json") json = true;
     else if (arguments[i] == "--uncloned") uncloned = true;
@@ -68,13 +68,13 @@ int projectsCommand(const std::vector<std::string>& arguments) {
     if (json) {
       if (count) std::cout << ',';
       std::cout << "{\"name\":\"" << jsonEscape(name) << "\",\"state\":\"" << checkout.state
-                << "\",\"checkout\":" << (managed ? "\"" + jsonEscape(path.string()) + "\"" : "null")
+                << "\",\"checkout\":" << (managed ? "\"" + jsonEscape(ckgit::pathToUtf8(path)) + "\"" : "null")
                 << ",\"clone_url\":\"" << jsonEscape(ckgit::hostedRepositoryUrl(config.server, name)) << '"';
       if (!checkout.problem.empty()) std::cout << ",\"problem\":\"" << jsonEscape(checkout.problem) << '"';
       std::cout << '}';
     } else {
       std::cout << "  " << name << "  " << checkout.state;
-      if (managed) std::cout << "  " << path.string();
+      if (managed) std::cout << "  " << ckgit::pathToUtf8(path);
       if (!checkout.problem.empty()) std::cout << " (" << checkout.problem << ")";
       std::cout << '\n';
     }
@@ -100,8 +100,8 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
     const auto& arg = arguments[i];
     if ((arg == "--config" || arg == "--into" || arg == "--project") && i + 1 < arguments.size()) {
       const auto value = arguments[++i];
-      if (arg == "--config") config_path = value;
-      else if (arg == "--into") into = value;
+      if (arg == "--config") config_path = ckgit::pathFromUtf8(value);
+      else if (arg == "--into") into = ckgit::pathFromUtf8(value);
       else selected.insert(value);
     } else if (arg == "--all") all = true;
     else if (arg == "--yes") yes = true;
@@ -128,7 +128,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
   std::vector<std::string> pending;
   bool attention = false;
   std::size_t skipped = 0;
-  std::cout << "Clone plan from " << config.server << " into " << parent.string() << "\n";
+  std::cout << "Clone plan from " << config.server << " into " << ckgit::pathToUtf8(parent) << "\n";
   for (const auto& name : selected) {
     if (!hosted.contains(name)) {
       std::cout << "  Skip " << name << ": project is not hosted.\n";
@@ -137,7 +137,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
     if (local.contains(name) || reported.contains(name)) {
       const auto path = local.contains(name) ? local.at(name) : reported.at(name);
       const auto checkout = discoveryCheckoutState(config, name, path);
-      std::cout << "  Skip " << name << ": already managed at " << path.string() << ".";
+      std::cout << "  Skip " << name << ": already managed at " << ckgit::pathToUtf8(path) << ".";
       if (!checkout.problem.empty()) {
         std::cout << " " << checkout.problem << ". Repair its remote or use checkout set-canonical, migrate, or forget.";
         attention = true;
@@ -150,7 +150,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
       std::cout << "  Skip " << name << ": destination exists or is unavailable; use register for an existing paired checkout.\n";
       attention = true; ++skipped; continue;
     }
-    std::cout << "  Clone " << name << " -> " << (parent / name).string() << '\n';
+    std::cout << "  Clone " << name << " -> " << ckgit::pathToUtf8(parent / name) << '\n';
     pending.push_back(name);
   }
   if (pending.empty()) {
@@ -164,7 +164,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
     try {
       // Each clone locks and rechecks management independently. A concurrent
       // selection cannot silently be replaced between preview and execution.
-      const int result = cloneCommand({"--config", resolved_config.string(), "--", name, (parent / name).string()}, true);
+      const int result = cloneCommand({"--config", ckgit::pathToUtf8(resolved_config), "--", name, ckgit::pathToUtf8(parent / name)}, true);
       if (result == 0) ++cloned;
       else if (result == kCloneSkipped) ++skipped;
       else { ++failed; attention = true; }
@@ -183,7 +183,7 @@ int forgetCommand(const std::vector<std::string>& arguments) {
   bool yes = false, dry_run = false, positional_only = false;
   for (std::size_t i = 0; i < arguments.size(); ++i) {
     if (!positional_only && arguments[i] == "--") positional_only = true;
-    else if (!positional_only && arguments[i] == "--config" && i + 1 < arguments.size()) config_path = arguments[++i];
+    else if (!positional_only && arguments[i] == "--config" && i + 1 < arguments.size()) config_path = ckgit::pathFromUtf8(arguments[++i]);
     else if (!positional_only && arguments[i] == "--yes") yes = true;
     else if (!positional_only && arguments[i] == "--dry-run") dry_run = true;
     else if (project.empty()) project = arguments[i];
@@ -203,7 +203,7 @@ int forgetCommand(const std::vector<std::string>& arguments) {
     return 0;
   }
   std::cout << "Forget " << project << " on device " << config.client_id << ".\n";
-  if (local.contains(project)) std::cout << "  Remove main checkout selection: " << local.at(project).string() << '\n';
+  if (local.contains(project)) std::cout << "  Remove main checkout selection: " << ckgit::pathToUtf8(local.at(project)) << '\n';
   std::cout << "  Remove this device's registration on " << config.server
             << ".\n  Files, Git remotes, commits, and the hosted project are retained.\n";
   if (dry_run || !confirmManagementPlan(yes, "Stop managing this checkout?")) return 0;

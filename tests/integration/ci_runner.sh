@@ -273,6 +273,45 @@ listed_sha=$(printf '%s\n' "$json_output" | sed -n 's/.*"sha256":"\([0-9a-f]*\)"
 [ "$downloaded_sha" = "$listed_sha" ] || fail "downloaded asset sha256 does not match the listing"
 tar -tf "$test_root/dl/build.tar" | grep -q 'out/artifact.txt' || fail "downloaded release asset is not the expected bundle"
 
+# CLI-07: download must use a unique O_EXCL|O_NOFOLLOW staging file, never the
+# fixed .NAME.tar.partial path.
+printf 'untouched\n' > "$test_root/decoy.txt"
+ln -s "$test_root/decoy.txt" "$test_root/dl/.build.tar.partial"
+PATH="$test_root/ssh-bin:$PATH" CK_GIT_SHELL="$CK_GIT_SHELL" REPOS="$repos" STATE="$state" \
+  CONTROL_SOCKET="$test_root/control.sock" "$CKGIT" release download demo --config "$test_root/client.ini" \
+  --dashboard-url "$base" --into "$test_root/dl" >/dev/null || fail "release download with pre-existing .partial symlink failed"
+[ "$(cat "$test_root/decoy.txt")" = 'untouched' ] || fail "release download followed or overwrote .build.tar.partial symlink"
+
+# CLI-08: client HTTP helper accepts HTTP/1.0 200 responses and streams body directly.
+if command -v python3 >/dev/null 2>&1; then
+  mkdir -p "$test_root/dl10"
+  python3 - "$test_root/dl/build.tar" "$test_root/http10.port" <<'PY' &
+import socket, sys
+payload = open(sys.argv[1], "rb").read()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+open(sys.argv[2], "w").write(str(srv.getsockname()[1]))
+conn, _ = srv.accept()
+conn.recv(4096)
+conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/x-tar\r\n\r\n" + payload)
+conn.close()
+srv.close()
+PY
+  http10_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$test_root/http10.port" ] && break
+    sleep 0.05
+  done
+  http10_port=$(cat "$test_root/http10.port")
+  PATH="$test_root/ssh-bin:$PATH" CK_GIT_SHELL="$CK_GIT_SHELL" REPOS="$repos" STATE="$state" \
+    CONTROL_SOCKET="$test_root/control.sock" "$CKGIT" release download demo --config "$test_root/client.ini" \
+    --dashboard-url "http://127.0.0.1:$http10_port" --into "$test_root/dl10" >/dev/null \
+    || fail "release download rejected HTTP/1.0 200 response"
+  wait "$http10_pid" || true
+  cmp -s "$test_root/dl10/build.tar" "$test_root/dl/build.tar" || fail "HTTP/1.0 downloaded file mismatch"
+fi
+
 # --- ckgit ci: inspection over the restricted control channel ---------------
 # The same stub ssh and live daemon; every read-only ci command against the two
 # finished demo runs (the branch build and the tag build).

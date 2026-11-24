@@ -366,7 +366,7 @@
 - **Details:** `allowedBareTokenCharacter` rejects `/` in `ckgit-rpc` tokens, so publishing or creating a project checked out on `feature/foo` fails remotely with exit 126.
 - **Fix:** Allow validated branch names containing `/` in `ssh_command.cpp` (or pass encoded ref tokens consistently across `create`, `publish`, and `default-branch`).
 
-### `CLI-02` `[ ]` `[P1]` Pervasive Windows UTF-8 path corruption and missing console UTF-8 / VT mode
+### `CLI-02` `[x]` `[P1]` Pervasive Windows UTF-8 path corruption and missing console UTF-8 / VT mode
 - **Location:** `src/client/main.cpp:65-69, 111-127, 227, 564-566, 696, 757, 793-865, 1062, 1178-1282, 1602-1862, 2109-2360, 2707-2775, 2915`, `src/client/{discovery,incoming,ci,open,setup_doctor}.inc`
 - **Details:**
   - `wmain` converts `argv` to UTF-8, yet client handlers construct `std::filesystem::path` from narrow UTF-8 `std::string` without `ckgit::pathFromUtf8` and serialize with `.string()` (ACP) instead of `ckgit::pathToUtf8`, breaking non-ASCII Windows paths (`reportedPathForRegistration`, `IncomingIdentity::verify`, `setupCommand`).
@@ -403,12 +403,12 @@
   - `recoveryCommand:192` prints `"Original Git config stays in the backup"` during `restore-project`.
 - **Fix:** Scope `--help`/`--version` to leading flags, validate project/runner existence and extra args strictly, open key files with `O_NOFOLLOW`, and surface cleanup errors.
 
-### `CLI-07` `[ ]` `[P1]` Fixed `.NAME.tar.partial` download temp file causes concurrent clobbering
+### `CLI-07` `[x]` `[P1]` Fixed `.NAME.tar.partial` download temp file causes concurrent clobbering
 - **Location:** `src/client/main.cpp:2672-2694` (`installVerifiedDownload`)
 - **Details:** Uses a fixed `.NAME.tar.partial` path with `std::ofstream(trunc)` (no `O_EXCL`/`O_NOFOLLOW`, no unique suffix), so concurrent downloads overwrite each other after SHA-256 verification.
 - **Fix:** Create unique temporary files with `O_CREAT | O_EXCL | O_NOFOLLOW` (or Windows `CREATE_NEW`) and atomic rename.
 
-### `CLI-08` `[ ]` `[P1]` Client HTTP helper (`fetchHttpBody`, `probeDashboard`) `EINTR`, `SIGPIPE`, and buffer bugs
+### `CLI-08` `[x]` `[P1]` Client HTTP helper (`fetchHttpBody`, `probeDashboard`) `EINTR`, `SIGPIPE`, and buffer bugs
 - **Location:** `src/client/main.cpp:2281, 2288, 2587-2635`, `src/common/process.cpp:121-128`
 - **Details:** No `EINTR` retry on socket read/write; `MSG_NOSIGNAL`/`SO_NOSIGPIPE` omitted so early close under `--dashboard-url` kills `ckgit` via `SIGPIPE`; `buffer.size() > 16384` checked before `\r\n\r\n`; buffers entire download in RAM; rejects `HTTP/1.0 200`.
 - **Fix:** Retry `EINTR`, suppress `SIGPIPE`, stream download body straight to temp file while computing SHA-256 incrementally, and accept `HTTP/1.0 200 `.

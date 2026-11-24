@@ -78,12 +78,12 @@ int setupCommand(const std::vector<std::string>& arguments) {
     const auto status = std::filesystem::symlink_status(path, error);
     const bool exists = status.type() != std::filesystem::file_type::not_found && error != std::errc::no_such_file_or_directory;
     if (error && error != std::errc::no_such_file_or_directory)
-      throw std::runtime_error("cannot inspect configuration: " + path.string());
+      throw std::runtime_error("cannot inspect configuration: " + ckgit::pathToUtf8(path));
     if (exists && (!std::filesystem::is_regular_file(status) || std::filesystem::is_symlink(status)))
-      throw std::runtime_error("existing configuration must be a regular non-symlink file: " + path.string());
+      throw std::runtime_error("existing configuration must be a regular non-symlink file: " + ckgit::pathToUtf8(path));
     if (exists && !overwrite) {
-      std::cout << "Existing configuration kept: " << path.string() << "\n"
-                << "Use ckgit setup --config " << setupQuote(path.string())
+      std::cout << "Existing configuration kept: " << ckgit::pathToUtf8(path) << "\n"
+                << "Use ckgit setup --config " << setupQuote(ckgit::pathToUtf8(path))
                 << " --overwrite to review and replace it, or ckgit doctor to check the connection.\n";
       return values.empty() && roots.empty() ? 0 : kUsage;
     }
@@ -144,8 +144,12 @@ int setupCommand(const std::vector<std::string>& arguments) {
     }
     const auto rendered = ckgit::renderClientConfig(config);
     selectClientTools(config);
-    std::cout << (exists ? "Replace configuration: " : "Create configuration: ") << path.string()
+    std::cout << (exists ? "Replace configuration: " : "Create configuration: ") << ckgit::pathToUtf8(path)
+#ifdef _WIN32
+              << "\nPrivate file permissions: owner-only Windows ACL\n\n" << rendered
+#else
               << "\nPrivate file permissions: 0600\n\n" << rendered
+#endif
               << "\nOrdinary sync uploads committed local branches and tags. Path privacy does not limit local management.\n";
     for (const auto* tool : {"git", "ssh"}) {
       try { std::cout << tool << " executable: " << ckgit::resolveProcessExecutable(tool) << "\n"; }
@@ -163,10 +167,14 @@ int setupCommand(const std::vector<std::string>& arguments) {
       }
     }
     ckgit::saveClientConfig(path, config, overwrite);
-    std::cout << "Saved " << path.string() << ".\n"
-              << "Next: ckgit doctor --config " << setupQuote(path.string()) << "\n"
+    std::cout << "Saved " << ckgit::pathToUtf8(path) << ".\n"
+              << "Next: ckgit doctor --config " << setupQuote(ckgit::pathToUtf8(path)) << "\n"
               << "Your server administrator must pair this device's public SSH key with client ID " << config.client_id << ".\n"
+#ifdef _WIN32
+              << "If using a dedicated key, set IdentityFile for the server in %USERPROFILE%\\.ssh\\config and load a passphrase-protected key into your SSH agent.\n";
+#else
               << "If using a dedicated key, set IdentityFile for the server in ~/.ssh/config and load a passphrase-protected key into your SSH agent.\n";
+#endif
     return 0;
   } catch (const std::invalid_argument& failure) {
     std::cerr << "ckgit: " << failure.what() << "\nTry 'ckgit help setup'.\n";
@@ -242,7 +250,7 @@ int doctorCommand(const std::vector<std::string>& arguments) {
       const auto& option = arguments[index];
       if (index + 1 == arguments.size()) throw std::invalid_argument(option + " requires a value");
       const auto value = arguments[++index];
-      if (option == "--config") requested = value;
+      if (option == "--config") requested = ckgit::pathFromUtf8(value);
       else if (option == "--web-host") {
         if (!isValidSshTarget(value)) throw std::invalid_argument("--web-host requires an SSH alias or user@host");
         web_host = value;
@@ -271,7 +279,7 @@ int doctorCommand(const std::vector<std::string>& arguments) {
   try {
     const auto path = requested ? *requested : defaultClientConfigPath();
     config = loadConfiguredClient(path);
-    report(true, "Configuration", path.string() + " · " + config->display_name + " (" + config->client_id + ") → " + config->server);
+    report(true, "Configuration", ckgit::pathToUtf8(path) + " · " + config->display_name + " (" + config->client_id + ") → " + config->server);
   } catch (const std::exception& failure) {
     report(false, "Configuration", failure.what(), "run ckgit setup, or repair the displayed configuration file");
   }

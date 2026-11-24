@@ -15,7 +15,7 @@ std::optional<std::string> openPagePath(const ckgit::RepositoryAudit& audit, con
   if (ci) return base + "/ci";
   if (run.has_value()) return base + "/ci/" + *run;
   const auto git = [&](std::vector<std::string> arguments) {
-    std::vector<std::string> command{"git", "-C", audit.path.string()};
+    std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(audit.path)};
     command.insert(command.end(), arguments.begin(), arguments.end());
     ckgit::ProcessResult result = ckgit::runProcess(command, std::chrono::seconds(20));
     while (!result.output.empty() && (result.output.back() == '\n' || result.output.back() == '\r')) {
@@ -26,7 +26,7 @@ std::optional<std::string> openPagePath(const ckgit::RepositoryAudit& audit, con
   if (commit.has_value()) {
     const auto resolved = git({"rev-parse", "--verify", "--quiet", "--end-of-options", *commit + "^{commit}"});
     if (resolved.exit_code != 0 || !ckgit::isValidObjectId(resolved.output)) {
-      std::cerr << "ckgit: " << *commit << " names no commit in " << audit.path.string() << "\n";
+      std::cerr << "ckgit: " << *commit << " names no commit in " << ckgit::pathToUtf8(audit.path) << "\n";
       return std::nullopt;
     }
     // The dashboard knows only what reached the server; a local commit 404s.
@@ -42,25 +42,27 @@ std::optional<std::string> openPagePath(const ckgit::RepositoryAudit& audit, con
 
   // A file or folder of this checkout, shown at the current branch (or, with
   // a detached HEAD, at its commit).
-  std::error_code error;
-  const auto target = std::filesystem::weakly_canonical(std::filesystem::absolute(*path), error);
-  const auto root = std::filesystem::weakly_canonical(audit.path, error);
+  std::error_code target_error, root_error;
+  const auto target = std::filesystem::weakly_canonical(std::filesystem::absolute(ckgit::pathFromUtf8(*path)), target_error);
+  const auto root = std::filesystem::weakly_canonical(audit.path, root_error);
   const auto relative = target.lexically_relative(root);
-  if (error || relative.empty() || *relative.begin() == "..") {
-    std::cerr << "ckgit: " << *path << " is not inside " << audit.path.string() << "\n";
+  if (target_error || root_error || relative.empty() || *relative.begin() == "..") {
+    std::cerr << "ckgit: " << *path << " is not inside " << ckgit::pathToUtf8(audit.path) << "\n";
     return std::nullopt;
   }
-  const std::string inside = relative == "." ? std::string() : relative.generic_string();
+  const auto generic_u8 = relative.generic_u8string();
+  const std::string inside = relative == "." ? std::string() : std::string(generic_u8.begin(), generic_u8.end());
   std::string ref = audit.current_branch;
   if (audit.detached_head || ref.empty()) {
     const auto head = git({"rev-parse", "--verify", "HEAD"});
     if (head.exit_code != 0) {
-      std::cerr << "ckgit: " << audit.path.string() << " has no commit yet\n";
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << " has no commit yet\n";
       return std::nullopt;
     }
     ref = head.output;
   }
-  const bool directory = inside.empty() || std::filesystem::is_directory(target, error);
+  std::error_code dir_error;
+  const bool directory = inside.empty() || std::filesystem::is_directory(target, dir_error);
   return base + (directory ? "/tree/" : "/blob/") + ckgit::encodePathSegment(ref) + ":" +
          ckgit::encodePathSegment(inside);
 }
@@ -77,10 +79,10 @@ int openCommand(const std::vector<std::string>& arguments) {
     const std::string& argument = arguments[index];
     const bool has_value = index + 1 < arguments.size();
     if (argument == "--config" && has_value) {
-      config_path.emplace(arguments[++index]);
+      config_path = ckgit::pathFromUtf8(arguments[++index]);
       web_arguments.insert(web_arguments.end(), {argument, arguments[index]});
     } else if (argument == "--repo" && has_value) {
-      repository.emplace(arguments[++index]);
+      repository = ckgit::pathFromUtf8(arguments[++index]);
     } else if (argument == "--commit" && has_value) {
       commit = arguments[++index];
     } else if (argument == "--run" && has_value) {
@@ -117,7 +119,7 @@ int openCommand(const std::vector<std::string>& arguments) {
   bool invalid = false;
   const auto project = pairedProjectForAudit(*audit, config, &invalid);
   if (!project.has_value()) {
-    std::cerr << "ckgit: " << audit->path.string() << " is not paired with a project on " << config.server
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit->path) << " is not paired with a project on " << config.server
               << (invalid ? " (its " + config.remote_name + " remote is unsafe or ambiguous)" : "")
               << "; publish it first, or use ckgit web --project NAME\n";
     return 1;

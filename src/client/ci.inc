@@ -53,7 +53,7 @@ CiOptions parseCiOptions(const std::vector<std::string>& arguments) {
     } else if (argument == "--") {
       positional_only = true;
     } else if (argument == "--config" && has_value) {
-      options.config_path = arguments[++index];
+      options.config_path = ckgit::pathFromUtf8(arguments[++index]);
     } else if (argument == "--project" && has_value) {
       options.project = arguments[++index];
     } else if (argument == "--job" && has_value) {
@@ -63,7 +63,7 @@ CiOptions parseCiOptions(const std::vector<std::string>& arguments) {
     } else if (argument == "--dashboard-url" && has_value) {
       options.dashboard_url = arguments[++index];
     } else if (argument == "--into" && has_value) {
-      options.into = arguments[++index];
+      options.into = ckgit::pathFromUtf8(arguments[++index]);
     } else if (argument == "--limit" && has_value) {
       options.limit = static_cast<std::size_t>(schemaNumber(arguments[++index]));
     } else if (argument == "--interval" && has_value) {
@@ -204,7 +204,7 @@ std::optional<std::string> resolveCiProject(const ckgit::ClientConfig& config, c
   bool invalid = false;
   const auto project = pairedProjectForAudit(*audit, config, &invalid);
   if (!project.has_value()) {
-    std::cerr << "ckgit: " << audit->path.string() << " is not paired with a project on " << config.server
+    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit->path) << " is not paired with a project on " << config.server
               << (invalid ? " (its " + config.remote_name + " remote is unsafe or ambiguous)" : "")
               << "; pass --project NAME\n";
   }
@@ -591,7 +591,7 @@ int ciDownloadCommand(const ckgit::ClientConfig& config, const CiOptions& option
   const std::string& name = options.positional.at(1);
   std::error_code directory_error;
   if (!std::filesystem::is_directory(options.into, directory_error)) {
-    std::cerr << "ckgit: --into " << options.into.string() << " is not a directory\n";
+    std::cerr << "ckgit: --into " << ckgit::pathToUtf8(options.into) << " is not a directory\n";
     return 1;
   }
   ckgit::CiRunReport report;
@@ -616,19 +616,12 @@ int ciDownloadCommand(const ckgit::ClientConfig& config, const CiOptions& option
     std::cerr << "ckgit: artifact " << name << " was not stored: " << terminalText(artifact->note) << "\n";
     return 1;
   }
-  std::string body;
-  try {
-    body = fetchDashboardDownload(config, options.dashboard_url,
-                                  "/project/" + *project + "/ci/" + run_id + "/artifacts/" + name, artifact->bytes);
-  } catch (const std::exception& error) {
-    std::cerr << "ckgit: " << error.what() << "\n";
-    return 1;
-  }
-  const auto destination = installVerifiedDownload(options.into, name + ".tar", body, artifact->sha256,
-                                                   "run " + run_id + " artifact " + name);
+  const auto destination = downloadVerifiedDashboardAsset(
+      config, options.dashboard_url, "/project/" + *project + "/ci/" + run_id + "/artifacts/" + name,
+      artifact->bytes, options.into, name + ".tar", artifact->sha256, "run " + run_id + " artifact " + name);
   if (!destination.has_value()) return 1;
-  std::cout << "Downloaded " << name << " of run " << run_id << " to " << destination->string() << " ("
-            << body.size() << " bytes, sha256 " << (artifact->sha256.empty() ? "unverified" : "verified") << ").\n";
+  std::cout << "Downloaded " << name << " of run " << run_id << " to " << ckgit::pathToUtf8(*destination) << " ("
+            << artifact->bytes << " bytes, sha256 " << (artifact->sha256.empty() ? "unverified" : "verified") << ").\n";
   return 0;
 }
 
@@ -827,43 +820,48 @@ int ciCancelCommand(const ckgit::ClientConfig& config, const CiOptions& options)
 // Returns the content and names its source; throws with a readable reason.
 std::pair<std::string, std::string> readLintWorkflow(const CiOptions& options) {
   const std::optional<std::filesystem::path> path =
-      options.positional.empty() ? std::nullopt : std::optional<std::filesystem::path>(options.positional.front());
+      options.positional.empty()
+          ? std::nullopt
+          : std::optional<std::filesystem::path>(ckgit::pathFromUtf8(options.positional.front()));
   std::error_code error;
   if (path.has_value() && !std::filesystem::is_directory(*path, error)) {
     if (options.rev.has_value()) throw std::invalid_argument("--rev needs PATH to be a repository directory");
     std::ifstream file(*path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot read " + path->string());
+    if (!file) throw std::runtime_error("cannot read " + ckgit::pathToUtf8(*path));
     std::string content(ckgit::kMaximumCiWorkflowBytes + 1, '\0');
     file.read(content.data(), static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<std::size_t>(file.gcount()));
-    return {content, path->string()};
+    return {content, ckgit::pathToUtf8(*path)};
   }
   const std::filesystem::path directory = path.value_or(".");
-  const auto top = ckgit::runProcess({"git", "-C", directory.string(), "rev-parse", "--show-toplevel"});
+  const auto top = ckgit::runProcess({"git", "-C", ckgit::pathToUtf8(directory), "rev-parse", "--show-toplevel"});
   if (top.exit_code != 0 || top.timed_out || top.output.empty()) {
-    throw std::runtime_error(directory.string() + " is not inside a Git repository; pass a workflow file");
+    throw std::runtime_error(ckgit::pathToUtf8(directory) + " is not inside a Git repository; pass a workflow file");
   }
-  const std::filesystem::path repository = top.output.substr(0, top.output.find('\n'));
+  std::string top_line = top.output.substr(0, top.output.find('\n'));
+  while (!top_line.empty() && top_line.back() == '\r') top_line.pop_back();
+  const std::filesystem::path repository = ckgit::pathFromUtf8(top_line);
   if (!options.rev.has_value()) {
     const std::filesystem::path workflow = repository / ".ckgit" / "ci.yml";
     std::ifstream file(workflow, std::ios::binary);
-    if (!file) throw std::runtime_error(workflow.string() + " does not exist; CI runs need .ckgit/ci.yml");
+    if (!file) throw std::runtime_error(ckgit::pathToUtf8(workflow) + " does not exist; CI runs need .ckgit/ci.yml");
     std::string content(ckgit::kMaximumCiWorkflowBytes + 1, '\0');
     file.read(content.data(), static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<std::size_t>(file.gcount()));
-    return {content, workflow.string()};
+    return {content, ckgit::pathToUtf8(workflow)};
   }
   const auto commit = ckgit::runProcess(
-      {"git", "-C", repository.string(), "rev-parse", "--verify", "--quiet", *options.rev + "^{commit}"});
-  const std::string commit_id = commit.output.substr(0, commit.output.find('\n'));
+      {"git", "-C", ckgit::pathToUtf8(repository), "rev-parse", "--verify", "--quiet", *options.rev + "^{commit}"});
+  std::string commit_id = commit.output.substr(0, commit.output.find('\n'));
+  while (!commit_id.empty() && commit_id.back() == '\r') commit_id.pop_back();
   if (commit.exit_code != 0 || commit.timed_out || !ckgit::isValidObjectId(commit_id)) {
-    throw std::runtime_error(*options.rev + " is not a commit in " + repository.string());
+    throw std::runtime_error(*options.rev + " is not a commit in " + ckgit::pathToUtf8(repository));
   }
   ckgit::ProcessOptions blob_options;
   blob_options.timeout = std::chrono::seconds(20);
   blob_options.output_limit = ckgit::kMaximumCiWorkflowBytes + 1;
   const auto blob = ckgit::runProcess(
-      {"git", "-C", repository.string(), "cat-file", "blob", commit_id + ":.ckgit/ci.yml"}, blob_options);
+      {"git", "-C", ckgit::pathToUtf8(repository), "cat-file", "blob", commit_id + ":.ckgit/ci.yml"}, blob_options);
   if (blob.exit_code != 0 && !blob.output_truncated) {
     throw std::runtime_error("commit " + commit_id.substr(0, 12) + " (" + *options.rev +
                              ") has no .ckgit/ci.yml; a push of it would be recorded as skipped");
