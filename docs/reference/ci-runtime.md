@@ -7,8 +7,10 @@ description: "How CI jobs run: step order, the sandbox, environment variables, t
 
 Jobs run in the order they are listed in the file; within a job, steps run
 in the order listed. The first step that fails — non-zero exit, a timeout,
-or a cancellation — stops the **entire run**, not just the current job; jobs
-after it never start.
+or a cancellation — marks the run failed and stops subsequent jobs, except
+that later steps inside the failing job marked `when: on_failure` or
+`when: always` (or the alias `if:`) still run after a non-zero exit or
+timeout unless the run was cancelled.
 
 A step is exactly one of two execution forms:
 
@@ -82,23 +84,27 @@ variable from an earlier one:
 3. The running job's `env:`, merged over the top-level `env:`.
 4. Server/operator-level variables configured outside the workflow file
    (not something `.ckgit/ci.yml` itself controls).
-5. Sister and cache exports (below) — **last, and unshadowable**: nothing
-   in the workflow's own `env:` can override a `CKGIT_SISTER_<NAME>` or
-   `CKGIT_CACHE_<NAME>` export, or a cache's own bound variable names.
+5. Sister, cache, and `needs_artifacts` exports (below) — **last, and
+   unshadowable**: nothing in the workflow's own `env:` can override a
+   `CKGIT_SISTER_<NAME>`, `CKGIT_CACHE_<NAME>`, `CKGIT_NEEDS_DIR`, or
+   `CKGIT_NEED_<JOB>` export, or a cache's own bound variable names.
 
 A workflow's `env:`/job `env:` *can* override any of the eleven built-in
 defaults above, including `PATH` and even `CKGIT_COMMIT`/`CKGIT_REF` themselves —
 there is no protection against that. Values are always taken literally; the
 runner never expands `$VAR` or any other reference inside an `env:` value.
 
-**Sister and cache variable names** follow one name-mangling rule: the
-fixed prefix (`CKGIT_SISTER_` or `CKGIT_CACHE_`), then every byte of the
-declared name is uppercased if it is alphanumeric, or replaced with `_`
-otherwise. A sister named `ck-vision.core` is exported as
+**Sister, cache, and needed-artifact variable names** follow one name-mangling
+rule: the fixed prefix (`CKGIT_SISTER_`, `CKGIT_CACHE_`, or `CKGIT_NEED_`), then
+every byte of the declared name is uppercased if it is alphanumeric, or replaced
+with `_` otherwise. A sister named `ck-vision.core` is exported as
 `CKGIT_SISTER_CK_VISION_CORE`; a cache named `ccache` is exported as
-`CKGIT_CACHE_CCACHE`. A `cache[].env` entry binds that same path under its
-own literal name too, unmangled — `env: [CCACHE_DIR]` additionally exports
-`CCACHE_DIR` pointing at the same directory as `CKGIT_CACHE_CCACHE`.
+`CKGIT_CACHE_CCACHE`; a `needs_artifacts:` entry `build-linux` is extracted
+under `$CKGIT_NEEDS_DIR/build-linux` and exported as
+`CKGIT_NEED_BUILD_LINUX` (on the primary runner in version-2 workflows). A
+`cache[].env` entry binds that same path under its own literal name too,
+unmangled — `env: [CCACHE_DIR]` additionally exports `CCACHE_DIR` pointing at
+the same directory as `CKGIT_CACHE_CCACHE`.
 
 ## Filesystem
 
@@ -113,6 +119,7 @@ namespace, on a throwaway checkout under `/mnt`:
 | `/mnt/tmp` | `TMPDIR`; always created, sandboxed or not |
 | `/mnt/<sister-name>` | each declared sister's source, a shallow Git clone of its resolved commit, sibling of `src` — reachable from inside the checkout as `../<sister-name>` |
 | `/mnt/.cache/<cache-name>` | each declared cache, whether persisted across runs (`ci_cache_root` configured) or ephemeral (this run only) |
+| `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (primary runner, version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
 
 **What gets masked.** The step's mount namespace also covers every one of
 the following, when configured, with an empty, private, mode-0700 tmpfs

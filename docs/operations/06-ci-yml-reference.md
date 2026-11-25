@@ -134,7 +134,7 @@ exact same subset — one syntax, two schemas.
 |---|---|---|---|---|
 | `version` | integer | yes | — | `1` for one runner; `2` for distributed jobs |
 | `on.branches` | list of strings | no | none | exact branch name or glob pattern using `*` (for example `release/*`); see [trigger matrix](#trigger-matrix) |
-| `on.tags` | list of strings | no | none | exact tag name or glob pattern using `*` (for example `v*`) |
+| `on.tags` | list of strings | no | none | exact tag name, or a name ending in a single trailing `*` wildcard (for example `v*` or `*`) |
 | `on.workflow_dispatch` | boolean or `{}` | no | `true` when `on:` is absent, else `false` | `true`, `false`, or empty mapping `{}`; allows manual runs via `ckgit-admin ci trigger` |
 | `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch |
 | `env` (top level) | mapping | no | empty | keys: `[A-Za-z_][A-Za-z0-9_]*`; values: any scalar |
@@ -198,8 +198,9 @@ exact same subset — one syntax, two schemas.
 | `on: { tags: [...] }` (no `branches:`) | **no branch ever triggers, not even the default branch** | only tags matching a listed pattern trigger | only if `workflow_dispatch` or `schedule` is set |
 | `on: { branches: [...], tags: [...] }` | branches matching a listed pattern trigger | only tags matching a listed pattern | only if `workflow_dispatch` or `schedule` is set |
 
-Both branch and tag patterns support exact names and `*` wildcard globs (for
-example `release/*`, `v*`, or bare `*`).
+Branch patterns support exact names and `*` wildcard globs (for example
+`release/*`, `feat/*`, or bare `*`). Tag patterns support exact names or a
+single trailing `*` wildcard (for example `v*` or bare `*`).
 
 - `on.workflow_dispatch` (`true` or `{}`) enables manual triggers via
   `ckgit-admin ci trigger NAME [--ref REF]` on the server, bypassing branch

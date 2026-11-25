@@ -456,16 +456,20 @@ ckgit-runner 3 consume-permit <job-id> <token>
   (versions 1 and 2 receive `dependency_admission=0`).
 - A version-2 job declaring `dependency_lock:` is persisted as schema version 6
   with `dependency_lock_sha256=<sha256>`, held in the spool until approved via
-  `ckgit-admin ci dependencies`, and claimable only by a protocol-3 runner
-  (the `job2` claim payload includes `dependency_lock_sha256=`).
-- `start-permit` verifies the active lease, the approved dependency lock for
-  `(project, commit, lock_sha256, platform, architecture)`, and the runner's
-  registered provisioned-inventory digest (`<inventory-sha256>`), records a
-  fresh single-use permit under `<state_root>/ci/permits/<job-id>.ini`, and
-  returns `ok\n` followed by the `dependency-permit-v1` block (bound to
-  `job_id`, `lease_sha256`, `attempt`, and a 120-second expiry).
+  `ckgit-admin ci dependencies`, and claimable only by a protocol-3 runner.
+  Protocol-3 claim responses start with `job3` and append
+  `dependency_lock_sha256=` after `workflow_job=`.
+- `start-permit` verifies the active lease and the approved dependency lock for
+  `(project, commit, lock_sha256, platform, architecture)`, validates the
+  runner-supplied `<inventory-sha256>` (64 lowercase hex digits) and binds it
+  into the permit, records a fresh single-use permit under
+  `<state_root>/ci/permits/<job-id>.ini`, and returns `ok\n` followed by the
+  `dependency-permit-v1` block (bound to `job_id`, `lease_sha256`,
+  `inventory_sha256`, `attempt`, and a 60-second default lifetime capped at
+  120 seconds).
 - `consume-permit` reads the `dependency-permit-v1` payload on stdin (at most
-  4096 bytes), verifies it against the active lease and durable permit record,
+  4096 bytes), verifies it against the active lease, re-checks the approved
+  review, checks the persisted permit record (including `inventory_sha256`),
   atomically marks the nonce consumed (refusing any replay), and answers `ok`.
 - For any job carrying `dependency_lock_sha256`, `put` and successful `finish`
   require that a matching permit for the active lease token and attempt has

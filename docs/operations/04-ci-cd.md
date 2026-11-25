@@ -62,8 +62,9 @@ jobs:
   independently scheduled jobs, per-job `runs_on`, `needs` / `needs_artifacts`
   dependencies, and `dependency_lock` admission.
 - `on: { branches: [...], tags: [...], workflow_dispatch: true, schedule: [...] }`
-  chooses what triggers the workflow. Both `branches` and `tags` accept exact
-  names or `*` glob patterns (such as `release/*` or `v*`); `workflow_dispatch`
+  chooses what triggers the workflow. `branches` accepts exact names or `*` glob
+  patterns (such as `release/*`), while `tags` accepts exact names or a single
+  trailing `*` wildcard (such as `v*` or `*`). `workflow_dispatch`
   allows manual triggers via `ckgit-admin ci trigger`; `schedule` accepts
   5-field UTC cron expressions evaluated on the default branch. Omit `on:`
   entirely to build the default branch, allow manual dispatch, and cut a release
@@ -180,12 +181,14 @@ and `ci_artifact_retain_days` / `ci_artifact_retention_days`), see
 Version-2 jobs that declare `dependency_lock: <path>` opt into protocol-3
 `dependency_admission=permit-v1` admission. Before a remote runner starts such a
 job, the server verifies that the committed lock SHA-256 is approved for the
-project and target platform/architecture, checks the runner's registered
-provisioned-inventory hash, and issues a single-use start permit recorded under
-`<state_root>/ci/permits/`.
+project, commit, and target platform/architecture, binds the runner's supplied
+inventory digest into a single-use start permit recorded under
+`<state_root>/ci/permits/`, and requires that permit to be consumed before
+uploading outputs or finishing successfully.
 
-Manage lock requests, registered inventories, and approvals with
-`ckgit-admin ci dependencies`:
+Manage committed lock requests (`request`/`check`), local lock-file
+registrations (`register`), and per-package review decisions
+(`approve`/`reject`/`revoke`) with `ckgit-admin ci dependencies`:
 
 ```sh
 sudo -u ckgit ckgit-admin ci dependencies list myproject --config /etc/ck-git-hosting/server.ini

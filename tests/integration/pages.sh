@@ -145,4 +145,56 @@ grep -q 'custom-missing-page' "$test_root/c404.body" || { cat "$test_root/c404.b
 ka_conn=$(curl --path-as-is --max-time 4 --silent -w '%{num_connects} ' -o /dev/null "$base/demo/" -o /dev/null "$base/demo/style.css")
 [ "$ka_conn" = "1 0 " ] || fail "keep-alive did not reuse TCP connection (connects='$ka_conn')"
 
+# Raw TCP pipelining checks: 405 (and 400 on bodyful POST) must force Connection: close
+# and drop the socket immediately without parsing any pipelined or unread trailing bytes.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$port" <<'PY' || fail "raw TCP POST/405 keep-alive isolation check failed"
+import socket, sys
+
+port = int(sys.argv[1])
+
+def exchange(payload: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as s:
+        s.sendall(payload)
+        chunks = []
+        while True:
+            data = s.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+# 1. Pipelined POST (requesting keep-alive) + GET on the same socket -> only 405 + close.
+r1 = exchange(
+    b"POST /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    b"GET /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+)
+assert r1.startswith(b"HTTP/1.1 405 "), f"expected 405, got {r1!r}"
+assert b"\r\nConnection: close\r\n" in r1, f"405 missing Connection: close: {r1!r}"
+assert r1.count(b"HTTP/1.1 ") == 1, f"pipelined GET was parsed after 405: {r1!r}"
+assert b"hello-pages" not in r1, f"pipelined GET body leaked after 405: {r1!r}"
+
+# 2. Keep-alive GET followed on the same socket by POST + pipelined GET -> 200 then 405 then EOF.
+r2 = exchange(
+    b"GET /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    b"POST /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    b"GET /demo/style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+)
+assert r2.startswith(b"HTTP/1.1 200 OK\r\n"), f"expected leading 200, got {r2!r}"
+assert r2.count(b"HTTP/1.1 ") == 2, f"expected exactly 2 responses (200 + 405), got {r2!r}"
+assert b"HTTP/1.1 405 Method Not Allowed\r\n" in r2, f"missing 405 in second response: {r2!r}"
+assert b"body-css" not in r2, f"trailing GET after 405 was served: {r2!r}"
+
+# 3. Bodyful POST (Content-Length: 5) + unread body + pipelined GET -> 400 + close, no desync.
+r3 = exchange(
+    b"POST /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n"
+    b"hello"
+    b"GET /demo/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+)
+assert r3.startswith(b"HTTP/1.1 400 "), f"expected 400 on bodyful POST, got {r3!r}"
+assert b"\r\nConnection: close\r\n" in r3, f"400 missing Connection: close: {r3!r}"
+assert r3.count(b"HTTP/1.1 ") == 1, f"trailing bytes parsed after 400: {r3!r}"
+PY
+fi
+
 echo "pages integration OK"
