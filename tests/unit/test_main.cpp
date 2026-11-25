@@ -1227,6 +1227,7 @@ void testEmoji();
 void testDocsI18n();
 void testDocsSite();
 void testDocsFeatures();
+void testV1Compatibility();
 void testDeletion();
 void testDashboard();
 void testBulkPublishDiscovery();
@@ -1314,6 +1315,7 @@ int main(int argc, char** argv) {
     testBareRepositoryCreation();
     testDefaultBranch();
     testDiscoveryAndAudit();
+    testV1Compatibility();
   } catch (const std::exception& error) {
     ++failures;
     std::cerr << "FAIL: unexpected exception: " << error.what() << "\n";

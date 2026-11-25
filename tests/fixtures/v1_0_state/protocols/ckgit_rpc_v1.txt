@@ -1,0 +1,20 @@
+ckgit-rpc 1 ping
+ckgit-rpc 1 version
+ckgit-rpc 1 versions
+ckgit-rpc 1 list-projects
+ckgit-rpc 1 checkouts
+ckgit-rpc 1 ci-overview
+ckgit-rpc 1 refs alpha
+ckgit-rpc 1 refresh alpha
+ckgit-rpc 1 forget-checkout alpha
+ckgit-rpc 1 releases alpha
+ckgit-rpc 1 ci-status alpha
+ckgit-rpc 1 default-branch alpha
+ckgit-rpc 1 create alpha main
+ckgit-rpc 1 set-default-branch alpha main
+ckgit-rpc 1 ci-run alpha 00000000001750000000-abcdef01
+ckgit-rpc 1 ci-cancel alpha 00000000001750000000-abcdef01
+ckgit-rpc 1 ci-placement alpha 00000000001750000000-abcdef01
+ckgit-rpc 1 ci-execution alpha 00000000001750000000-abcdef01
+ckgit-rpc 1 ci-jobs alpha 00000000001750000000-abcdef01
+ckgit-rpc 1 ci-log alpha 00000000001750000000-abcdef01 0 0

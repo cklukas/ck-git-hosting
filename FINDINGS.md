@@ -612,17 +612,17 @@
 
 *(Cross-referenced with `docs/planning/15-v1.0-work-packages.md`)*
 
-| ID | Area | Feature | Notes / Reference |
-|---|---|---|---|
-| `FEAT-01` | Web Dashboard | **Per-file commit history** (`/project/<id>/history/<ref>:<path>`) | `15-v1.0-work-packages.md` WP1 |
-| `FEAT-02` | Web Dashboard | **File blame view** (`/project/<id>/blame/<ref>:<path>`) | `15-v1.0-work-packages.md` WP2 |
-| `FEAT-03` | Web Dashboard | **Ref comparison view** (`/project/<id>/compare/<base>...<head>`) | `15-v1.0-work-packages.md` WP3 |
-| `FEAT-04` | Web Dashboard | **Bidirectional commit pagination (`Newer`/`Older`) & bounded repo search (`git grep`)** | `15-v1.0-work-packages.md` WP4 |
-| `FEAT-05` | Web / Pages | **HTTP `Range` (`206 Partial Content`), keep-alive, custom `404.html`, and ref tarball downloads** | Enables PDF seeking, resumable multi-GB artifact/release downloads, and faster multi-asset Pages loads |
-| `FEAT-06` | Server Scale | **Persisted `ProjectIndex` snapshots** (`state/projects/<name>/index.ini`) | `15-v1.0-work-packages.md` WP5 |
-| `FEAT-07` | CI/CD | **Manual workflow triggers (`workflow_dispatch`) & run/job re-runs** | Already promised in `cli_help.cpp:225`; expose via `ckgit-admin ci trigger|rerun` and optionally `ckgit ci` |
-| `FEAT-08` | CI/CD | **Workflow DAG & ergonomics**: cross-job artifact passing in `needs:`, branch globs (`release/*`), step `always`/`on_failure` conditionals, and `matrix:` / scheduled `cron:` triggers | Closes the biggest remaining gap vs. GitHub Actions for multi-target C++/OS builds |
-| `FEAT-09` | Operations | **`ckgit-admin doctor` + `ci prune` + `trash purge` + `keys list/audit` + `deploy/` TLS templates** | `15-v1.0-work-packages.md` WP6, WP7 + CLI audit gaps |
-| `FEAT-10` | Multi-OS CI | **Complete `dependency_admission=permit-v1` wiring (or gate behind experimental flag)**, qualify `macos-native`, and generalize `hyperv-hcs` | `15-v1.0-work-packages.md` WP8, WP9, WP10 |
-| `FEAT-11` | Client / Admin CLI | **Uniform `--json` output** (`status`, `checkout list`, `sync --dry-run`, `doctor`, and `ckgit-admin` list commands), `ckgit branches`, `release download --output`, and `fish`/`powershell` completions | `15-v1.0-work-packages.md` WP11 + CLI audit gaps |
-| `FEAT-12` | `v1.0.0` Freeze | **Frozen `v1.0` on-disk state / config / protocol compatibility test corpus** | `15-v1.0-work-packages.md` WP12 |
+| ID | Status | Area | Feature | Notes / Reference |
+|---|---|---|---|---|
+| `FEAT-01` | `[x]` | Web Dashboard | **Per-file commit history** (`/project/<id>/history/<ref>:<path>`) | `15-v1.0-work-packages.md` WP1 |
+| `FEAT-02` | `[x]` | Web Dashboard | **File blame view** (`/project/<id>/blame/<ref>:<path>`) | `15-v1.0-work-packages.md` WP2 |
+| `FEAT-03` | `[x]` | Web Dashboard | **Ref comparison view** (`/project/<id>/compare/<base>...<head>`) | `15-v1.0-work-packages.md` WP3 |
+| `FEAT-04` | `[x]` | Web Dashboard | **Bidirectional commit pagination (`Newer`/`Older`) & bounded repo search (`git grep`)** | `15-v1.0-work-packages.md` WP4 |
+| `FEAT-05` | `[x]` | Web / Pages | **HTTP `Range` (`206 Partial Content`), keep-alive, custom `404.html`, and ref tarball downloads** | Enables PDF seeking, resumable multi-GB artifact/release downloads, and faster multi-asset Pages loads |
+| `FEAT-06` | `[x]` | Server Scale | **Persisted `ProjectIndex` snapshots** (`state/projects/<name>/index.ini`) | `15-v1.0-work-packages.md` WP5 |
+| `FEAT-07` | `[x]` | CI/CD | **Manual workflow triggers (`workflow_dispatch`) & run/job re-runs** | Exposed via `ckgit-admin ci trigger` and `ckgit-admin ci rerun` |
+| `FEAT-08` | `[x]` | CI/CD | **Workflow DAG & ergonomics**: cross-job artifact passing in `needs_artifacts:`, branch globs (`release/*`), step `always`/`on_failure` conditionals, and `matrix:` / scheduled `cron:` triggers | Full v2 workflow DAG, matrix expansion, and UTC cron scheduler |
+| `FEAT-09` | `[x]` | Operations | **`ckgit-admin doctor` + `ci prune` + `trash purge` + `keys list/audit` + `deploy/` TLS templates** | `15-v1.0-work-packages.md` WP6, WP7 + CLI audit gaps |
+| `FEAT-10` | `[x]` | Multi-OS CI | **Protocol-3 `dependency_admission=permit-v1` wiring**, experimental `macos-vm` build gating (`CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM`), and `hyperv-hcs` WIM generalization (`-ImageIndex` / `-ExpectedLicenseSha256`) | `15-v1.0-work-packages.md` WP8, WP9, WP10 (root macOS launchd & live Windows Hyper-V hardware qualification remain host-bound) |
+| `FEAT-11` | `[x]` | Client / Admin CLI | **Uniform `--json` output** (`status`, `checkout list`, `sync --dry-run`, `doctor`, and `ckgit-admin` list commands), `ckgit branches`, `release download --output`, and `fish`/`powershell` completions | `15-v1.0-work-packages.md` WP11 + CLI audit gaps |
+| `FEAT-12` | `[x]` | `v1.0.0` Freeze | **Frozen `v1.0` on-disk state / config / protocol compatibility test corpus** | `15-v1.0-work-packages.md` WP12 (`tests/fixtures/v1_0_state/` + `tests/unit/v1_compatibility_tests.cpp`) |

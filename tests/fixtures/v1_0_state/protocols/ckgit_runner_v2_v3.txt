@@ -1,0 +1,8 @@
+ckgit-runner 1 hello 312e302e30
+ckgit-runner 2 hello 312e302e30
+ckgit-runner 2 claim 30
+ckgit-runner 2 claim 30 hyperv-hcs
+ckgit-runner 3 hello 312e302e30
+ckgit-runner 3 claim 30
+ckgit-runner 3 start-permit 00000000001750000000-abcdef01 0123456789abcdef0123456789abcdef aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa linux x64
+ckgit-runner 3 consume-permit 00000000001750000000-abcdef01 0123456789abcdef0123456789abcdef

@@ -1,5 +1,42 @@
 # Changes
 
+## Unreleased (v1.0.0 work packages · FEAT-01–FEAT-12)
+
+### Web Dashboard & Pages
+
+- Added per-file commit history (`/project/<id>/history/<ref>:<path>` with `git log --follow`),
+  syntax-highlighted file blame (`/project/<id>/blame/<ref>:<path>`), ref comparison
+  (`/project/<id>/compare/<base>...<head>`), bidirectional commit pagination (`Newest`, `← Newer`,
+  `Older →`), and bounded fixed-string repository search (`/project/<id>/search/<ref>:<query>`).
+- Added RFC 9110 single-range `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support
+  across `ck-pagesd` and `ck-git-hostingd` (raw files, archives, CI artifacts, and release assets),
+  HTTP/1.1 keep-alive and custom per-project `404.html` on `ck-pagesd`, and ref tarball downloads
+  (`/project/<id>/archive/<ref>.tar.gz` and `.tar`).
+
+### Server Scale, Operations & CLI
+
+- Persisted `ProjectIndex` snapshots under `<state_root>/projects/<name>/index.ini` (+ `readme.md`)
+  for zero-placeholder cold starts with automatic fallback on corrupt/future snapshots.
+- Added `ckgit-admin doctor [--json]`, `ckgit-admin ci prune`, `ckgit-admin trash purge`,
+  `ckgit-admin keys (list|audit) [--json]`, `ckgit-admin (trash list|runner list|ci runs) --json`,
+  and hardened TLS reverse-proxy templates under `deploy/caddy/` and `deploy/nginx/`.
+- Added uniform `--json` output to `ckgit status`, `ckgit checkout list`, `ckgit sync --dry-run`,
+  and `ckgit doctor`, added `ckgit branches [--json]`, added `--output PATH` to
+  `ckgit release download`, and added `fish` and `powershell` completion generators.
+
+### CI/CD, Multi-OS Isolation & v1.0 Compatibility Corpus
+
+- Added `on.workflow_dispatch`, `on.schedule` (5-field UTC cron), branch glob patterns (`release/*`),
+  `ckgit-admin ci trigger` and `ckgit-admin ci rerun`, job `matrix:` expansion, step `when`/`if`
+  conditions (`on_success`, `on_failure`, `always`), and cross-job `needs_artifacts` extraction.
+- Wired protocol-3 `dependency_admission=permit-v1` single-use start permits
+  (`start-permit` / `consume-permit` gateway RPCs and durable `<state_root>/ci/permits/` store),
+  gated experimental `macos-vm` targets behind `CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM` (off by default),
+  and generalized Windows `hyperv-hcs` WIM provisioning for arbitrary x64 editions, `-ImageIndex`,
+  and `-ExpectedLicenseSha256`.
+- Added frozen `v1.0` config, on-disk state, and wire protocol compatibility corpus under
+  `tests/fixtures/v1_0_state/` verified by `tests/unit/v1_compatibility_tests.cpp`.
+
 ## 0.11.0 — 2026-11-16
 
 ### Windows HCS VM runner and isolation-checked claims
