@@ -26,7 +26,14 @@ Do not use root as the broker, and do not use the generated build account as
 an SSH account. Prefer a dedicated service account over an interactive login.
 
 Build `ckgit-admin`, `ck-ci-runnerd` and `ckgit-macos-native` together. They
-must be in the same directory for setup. Choose an existing, traversable
+must be in the same directory for setup. Default macOS builds expose only the
+`macos-native` runner workflow; the experimental `Virtualization.framework`
+runner targets and `ckgit-admin runner macos-vm` subcommands are gated behind
+`CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM` (off by default — enable explicitly with
+`-DCKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=ON` in CMake or
+`CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=1` in Make; see
+[macOS VM runner development](runner-macos-development.md)). Choose an
+existing, traversable
 parent directory on a local disk or mounted external APFS volume (for example
 `/Volumes/CIWork/tmp/ckgit-native-jobs`). The job work directory must be new or
 empty. For paths under `/Volumes/<Name>`, setup verifies that the volume is

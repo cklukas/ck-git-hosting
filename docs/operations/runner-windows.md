@@ -28,10 +28,13 @@ administrator PowerShell**, Hyper-V/HCS and the Hyper-V PowerShell module.
 Choose a fast local NTFS drive with sufficient free space (the examples below
 use `D:\ci-runner\...`) for the image destination, workspace, source ISO, and a
 separate existing private scratch folder. The supplied scripts refuse to reuse
-an existing destination. Image expansion defaults to Windows x64 Enterprise
-Evaluation at index 1 (`-ImageIndex` overrides the WIM index when needed); review
-the extracted `windows-evaluation-license.rtf` and pass its SHA-256 explicitly
-to accept the license.
+an existing destination. Any operator-verified Windows x64 WIM edition (for
+example Windows 11 Pro, Enterprise, Evaluation, or Windows Server) can be
+provisioned: `-ImageIndex` selects the WIM index (`1`–`64`, default `1`),
+`Prepare` extracts the image's license file (`windows-evaluation-license.rtf`)
+and prints its SHA-256, and `Complete` requires `-AcceptedLicenseSha256` to
+match that reviewed hash (with an optional `-ExpectedLicenseSha256` pin for
+automated verification against an organization-approved license digest).
 
 The SDK disk must contain an operator-reviewed toolchain and a credential-free
 `guest-toolchain.ini`. First create a separate `guest-settings.ini` containing
@@ -60,19 +63,22 @@ $inventory = (Get-FileHash "$toolchain\toolchain.sha256" -Algorithm SHA256).Hash
   -InventorySha256 $inventory -Destination 'D:\ci-runner\hcs-sdk' `
   -Scratch $scratch -GuestSettings 'D:\ci-runner\guest-settings.ini'
 & "$hcs\setup-windows-hcs.ps1" -Phase Prepare `
-  -Iso 'D:\ci-runner\downloads\windows-enterprise-eval.iso' -IsoSha256 '<64 lowercase hex digits>' `
-  -Destination 'D:\ci-runner\hcs-base' -Scratch $scratch
+  -Iso 'D:\ci-runner\downloads\windows-x64.iso' -IsoSha256 '<64 lowercase hex digits>' `
+  -ImageIndex 1 -Destination 'D:\ci-runner\hcs-base' -Scratch $scratch
 ```
 
-`Prepare` expands the selected image without booting it or accepting a license.
-Read the displayed `windows-evaluation-license.rtf` and verify its displayed
-SHA-256. Only after you have accepted that exact license, run:
+`Prepare` expands the selected WIM edition (`-ImageIndex`, default `1`) without
+booting it or accepting a license. Read the displayed
+`windows-evaluation-license.rtf` and verify its displayed SHA-256. Only after
+you have accepted that exact license, run (optionally passing
+`-ExpectedLicenseSha256` to enforce an expected license digest):
 
 ```powershell
 & "$hcs\setup-windows-hcs.ps1" -Phase Complete `
   -Destination 'D:\ci-runner\hcs-base' -Scratch $scratch `
   -SdkDisk 'D:\ci-runner\hcs-sdk\toolchain.vhdx' `
   -AcceptedLicenseSha256 '<the 64 lowercase hex digits you reviewed>' `
+  -ExpectedLicenseSha256 '<optional pinned 64 lowercase hex digits>' `
   -MemoryMB 8192 -Processors 4 -WorkDiskGiB 120 -MinimumFreeGiB 20
 ```
 
@@ -107,7 +113,7 @@ not make the image files writable by CI jobs. Set these fields in that runner's
 
 ```ini
 ci_windows_backend=hyperv-hcs
-ci_windows_vm_profile=V:/development/hcs-base/images.ini
+ci_windows_vm_profile=D:/ci-runner/hcs-base/images.ini
 ci_allow_network=false
 ```
 

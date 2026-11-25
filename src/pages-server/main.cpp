@@ -177,12 +177,14 @@ void handle(int fd, const std::filesystem::path& pages_root) {
       sendError(fd, 400, "Bad Request", false, {}, false);
       return;
     }
+    if (request->method == ckgit::HttpMethod::kPost) {
+      // Force Connection: close on 405 without reusing the socket so any
+      // unread request body cannot desync subsequent keep-alive reads.
+      sendError(fd, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n", false);
+      return;
+    }
     const bool keep_alive =
         (req_num + 1 < kMaxKeepAliveRequests) && g_stop == 0 && ckgit::httpKeepAliveRequested(*request);
-    if (request->method == ckgit::HttpMethod::kPost) {
-      if (!sendError(fd, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n", keep_alive) || !keep_alive) return;
-      continue;
-    }
     const bool head_only = request->method == ckgit::HttpMethod::kHead;
 
     std::string_view target = request->target;

@@ -133,8 +133,10 @@ exact same subset — one syntax, two schemas.
 | Key | Type | Required | Default | Validation |
 |---|---|---|---|---|
 | `version` | integer | yes | — | `1` for one runner; `2` for distributed jobs |
-| `on.branches` | list of strings | no | none | valid branch name each; see [trigger matrix](#trigger-matrix) |
-| `on.tags` | list of strings | no | none | a tag pattern: an exact name, or a name ending in a single trailing `*` wildcard |
+| `on.branches` | list of strings | no | none | exact branch name or glob pattern using `*` (for example `release/*`); see [trigger matrix](#trigger-matrix) |
+| `on.tags` | list of strings | no | none | exact tag name or glob pattern using `*` (for example `v*`) |
+| `on.workflow_dispatch` | boolean or `{}` | no | `true` when `on:` is absent, else `false` | `true`, `false`, or empty mapping `{}`; allows manual runs via `ckgit-admin ci trigger` |
+| `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch |
 | `env` (top level) | mapping | no | empty | keys: `[A-Za-z_][A-Za-z0-9_]*`; values: any scalar |
 | `sisters[]` | list of a bare name or a `{name, ref, depth, since, tags}` mapping | no | empty | `name`: a valid project name (same rule as a hosted project's own name); `ref` (optional): a branch, tag, or commit-like ref, not starting with `-`/`/`, no `..`; each name at most once; the project's own name only with a `ref`; `depth`/`since`/`tags` as for `checkout` below, for the history of the sister's commit |
 | `checkout.depth` | integer | no | `1` | `0` (full history) to `100000`; the number of commits the checkout carries, ending at the commit under build |
@@ -146,17 +148,21 @@ exact same subset — one syntax, two schemas.
 | `cache[]` | list of a bare name or a `{name, env}` mapping | no | empty | `name`: a valid CI name (letters, digits, `. _ -`); `env` (optional): list of variable names to also bind to the cache path |
 | `pages.path` | string | required *within* `pages:` | — | a safe relative path: no leading `/`, no `.`/`..` component, no backslash |
 | `pages.job` | string | required within version-2 `pages` | — | name of the producing job; forbidden in version 1 |
-| `jobs[]` | list of mappings | required, non-empty | — | unique `name` per job |
+| `jobs[]` | list of mappings | required, non-empty | — | unique `name` per job (including matrix-expanded names) |
 | `jobs[].name` | string | required | — | valid CI name |
 | `jobs[].env` | mapping | no | empty | same rule as top-level `env`; merged **over** it at run time |
+| `jobs[].matrix` | mapping of `AXIS: [values...]` | no | none | up to 8 valid env-name axes with non-empty scalar lists; expands the job into `name-<val1>-<val2>` variants with axis values merged into `env` (and suffixed artifact names), capped at 64 total jobs |
 | `jobs[].runs_on` | label or non-empty label list | required in version 2; forbidden in version 1 | — | runner must carry every label; no workflow-level default |
-| `jobs[].needs` | list of job names | no; version 2 only | empty | existing distinct jobs; no self-dependency or cycles |
+| `jobs[].needs` | list of job names | no; version 2 only | empty | existing distinct jobs (naming a matrix job's base name expands to all of its variants); no self-dependency or cycles |
+| `jobs[].needs_artifacts` | list of job names | no; version 2 only | empty | subset of `needs` whose jobs declare `artifacts:`; extracted into `$CKGIT_NEEDS_DIR/<job>` and exported as `CKGIT_NEED_<JOB>` on the primary runner |
+| `jobs[].dependency_lock` | string | no; version 2 only | empty | safe relative path to a committed dependency lock file; requires approved `permit-v1` admission before execution |
 | `jobs[].steps` | list of mappings | required, non-empty | — | — |
 | `jobs[].artifacts` | mapping | no | none | see below |
 | `steps[].name` | string | no | falls back to the job's name | no charset restriction, just a length cap |
 | `steps[].run` (list form) | list of strings | exactly one of `run`/`script` required | — | executed as a literal argument vector, **no shell** |
 | `steps[].run` (scalar form) | string | (same) | — | executed with the selected shell |
 | `steps[].script` | string, typically a `\|` block | (same) | — | executed with the selected shell |
+| `steps[].when` / `steps[].if` | string | no | `on_success` | `on_success` (`success`), `on_failure` (`failure`), or `always`; give at most one of `when` or `if` |
 | `jobs[].shell` | string | no; version 2 only | runner default | Job default for script steps: `sh`, `pwsh`, or explicitly `powershell` |
 | `steps[].shell` | string | no; version 2 only | job shell, then runner default | Overrides the job shell; forbidden with an argv list |
 | `artifacts.name` | string | no | the owning job's name | valid CI name; **must not be `release`** — that name is reserved for the tag build's own release record |
@@ -185,17 +191,25 @@ exact same subset — one syntax, two schemas.
 
 ## Trigger matrix
 
-| `on:` in the file | Branch push | Tag push |
-|---|---|---|
-| absent entirely | only the repository's **default branch** triggers | **every** tag triggers a release |
-| `on: { branches: [...] }` (no `tags:`) | only the listed branches trigger | **no tag ever triggers**, including one matching a branch name |
-| `on: { tags: [...] }` (no `branches:`) | **no branch ever triggers, not even the default branch** | only tags matching a listed pattern trigger |
-| `on: { branches: [...], tags: [...] }` | only the listed branches | only tags matching a listed pattern |
+| `on:` in the file | Branch push | Tag push | Manual / scheduled |
+|---|---|---|---|
+| absent entirely | only the repository's **default branch** triggers | **every** tag triggers a release | `workflow_dispatch` allowed; no schedule |
+| `on: { branches: [...] }` (no `tags:`) | branches matching a listed pattern trigger | **no tag ever triggers**, including one matching a branch name | only if `workflow_dispatch` or `schedule` is set |
+| `on: { tags: [...] }` (no `branches:`) | **no branch ever triggers, not even the default branch** | only tags matching a listed pattern trigger | only if `workflow_dispatch` or `schedule` is set |
+| `on: { branches: [...], tags: [...] }` | branches matching a listed pattern trigger | only tags matching a listed pattern | only if `workflow_dispatch` or `schedule` is set |
 
-A branch match is an exact string comparison against the pushed branch name
-— there is no wildcard support for branches. A tag pattern is either an
-exact name or, if it ends in `*`, a prefix match (an empty prefix, the bare
-pattern `*`, matches any tag).
+Both branch and tag patterns support exact names and `*` wildcard globs (for
+example `release/*`, `v*`, or bare `*`).
+
+- `on.workflow_dispatch` (`true` or `{}`) enables manual triggers via
+  `ckgit-admin ci trigger NAME [--ref REF]` on the server, bypassing branch
+  filters for the chosen ref.
+- `on.schedule` accepts up to 16 standard 5-field UTC cron expressions
+  (`minute hour day-of-month month day-of-week`, supporting `*`, `*/step`,
+  ranges `a-b`, `a-b/step`, and comma lists), either as bare strings or
+  `{ cron: "15 3 * * 1-5" }` mappings. `ck-ci-runnerd serve` evaluates matching
+  cron entries once per UTC minute against each CI-enabled project's default
+  branch (with `auto_cancel: false` and `client_id="schedule"`).
 
 Branch **deletions** queue no CI job at all — no run record of any kind.
 Tag **deletions** also queue no job, but do delete that tag's release record
@@ -260,9 +274,16 @@ labels a workflow asks for.
 Version 2 creates one parent run and a separate child run for each job. Jobs
 without dependencies can run concurrently on different machines. Each gets its
 own checkout of the same pushed commit. `needs: [build]` waits for that job to
-succeed; it does not transfer its working directory or artifacts. Dependency
-cycles and unknown names are rejected. Version 1 retains its single-runner
-behavior. Distributed jobs require a version-2 server and runner protocol.
+succeed without transferring its working directory; add `needs_artifacts:
+[build]` (a subset of `needs:`) on jobs running on the primary host to extract
+that job's published artifact tarball into `$CKGIT_NEEDS_DIR/build` and export
+`$CKGIT_NEED_BUILD`. Dependency cycles and unknown names are rejected. Jobs can
+also define `matrix:` axes (expanding into `name-<val1>-<val2>` variants with
+axis values in `env`), steps can set `when:`/`if:` (`on_success`, `on_failure`,
+or `always`), and jobs needing operator-reviewed toolchains can declare
+`dependency_lock: <path>` for protocol-3 `permit-v1` admission. Version 1
+retains its single-runner behavior. Distributed jobs require a version-2 server
+and runner protocol (and protocol 3 for `dependency_lock`).
 
 ```yaml
 version: 2
@@ -394,10 +415,12 @@ the runner acts on the parsed workflow.
 | Whole file | 65536 bytes (64 KiB) | the complete `.ckgit/ci.yml` |
 | Per physical line | 4096 bytes | any one line, before indentation/CR checks |
 | Total physical lines | 4096 | the whole file |
-| Jobs | 64 | `jobs:` |
+| Jobs | 64 | `jobs:` (after `matrix:` expansion) |
+| Matrix axes | 8 | `jobs[].matrix:` |
 | Steps per job | 128 | `jobs[].steps:` |
 | `env:` entries | 64 | top-level or per-job `env:`, checked separately |
 | Branches / tag patterns | 64 each | `on.branches` and `on.tags` share this one bound |
+| Scheduled cron triggers | 16 | `on.schedule:` |
 | Items in one `run:` list | 64 | a step's `run:` as a list |
 | Name length | 64 bytes | job, cache, and artifact names |
 | Key length | 128 bytes | any mapping key |

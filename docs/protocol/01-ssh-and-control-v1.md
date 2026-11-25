@@ -419,11 +419,11 @@ server configuration the gateway reads):
 restrict,command="/usr/bin/ck-git-shell --client-id linux-builder --repo-root /srv/ck-git-hosting/repos --control-socket /run/ck-git-hosting/control.sock --state-root /var/lib/ck-git-hosting/state --runner-config /etc/ck-git-hosting/server.ini" ssh-ed25519 AAAA... linux-builder
 ```
 
-With it, `ck-git-shell` accepts **only** the runner protocol, versions 1 and 2, and
-executes `ck-ci-runnerd gateway` with the validated command line; Git services
-and `ckgit-rpc` are refused. A device key (no `--runner-config`) refuses every
-runner operation. The client id `primary` is reserved for the server's own
-runner.
+With it, `ck-git-shell` accepts **only** the runner protocol, versions 1, 2,
+and 3, and executes `ck-ci-runnerd gateway` with the validated command line;
+Git services and `ckgit-rpc` are refused. A device key (no `--runner-config`)
+refuses every runner operation. The client id `primary` is reserved for the
+server's own runner.
 
 ```text
 ckgit-runner 1 hello <version-hex>
@@ -443,6 +443,33 @@ requires a valid parent ID and an existing job name; the runner selects exactly
 that job from the original workflow. Legacy workflows carry empty assignment
 fields. Version-1 claims exclude distributed children, and version-1 requests
 cannot operate on a child lease even when they supply its token.
+
+Version 3 (`ckgit-runner 3`) adds declarative dependency admission
+(`dependency_admission=permit-v1` in `hello`) and two permit operations:
+
+```text
+ckgit-runner 3 start-permit <job-id> <token> <inventory-sha256> <platform> <architecture>
+ckgit-runner 3 consume-permit <job-id> <token>
+```
+
+- Under protocol 3, `hello` answers with `dependency_admission=permit-v1`
+  (versions 1 and 2 receive `dependency_admission=0`).
+- A version-2 job declaring `dependency_lock:` is persisted as schema version 6
+  with `dependency_lock_sha256=<sha256>`, held in the spool until approved via
+  `ckgit-admin ci dependencies`, and claimable only by a protocol-3 runner
+  (the `job2` claim payload includes `dependency_lock_sha256=`).
+- `start-permit` verifies the active lease, the approved dependency lock for
+  `(project, commit, lock_sha256, platform, architecture)`, and the runner's
+  registered provisioned-inventory digest (`<inventory-sha256>`), records a
+  fresh single-use permit under `<state_root>/ci/permits/<job-id>.ini`, and
+  returns `ok\n` followed by the `dependency-permit-v1` block (bound to
+  `job_id`, `lease_sha256`, `attempt`, and a 120-second expiry).
+- `consume-permit` reads the `dependency-permit-v1` payload on stdin (at most
+  4096 bytes), verifies it against the active lease and durable permit record,
+  atomically marks the nonce consumed (refusing any replay), and answers `ok`.
+- For any job carrying `dependency_lock_sha256`, `put` and successful `finish`
+  require that a matching permit for the active lease token and attempt has
+  been durably consumed.
 
 An updated gateway advertises `isolation_claim=1` in `hello`. Windows runners
 require that capability and send `ckgit-runner 2 claim <wait-seconds> <backend>`,
@@ -507,6 +534,15 @@ unless the job is claimed by this runner under this token.
 
 ## Compatibility rule
 
-An unknown major protocol version is rejected.  A future compatible operation
+An unknown major protocol version is rejected. A future compatible operation
 may be added only after its exact request grammar, size limits, authorization,
 and negative tests are documented here.
+
+The frozen `v1.0` compatibility test corpus under `tests/fixtures/v1_0_state/`
+pins canonical `v1.0` configuration files (`server.ini`, `client.ini`,
+`runner.ini`), on-disk state records (`state/ci/projects/`, `state/ci/runners/`,
+`state/ci/runs/`, `state/releases/`), and wire transcripts
+(`protocols/ckgit_rpc_v1.txt` and `protocols/ckgit_runner_v2_v3.txt`). The unit
+test suite (`tests/unit/v1_compatibility_tests.cpp`) loads every fixture
+losslessly and runs `ckgit-admin doctor` against it so future `1.x` releases
+cannot silently break `v1.0` installations.

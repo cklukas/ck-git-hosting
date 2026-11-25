@@ -56,22 +56,44 @@ the run, checksums it, and shows it on the CI run page with a download link. A
 bundle over `ci_artifact_max_bytes` is dropped and the run notes why; the build
 still counts as successful.
 
+In a version-2 workflow running on the primary host, a downstream job can pass
+upstream job names in `needs_artifacts:` (every entry must also appear in
+`needs:` and declare `artifacts:`). Before the job's steps execute, the runner
+extracts each upstream tarball safely (regular files only, bounded by the
+artifact cap) into `$CKGIT_NEEDS_DIR/<job>` and exports `CKGIT_NEED_<JOB>`
+(uppercased, non-alphanumerics mapped to `_`).
+
 Artifacts are **ephemeral** and bounded three ways so a busy project cannot fill
 the disk:
 
-- **Time** — each artifact expires after `ci_artifact_retention_days` (default
-  7), or the workflow's own `retention_days`, capped by
-  `ci_artifact_max_retention_days`.
+- **Time** — each artifact expires after `ci_artifact_retention_days` (also
+  accepted as `ci_artifact_retain_days`, default 7), or the workflow's own
+  `retention_days`, capped by `ci_artifact_max_retention_days`.
 - **Budget** — when a project exceeds `ci_artifact_max_project_bytes` or the
   server exceeds `ci_artifact_max_total_bytes`, the oldest artifacts are evicted
   until under budget.
-- **Run history** — only the newest `ci_runs_keep` run directories per project
-  are kept; older ones (and their artifacts and logs) are pruned.
+- **Run history** — only the newest `ci_runs_keep` (also accepted as
+  `ci_retain_runs`, default 200) run directories per project are kept; older
+  ones (and their artifacts and logs) are pruned.
 
 With `ci_artifact_keep_latest` (default on), each project's newest run's
 artifacts are never removed by the timer or the budget, so the current build is
 always downloadable. The runner enforces all of this in a sweep every
-`ci_cleanup_interval_seconds`. Download a bundle from the run page or directly:
+`ci_cleanup_interval_seconds`.
+
+Operators can also prune historical runs or strip ephemeral artifacts on demand
+with `ckgit-admin ci prune`:
+
+```sh
+sudo -u ckgit ckgit-admin ci prune --all --keep-runs 50 --dry-run --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci prune myproject --keep-days 14 --artifacts-only --yes --config /etc/ck-git-hosting/server.ini
+```
+
+`ci prune` never removes active (`Pending`/`Running`) runs or runs referenced by
+a durable release under `state/releases/`.
+
+Download a bundle from the run page or directly (single-range HTTP `Range`
+requests are supported for resumable downloads):
 
 ```text
 curl -O http://<server>:<http_port>/project/myproject/ci/<run-id>/artifacts/<name>

@@ -16,13 +16,14 @@ ckgit --version
 ckgit version
 
 ckgit setup [--config PATH] [--server USER@HOST] [--client-id ID] [--web-host HOST] [--scan-root DIR] [--git-program PATH] [--ssh-program PATH] [--yes] [--overwrite] [--dry-run]
-ckgit doctor [--web-host HOST] [--remote-port PORT] [--timeout SECONDS]
+ckgit doctor [--web-host HOST] [--remote-port PORT] [--timeout SECONDS] [--json]
 ckgit projects [--json] [--uncloned] [--filter TEXT]
 ckgit scan ROOT [ROOT ...]
 ckgit scan --json ROOT [ROOT ...]
 ckgit scan
 ckgit config show
-ckgit status [--repo PATH | --scan] [--verbose]
+ckgit status [--repo PATH | --scan] [--verbose] [--json]
+ckgit branches [--repo PATH] [--json]
 ckgit clone NAME [DESTINATION]
 ckgit clone --all --into DIR [--dry-run] [--yes]
 ckgit clone --project NAME [--project NAME ...] --into DIR [--dry-run] [--yes]
@@ -32,50 +33,55 @@ ckgit create NAME [--default-branch BRANCH]
 ckgit default-branch [--project NAME] [BRANCH] [--dry-run] [--yes]
 ckgit publish [--name NAME] [--branch NAME ...] [--no-tags] [--replace-checkout] [--yes] [--dry-run] [--verbose] [REPOSITORY_OR_FOLDER]
 ckgit register [--repo PATH] [--replace-checkout]
-ckgit sync [--repo PATH | --scan] [--replace-checkout] [--dry-run] [--verbose]
-ckgit checkout list [--scan] [NAME]
+ckgit sync [--repo PATH | --scan] [--replace-checkout] [--dry-run] [--verbose] [--json]
+ckgit checkout list [--scan] [--json] [NAME]
 ckgit checkout set-canonical NAME PATH
 ckgit checkout migrate [--dry-run]
 ckgit checkout forget NAME [--dry-run] [--yes]
 ckgit web [--config PATH] [--port PORT] [--remote-port PORT] [--project NAME] [--no-open] [ADMIN-HOST]
 ckgit open [PATH | --commit REV | --ci | --run RUN] [--repo PATH] [--port PORT] [--remote-port PORT] [--no-open]
 ckgit release list PROJECT [--json]
-ckgit release download PROJECT [--tag TAG] [--asset NAME] [--into DIR]
+ckgit release download PROJECT [--tag TAG] [--asset NAME] [--into DIR | --output PATH]
 ckgit ci status [--project NAME | --all [--enabled]] [--json]
 ckgit ci list [--project NAME] [--limit N] [--json]
 ckgit ci show RUN [--project NAME] [--job NAME] [--json]
 ckgit ci log RUN [STEP] [--project NAME] [--job NAME] [--follow]
-ckgit ci watch [RUN] [--project NAME] [--job NAME] [--interval SECONDS]
+ckgit ci watch [RUN] [--project NAME] [--interval SECONDS]
 ckgit ci artifacts RUN [--project NAME] [--job NAME] [--json]
 ckgit ci download RUN NAME [--project NAME] [--job NAME] [--into DIR]
 ckgit ci cancel RUN [--project NAME] [--dry-run] [--yes]
 ckgit ci lint [PATH] [--rev REV]
-ckgit completion bash
-ckgit completion zsh
+ckgit completion bash|zsh|fish|powershell
 
 ckgit-admin create NAME --config SERVER-CONFIG [--default-branch BRANCH] [--hook-directory PATH] [--dry-run]
 ckgit-admin default-branch NAME [BRANCH] --config SERVER-CONFIG [--dry-run]
 ckgit-admin remove-project NAME --config SERVER-CONFIG [--control-socket PATH] [--dry-run] [--yes]
-ckgit-admin backup --output NEW-DIR --config SERVER-CONFIG [--dry-run] [--yes]
-ckgit-admin verify-backup BACKUP
-ckgit-admin restore-backup BACKUP --config SERVER-CONFIG [--dry-run] [--yes]
-ckgit-admin trash list --config SERVER-CONFIG
-ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--dry-run] [--yes]
+ckgit-admin backup --output NEW-DIR --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]
+ckgit-admin restore-backup BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin trash list --config SERVER-CONFIG [--json]
+ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] --config SERVER-CONFIG [--dry-run] [--yes]
+ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin doctor --config SERVER-CONFIG [--json]
+ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--json]
 ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
-ckgit-admin ci runs NAME --config SERVER-CONFIG
+ckgit-admin ci runs NAME --config SERVER-CONFIG [--json]
 ckgit-admin ci log NAME RUN [STEP] [--follow] --config SERVER-CONFIG
 ckgit-admin ci cancel NAME RUN --config SERVER-CONFIG
-ckgit-admin ci dependencies list|show|approve|revoke ... --config SERVER-CONFIG
+ckgit-admin ci trigger NAME [--ref REF] --config SERVER-CONFIG
+ckgit-admin ci rerun NAME RUN [--job JOB] --config SERVER-CONFIG
+ckgit-admin ci prune [PROJECT | --all] [--keep-runs N] [--keep-days D] [--artifacts-only] [--dry-run] [--yes] --config SERVER-CONFIG
+ckgit-admin ci dependencies request|check|register|list|approve|reject|revoke PROJECT [ARGS] --config SERVER-CONFIG
 ckgit-admin runner add NAME --public-key FILE --config SERVER-CONFIG [--shell PATH] [--labels LABEL[,LABEL...]]
 ckgit-admin runner labels NAME LABEL[,LABEL...]|- --config SERVER-CONFIG
-ckgit-admin runner list|enable NAME|disable NAME|remove NAME --config SERVER-CONFIG
+ckgit-admin runner list [--json] | enable NAME | disable NAME | remove NAME --config SERVER-CONFIG
 ckgit-admin runner macos-native ...
 ck-git-hostingd --repo-root ROOT --control-socket PATH [--state-root ROOT] [--hook-directory PATH] [--http-port PORT] [--check]
 ck-git-hostingd --config /etc/ck-git-hosting/server.ini [--check]
 ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root ROOT] [--runner-config FILE [--runner-program PATH]]
 ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini [--once]
-ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1 ...'
+ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1|2|3 ...'
 ck-git-runner serve --remote --config /etc/ck-git-hosting/runner.ini [--once]
 ck-git-runner check --config /etc/ck-git-hosting/runner.ini
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
@@ -98,8 +104,20 @@ COMMAND [SUBCOMMAND]`. Help explains its scope, defaults, effects, arguments,
 options, examples, and exit codes. Help and `--version` work offline without a
 configuration file. Argument errors name the problem and point to the relevant
 help page. Completion uses the same command definitions; load it with
-`source <(ckgit completion bash)` or, after zsh's `compinit`,
-`source <(ckgit completion zsh)`.
+`source <(ckgit completion bash)`, after zsh's `compinit` with
+`source <(ckgit completion zsh)`, in fish with `ckgit completion fish | source`,
+or in PowerShell with
+`ckgit completion powershell | Out-String | Invoke-Expression`.
+
+`ckgit branches` compares a paired checkout's local branches against the hosted
+branches on the server (`equal`, `local-only`, `server-only`, or `mismatched`)
+without fetching or pushing. `--json` is available on `ckgit status`,
+`ckgit branches`, `ckgit checkout list`, `ckgit sync --dry-run`, `ckgit doctor`,
+`ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
+`ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
+`keys list|audit`, `trash list`, `runner list`, and `ci runs`.
+`ckgit release download --output PATH` writes the verified tarball to an exact
+destination path (mutually exclusive with `--into DIR`).
 
 A project's default branch is the branch its hosted repository's `HEAD`
 names: new clones check it out, CI workflows without `on:` build it, and ck-git

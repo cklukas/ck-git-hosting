@@ -24,23 +24,38 @@ before you open it.
 ## Projects at a glance
 
 The project list shows the default branch, most recent commit, and latest CI
-result for each hosted repository.
+result for each hosted repository. Per-project index snapshots are persisted
+under `<state_root>/projects/<name>/index.ini` (with cached `readme.md`), so
+restarting `ck-git-hostingd` serves the full project table immediately without
+placeholder rows while steady sweeps skip unchanged repositories.
 
 ![Project list with two example repositories and their CI results](../images/web-projects.png)
 
 ## Project overview
 
-Open a project to see its branches, latest commit, clone commands, and rendered
-README.
+Open a project to see its branches, latest commit, clone commands, ref archive
+downloads (`/project/<id>/archive/<ref>.tar.gz` and `.tar`), branch/tag
+**Compare** links (`/project/<id>/compare/<base>...<head>`), repository search
+box, and rendered README.
 
 ![Overview of the Garden Notes example project](../images/web-project.png)
 
-## Browse source and documentation
+## Browse source, history, blame, compare, and search
 
 The Files view has a navigable tree alongside the selected file. Markdown files
-render in place; source files can be opened with line numbers and syntax
-highlighting, and commit pages show syntax-highlighted diffs with both unified
-and side-by-side views.
+render in place; source files open with line numbers, syntax highlighting, and
+quick actions for **Source**, **Blame** (`/project/<id>/blame/<ref>:<path>`),
+**History** (`/project/<id>/history/<ref>:<path>`, following renames), and
+**Raw**. Commit and compare pages (`/project/<id>/compare/<base>...<head>`) show
+syntax-highlighted diffs with both unified and side-by-side views.
+
+Commit lists and per-file history pages support bidirectional pagination
+(`Newest`, `← Newer` via `/after/<oid>`, and `Older →` via `/before/<oid>`).
+The project search form submits a `GET` query that redirects (`303 See Other`)
+to the canonical path route `/project/<id>/search/<ref>:<query>` for bounded
+fixed-string repository search without JavaScript. Raw file downloads, ref
+archives, CI artifacts, and release assets all support HTTP `Range` requests
+(`206 Partial Content` / `416 Range Not Satisfiable`).
 
 ![File browser showing the Garden Notes README and repository tree](../images/web-files.png)
 
@@ -53,3 +68,5 @@ Each step links to its captured log.
 
 The dashboard binds to loopback by default. To view your own projects through
 an SSH tunnel, see [Open the dashboard](01-installation.md#open-the-dashboard).
+For every route, cap, and caching rule, see
+[Dashboard behavior and limits](../reference/dashboard.md).

@@ -201,12 +201,21 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: warning: spool notifications unavailable — rescanning every " << rescan
               << "s\n";
   }
-  // Waits until the queue changes, the next safety rescan or maintenance sweep
-  // is due, or a stop is requested. Waiting happens in short slices only so a
-  // signal is noticed promptly; the spool itself is not read while waiting.
+  // Waits until the queue changes, the next UTC cron minute, the next safety
+  // rescan or maintenance sweep is due, or a stop is requested. Waiting happens
+  // in short slices only so a signal is noticed promptly; the spool itself is
+  // not read while waiting.
+  std::uint64_t last_schedule_minute = nowEpoch() / 60;
   const auto waitForWork = [&]() {
     const auto start = std::chrono::steady_clock::now();
     auto deadline = start + std::chrono::seconds(rescan);
+    if (!once) {
+      // Cap idle sleep at the next UTC minute boundary so `on.schedule` cron
+      // triggers are never skipped while the spool is idle.
+      const auto schedule_in = std::chrono::seconds(
+          ckgit::secondsUntilNextCiScheduleMinute(nowEpoch(), last_schedule_minute));
+      if (start + schedule_in < deadline) deadline = start + schedule_in;
+    }
     if (claim_retry.has_value() && start + *claim_retry < deadline) {
       // A queued job becomes eligible for the primary when its delay is over.
       deadline = start + *claim_retry;
@@ -242,7 +251,6 @@ int serve(const std::filesystem::path& config_path, bool once) {
   bool warned_degraded = false;
   bool warned_loopback = false;
   bool warned_unmasked = false;
-  std::uint64_t last_schedule_minute = nowEpoch() / 60;
   while (g_stop == 0) {
     reapLeases(false);
     if (!once) {

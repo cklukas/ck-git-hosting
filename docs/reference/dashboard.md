@@ -9,12 +9,18 @@ For a visual introduction, see the [dashboard tour](../operations/08-web-dashboa
 
 The project table sorts by the newest commit, with a link to sort by name.
 Each overview shows the last commit and author, repository size, dated branch
-and tag lists, checkout registrations, recent events, and the default branch's
-README. The in-memory index supplies the table and default overview without spawning
-Git during a request. Selecting a revision on the overview loads that revision's
-commit and README. Startup shows indexing placeholders while a background
-thread builds the records. Push notifications queue a refresh; a 60-second
-fingerprint sweep also discovers administrative pushes and deleted projects.
+and tag lists (with **Compare** links against the default branch), ref archive
+download links, a repository search box, checkout registrations, recent events,
+and the default branch's README. The in-memory index supplies the table and
+default overview without spawning Git during a request. Computed summaries and
+cached READMEs are also persisted atomically under
+`<state_root>/projects/<name>/index.ini` (and `readme.md`), so a cold daemon
+restart preloads complete project rows immediately and falls back cleanly to a
+background rebuild if a snapshot is absent, corrupt, or from a future schema.
+Selecting a revision on the overview loads that revision's commit and README.
+Push notifications queue a refresh; a 60-second fingerprint sweep discovers
+administrative pushes and deleted projects without spawning Git for unchanged
+repositories.
 
 Every page includes the text logo and an About dialog with the running build
 version, copyright, and license. Native browser controls open and dismiss it.
@@ -40,29 +46,53 @@ Raw HTML is escaped except for a short attribute-free allow-list (`<kbd>`,
 links retain the selected branch or tag. Directory links also work without a
 trailing slash. Images, including SVG, load through an immutable protected raw
 route. Source views have line numbers, highlighted line links, optional
-wrapping, a **Commit history** link for the selected revision, and server-side syntax highlighting for 73 languages — including C/C++, Python, shell, YAML,
-JSON, Rust, Go, TypeScript, and SQL (fenced code blocks in Markdown get the same; see [ckdocs code blocks](../ckdocs/code.md)), with no JavaScript. On narrow screens, file navigation is collapsed behind Show files,
+wrapping, **Blame** (`/project/<id>/blame/<ref>:<path>`) and **History**
+(`/project/<id>/history/<ref>:<path>`) links alongside **Raw**, and server-side
+syntax highlighting for 73 languages — including C/C++, Python, shell, YAML,
+JSON, Rust, Go, TypeScript, and SQL (fenced code blocks in Markdown get the same; see [ckdocs code blocks](../ckdocs/code.md)), with no JavaScript.
+Blame views run `git blame --porcelain` on text files up to the 512 KiB preview
+limit (refusing binary blobs and symlinks with `415`), group contiguous lines by
+commit with author, date, commit link, and highlighted code, and emit strong
+`ETag` headers on immutable commit-OID URLs.
+Per-file history views run bounded `git log --follow` (preserving rename history
+for files) and reuse the same 50-commit bidirectional pagination.
+On narrow screens, file navigation is collapsed behind Show files,
 and project/commit rows rearrange for reading. Empty projects explain how to
 start; missing files retain the project, revision picker, and parent links.
 Text and README source previews are limited to 512 KiB. The file preview
 embeds images up to 4 MiB; README image references use the raw route's 16 MiB
-limit, which also bounds downloads. Files beyond these limits remain available
+limit, which also bounds downloads. Ref archive downloads
+(`/project/<id>/archive/<ref>.tar.gz` and `/project/<id>/archive/<ref>.tar`)
+stream `git archive` snapshots capped at 64 MiB with `ETag`/`304` support.
+Raw files, ref archives, CI artifacts, and release assets all support RFC 9110
+single-range HTTP `Range` requests (`206 Partial Content` / `416 Range Not
+Satisfiable` with `Accept-Ranges: bytes`). Files beyond these limits remain available
 through Git. The sidebar preloads trees up to 5000 entries and 32 path
 components in one bounded Git read. Larger trees fall back to loading the
 current directory and its ancestors; opening another folder loads its contents.
 These expanded listings retain a combined 5000-entry limit. A rendered page is
 limited to 8 MiB of HTML.
 
-Commits and Graph show 50 commits per page with a server-rendered SVG graph.
-Lane lines span each row and remain connected when commit text wraps.
-Older links retain the selected revision and preserve merged histories; locating
-a cursor scans a bounded traversal, so deep paging costs more than a single
-page of work. Commit pages include the message, parent links, file statistics,
+Commits, per-file History, and Graph show 50 commits per page with a
+server-rendered SVG graph on the Graph view. Lane lines span each row and remain
+connected when commit text wraps. Bidirectional paging steps both forward and
+backward (`Newest`, `← Newer` via `/after/<oid>`, and `Older →` via
+`/before/<oid>`) while retaining the selected revision and preserving merged
+histories; locating a cursor scans a bounded traversal, so deep paging costs
+more than a single page of work. Commit pages and ref comparison pages
+(`/project/<id>/compare/<base>...<head>`, showing ahead/behind counts and up to
+200 commits between refs) include the message or commit list, file statistics,
 and a diff capped at 512 KiB with old and new line-number columns, per-file
 headers, server-side syntax highlighting, and a **Side-by-side diff** toggle
 that pairs removed and added lines across two columns on wide viewports without
-JavaScript. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
-`/source/<oid>:…`, and `/commit/<oid>`) emit strong `ETag` headers and answer
+JavaScript. Bounded fixed-string repository search
+(`/project/<id>/search/<ref>:<query>`, with the project search form redirecting
+`GET /project/<id>/search?ref=...&q=...` via `303 See Other`) runs
+`git grep -I -n --fixed-strings` with a 256-byte query cap, a 2-second timeout,
+up to 20 matches per file, and 100 total matches linking directly to `#L<n>`
+anchors. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
+`/source/<oid>:…`, `/blame/<oid>:…`, `/archive/<oid>.tar[.gz]`, and
+`/commit/<oid>`) emit strong `ETag` headers and answer
 matching `If-None-Match` requests with `304 Not Modified`. Calendar views show UTC commit activity, and day
 pages list up to 200 commits with a link to the tree at the end of that day.
 Activity and cursor traversal are bounded to 200000 commits. Limit notices
@@ -74,8 +104,9 @@ script for live SSE log tailing (falling back to meta-refresh when scripting is
 disabled). Browsing routes accept only `GET` and `HEAD`; the sole HTTP write is
 the loopback-only `POST /project/<id>/ci/<run>/cancel` action (guarded by a
 per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation). There is no
-persistent index or SQLite database; standard bare Git repositories remain the
-source of truth.
+SQLite database; standard bare Git repositories remain the source of truth,
+with disposable per-project index snapshots cached under
+`<state_root>/projects/<name>/index.ini` for fast daemon restarts.
 
 ## Dashboard tunnel
 

@@ -87,11 +87,23 @@ Validate the hardening profile on the target before relying on it:
 systemd-analyze verify /etc/systemd/system/ck-git-hosting.service
 systemd-analyze security ck-git-hosting.service
 journalctl -u ck-git-hosting.service -b
+sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
 ```
 
-The unit denies every address except localhost. If a LAN read-only dashboard
-is ever enabled deliberately, adjust `IPAddressAllow` together with the daemon
-bind address in the same change.
+`ckgit-admin doctor` audits `server.ini`, directory ownership and private modes
+(`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, active or
+expired CI leases, registered runners, and free disk headroom (pass `--json` for
+machine-readable output; exits `0` when healthy and `1` when warnings or errors
+are found).
+
+The unit denies every address except localhost. If you front the dashboard or
+Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy
+templates in `deploy/caddy/Caddyfile.example` or
+`deploy/nginx/ck-git-hosting.conf.example` (which keep the dashboard and Pages
+on separate origins, disable buffering on live CI SSE streams, and block public
+`POST` requests). If a LAN read-only dashboard is ever enabled directly without
+a local proxy, adjust `IPAddressAllow` together with the daemon bind address in
+the same change.
 
 ## Pair a device
 
@@ -125,6 +137,22 @@ ssh -i ~/.ssh/ckgit ckgit@server
 The first command prints `ok`; the second must be denied because no shell is
 allowed. Then configure the client with `server=ckgit@server` and the same
 `client_id`.
+
+To inspect or audit installed SSH keys against `/etc/ck-git-hosting/server.ini`
+(checking `restrict`, forced command paths, duplicate client IDs, and runner
+entries), run:
+
+```text
+sudo ckgit-admin keys list --authorized-keys /etc/ck-git-hosting/authorized_keys
+sudo ckgit-admin keys audit --authorized-keys /etc/ck-git-hosting/authorized_keys \
+  --config /etc/ck-git-hosting/server.ini
+```
+
+Both subcommands also accept `--json`; `keys audit` exits `1` when any warning
+is reported. When reclaiming disk space from deleted projects, inspect and purge
+retained trash entries with `ckgit-admin trash list` and
+`ckgit-admin trash purge` (see [Manage projects](manage-projects.md) and
+[Command-line reference](../reference/commands.md)).
 
 ## Open the dashboard
 

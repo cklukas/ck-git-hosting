@@ -62,9 +62,16 @@ need a LAN resolver with a wildcard entry, such as `dnsmasq`, and are a later
 option — the port form needs no DNS at all.
 
 `ck-pagesd` serves read-only static files across a 16-worker bounded thread
-pool with 64 KiB chunked streaming, zero-copy `HEAD` inspection, strong `ETag`
-and `If-None-Match` (`304 Not Modified`) revalidation, and immutable cache
-headers for content-hashed diagram SVGs. It resolves each path without
+pool with HTTP/1.1 persistent connections (`keep-alive`, up to 64 requests per
+connection with a 3-second idle timeout), 64 KiB chunked streaming, zero-copy
+`HEAD` inspection, RFC 9110 single-range HTTP `Range` requests (`206 Partial
+Content` / `416 Range Not Satisfiable` with `Accept-Ranges: bytes` for PDF
+seeking and resumable downloads), strong `ETag` and `If-None-Match` (`304 Not
+Modified`) revalidation, and immutable cache headers for content-hashed diagram
+SVGs. If a project publishes a `404.html` file in its site root (up to 4 MiB),
+`ck-pagesd` serves it with a `404 Not Found` status for missing paths under that
+project. `POST` requests are refused with `405 Method Not Allowed`,
+`Allow: GET, HEAD`, and `Connection: close`. It resolves each path without
 following symlinks, and runs under a tight sandbox with no write access and no
 access to the control socket, the repositories, or the metadata store. Firewall
 `pages_http_port` to the intended subnet.
@@ -74,6 +81,14 @@ access to the control socket, the repositories, or the metadata store. Firewall
 Keep `ck-git-hostingd` bound to `127.0.0.1` (accessed over `ckgit web` SSH
 tunnels) unless you front it with an authenticating TLS reverse proxy on your
 LAN/VPN; do **not** expose `ck-git-hostingd` directly on a public interface.
+
+Hardened, ready-to-adapt reverse-proxy templates for both the dashboard
+(`127.0.0.1:8420`, including unbuffered SSE log streaming and blocked public
+`POST`) and Pages (`127.0.0.1:8421` on a separate origin) ship in the
+repository at:
+
+- `deploy/caddy/Caddyfile.example`
+- `deploy/nginx/ck-git-hosting.conf.example`
 
 For HTTPS access to published Pages sites, terminate TLS in Caddy or nginx on
 the server and proxy to `ck-pagesd`, then set `pages_public_url` in

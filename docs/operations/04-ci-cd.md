@@ -59,27 +59,38 @@ jobs:
 ```
 
 - `version: 1` runs the workflow on one runner. Use `version: 2` for
-  independently scheduled jobs, per-job `runs_on`, and `needs` dependencies.
-- `on: { branches: [...] }` and `on: { tags: [...] }` choose which branches and
-  tags trigger the workflow (a tag pattern is an exact name or a trailing `*`,
-  such as `v*`). Omit `on:` entirely to build the default branch and cut a
-  release on any tag. A non-triggering ref is recorded `skipped`, as is a commit
-  with no `.ckgit/ci.yml`. The default branch is whatever the hosted
-  repository's `HEAD` names; `ckgit default-branch` shows it and
-  `ckgit default-branch BRANCH` changes it. The change takes effect for the
-  next push; it does not start a build by itself.
+  independently scheduled jobs, per-job `runs_on`, `needs` / `needs_artifacts`
+  dependencies, and `dependency_lock` admission.
+- `on: { branches: [...], tags: [...], workflow_dispatch: true, schedule: [...] }`
+  chooses what triggers the workflow. Both `branches` and `tags` accept exact
+  names or `*` glob patterns (such as `release/*` or `v*`); `workflow_dispatch`
+  allows manual triggers via `ckgit-admin ci trigger`; `schedule` accepts
+  5-field UTC cron expressions evaluated on the default branch. Omit `on:`
+  entirely to build the default branch, allow manual dispatch, and cut a release
+  on any tag. A non-triggering ref is recorded `skipped`, as is a commit with no
+  `.ckgit/ci.yml`. The default branch is whatever the hosted repository's `HEAD`
+  names; `ckgit default-branch` shows it and `ckgit default-branch BRANCH`
+  changes it. The change takes effect for the next push; it does not start a
+  build by itself.
 - `env:` is fixed `key: value` pairs; there is no `$VAR` expansion. A job's
-  `env:` is merged over the top-level `env:`.
+  `env:` is merged over the top-level `env:`. Jobs may also declare `matrix:` to
+  expand combinations of environment variables into separate jobs (up to 64
+  total jobs).
 - A step's `run:` written as a **list** is an exact command with no shell. A
   `run:` **scalar** or a `script:` block uses the runner's default shell:
   `sh` on Linux, PowerShell on Windows. Version 2 can select `shell` explicitly;
-  that shell must be available in the job's toolchain.
+  that shell must be available in the job's toolchain. Any step may set `when:`
+  (or `if:`) to `on_success` (default), `on_failure`, or `always` for cleanup or
+  diagnostic steps.
 - `artifacts:` (optional, per job) packs the named `paths` into one bundle after
   the job's steps succeed. `paths` are relative to the checkout and may not be
   absolute or contain `..`; `name` defaults to the job name and may not be
   `release`, which names the release record a tag build writes beside each
   asset's own sidecar; `retention_days` overrides the server default and is
-  clamped to its maximum.
+  clamped to its maximum. In version-2 workflows running on the primary host, a
+  dependent job can list upstream jobs in `needs_artifacts:` (a subset of
+  `needs:`) to extract their artifact bundles automatically into
+  `$CKGIT_NEEDS_DIR/<job>` (exported as `CKGIT_NEED_<JOB>`).
 - `sisters:` lists other projects hosted on this server whose source the build
   needs. Each is materialised read-only beside the checkout — reachable as
   `../<name>` and exported as `CKGIT_SISTER_<NAME>` — from its default branch, or
@@ -140,17 +151,50 @@ keeps the existing workflow-level command behavior. Named-job selection needs
 both the updated client and server; ordinary inspection still works against
 older servers.
 
-## Dependency admission (`ckgit-admin ci dependencies`)
+## Trigger, rerun, and prune runs
 
-`ckgit-admin ci dependencies` manages operator-reviewed third-party toolchain
-and dependency approvals stored under the server's private state root (used
-with `dependency_admission=permit-v1` workflows):
+Administrators can trigger a `workflow_dispatch` workflow manually, rerun a
+finished run (or one job of a version-2 workflow), or prune old runs and
+ephemeral artifacts on demand:
 
 ```sh
-sudo -u ckgit ckgit-admin ci dependencies list --config /etc/ck-git-hosting/server.ini
-sudo -u ckgit ckgit-admin ci dependencies show <id> --config /etc/ck-git-hosting/server.ini
-sudo -u ckgit ckgit-admin ci dependencies approve <id> --config /etc/ck-git-hosting/server.ini
-sudo -u ckgit ckgit-admin ci dependencies revoke <id> --config /etc/ck-git-hosting/server.ini
+# Manually trigger a workflow on the default branch or a specific ref
+sudo -u ckgit ckgit-admin ci trigger myproject --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci trigger myproject --ref release/v1 --config /etc/ck-git-hosting/server.ini
+
+# Rerun a completed workflow or a single job of a version-2 run
+sudo -u ckgit ckgit-admin ci rerun myproject RUN_ID --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci rerun myproject RUN_ID --job linux --config /etc/ck-git-hosting/server.ini
+
+# Preview and execute run / artifact pruning (preserves active and release-backed runs)
+sudo -u ckgit ckgit-admin ci prune --all --keep-runs 50 --dry-run --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci prune myproject --keep-days 14 --artifacts-only --yes --config /etc/ck-git-hosting/server.ini
+```
+
+For automatic background retention settings (`ci_retain_runs` / `ci_runs_keep`
+and `ci_artifact_retain_days` / `ci_artifact_retention_days`), see
+[Build artifacts and caches](ci-artifacts-and-cache.md).
+
+## Dependency admission (`ckgit-admin ci dependencies`)
+
+Version-2 jobs that declare `dependency_lock: <path>` opt into protocol-3
+`dependency_admission=permit-v1` admission. Before a remote runner starts such a
+job, the server verifies that the committed lock SHA-256 is approved for the
+project and target platform/architecture, checks the runner's registered
+provisioned-inventory hash, and issues a single-use start permit recorded under
+`<state_root>/ci/permits/`.
+
+Manage lock requests, registered inventories, and approvals with
+`ckgit-admin ci dependencies`:
+
+```sh
+sudo -u ckgit ckgit-admin ci dependencies list myproject --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies request myproject ... --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies register myproject ... --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies approve myproject ... --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies check myproject ... --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies reject myproject ... --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci dependencies revoke myproject ... --config /etc/ck-git-hosting/server.ini
 ```
 
 Dependency admission is an opt-in operator workflow; standard offline builds

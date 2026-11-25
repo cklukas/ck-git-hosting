@@ -1900,6 +1900,12 @@ std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
   return queued;
 }
 
+std::uint64_t secondsUntilNextCiScheduleMinute(std::uint64_t now_epoch_seconds,
+                                               std::uint64_t last_schedule_minute) {
+  if (now_epoch_seconds / 60 > last_schedule_minute) return 0;
+  return 60 - (now_epoch_seconds % 60);
+}
+
 CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandbox) {
   if (!isValidProjectName(options.project_name)) throw std::runtime_error("ci runner: invalid project name");
   CiJobRequest job;

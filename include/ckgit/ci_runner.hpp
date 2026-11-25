@@ -371,6 +371,13 @@ std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
     const std::filesystem::path& repo_root,
     std::uint64_t now_epoch_seconds);
 
+// Computes how many seconds an idle `ck-ci-runnerd serve` loop should wait
+// before waking for the next UTC minute boundary to evaluate `on.schedule` cron
+// expressions. Returns 0 if the UTC minute already advanced past
+// `last_schedule_minute`, otherwise `60 - (now_epoch_seconds % 60)` (1..60).
+std::uint64_t secondsUntilNextCiScheduleMinute(std::uint64_t now_epoch_seconds,
+                                               std::uint64_t last_schedule_minute);
+
 
 // Runs the workflow found at .ckgit/ci.yml in `commit` and records the result
 // under the state root (a run.ini plus steps/<n>.log): prepareCiJob, then

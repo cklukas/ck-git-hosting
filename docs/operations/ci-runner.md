@@ -43,13 +43,13 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_runner_labels=linux,arm64       # comma-separated labels for the local runner (`runs_on:` matching)
 # ci_cache_root=/var/lib/ck-git-hosting/ci-cache   # persist `cache:` dirs (ccache, ...) across runs; unset = per-run
 # --- artifact retention (enforced by the runner's periodic sweep) ---
-# ci_artifact_retention_days=7       # default lifetime of an ephemeral artifact (1..3650)
+# ci_artifact_retention_days=7       # default lifetime of an ephemeral artifact (1..3650); alias: ci_artifact_retain_days
 # ci_artifact_max_retention_days=90  # cap on a workflow's own retention_days
 # ci_artifact_max_bytes=268435456    # per-artifact bundle cap (>=1024); larger is dropped
 # ci_artifact_max_project_bytes=2147483648   # per-project budget; 0 disables (evict oldest)
 # ci_artifact_max_total_bytes=10737418240     # global budget; 0 disables (evict oldest)
 # ci_artifact_keep_latest=true       # keep each project's newest run's artifacts
-# ci_runs_keep=200                   # keep this many run directories per project (0 = all)
+# ci_runs_keep=200                   # keep this many run directories per project (0 = all); alias: ci_retain_runs
 # ci_cleanup_interval_seconds=3600   # how often the sweep runs (60..86400)
 # --- pages hosting (served by ck-pagesd, a separate origin; see the Pages hosting guide) ---
 # pages_root=/var/lib/ck-git-hosting/pages   # where published sites are stored (set by a fresh install)
@@ -78,8 +78,11 @@ sudo ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
 polls the spool but is woken by a change notification on it (inotify), with a
 slow `ci_rescan_seconds` rescan behind it; only where notifications are
 unavailable does it fall back to rescanning every `ci_poll_seconds` (default 5).
+In daemon mode (`serve` without `--once`), the idle wait is also capped at the
+next UTC minute boundary so `on.schedule` cron expressions on CI-enabled
+projects are evaluated every minute without missing scheduled triggers.
 
-### Leases and requeueing
+### Leases, dependency admission, and requeueing
 
 A claimed job carries a lease, renewed while the run is in progress. When it
 lapses -- the runner crashed, or a remote runner went to sleep or lost the
@@ -89,6 +92,14 @@ directory as `attempt-<n>/`), until `ci_max_attempts` is used up and the run is
 recorded as an error. A restarted runner requeues whatever it held before at
 once. Remote runners, which share this queue, are described in
 [Share CI load with remote runners](ci-remote-runners.md).
+
+Jobs that declare `dependency_lock:` in a version-2 workflow remain held in the
+spool until the lock's SHA-256 is approved via `ckgit-admin ci dependencies`
+and a protocol-3 runner claims the job and exchanges a single-use `permit-v1`
+start permit (`start-permit` / `consume-permit`, persisted under
+`<state_root>/ci/permits/`). Use `sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini`
+to inspect stale leases, runner state, and disk headroom, and
+`sudo -u ckgit ckgit-admin ci prune` for on-demand run/artifact pruning.
 
 Restart the runner after changing any CI key:
 

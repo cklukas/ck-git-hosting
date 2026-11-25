@@ -119,6 +119,10 @@ code=$(curl --path-as-is --max-time 4 --silent -H "If-None-Match: \"other\", W/$
 curl --path-as-is --max-time 4 --silent -X POST -D "$test_root/post.hdr" -o /dev/null "$base/demo/" || true
 grep -q '^HTTP/1.1 405 ' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "POST did not return 405"; }
 grep -iq '^Allow: GET, HEAD' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "405 missing Allow header"; }
+grep -iq '^Connection: close' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "405 did not force Connection: close"; }
+post_then_get=$(curl --path-as-is --max-time 4 --silent -X POST -w '%{http_code}:%{num_connects} ' -o /dev/null "$base/demo/" --next -w '%{http_code}:%{num_connects}' -o "$test_root/after_post.html" "$base/demo/")
+[ "$post_then_get" = "405:1 200:1" ] || fail "POST 405 reused keep-alive connection or broke following GET (got '$post_then_get')"
+grep -q "hello-pages" "$test_root/after_post.html" || fail "GET after POST 405 returned wrong body"
 code=$(curl --http1.0 --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' "$base/demo/" || true)
 [ "$code" = "200" ] || fail "HTTP/1.0 request was rejected (got $code)"
 
