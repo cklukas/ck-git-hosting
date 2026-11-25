@@ -21,6 +21,7 @@
 #endif
 
 #include "ckgit/ci_store.hpp"
+#include "ckgit/hash.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/process.hpp"
 
@@ -1201,6 +1202,109 @@ void testFeat07And08Runner() {
   ckgit::releaseCiClaim(fixture.state, c2->job.job_id, c2->lease.token);
   require(r2.status == ckgit::CiRunStatus::Success,
           "package job materialized cross-job needs_artifacts via CKGIT_NEED_BUILD (detail=" + r2.detail + ")");
+
+  // 4. Remote/stateless execution of a needs_artifacts job must fail closed rather than silently skip.
+  {
+    struct NullSink final : ckgit::CiResultSink {
+      void runStarted(const ckgit::CiRunRecord&) override {}
+      void stepStarted(const ckgit::CiRunRecord&, std::size_t) override {}
+      void appendLog(std::size_t, std::string_view) override {}
+      void stepFinished(const ckgit::CiRunRecord&, std::size_t) override {}
+      void heartbeat(const ckgit::CiRunRecord&) override {}
+      void tick() override {}
+      void progress(const ckgit::CiRunRecord&) override {}
+      bool cancelRequested() override { return false; }
+      bool leaseLost() override { return false; }
+      ckgit::CiArtifactRecord putArtifact(const ckgit::CiArtifact&, const std::filesystem::path&,
+                                          const std::string&, bool) override { return {}; }
+      void putPagesSite(const std::filesystem::path&) override {}
+      ckgit::CiRunRecord finish(ckgit::CiRunRecord record) override { return record; }
+    };
+    struct NoopSource final : ckgit::CiSourceProvider {
+      void checkout(const ckgit::CiCheckoutRequest&, const std::filesystem::path&) override {}
+    };
+    ckgit::CiPreparedJob remote_prep;
+    remote_prep.job = c2->job;
+    remote_prep.workflow = ckgit::selectCiWorkflowJob(
+        ckgit::parseCiWorkflow(
+            "version: 2\njobs:\n  - name: build\n    runs_on: [primary]\n    steps:\n      - run: [true]\n"
+            "    artifacts:\n      name: payload\n      paths: [out]\n"
+            "  - name: package\n    runs_on: [primary]\n    needs: [build]\n    needs_artifacts: [build]\n"
+            "    steps:\n      - run: [true]\n"),
+        "package");
+    ckgit::CiExecutionOptions remote_exec;
+    remote_exec.runner = "remote-box";
+    remote_exec.build_root = fixture.root / "remote-build";
+    // Note: state_root intentionally empty (remote runner).
+    NoopSource src;
+    NullSink snk;
+    const auto fail_closed = ckgit::executeCiJob(remote_prep, remote_exec, src, snk);
+    require(fail_closed.status == ckgit::CiRunStatus::Error &&
+                fail_closed.detail.find("needs_artifacts") != std::string::npos,
+            "remote runner fails closed on needs_artifacts instead of silently skipping (detail=" + fail_closed.detail + ")");
+  }
+
+  // 5. triggerCiWorkflow preserves auto_cancel=false even when workflow sets auto_cancel: true.
+  {
+    const std::string ac_commit = fixture.commit(
+        "version: 1\nauto_cancel: true\non:\n  branches: [main]\n  workflow_dispatch: true\n"
+        "jobs:\n  - name: ok\n    steps:\n      - run: [true]\n");
+    ckgit::CiJobRequest push_job;
+    push_job.job_id = ckgit::generateCiId();
+    push_job.project_name = "demo";
+    push_job.ref = "refs/heads/main";
+    push_job.commit_id = ac_commit;
+    push_job.client_id = "push";
+    ckgit::enqueueCiWorkflow(fixture.state, git_dir, push_job);
+    const std::string manual_id = ckgit::triggerCiWorkflow(fixture.state, git_dir, "demo", "main");
+    const auto prior_status = ckgit::loadCiRun(fixture.state, "demo", push_job.job_id);
+    require(prior_status.has_value() && prior_status->status == ckgit::CiRunStatus::Pending,
+            "manual workflow_dispatch does not auto-cancel an already queued push run");
+    // Drain both queued runs.
+    while (auto c = ckgit::claimCiJob(fixture.state, v2_claim)) {
+      ckgit::releaseCiClaim(fixture.state, c->job.job_id, c->lease.token);
+    }
+    (void)manual_id;
+  }
+
+  // 6. rerunCiWorkflow(--job) preserves dependency_lock_sha256 so a single-job
+  // rerun can never bypass protocol-3 permit-v1 admission.
+  {
+    const std::string vcpkg_content = "{}\n";
+    const std::string input_sha = ckgit::sha256Hex(vcpkg_content);
+    const std::string dep_h(64, 'c');
+    const std::string dep_lock =
+        "version: 1\nplatform: windows\narchitecture: x64\nabi: x64-windows\ninputs:\n"
+        "  - path: vcpkg.json\n    sha256: " + input_sha + "\npackages:\n"
+        "  - name: pkg\n    version: 1.0\n    registry: vcpkg\n    sha256: " + dep_h +
+        "\n    recipe_sha256: " + dep_h + "\n    direct: true\n    needs: []\n";
+    {
+      std::ofstream(fixture.repo / "vcpkg.json") << vcpkg_content;
+      std::ofstream(fixture.repo / "deps.lock") << dep_lock;
+    }
+    const std::string lock_commit = fixture.commit(
+        "version: 2\njobs:\n  - name: locked\n    runs_on: [windows]\n"
+        "    dependency_lock: deps.lock\n    steps:\n      - run: [true]\n");
+    ckgit::CiRunRecord prior;
+    prior.run_id = ckgit::generateCiId();
+    prior.project_name = "demo";
+    prior.ref = "refs/heads/main";
+    prior.commit_id = lock_commit;
+    prior.status = ckgit::CiRunStatus::Failure;
+    ckgit::prepareCiRunDirectory(fixture.state, "demo", prior.run_id);
+    ckgit::writeCiRunRecord(fixture.state, prior);
+    (void)ckgit::rerunCiWorkflow(fixture.state, git_dir, "demo", prior.run_id, "locked");
+    // Unapproved dependency-locked rerun MUST NOT be claimable on protocol 2 or protocol 3!
+    ckgit::CiClaimOptions p2_opts;
+    p2_opts.protocol_version = 2;
+    p2_opts.labels = {"windows"};
+    ckgit::CiClaimOptions p3_opts;
+    p3_opts.protocol_version = 3;
+    p3_opts.labels = {"windows"};
+    require(!ckgit::claimCiJob(fixture.state, p2_opts).has_value() &&
+                !ckgit::claimCiJob(fixture.state, p3_opts).has_value(),
+            "single-job rerun of dependency-locked job preserves dependency_lock_sha256 and stays held until approved");
+  }
 }
 
 void testCiRunner() {

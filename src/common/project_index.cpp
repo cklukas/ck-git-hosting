@@ -998,6 +998,7 @@ class ProjectIndex::Impl {
       std::lock_guard lock(mutex_);
       for (auto iterator = records_.begin(); iterator != records_.end();) {
         if (!names.contains(iterator->first)) {
+          fs_fingerprints_.erase(iterator->first);
           metadata_revisions_.erase(iterator->first);
           iterator = records_.erase(iterator);
         } else {
@@ -1095,45 +1096,61 @@ class ProjectIndex::Impl {
     ProjectSummary summary;
     summary.name = name;
     std::uint64_t metadata_revision{};
+    std::uint64_t old_fs_fp{};
+    std::optional<ProjectSummary> old;
     {
       std::lock_guard lock(mutex_);
       metadata_revision = metadata_revisions_[name];
+      if (const auto fp_it = fs_fingerprints_.find(name); fp_it != fs_fingerprints_.end()) {
+        old_fs_fp = fp_it->second;
+      }
+      if (const auto rec_it = records_.find(name); rec_it != records_.end()) {
+        old = rec_it->second;
+      }
     }
     const std::uint64_t current_fs_fp = fsRefsFingerprint(repository);
     bool did_full_rebuild = false;
     try {
-      const Inspection inspection(repository);
-      const auto refs = inspection.require(
-          {"for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:unix)",
-           "refs/heads", "refs/tags"}, kRefOutputLimit);
-      const auto head = readHead(repository);
-      summary.fingerprint = fingerprint(refs, head);
-      const auto old = find(name);
-      if (!force && old && !old->indexing && old->index_error.empty() &&
-          old->fingerprint == summary.fingerprint) {
-        // Metadata can change without Git refs (e.g. checkout registration).
-        // A no-op sweep preserves the generation time and all Git-derived data
-        // without spawning git rev-parse / log / count-objects / ls-tree / cat-file.
+      if (!force && current_fs_fp != 0 && old_fs_fp != 0 && old_fs_fp == current_fs_fp &&
+          old && !old->indexing && old->index_error.empty()) {
+        // Fast path: HEAD, packed-refs, and loose refs are byte-identical to
+        // the last indexed snapshot. Refresh non-Git metadata without spawning
+        // any git subprocesses at all.
         summary = *old;
         metadata(summary);
       } else {
-        constexpr std::string_view prefix = "ref: refs/heads/";
-        if (head.starts_with(prefix) && isValidBranchName(std::string_view(head).substr(prefix.size()))) {
-          summary.default_branch = head.substr(prefix.size());
+        const Inspection inspection(repository);
+        const auto refs = inspection.require(
+            {"for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:unix)",
+             "refs/heads", "refs/tags"}, kRefOutputLimit);
+        const auto head = readHead(repository);
+        summary.fingerprint = fingerprint(refs, head);
+        if (!force && old && !old->indexing && old->index_error.empty() &&
+            old->fingerprint == summary.fingerprint) {
+          // Metadata can change without Git refs (e.g. checkout registration).
+          // A no-op sweep preserves the generation time and all Git-derived data
+          // without spawning git rev-parse / log / count-objects / ls-tree / cat-file.
+          summary = *old;
+          metadata(summary);
+        } else {
+          constexpr std::string_view prefix = "ref: refs/heads/";
+          if (head.starts_with(prefix) && isValidBranchName(std::string_view(head).substr(prefix.size()))) {
+            summary.default_branch = head.substr(prefix.size());
+          }
+          readRefs(summary, refs);
+          const auto resolved = inspection.git({"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, 4096);
+          if (resolved.exit_code == 0 && !resolved.output_truncated) {
+            summary.head_id = trimNewlines(resolved.output);
+            summary.valid_head = isObjectId(summary.head_id);
+          }
+          readLastCommit(summary, inspection);
+          readSize(summary, inspection);
+          readActivity(summary, inspection);
+          readReadme(summary, inspection);
+          metadata(summary);
+          summary.generated_epoch_seconds = nowEpoch();
+          did_full_rebuild = true;
         }
-        readRefs(summary, refs);
-        const auto resolved = inspection.git({"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, 4096);
-        if (resolved.exit_code == 0 && !resolved.output_truncated) {
-          summary.head_id = trimNewlines(resolved.output);
-          summary.valid_head = isObjectId(summary.head_id);
-        }
-        readLastCommit(summary, inspection);
-        readSize(summary, inspection);
-        readActivity(summary, inspection);
-        readReadme(summary, inspection);
-        metadata(summary);
-        summary.generated_epoch_seconds = nowEpoch();
-        did_full_rebuild = true;
       }
     } catch (const std::exception& error) {
       // Keep a previous usable snapshot during transient errors. The error

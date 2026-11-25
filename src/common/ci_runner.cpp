@@ -1242,7 +1242,10 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     for (const CiJob& ci_job : workflow.jobs) {
       if (!ci_job.needs_artifacts.empty()) { any_needs_artifacts = true; break; }
     }
-    if (any_needs_artifacts && !options.state_root.empty() && !job.parent_run_id.empty()) {
+    if (any_needs_artifacts) {
+      if (options.state_root.empty() || job.parent_run_id.empty()) {
+        throw std::runtime_error("needs_artifacts requires local primary runner state access and a version-2 parent run");
+      }
       const std::filesystem::path needs_physical = scratch / "needs";
       std::error_code ec;
       std::filesystem::create_directories(needs_physical, ec);
@@ -1703,7 +1706,7 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
                        CiJobRequest parent) {
   const auto policy = ciWorkflowQueuePolicy(repository, parent.commit_id);
   parent.runs_on = policy.runs_on;
-  parent.auto_cancel = policy.auto_cancel;
+  parent.auto_cancel = parent.auto_cancel && policy.auto_cancel;
   std::optional<CiWorkflow> workflow;
   try {
     const auto text = readWorkflowBlob(repository, parent.commit_id);
@@ -1837,6 +1840,10 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
   child.workflow_job = found->name;
   child.runs_on = found->runs_on;
   child.needs.clear();
+  if (!found->dependency_lock.empty()) {
+    const auto committed = readCiDependencyCommitLock(repository, parent.commit_id, found->dependency_lock);
+    child.dependency_lock_sha256 = committed.lock.sha256;
+  }
   enqueueCiWorkflowJobs(state_root, parent, {child});
   return parent.job_id;
 }

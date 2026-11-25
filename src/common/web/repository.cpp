@@ -296,7 +296,10 @@ BlamePage WebRepository::blame(const std::string& id, const std::string& path, c
     const auto sp1 = header.find(' ');
     if (sp1 == std::string_view::npos) break;
     const std::string oid(header.substr(0, sp1));
-    if (!isObjectId(oid)) throw WebError(503, "Invalid blame commit header.");
+    if (!isObjectId(oid)) {
+      if (result.output_truncated) { page.truncated = true; break; }
+      throw WebError(503, "Invalid blame commit header.");
+    }
     const auto sp2 = header.find(' ', sp1 + 1);
     if (sp2 == std::string_view::npos) break;
     const auto sp3 = header.find(' ', sp2 + 1);
@@ -304,6 +307,7 @@ BlamePage WebRepository::blame(const std::string& id, const std::string& path, c
     std::size_t final_line = 0;
     const auto [lend, lec] = std::from_chars(final_line_sv.data(), final_line_sv.data() + final_line_sv.size(), final_line);
     if (lec != std::errc{} || lend != final_line_sv.data() + final_line_sv.size()) {
+      if (result.output_truncated) { page.truncated = true; break; }
       throw WebError(503, "Invalid blame line number.");
     }
     auto& meta = meta_cache[oid];

@@ -279,5 +279,78 @@ void testCiDependencyStore() {
     close(out_p[0]);
     require(rc == 0 && ckgit::ciServerAdvertisesDependencyPermitV1(hello_out, 3),
             "protocol-3 gateway hello advertises dependency_admission=permit-v1");
+
+    // Verify gateway fail-closed enforcement: a protocol-3 job with a dependency
+    // lock cannot upload outputs (`put`) or report Success (`finish`) without a
+    // durably consumed start permit for its active lease/attempt.
+    ckgit::releaseCiClaim(state, job.job_id, claimed->lease.token);
+    ckgit::CiJobRequest job2;
+    job2.job_id = ckgit::generateCiId();
+    job2.project_name = "demo";
+    job2.ref = "refs/heads/main";
+    job2.commit_id = commit_id;
+    job2.client_id = "test";
+    job2.queued_epoch_seconds = 1750000100;
+    job2.auto_cancel = false;
+    job2.dependency_lock_sha256 = lock_sha;
+    ckgit::enqueueCiJob(state, job2);
+
+    const auto claimed2 = ckgit::claimCiJob(state, opts);
+    require(claimed2.has_value() && claimed2->job.job_id == job2.job_id,
+            "second dependency-locked job claimed on protocol 3");
+    require(rejects([&] {
+              ckgit::verifyConsumedCiDependencyStartPermit(
+                  state, job2.job_id, claimed2->lease.token, claimed2->job.attempt, lock_sha);
+            }),
+            "unpermitted job fails verifyConsumedCiDependencyStartPermit");
+
+    const auto runGatewayCmd = [&](const std::string& cmd_line, const std::string& stdin_data) -> std::string {
+      const auto parsed = ckgit::parseCiRunnerCommand(cmd_line);
+      require(parsed.has_value(), "parse gateway cmd");
+      int ip[2], op[2];
+      require(pipe(ip) == 0 && pipe(op) == 0, "gateway pipes");
+      if (!stdin_data.empty()) {
+        const ssize_t w = write(ip[1], stdin_data.data(), stdin_data.size());
+        require(w == static_cast<ssize_t>(stdin_data.size()), "write gateway stdin");
+      }
+      close(ip[1]);
+      (void)ckgit::runCiGateway(cfg, "win-runner", *parsed, ip[0], op[1]);
+      close(ip[0]);
+      close(op[1]);
+      std::string out;
+      char b[512];
+      ssize_t r = 0;
+      while ((r = read(op[0], b, sizeof(b))) > 0) out.append(b, static_cast<std::size_t>(r));
+      close(op[0]);
+      return out;
+    };
+
+    const std::string finish_payload =
+        "status=success\nstarted_epoch=1750000101\ndetail_hex=6f6b\n";
+    const std::string refused_finish = runGatewayCmd(
+        "ckgit-runner 3 finish " + job2.job_id + " " + claimed2->lease.token, finish_payload);
+    require(refused_finish.rfind("error ", 0) == 0 &&
+                refused_finish.find("permit") != std::string::npos,
+            "gateway finish(Success) refuses dependency-locked job without consumed permit");
+
+    // Issue permit without consuming yet -> still refused.
+    const std::string issued_out = runGatewayCmd(
+        "ckgit-runner 3 start-permit " + job2.job_id + " " + claimed2->lease.token + " " +
+            inv_sha + " windows x64",
+        {});
+    require(issued_out.rfind("ok\n", 0) == 0, "gateway start-permit issues permit");
+    const std::string permit_block = issued_out.substr(3);
+    const std::string refused_unconsumed = runGatewayCmd(
+        "ckgit-runner 3 finish " + job2.job_id + " " + claimed2->lease.token, finish_payload);
+    require(refused_unconsumed.rfind("error ", 0) == 0,
+            "gateway finish(Success) refuses unconsumed permit");
+
+    // Consume permit via gateway -> verify passes.
+    const std::string consumed_out = runGatewayCmd(
+        "ckgit-runner 3 consume-permit " + job2.job_id + " " + claimed2->lease.token, permit_block);
+    require(consumed_out == "ok\n", "gateway consume-permit succeeds");
+    ckgit::verifyConsumedCiDependencyStartPermit(
+        state, job2.job_id, claimed2->lease.token, claimed2->job.attempt, lock_sha);
+    ckgit::releaseCiClaim(state, job2.job_id, claimed2->lease.token);
   }
 }

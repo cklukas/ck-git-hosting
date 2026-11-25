@@ -185,6 +185,19 @@ void testRefreshPriority() {
   requireIndex(first == (fixture.repos / "priority-z.git").string(),
                "an explicit hook refresh takes precedence over alphabetical startup inventory");
 
+  // FEAT-06 (WP5): a steady-state sweep on unchanged repositories spawns zero git processes.
+  std::ofstream(log, std::ios::trunc).close();
+  index.sweep();
+  {
+    std::ifstream noop_log(log);
+    std::string line;
+    requireIndex(!std::getline(noop_log, line),
+                 "steady-state sweep spawns zero git processes for unchanged repositories");
+  }
+
+  // Mutate priority-a's HEAD so the next sweep performs a real Git rebuild on priority-a
+  // while leaving priority-b unchanged, exercising concurrent metadata refresh and urgent priority.
+  std::ofstream(fixture.repos / "priority-a.git" / "HEAD", std::ios::trunc) << "ref: refs/heads/dev\n";
   std::ofstream(log, std::ios::trunc).close();
   std::ofstream(pause).close();
   std::exception_ptr sweep_error;

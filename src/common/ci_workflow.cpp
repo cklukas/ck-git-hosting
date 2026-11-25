@@ -336,7 +336,7 @@ std::string sanitizeMatrixToken(std::string_view token) {
 
 std::vector<CiJob> interpretJob(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "each job to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix", "dependency_lock"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix"});
   else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix", "dependency_lock"});
   CiJob job;
   if (const Node* dep_lock = findEntry(node, "dependency_lock")) {
@@ -623,7 +623,8 @@ CiWorkflow interpret(const Node& root) {
     const std::string base_name = (raw_name && raw_name->kind == Node::Kind::Scalar) ? raw_name->scalar : std::string{};
     auto expanded = interpretJob(job_node, workflow.version);
     if (workflow.jobs.size() + expanded.size() > kMaximumCiJobs) tooLarge("too many jobs after matrix expansion");
-    if (expanded.size() > 1 && !base_name.empty()) {
+    if (!expanded.empty() && !base_name.empty() &&
+        (expanded.size() > 1 || expanded.front().name != base_name)) {
       for (const auto& variant : expanded) matrix_groups[base_name].push_back(variant.name);
     }
     for (auto& job : expanded) {

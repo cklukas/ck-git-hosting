@@ -815,6 +815,14 @@ void testPruneCiRuns() {
           ckgit::loadCiRun(fixture.state, "demo", "20260104T000001Z-0004").has_value() &&
           ckgit::loadCiRun(fixture.state, "demo", "20260105T000001Z-0005").has_value(),
           "release-backed, active, and newest terminal runs are all preserved");
+
+  // Huge keep_days must not overflow uint64_t and erroneously prune remaining runs.
+  ckgit::CiPruneOptions huge_days;
+  huge_days.keep_days = 1000000000000000ULL;
+  huge_days.dry_run = true;
+  huge_days.now_epoch_seconds = 1000000;
+  const auto no_overflow = ckgit::pruneCiRuns(fixture.state, std::string_view("demo"), huge_days);
+  require(no_overflow.runs_removed == 0, "huge keep_days does not overflow and prune runs");
 }
 
 }  // namespace

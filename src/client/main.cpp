@@ -3355,8 +3355,10 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
   std::filesystem::path target_dir = into_dir.value_or(std::filesystem::path("."));
   std::string target_filename = asset->name + ".tar";
   if (output_path.has_value()) {
-    if (output_path->filename().empty() || output_path->filename() == "." || output_path->filename() == "..") {
-      std::cerr << "ckgit: --output must name a file path\n";
+    std::error_code out_ec;
+    if (output_path->filename().empty() || output_path->filename() == "." || output_path->filename() == ".." ||
+        std::filesystem::is_directory(*output_path, out_ec)) {
+      std::cerr << "ckgit: --output must name a file path, not a directory\n";
       return kUsage;
     }
     target_dir = output_path->parent_path().empty() ? std::filesystem::path(".") : output_path->parent_path();

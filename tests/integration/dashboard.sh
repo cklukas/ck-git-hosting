@@ -298,13 +298,19 @@ done
 page /project/alpha
 grep -q 'Push refresh visible' "$test_root/body"
 
-# FEAT-05: ref tarball archive download + Range 206 support
+# FEAT-05: ref tarball archive download + Range 206 support + Cache-Control mutability
 curl --path-as-is --max-time 6 --silent --show-error -D "$test_root/arch.hdr" \
   -o "$test_root/arch.tar.gz" "$base_url/project/alpha/archive/heads/main.tar.gz"
 grep -q '^HTTP/1.1 200 OK' "$test_root/arch.hdr"
 grep -iq '^Content-Type: application/gzip' "$test_root/arch.hdr"
 grep -iq '^Accept-Ranges: bytes' "$test_root/arch.hdr"
+grep -iq '^Cache-Control: private, no-cache' "$test_root/arch.hdr"
+reject 'immutable' "$test_root/arch.hdr"
 tar -tzf "$test_root/arch.tar.gz" | grep -q 'README.md'
+curl --path-as-is --max-time 6 --silent --show-error -D "$test_root/arch-oid.hdr" \
+  -o /dev/null "$base_url/project/alpha/archive/$head.tar.gz"
+grep -q '^HTTP/1.1 200 OK' "$test_root/arch-oid.hdr"
+grep -iq 'max-age=31536000, immutable' "$test_root/arch-oid.hdr"
 curl --path-as-is --max-time 6 --silent --show-error -H 'Range: bytes=0-1' \
   -D "$test_root/arch206.hdr" -o "$test_root/arch206.bin" "$base_url/project/alpha/archive/heads/main.tar.gz"
 grep -q '^HTTP/1.1 206 Partial Content' "$test_root/arch206.hdr"

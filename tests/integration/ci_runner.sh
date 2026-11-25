@@ -282,6 +282,18 @@ PATH="$test_root/ssh-bin:$PATH" CK_GIT_SHELL="$CK_GIT_SHELL" REPOS="$repos" STAT
   --dashboard-url "$base" --into "$test_root/dl" >/dev/null || fail "release download with pre-existing .partial symlink failed"
 [ "$(cat "$test_root/decoy.txt")" = 'untouched' ] || fail "release download followed or overwrote .build.tar.partial symlink"
 
+# FEAT-11: release download --output PATH writes directly to exact path and rejects existing directories
+PATH="$test_root/ssh-bin:$PATH" CK_GIT_SHELL="$CK_GIT_SHELL" REPOS="$repos" STATE="$state" \
+  CONTROL_SOCKET="$test_root/control.sock" "$CKGIT" release download demo --config "$test_root/client.ini" \
+  --dashboard-url "$base" --output "$test_root/dl/custom-out.tar" >/dev/null \
+  || fail "release download --output failed"
+cmp -s "$test_root/dl/custom-out.tar" "$test_root/dl/build.tar" || fail "release download --output bytes differ"
+if PATH="$test_root/ssh-bin:$PATH" CK_GIT_SHELL="$CK_GIT_SHELL" REPOS="$repos" STATE="$state" \
+  CONTROL_SOCKET="$test_root/control.sock" "$CKGIT" release download demo --config "$test_root/client.ini" \
+  --dashboard-url "$base" --output "$test_root/dl" >/dev/null 2>&1; then
+  fail "release download --output accepted an existing directory"
+fi
+
 # CLI-08: client HTTP helper accepts HTTP/1.0 200 responses and streams body directly.
 if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$test_root/dl10"
@@ -758,5 +770,19 @@ grep -q 'windows/x64, lpac, network denied (runner-reported)' "$test_root/execut
 beta_id=$(basename "$(dirname "$beta_record")")
 curl --fail --silent "$base/project/demo/ci/$beta_id" > "$test_root/execution.html"
 grep -q 'Execution (runner-reported)' "$test_root/execution.html" || fail 'dashboard execution report missing'
+
+# FEAT-07: ckgit-admin ci trigger and ci rerun CLI subprocesses
+trigger_out=$("$CKGIT_ADMIN" ci trigger demo --ref main --config "$test_root/server.ini") \
+  || fail "ckgit-admin ci trigger failed"
+case "$trigger_out" in
+  *"Triggered CI run "*) ;;
+  *) echo "$trigger_out" >&2; fail "unexpected ci trigger output" ;;
+esac
+rerun_out=$("$CKGIT_ADMIN" ci rerun demo "$parent" --job beta --config "$test_root/server.ini") \
+  || fail "ckgit-admin ci rerun --job failed"
+case "$rerun_out" in
+  *"Queued CI rerun "*) ;;
+  *) echo "$rerun_out" >&2; fail "unexpected ci rerun output" ;;
+esac
 
 echo "ci_runner integration OK"

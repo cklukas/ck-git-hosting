@@ -192,8 +192,10 @@ int trashPurgeCommand(int argc, char* argv[]) {
     throw std::runtime_error("trash root is not a real directory");
   }
   const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
-  const std::uint64_t cutoff = (older_than_days.has_value() && *older_than_days > 0 && now > (*older_than_days) * 86400ULL)
-      ? (now - (*older_than_days) * 86400ULL) : 0ULL;
+  const std::uint64_t cutoff =
+      (older_than_days.has_value() && *older_than_days > 0 && *older_than_days < now / 86400ULL)
+          ? (now - (*older_than_days) * 86400ULL)
+          : 0ULL;
   std::vector<std::filesystem::path> targets;
   if (entry_name.has_value()) {
     if (entry_name->empty() || *entry_name == "." || *entry_name == ".." ||

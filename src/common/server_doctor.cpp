@@ -266,12 +266,12 @@ ServerDoctorReport runServerDoctor(const ServerDoctorOptions& options) {
         expected_hook = entry.path() / "hooks" / "post-receive";
       }
       std::error_code hook_ec;
-      const bool has_hook = fs::exists(expected_hook, hook_ec) && !hook_ec;
+      const bool has_hook = fs::exists(expected_hook, hook_ec) && !hook_ec && ::access(expected_hook.c_str(), X_OK) == 0;
       if (!has_hook) {
         missing_hooks.push_back(project);
       } else if (hook_dir.has_value() && !hook_dir->empty()) {
         const fs::path expected_dir_hook = *hook_dir / "post-receive";
-        if (!fs::exists(expected_dir_hook, hook_ec)) {
+        if (!fs::exists(expected_dir_hook, hook_ec) || hook_ec || ::access(expected_dir_hook.c_str(), X_OK) != 0) {
           missing_hooks.push_back(project);
         }
       }
@@ -497,18 +497,25 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
       entry.warnings.push_back("Key has no forced command=\"...\" restriction.");
     } else {
       std::string cmd;
+      std::size_t cmd_end = options_part.size();
       for (std::size_t i = cmd_pos + 9; i < options_part.size(); ++i) {
         if (options_part[i] == '\\' && i + 1 < options_part.size()) {
           cmd.push_back(options_part[++i]);
         } else if (options_part[i] == '"') {
+          cmd_end = i + 1;
           break;
         } else {
           cmd.push_back(options_part[i]);
         }
       }
-      // First token is the shell path
+      // First token is the shell path (strip optional single quotes).
       std::istringstream cs(cmd);
       cs >> entry.shell_path;
+      if (entry.shell_path.size() >= 2 &&
+          ((entry.shell_path.front() == '\'' && entry.shell_path.back() == '\'') ||
+           (entry.shell_path.front() == '"' && entry.shell_path.back() == '"'))) {
+        entry.shell_path = entry.shell_path.substr(1, entry.shell_path.size() - 2);
+      }
       entry.client_id = extractOptionArg(cmd, "--client-id");
       if (entry.client_id.empty()) entry.client_id = comment;
       entry.repo_root = extractOptionArg(cmd, "--repo-root");
@@ -517,8 +524,13 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
       const bool is_runner = cmd.find("--runner") != std::string::npos;
       entry.role = is_runner ? "runner" : "device";
 
-      if (options_part.find("restrict") == std::string_view::npos &&
-          options_part.find("no-port-forwarding") == std::string_view::npos) {
+      // Check OpenSSH options outside command="..." so substrings in the forced
+      // command itself never mask missing `restrict` / `no-port-forwarding`.
+      const std::string non_cmd_options =
+          std::string(options_part.substr(0, cmd_pos)) +
+          (cmd_end < options_part.size() ? std::string(options_part.substr(cmd_end)) : std::string{});
+      if (non_cmd_options.find("restrict") == std::string::npos &&
+          non_cmd_options.find("no-port-forwarding") == std::string::npos) {
         entry.warnings.push_back("Missing `restrict` or `no-port-forwarding` OpenSSH key options.");
       }
       std::error_code sh_ec;

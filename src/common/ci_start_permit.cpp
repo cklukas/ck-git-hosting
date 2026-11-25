@@ -292,4 +292,43 @@ void consumeCiDependencyStartPermit(
       });
 }
 
+void verifyConsumedCiDependencyStartPermit(
+    const std::filesystem::path& state_root,
+    std::string_view job_id,
+    std::string_view lease_token,
+    unsigned attempt,
+    std::string_view expected_lock_sha256) {
+  if (!isValidCiId(job_id) || !isValidSha256Hex(expected_lock_sha256)) {
+    fail("invalid job id or dependency lock digest");
+  }
+  if (lease_token.size() != 32) fail("invalid lease token");
+  for (unsigned char c : lease_token) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) fail("invalid lease token");
+  }
+  const std::string lease_sha = sha256Hex(lease_token);
+  const std::filesystem::path root = validatedMetadataRoot(state_root);
+  Fd root_fd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  if (root_fd.fd < 0) fail("could not open state root");
+  Fd ci_fd(openOrCreatePrivateDir(root_fd.fd, "ci"));
+  Fd permits_fd(openOrCreatePrivateDir(ci_fd.fd, "permits"));
+  lockDir(permits_fd.fd, LOCK_SH);
+
+  const std::string filename = std::string(job_id) + ".ini";
+  const auto raw = readPrivateFileAt(permits_fd.fd, filename);
+  if (!raw.has_value()) fail("missing dependency start permit for job");
+  const auto kv = parseKeyValues(*raw);
+  auto get = [&](const char* key) -> std::string {
+    const auto it = kv.find(key);
+    return it == kv.end() ? std::string() : it->second;
+  };
+  if (get("schema_version") != "1") fail("unsupported permit record schema");
+  if (get("consumed") != "1") fail("dependency start permit was not consumed");
+  if (get("job_id") != job_id ||
+      get("lease_sha256") != lease_sha ||
+      get("attempt") != std::to_string(attempt) ||
+      get("lock_sha256") != expected_lock_sha256) {
+    fail("consumed dependency start permit does not match active job lease");
+  }
+}
+
 }  // namespace ckgit

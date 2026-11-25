@@ -588,6 +588,27 @@ void testFeat08MatrixConditionsAndNeedsArtifacts() {
           "needs_artifacts referencing job not in needs rejected");
   require(rejected("version: 1\njobs:\n  - name: a\n    steps:\n      - when: bogus\n        run: [true]\n"),
           "unknown step condition rejected");
+  require(rejected("version: 1\njobs:\n  - name: a\n    dependency_lock: deps.lock\n    steps:\n      - run: [true]\n"),
+          "dependency_lock rejected on version 1 workflows (requires version 2)");
+
+  // Single-element matrix still renames the job to <base>-<val> and must fan in to downstream needs.
+  const auto single_mat = ckgit::parseCiWorkflow(
+      "version: 2\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    runs_on: [linux]\n"
+      "    matrix:\n"
+      "      arch: [arm64]\n"
+      "    steps:\n"
+      "      - run: [true]\n"
+      "  - name: pack\n"
+      "    runs_on: [linux]\n"
+      "    needs: [build]\n"
+      "    steps:\n"
+      "      - run: [true]\n");
+  require(single_mat.jobs.size() == 2 && single_mat.jobs[0].name == "build-arm64" &&
+              single_mat.jobs[1].needs == std::vector<std::string>{"build-arm64"},
+          "single-element matrix expands downstream needs reference cleanly");
 }
 
 }  // namespace

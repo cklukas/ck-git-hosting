@@ -204,6 +204,11 @@ capture doctor
 contains "$output" "OK   Git: $test_root/portable tools ü/git"
 contains "$output" "OK   SSH executable: $test_root/portable tools ü/ssh"
 contains "$output" 'All checks passed'
+capture doctor --json
+[ "$result" -eq 0 ] || fail "doctor --json failed: $output"
+contains "$output" '"schema_version":1'
+contains "$output" '"ok":true'
+contains "$output" '"checks":['
 "$REAL_GIT" init -q "$test_root/portable-repo"
 mkdir "$test_root/portable-repo/.ckgit"
 printf 'version: 1\njobs:\n  - name: build\n    steps:\n      - run: [git, --version]\n' > "$test_root/portable-repo/.ckgit/ci.yml"

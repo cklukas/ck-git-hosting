@@ -2243,7 +2243,11 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
         for (const auto& id : members) {
           std::error_code remove_ec;
           std::filesystem::remove_all(project_entry.path() / id, remove_ec);
-          if (!remove_ec) removed_ids.insert(id);
+          if (!remove_ec) {
+            std::error_code permit_ec;
+            std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
+            removed_ids.insert(id);
+          }
         }
       }
       ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const auto& id) { return removed_ids.count(id); }), ids.end());
@@ -2633,7 +2637,7 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
       options.now_epoch_seconds != 0 ? options.now_epoch_seconds
                                      : static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
   const std::uint64_t age_cutoff =
-      (options.keep_days.has_value() && *options.keep_days > 0 && now > (*options.keep_days) * 86400ULL)
+      (options.keep_days.has_value() && *options.keep_days > 0 && *options.keep_days < now / 86400ULL)
           ? (now - (*options.keep_days) * 86400ULL)
           : 0ULL;
 
@@ -2778,6 +2782,8 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
           if (!options.dry_run) {
             std::error_code rm_ec;
             std::filesystem::remove_all(run_dir, rm_ec);
+            std::error_code permit_ec;
+            std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
           }
           ++result.runs_removed;
           result.bytes_reclaimed += bytes;

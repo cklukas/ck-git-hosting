@@ -249,6 +249,12 @@ void testRouterMarkdown() {
     check(r5.has_value() && !r5->satisfiable, "out-of-bounds byte range is unsatisfiable (416)");
     const auto r6 = parseHttpByteRange("bytes=0-1, 4-5", 100);
     check(!r6.has_value(), "multi-range falls back to full 200 OK");
+    const auto r7 = parseHttpByteRange("bytes=abc-def", 0);
+    check(!r7.has_value(), "malformed range on 0-byte file falls back to 200 OK instead of 416");
+    const auto r8 = parseHttpByteRange("bytes=10-5", 100);
+    check(!r8.has_value(), "inverted range falls back to 200 OK");
+    const auto r9 = parseHttpByteRange("bytes=0-0", 0);
+    check(r9.has_value() && !r9->satisfiable, "valid range on 0-byte file is unsatisfiable (416)");
     const auto req_ka = parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n");
     check(req_ka.has_value() && req_ka->range == "bytes=0-4" && httpKeepAliveRequested(*req_ka),
           "HTTP/1.1 defaults to keep-alive and captures Range header");

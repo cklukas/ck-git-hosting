@@ -574,6 +574,14 @@ int testRecovery() {
             "doctor flags overly permissive state_root mode");
     require(chmod(doc_state.c_str(), 0700) == 0, "restore state_root mode");
 
+    // Detect non-executable post-receive hook
+    require(chmod((doc_hooks / "post-receive").c_str(), 0644) == 0, "chmod hook non-exec");
+    const auto non_exec = ckgit::runServerDoctor(opts);
+    require(non_exec.hasWarnings() &&
+            ckgit::renderServerDoctorText(non_exec).find("repos.hooks") != std::string::npos,
+            "doctor warns when post-receive hook is not executable");
+    require(chmod((doc_hooks / "post-receive").c_str(), 0755) == 0, "restore hook exec");
+
     // Detect broken HEAD and missing post-receive hook
     writeFile(doc_repos / "healthy.git" / "HEAD", "deadbeef\n");
     std::filesystem::remove(doc_hooks / "post-receive");
@@ -589,11 +597,14 @@ int testRecovery() {
     writeFile(ak_file,
               "restrict,command=\"/bin/sh --client-id laptop --repo-root " + doc_repos.string() +
               " --state-root " + doc_state.string() + "\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey laptop\n"
-              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnrestrictedKey raw-user\n");
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnrestrictedKey raw-user\n"
+              "command=\"/bin/sh --client-id restrict-box --repo-root " + doc_repos.string() +
+              " --state-root " + doc_state.string() + "\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey2 restrict-box\n");
     const auto keys = ckgit::inspectAuthorizedKeysFile(ak_file, doc_repos, doc_state);
-    require(keys.size() == 2 && keys[0].role == "device" && keys[0].warnings.empty() &&
-            keys[1].role == "unrestricted" && !keys[1].warnings.empty(),
-            "authorized_keys inspection distinguishes restricted devices and flags unrestricted keys");
+    require(keys.size() == 3 && keys[0].role == "device" && keys[0].warnings.empty() &&
+            keys[1].role == "unrestricted" && !keys[1].warnings.empty() &&
+            keys[2].role == "device" && !keys[2].warnings.empty(),
+            "authorized_keys inspection distinguishes restricted devices, flags unrestricted keys, and does not let 'restrict' inside command=\"...\" mask missing OpenSSH options");
     require(ckgit::renderAuthorizedKeysJson(keys, true).find("\"role\":\"unrestricted\"") != std::string::npos,
             "authorized_keys JSON output includes roles and warnings");
   }

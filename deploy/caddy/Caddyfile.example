@@ -8,8 +8,6 @@
 # with the dashboard.
 
 git.example.org {
-    encode zstd gzip
-
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Frame-Options "DENY"
@@ -17,7 +15,7 @@ git.example.org {
         Referrer-Policy "no-referrer"
     }
 
-    # Live CI log Server-Sent Events require unbuffered flushing.
+    # Live CI log Server-Sent Events require unbuffered, uncompressed flushing.
     @sse path_regexp sse ^/project/[^/]+/ci/[^/]+/[0-9]+\.stream$
     handle @sse {
         reverse_proxy 127.0.0.1:8420 {
@@ -34,6 +32,7 @@ git.example.org {
     }
 
     handle {
+        encode zstd gzip
         reverse_proxy 127.0.0.1:8420 {
             header_up Host {http.request.host}
         }

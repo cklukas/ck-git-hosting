@@ -261,25 +261,22 @@ std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, s
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
     return ec == std::errc{} && end == s.data() + s.size();
   };
-  if (total_size == 0) {
-    return HttpByteRange{0, 0, false};
-  }
   if (left.empty()) {
     std::uint64_t suffix = 0;
     if (!parseUint(right, suffix)) return std::nullopt;
-    if (suffix == 0) return HttpByteRange{0, 0, false};
+    if (total_size == 0 || suffix == 0) return HttpByteRange{0, 0, false};
     const std::uint64_t len = std::min(suffix, total_size);
     return HttpByteRange{total_size - len, total_size - 1, true};
   }
   std::uint64_t start = 0;
   if (!parseUint(left, start)) return std::nullopt;
-  if (start >= total_size) return HttpByteRange{0, 0, false};
-  std::uint64_t end = total_size - 1;
+  std::uint64_t end = total_size > 0 ? total_size - 1 : 0;
   if (!right.empty()) {
     if (!parseUint(right, end)) return std::nullopt;
-    if (end < start) return HttpByteRange{0, 0, false};
-    if (end >= total_size) end = total_size - 1;
+    if (end < start) return std::nullopt;
   }
+  if (total_size == 0 || start >= total_size) return HttpByteRange{0, 0, false};
+  if (end >= total_size) end = total_size - 1;
   return HttpByteRange{start, end, true};
 }
 

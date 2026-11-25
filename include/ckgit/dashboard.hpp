@@ -12,6 +12,9 @@ struct DashboardResponse {
   std::string body;
   std::string content_type{"text/html; charset=utf-8"};
   bool raw{false};
+  // True when a raw download (e.g. /archive/<branch>.tar.gz) resolves a mutable
+  // ref and must revalidate via ETag instead of advertising immutable caching.
+  bool mutable_raw{false};
   std::string filename;
   std::string location;
   // Optional Content-Security-Policy override. Empty keeps the default strict

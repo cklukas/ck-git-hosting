@@ -835,7 +835,9 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
       filename += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' ? c : '_';
     }
     if (filename.empty()) filename = "download";
-    headers += "Content-Disposition: attachment; filename=\"" + filename + "\"\r\nCache-Control: public, max-age=31536000, immutable\r\n";
+    headers += "Content-Disposition: attachment; filename=\"" + filename + "\"\r\n";
+    headers += response.mutable_raw ? "Cache-Control: private, no-cache\r\n"
+                                    : "Cache-Control: public, max-age=31536000, immutable\r\n";
   } else if (!response.etag.empty()) {
     headers += "Cache-Control: private, no-cache\r\n";
   } else {
@@ -1283,6 +1285,7 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
           if (archived.output_truncated) throw ckgit::WebError(413, "Archive exceeds the 64 MiB download limit.");
           if (archived.exit_code != 0) throw ckgit::WebError(503, "Archive could not be generated.");
           response.raw = true;
+          response.mutable_raw = !ckgit::isObjectId(route.ref);
           response.content_type = route.path == "tar.gz" ? "application/gzip" : "application/x-tar";
           response.filename = route.project + "-" + short_id + "." + route.path;
           response.body = archived.output;

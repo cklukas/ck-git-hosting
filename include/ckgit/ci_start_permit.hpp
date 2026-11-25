@@ -41,4 +41,15 @@ void consumeCiDependencyStartPermit(
     const CiDependencyStartPermit& permit,
     std::uint64_t now_epoch_seconds = 0);
 
+// Verifies that a dependency-permit-v1 for this exact job, active lease token,
+// attempt, and lock digest was durably issued and consumed before accepting
+// uploaded outputs or a successful completion from a runner.
+// Throws std::runtime_error if no matching consumed permit exists.
+void verifyConsumedCiDependencyStartPermit(
+    const std::filesystem::path& state_root,
+    std::string_view job_id,
+    std::string_view lease_token,
+    unsigned attempt,
+    std::string_view expected_lock_sha256);
+
 }  // namespace ckgit

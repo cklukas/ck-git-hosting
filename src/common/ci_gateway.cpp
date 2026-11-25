@@ -297,6 +297,11 @@ int put(const ServerConfig& config, const std::string& runner, const CiRunnerCom
   const std::optional<CiUploadKind> kind = ciUploadKindFromName(command.kind);
   if (!kind.has_value()) return refuse(out, "unknown upload kind");
   try {
+    if (!claim->job.dependency_lock_sha256.empty()) {
+      verifyConsumedCiDependencyStartPermit(
+          stateRoot(config), claim->job.job_id, command.token, claim->job.attempt,
+          claim->job.dependency_lock_sha256);
+    }
     const std::string chunk = readBounded(in, kMaximumCiUploadChunkBytes);
     if (!renewCiLease(stateRoot(config), command.job_id, command.token, leaseSeconds(config))) {
       return refuse(out, "lease-lost");
@@ -321,6 +326,10 @@ int finish(const ServerConfig& config, const std::string& runner, const CiRunner
   const CiJobRequest& job = claim->job;
   try {
     const CiFinishReport report = parseCiFinishReport(readBounded(in, kMaximumCiFinishPayloadBytes));
+    if (!job.dependency_lock_sha256.empty() && report.status == CiRunStatus::Success) {
+      verifyConsumedCiDependencyStartPermit(
+          state, job.job_id, command.token, job.attempt, job.dependency_lock_sha256);
+    }
     CiRunRecord record;
     if (std::optional<CiRunRecord> existing = loadCiRun(state, job.project_name, job.job_id)) record = *existing;
     record.run_id = job.job_id;
@@ -650,6 +659,11 @@ int stream(const ServerConfig& config, const std::string& runner, const CiRunner
 }
 
 int startPermit(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int out) {
+  const std::optional<CiClaim> claim = heldClaim(config, runner, command);
+  if (!claim.has_value()) {
+    writeAll(out, "lease-lost\n");
+    return 0;
+  }
   const auto permit = issueCiDependencyStartPermit(
       stateRoot(config), runner, command.job_id, command.token,
       command.sha256, command.platform, command.architecture);
