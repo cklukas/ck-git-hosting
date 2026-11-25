@@ -225,6 +225,35 @@ void testRouterMarkdown() {
           parseQueryParameter(req_search->query_string, "ref") == "heads/main" &&
           parseQueryParameter(req_search->query_string, "q") == "hello world",
           "HTTP request preserves query string for search form redirect");
+
+    // FEAT-05: archive route, HTTP byte range parsing, keep-alive detection
+    const auto arch_gz = parseHttpRoute(project + "archive/heads/main.tar.gz");
+    check(arch_gz.kind == RouteKind::kArchive && arch_gz.ref == "heads/main" && arch_gz.path == "tar.gz",
+          "archive .tar.gz route parses ref and format");
+    const auto arch_tar = parseHttpRoute(project + "archive/" + sha + ".tar");
+    check(arch_tar.kind == RouteKind::kArchive && arch_tar.ref == sha && arch_tar.path == "tar",
+          "archive .tar route parses commit OID and format");
+    check(parseHttpRoute(project + "archive/main.zip").kind == RouteKind::kNotFound &&
+          parseHttpRoute(project + "archive/.tar.gz").kind == RouteKind::kNotFound,
+          "unsupported archive formats and empty refs rejected");
+
+    const auto r1 = parseHttpByteRange("bytes=0-9", 100);
+    check(r1.has_value() && r1->satisfiable && r1->start == 0 && r1->end == 9, "basic byte range");
+    const auto r2 = parseHttpByteRange("bytes=50-", 100);
+    check(r2.has_value() && r2->satisfiable && r2->start == 50 && r2->end == 99, "open-ended byte range");
+    const auto r3 = parseHttpByteRange("bytes=-10", 100);
+    check(r3.has_value() && r3->satisfiable && r3->start == 90 && r3->end == 99, "suffix byte range");
+    const auto r4 = parseHttpByteRange("bytes=90-500", 100);
+    check(r4.has_value() && r4->satisfiable && r4->start == 90 && r4->end == 99, "clamped end byte range");
+    const auto r5 = parseHttpByteRange("bytes=100-110", 100);
+    check(r5.has_value() && !r5->satisfiable, "out-of-bounds byte range is unsatisfiable (416)");
+    const auto r6 = parseHttpByteRange("bytes=0-1, 4-5", 100);
+    check(!r6.has_value(), "multi-range falls back to full 200 OK");
+    const auto req_ka = parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n");
+    check(req_ka.has_value() && req_ka->range == "bytes=0-4" && httpKeepAliveRequested(*req_ka),
+          "HTTP/1.1 defaults to keep-alive and captures Range header");
+    const auto req_close = parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    check(req_close.has_value() && !httpKeepAliveRequested(*req_close), "Connection: close disables keep-alive");
   }
 
   const auto formatting = renderMarkdown("# Hello, world!\n\nA *small* **bold** ***both*** and `a < b` paragraph.  \nNext\\\nline.\n\n---\n\n# Hello, world!\n", root_context);

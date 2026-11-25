@@ -166,6 +166,18 @@ bool streamCurrentPage(const fs::path& pages_root, std::string_view project,
   return streamSiteFile(base / "versions" / *version, path, cap, *version, begin, chunk);
 }
 
+bool streamCurrentPageRange(
+    const fs::path& pages_root, std::string_view project,
+    std::string_view path, std::uintmax_t cap,
+    const std::function<bool(const PageFileMeta&, std::uintmax_t* offset, std::uintmax_t* length)>& begin,
+    const std::function<bool(std::string_view)>& chunk) {
+  if (!isValidProjectName(project)) return false;
+  const fs::path base = pages_root / std::string(project);
+  const std::optional<std::string> version = readCurrent(base);
+  if (!version.has_value()) return false;
+  return streamSiteFileRange(base / "versions" / *version, path, cap, *version, begin, chunk);
+}
+
 void removeProjectPages(const fs::path& pages_root, std::string_view project) {
   if (!isValidProjectName(project)) fail("invalid project name for pages removal");
   std::error_code error;

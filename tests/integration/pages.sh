@@ -40,7 +40,7 @@ pages: { path: public }
 jobs:
   - name: site
     steps:
-      - run: mkdir -p public/sub public/_ckdocs-mermaid && printf hello-pages > public/index.html && printf body-css > public/style.css && printf sub-page > public/sub/index.html && printf '<svg/>' > public/_ckdocs-mermaid/deadbeef.svg && printf pngdata > 'public/photo (1).PNG' && printf cafe > 'public/café.html'
+      - run: mkdir -p public/sub public/_ckdocs-mermaid && printf hello-pages > public/index.html && printf 'custom-missing-page' > public/404.html && printf body-css > public/style.css && printf sub-page > public/sub/index.html && printf '<svg/>' > public/_ckdocs-mermaid/deadbeef.svg && printf pngdata > 'public/photo (1).PNG' && printf cafe > 'public/café.html'
 YML
 git -C "$work" add -A
 git -C "$work" -c user.email=t@example.invalid -c user.name=Test commit -q -m site
@@ -121,5 +121,24 @@ grep -q '^HTTP/1.1 405 ' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; f
 grep -iq '^Allow: GET, HEAD' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "405 missing Allow header"; }
 code=$(curl --http1.0 --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' "$base/demo/" || true)
 [ "$code" = "200" ] || fail "HTTP/1.0 request was rejected (got $code)"
+
+# FEAT-05: HTTP Range (206 Partial Content / 416 Range Not Satisfiable), keep-alive, and custom 404.html.
+curl --path-as-is --max-time 4 --silent -H 'Range: bytes=0-4' -D "$test_root/range206.hdr" -o "$test_root/range206.body" "$base/demo/" || fail "curl range 206"
+grep -q '^HTTP/1.1 206 Partial Content' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "Range did not return 206"; }
+grep -iq '^Content-Range: bytes 0-4/11' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "206 Content-Range wrong"; }
+grep -iq '^Accept-Ranges: bytes' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "206 missing Accept-Ranges"; }
+[ "$(cat "$test_root/range206.body")" = "hello" ] || fail "206 body wrong: $(cat "$test_root/range206.body")"
+
+curl --path-as-is --max-time 4 --silent -H 'Range: bytes=99-120' -D "$test_root/range416.hdr" -o /dev/null "$base/demo/" || true
+grep -q '^HTTP/1.1 416 Range Not Satisfiable' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "out-of-bounds Range did not return 416"; }
+grep -iq '^Content-Range: bytes \*/11' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "416 Content-Range wrong"; }
+
+curl --path-as-is --max-time 4 --silent -D "$test_root/c404.hdr" -o "$test_root/c404.body" "$base/demo/does-not-exist.html" || true
+grep -q '^HTTP/1.1 404 Not Found' "$test_root/c404.hdr" || { cat "$test_root/c404.hdr"; fail "custom 404.html did not keep 404 status"; }
+grep -q 'custom-missing-page' "$test_root/c404.body" || { cat "$test_root/c404.body"; fail "custom 404.html body not served"; }
+
+# Keep-alive: two requests served over a single TCP connection (1 connect for the first, 0 new connects for the second).
+ka_conn=$(curl --path-as-is --max-time 4 --silent -w '%{num_connects} ' -o /dev/null "$base/demo/" -o /dev/null "$base/demo/style.css")
+[ "$ka_conn" = "1 0 " ] || fail "keep-alive did not reuse TCP connection (connects='$ka_conn')"
 
 echo "pages integration OK"

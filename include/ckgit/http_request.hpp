@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,7 +39,28 @@ struct HttpRequest {
   // Optional raw query string (without the leading '?') preserved for routes
   // that redirect GET search forms to canonical path-only routes.
   std::string query_string;
+  // Optional HTTP Range header (e.g. "bytes=0-1023") for 206 Partial Content.
+  std::string range;
+  // Optional Connection header value for HTTP/1.1 keep-alive handling.
+  std::string connection;
+  bool http10 = false;
 };
+
+struct HttpByteRange {
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;  // inclusive
+  bool satisfiable = false;
+};
+
+// Parses a single RFC 9110 §14.1.2 byte range ("bytes=start-end", "bytes=start-",
+// or "bytes=-suffix") against `total_size`. Returns std::nullopt when the header
+// is absent, not a bytes unit, syntactically malformed, or a multi-range list
+// (allowing callers to fall back to a full 200 OK). Returns satisfiable=false
+// for an unsatisfiable single byte range (-> 416 Range Not Satisfiable).
+std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, std::uint64_t total_size);
+
+// True when the client requested (or defaulted to, under HTTP/1.1) connection reuse.
+bool httpKeepAliveRequested(const HttpRequest& request);
 
 // Parses the complete header block for the deliberately small, one-request
 // HTTP/1.1 or HTTP/1.0 surface. Only a bodyless GET, HEAD, or POST request is

@@ -172,6 +172,8 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
   std::string last_event_id;
   std::string host;
   std::string if_none_match;
+  std::string range;
+  std::string connection;
   std::size_t header_count = 0;
   for (std::size_t position = request_line_end + 2; position < request.size() - 2;) {
     const std::size_t line_end = request.find("\r\n", position);
@@ -223,13 +225,80 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
         if (!if_none_match.empty()) if_none_match += ", ";
         if_none_match.append(value);
       }
+    } else if (equalsIgnoreCase(name, "range")) {
+      if (range.empty() && !value.empty()) {
+        range = std::string(value);
+      }
+    } else if (equalsIgnoreCase(name, "connection")) {
+      if (!value.empty()) {
+        if (!connection.empty()) connection += ", ";
+        connection.append(value);
+      }
     }
     position = line_end + 2;
   }
   if (!http10 && !host_seen) {
     return std::nullopt;
   }
-  return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match, std::move(query_string)};
+  return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match,
+                     std::move(query_string), std::move(range), std::move(connection), http10};
+}
+
+std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, std::uint64_t total_size) {
+  range_header = trimOptionalWhitespace(range_header);
+  if (range_header.size() < 7) return std::nullopt;
+  if (!equalsIgnoreCase(range_header.substr(0, 6), "bytes=")) return std::nullopt;
+  const std::string_view spec = trimOptionalWhitespace(range_header.substr(6));
+  if (spec.empty() || spec.find(',') != std::string_view::npos) return std::nullopt;
+  const std::size_t dash = spec.find('-');
+  if (dash == std::string_view::npos || spec.find('-', dash + 1) != std::string_view::npos) return std::nullopt;
+  const std::string_view left = spec.substr(0, dash);
+  const std::string_view right = spec.substr(dash + 1);
+  if (left.empty() && right.empty()) return std::nullopt;
+  const auto parseUint = [](std::string_view s, std::uint64_t& out) -> bool {
+    if (s.empty() || s.size() > 20) return false;
+    for (const unsigned char c : s) if (c < '0' || c > '9') return false;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+    return ec == std::errc{} && end == s.data() + s.size();
+  };
+  if (total_size == 0) {
+    return HttpByteRange{0, 0, false};
+  }
+  if (left.empty()) {
+    std::uint64_t suffix = 0;
+    if (!parseUint(right, suffix)) return std::nullopt;
+    if (suffix == 0) return HttpByteRange{0, 0, false};
+    const std::uint64_t len = std::min(suffix, total_size);
+    return HttpByteRange{total_size - len, total_size - 1, true};
+  }
+  std::uint64_t start = 0;
+  if (!parseUint(left, start)) return std::nullopt;
+  if (start >= total_size) return HttpByteRange{0, 0, false};
+  std::uint64_t end = total_size - 1;
+  if (!right.empty()) {
+    if (!parseUint(right, end)) return std::nullopt;
+    if (end < start) return HttpByteRange{0, 0, false};
+    if (end >= total_size) end = total_size - 1;
+  }
+  return HttpByteRange{start, end, true};
+}
+
+bool httpKeepAliveRequested(const HttpRequest& request) {
+  bool saw_close = false;
+  bool saw_keep_alive = false;
+  std::string_view header = request.connection;
+  std::size_t pos = 0;
+  while (pos < header.size()) {
+    const std::size_t comma = header.find(',', pos);
+    const std::string_view token = trimOptionalWhitespace(
+        header.substr(pos, comma == std::string_view::npos ? header.size() - pos : comma - pos));
+    if (equalsIgnoreCase(token, "close")) saw_close = true;
+    else if (equalsIgnoreCase(token, "keep-alive")) saw_keep_alive = true;
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  if (saw_close) return false;
+  return request.http10 ? saw_keep_alive : true;
 }
 
 bool httpEtagMatches(std::string_view if_none_match, std::string_view etag) {

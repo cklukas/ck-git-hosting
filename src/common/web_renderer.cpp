@@ -221,7 +221,9 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
     body += "</div>";
   }
   if (isObjectId(context.commit_id))
-    body += "<p><a href=\"" + htmlEscape(sourceUrl(project.name, "overview", context.commit_id)) + "\">Permalink</a>" +
+    body += "<p><a href=\"" + htmlEscape(sourceUrl(project.name, "overview", context.commit_id)) + "\">Permalink</a> · "
+            "<a href=\"" + htmlEscape("/project/" + project.name + "/archive/" + encodePathSegment(context.commit_id) + ".tar.gz") +
+            "\">Download .tar.gz</a>" +
         (project.valid_head && !project.default_branch.empty() && context.ref != "heads/" + project.default_branch ?
             " · <a href=\"" + htmlEscape(sourceUrl(project.name, "overview", "heads/" + project.default_branch)) + "\">Latest default branch</a>" : "") + "</p>";
   if (project.indexing) body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>";

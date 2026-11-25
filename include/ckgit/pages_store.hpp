@@ -81,6 +81,15 @@ bool streamCurrentPage(const std::filesystem::path& pages_root,
                        const std::function<bool(const PageFileMeta&)>& begin,
                        const std::function<bool(std::string_view)>& chunk);
 
+// Range-capable variant of streamCurrentPage: `begin` may adjust `*offset` and
+// `*length` to seek and stream only a byte sub-range for HTTP 206 Partial Content.
+bool streamCurrentPageRange(
+    const std::filesystem::path& pages_root,
+    std::string_view project, std::string_view path,
+    std::uintmax_t cap,
+    const std::function<bool(const PageFileMeta&, std::uintmax_t* offset, std::uintmax_t* length)>& begin,
+    const std::function<bool(std::string_view)>& chunk);
+
 // The traversal-safe half of readCurrentPage, taking the site directory
 // directly instead of a <pages_root>/<project>/current lookup: an already
 // percent-decoded request path, resolved the identical way (empty or a
@@ -96,6 +105,11 @@ bool streamSiteFile(const std::filesystem::path& site, std::string_view path, st
                     std::string_view version_tag,
                     const std::function<bool(const PageFileMeta&)>& begin,
                     const std::function<bool(std::string_view)>& chunk);
+bool streamSiteFileRange(
+    const std::filesystem::path& site, std::string_view path, std::uintmax_t cap,
+    std::string_view version_tag,
+    const std::function<bool(const PageFileMeta&, std::uintmax_t* offset, std::uintmax_t* length)>& begin,
+    const std::function<bool(std::string_view)>& chunk);
 
 // Percent-decodes an HTTP request target's path (the caller has already
 // split off any query string or fragment): %XX escapes only, rejecting a

@@ -297,4 +297,25 @@ while :; do
 done
 page /project/alpha
 grep -q 'Push refresh visible' "$test_root/body"
+
+# FEAT-05: ref tarball archive download + Range 206 support
+curl --path-as-is --max-time 6 --silent --show-error -D "$test_root/arch.hdr" \
+  -o "$test_root/arch.tar.gz" "$base_url/project/alpha/archive/heads/main.tar.gz"
+grep -q '^HTTP/1.1 200 OK' "$test_root/arch.hdr"
+grep -iq '^Content-Type: application/gzip' "$test_root/arch.hdr"
+grep -iq '^Accept-Ranges: bytes' "$test_root/arch.hdr"
+tar -tzf "$test_root/arch.tar.gz" | grep -q 'README.md'
+curl --path-as-is --max-time 6 --silent --show-error -H 'Range: bytes=0-1' \
+  -D "$test_root/arch206.hdr" -o "$test_root/arch206.bin" "$base_url/project/alpha/archive/heads/main.tar.gz"
+grep -q '^HTTP/1.1 206 Partial Content' "$test_root/arch206.hdr"
+[ "$(wc -c < "$test_root/arch206.bin" | tr -d ' ')" = "2" ]
+
+# FEAT-04: search form GET ?ref=...&q=... redirects 303 to canonical /search/<ref>:<q>
+curl --path-as-is --max-time 4 --silent -D "$test_root/sredir.hdr" -o /dev/null \
+  "$base_url/project/alpha/search?ref=heads%2Fmain&q=engine"
+grep -q '^HTTP/1.1 303 See Other' "$test_root/sredir.hdr"
+grep -iq '^Location: /project/alpha/search/heads/main:engine' "$test_root/sredir.hdr"
+page '/project/alpha/search/heads/main:engine'
+grep -q 'src/internal/engine.cpp' "$test_root/body"
+
 echo 'dashboard integration test passed'

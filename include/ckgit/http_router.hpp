@@ -18,7 +18,7 @@ inline constexpr std::size_t kMaximumRoutePathDepth = 32;
 
 enum class RouteKind {
   kNotFound, kTable, kOverview, kCommits, kCommit, kTree, kBlob, kSource, kRaw,
-  kHistory, kBlame, kCompare, kSearch,
+  kHistory, kBlame, kCompare, kSearch, kArchive,
   kCalendar, kDay, kGraph, kCiRuns, kCiRun, kCiCancel, kCiLog, kCiLogStream, kCiArtifact, kReleases, kReleaseAsset,
   kCiRunners
 };

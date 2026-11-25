@@ -120,13 +120,34 @@ static TreeFile readTreeFileImpl(const std::filesystem::path& root, const std::v
     result.status = TreeFileStatus::TooLarge; return result;
   }
   if (read || sink) {
+    std::uintmax_t start_offset = 0;
+    std::uintmax_t read_length = result.size;
     if (read) result.content.resize(static_cast<std::size_t>(result.size));
-    if (sink && sink->begin) sink->begin(result.size);
+    if (sink && sink->begin_range) {
+      if (!sink->begin_range(result.size, &start_offset, &read_length)) {
+        result.status = TreeFileStatus::Ok;
+        return result;
+      }
+      if (start_offset > result.size || read_length > result.size - start_offset) {
+        result.status = TreeFileStatus::Unreadable;
+        return result;
+      }
+      if (start_offset > 0) {
+        LARGE_INTEGER dist{};
+        dist.QuadPart = static_cast<LONGLONG>(start_offset);
+        if (!SetFilePointerEx(directory.value, dist, nullptr, FILE_BEGIN)) {
+          result.status = TreeFileStatus::Unreadable;
+          return result;
+        }
+      }
+    } else if (sink && sink->begin) {
+      sink->begin(result.size);
+    }
     std::array<char, 65536> buffer;
     std::uintmax_t offset = 0;
-    while (offset < result.size) {
+    while (offset < read_length) {
       DWORD count = 0;
-      const auto chunk = static_cast<DWORD>(std::min<std::uintmax_t>(result.size - offset, buffer.size()));
+      const auto chunk = static_cast<DWORD>(std::min<std::uintmax_t>(read_length - offset, buffer.size()));
       char* target = read ? result.content.data() + static_cast<std::size_t>(offset) : buffer.data();
       if (!ReadFile(directory.value, target, chunk, &count, nullptr) || !count) {
         result.content.clear(); result.status = TreeFileStatus::Unreadable; return result;
@@ -167,12 +188,29 @@ static TreeFile readTreeFileImpl(const std::filesystem::path& root, const std::v
     return result;
   }
   if (read || sink) {
+    std::uintmax_t start_offset = 0;
+    std::uintmax_t read_length = result.size;
     if (read) result.content.resize(static_cast<std::size_t>(result.size));
-    if (sink && sink->begin) sink->begin(result.size);
+    if (sink && sink->begin_range) {
+      if (!sink->begin_range(result.size, &start_offset, &read_length)) {
+        result.status = TreeFileStatus::Ok;
+        return result;
+      }
+      if (start_offset > result.size || read_length > result.size - start_offset) {
+        result.status = TreeFileStatus::Unreadable;
+        return result;
+      }
+      if (start_offset > 0 && ::lseek(file.get(), static_cast<off_t>(start_offset), SEEK_SET) < 0) {
+        result.status = TreeFileStatus::Unreadable;
+        return result;
+      }
+    } else if (sink && sink->begin) {
+      sink->begin(result.size);
+    }
     std::array<char, 65536> buffer;
     std::uintmax_t done = 0;
-    while (done < result.size) {
-      const auto chunk = static_cast<std::size_t>(std::min<std::uintmax_t>(result.size - done, buffer.size()));
+    while (done < read_length) {
+      const auto chunk = static_cast<std::size_t>(std::min<std::uintmax_t>(read_length - done, buffer.size()));
       char* target = read ? result.content.data() + static_cast<std::size_t>(done) : buffer.data();
       const auto count = ::read(file.get(), target, chunk);
       if (count < 0 && errno == EINTR) continue;

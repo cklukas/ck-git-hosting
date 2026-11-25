@@ -429,6 +429,26 @@ Route parseHttpRoute(std::string_view target) {
     route.query = *query;
     return route;
   }
+  if (operation == "archive") {
+    // /project/<id>/archive/<ref>.tar.gz or /project/<id>/archive/<ref>.tar
+    std::string_view format;
+    std::string_view ref_part;
+    if (target.ends_with(".tar.gz") && target.size() > 7) {
+      format = "tar.gz";
+      ref_part = target.substr(0, target.size() - 7);
+    } else if (target.ends_with(".tar") && target.size() > 4) {
+      format = "tar";
+      ref_part = target.substr(0, target.size() - 4);
+    } else {
+      return {};
+    }
+    const auto ref = decodePathSegment(ref_part);
+    if (!ref || !validRef(*ref)) return {};
+    route.kind = RouteKind::kArchive;
+    route.ref = *ref;
+    route.path = std::string(format);
+    return route;
+  }
   // Git refs may themselves end in /YYYY/MM or /before/<object> or /after/<object>.
   // An explicit colon separates those ref names from an optional calendar/paging suffix.
   // Existing unambiguous routes retain their original spelling below.

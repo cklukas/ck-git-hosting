@@ -90,17 +90,31 @@ bool streamSiteFile(const fs::path& site, std::string_view path, std::uintmax_t 
                     std::string_view version_tag,
                     const std::function<bool(const PageFileMeta&)>& begin,
                     const std::function<bool(std::string_view)>& chunk) {
+  return streamSiteFileRange(
+      site, path, cap, version_tag,
+      [&](const PageFileMeta& meta, std::uintmax_t*, std::uintmax_t*) {
+        return !begin || begin(meta);
+      },
+      chunk);
+}
+
+bool streamSiteFileRange(
+    const fs::path& site, std::string_view path, std::uintmax_t cap,
+    std::string_view version_tag,
+    const std::function<bool(const PageFileMeta&, std::uintmax_t* offset, std::uintmax_t* length)>& begin,
+    const std::function<bool(std::string_view)>& chunk) {
   const auto components = splitSiteComponents(path);
   if (!components.has_value()) return false;
   const std::string content_type = pagesContentType(components->back());
   struct AbortStream {};
-  bool started = false;
   try {
     platform::TreeFileSink sink;
-    sink.begin = [&](std::uintmax_t size) {
-      started = true;
+    sink.begin_range = [&](std::uintmax_t size, std::uintmax_t* offset, std::uintmax_t* length) -> bool {
+      *offset = 0;
+      *length = size;
       const PageFileMeta meta{size, content_type, makeSiteEtag(version_tag, size)};
-      if (begin && !begin(meta)) throw AbortStream{};
+      if (begin && !begin(meta, offset, length)) return false;
+      return true;
     };
     sink.chunk = [&](std::string_view bytes) {
       if (chunk && !chunk(bytes)) throw AbortStream{};
@@ -108,7 +122,7 @@ bool streamSiteFile(const fs::path& site, std::string_view path, std::uintmax_t 
     const auto file = platform::streamTreeFile(site, *components, cap, false, sink);
     return file.status == platform::TreeFileStatus::Ok;
   } catch (const AbortStream&) {
-    return started;
+    return false;
   }
 }
 

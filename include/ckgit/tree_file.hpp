@@ -26,6 +26,10 @@ struct TreeFileSink {
   // Both callbacks refer to the same open handle, even if the path changes.
   std::function<void(std::uintmax_t)> begin;
   std::function<void(std::string_view)> chunk;
+  // Optional range-aware begin callback: receives total file size, may set
+  // *offset and *length to stream only [offset, offset + length). Returning
+  // false stops without reading any file bytes (for example on 304, HEAD, 416).
+  std::function<bool(std::uintmax_t size, std::uintmax_t* offset, std::uintmax_t* length)> begin_range = {};
 };
 // Like readTreeFile, but bounded-memory streaming for artifact archives.
 // content is empty; callbacks may throw to cancel, and handles are released.

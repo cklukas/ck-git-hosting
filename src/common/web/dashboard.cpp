@@ -594,6 +594,7 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
         renderSearchForm(project.name, ref) +
         "<span class=\"muted\">" + link(sourceUrl(project.name, context.section, id, route.path), "Permalink") + " · " +
         link(sourceUrl(project.name, "history", ref, route.path), "History") + " · " +
+        link("/project/" + project.name + "/archive/" + encodePathSegment(id) + ".tar.gz", "Download .tar.gz") + " · " +
         link(sourceUrl(project.name, "commit", id), id.substr(0, 8)) + "</span></div>" +
         breadcrumbs(project, ref, route.path) + "<p>" + link("#file-preview", "Jump to file") + "</p><div class=\"browser\">"
         "<input class=\"tree-switch\" type=\"checkbox\" id=\"show-files\"><label class=\"tree-toggle\" for=\"show-files\">"
