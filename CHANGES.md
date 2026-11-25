@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased (v1.0.0 work packages · FEAT-01–FEAT-12)
+## 1.0.0 — 2026-11-25
 
 ### Web Dashboard & Pages
 
@@ -16,7 +16,8 @@
 ### Server Scale, Operations & CLI
 
 - Persisted `ProjectIndex` snapshots under `<state_root>/projects/<name>/index.ini` (+ `readme.md`)
-  for zero-placeholder cold starts with automatic fallback on corrupt/future snapshots.
+  for zero-placeholder cold starts and zero-`git`-spawn sweeps on unchanged repositories, with
+  automatic fallback on corrupt/future snapshots.
 - Added `ckgit-admin doctor [--json]`, `ckgit-admin ci prune`, `ckgit-admin trash purge`,
   `ckgit-admin keys (list|audit) [--json]`, `ckgit-admin (trash list|runner list|ci runs) --json`,
   and hardened TLS reverse-proxy templates under `deploy/caddy/` and `deploy/nginx/`.
@@ -36,6 +37,14 @@
   and `-ExpectedLicenseSha256`.
 - Added frozen `v1.0` config, on-disk state, and wire protocol compatibility corpus under
   `tests/fixtures/v1_0_state/` verified by `tests/unit/v1_compatibility_tests.cpp`.
+
+### Security, Reliability & Audit Hardening
+
+- Closed all 95 audit findings across security/sandboxing (`SEC-01`–`SEC-06`), backup/recovery/stores
+  (`BKP-01`–`BKP-06`), CI scaling and cross-OS runners (`CI-01`–`CI-19`), HTTP servers/SSE/Markdown/
+  highlighter/dashboard (`WEB-01`–`WEB-23`), client/admin/SSH/process spawning (`CLI-01`–`CLI-14`),
+  `ckdocs` (`CKD-01`–`CKD-15`), and public documentation (`DOC-01`–`DOC-12`), including onboarding
+  `quickstart.md` and `troubleshooting.md` guides.
 
 ## 0.11.0 — 2026-11-16
 
