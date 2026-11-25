@@ -581,4 +581,28 @@ bool isProjectCiEnabled(const std::filesystem::path& state_root, std::string_vie
 // is deleted so no orphaned CI state is left behind.
 void removeProjectCi(const std::filesystem::path& state_root, std::string_view project_name);
 
+// Explicit operator pruning of terminal CI runs and ephemeral artifacts (WP6).
+// Safety invariants: never prunes Pending/Running runs or runs referenced by a
+// durable release record under state/releases/<project>/<tag>/release.ini.
+struct CiPruneOptions {
+  std::optional<std::size_t> keep_runs = 50;
+  std::optional<std::uint64_t> keep_days;
+  bool artifacts_only = false;
+  bool dry_run = false;
+  std::uint64_t now_epoch_seconds = 0;  // 0 = current wall-clock time
+};
+
+struct CiPruneResult {
+  std::size_t runs_removed = 0;
+  std::size_t artifacts_removed = 0;
+  std::uint64_t bytes_reclaimed = 0;
+  std::size_t preserved_active = 0;
+  std::size_t preserved_release = 0;
+  std::vector<std::string> affected_runs;
+};
+
+CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
+                          std::optional<std::string_view> project_name,
+                          const CiPruneOptions& options);
+
 }  // namespace ckgit

@@ -1,0 +1,56 @@
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Example hardened Caddy reverse-proxy configuration for ck-git-hosting.
+# Terminates TLS automatically via Let's Encrypt / internal ACME and proxies
+# the read-only web dashboard (ck-git-hostingd) and Pages (ck-pagesd) on
+# distinct origins so project-generated Pages JavaScript never shares an origin
+# with the dashboard.
+
+git.example.org {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Frame-Options "DENY"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    # Live CI log Server-Sent Events require unbuffered flushing.
+    @sse path_regexp sse ^/project/[^/]+/ci/[^/]+/[0-9]+\.stream$
+    handle @sse {
+        reverse_proxy 127.0.0.1:8420 {
+            flush_interval -1
+            header_up Host {http.request.host}
+        }
+    }
+
+    # Refuse public POST requests to loopback-only CI cancel unless restricted
+    # by your own reverse-proxy authentication layer.
+    @cancel method POST
+    handle @cancel {
+        respond "Forbidden" 403
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8420 {
+            header_up Host {http.request.host}
+        }
+    }
+}
+
+# Separate origin for project-published static sites (ck-pagesd).
+pages.example.org {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    reverse_proxy 127.0.0.1:8421 {
+        header_up Host {http.request.host}
+    }
+}

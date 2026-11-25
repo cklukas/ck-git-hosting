@@ -488,5 +488,38 @@ void testProjectIndex() {
   });
   requireIndex(mt_summary.refs_truncated && mt_summary.refs.size() == ckgit::kProjectIndexRefLimit && has_main,
                ">500 tags never evict default branch main from displayed refs");
+
+  // FEAT-06 (WP5): persisted ProjectIndex snapshots under state/projects/<name>/index.ini
+  {
+    const auto ini_path = fixture.state / "projects" / "many-tags" / "index.ini";
+    requireIndex(std::filesystem::exists(ini_path), "sweep persists index.ini under state/projects/<name>/");
+    // Cold-start preload: a brand new ProjectIndex immediately serves non-indexing data before any sweep()!
+    ckgit::ProjectIndex preloaded(fixture.repos, fixture.state);
+    const auto pre_summary = requireProject(preloaded, "many-tags");
+    requireIndex(!pre_summary.indexing && pre_summary.index_error.empty() &&
+                 pre_summary.head_id == mt_summary.head_id &&
+                 pre_summary.branch_count == mt_summary.branch_count &&
+                 pre_summary.tag_count == mt_summary.tag_count &&
+                 pre_summary.generated_epoch_seconds == mt_summary.generated_epoch_seconds,
+                 "cold-start preload loads complete summary from index.ini without placeholders");
+    // Steady sweep preserves generation timestamp without rebuilding when refs_fingerprint matches.
+    preloaded.sweep();
+    const auto after_noop = requireProject(preloaded, "many-tags");
+    requireIndex(after_noop.generated_epoch_seconds == mt_summary.generated_epoch_seconds,
+                 "unchanged refs skip rebuild on sweep");
+    // Corrupt / unsupported schema_version index.ini gracefully falls back to placeholder and rebuilds.
+    {
+      std::ofstream corrupt(ini_path, std::ios::binary | std::ios::trunc);
+      corrupt << "schema_version=99\nbogus=1\n";
+    }
+    ckgit::ProjectIndex recovered(fixture.repos, fixture.state);
+    const auto before_rebuild = requireProject(recovered, "many-tags");
+    requireIndex(before_rebuild.indexing, "corrupt/future-schema index.ini falls back to placeholder");
+    recovered.sweep();
+    const auto rebuilt = requireProject(recovered, "many-tags");
+    requireIndex(!rebuilt.indexing && rebuilt.head_id == mt_summary.head_id,
+                 "sweep rebuilds and re-persists after corrupt index.ini");
+  }
+
   testRefreshPriority();
 }

@@ -743,6 +743,80 @@ void testRemoveProjectCiPurgesStandaloneAndDependencies() {
           "unrelated project's queued job is preserved");
 }
 
+void testPruneCiRuns() {
+  StoreFixture fixture;
+  const std::string sha(40, 'a');
+  const auto makeRun = [&](const std::string& id, const std::string& ref, ckgit::CiRunStatus status,
+                           std::uint64_t ts, bool with_artifact) {
+    ckgit::CiRunRecord rec;
+    rec.run_id = id;
+    rec.project_name = "demo";
+    rec.ref = ref;
+    rec.commit_id = sha;
+    rec.status = status;
+    rec.started_epoch_seconds = ts;
+    rec.finished_epoch_seconds = ckgit::ciRunStatusIsActive(status) ? 0 : ts + 5;
+    ckgit::writeCiRunRecord(fixture.state, rec);
+    if (with_artifact) {
+      const auto art_dir = ckgit::prepareCiArtifactDirectory(fixture.state, "demo", id);
+      std::ofstream(art_dir / "build.tar", std::ios::binary) << "artifactdata";
+      ckgit::CiArtifactRecord art;
+      art.name = "build";
+      art.bytes = 12;
+      art.sha256 = std::string(64, '0');
+      art.created_epoch_seconds = ts;
+      art.expires_epoch_seconds = ts + 86400;
+      ckgit::writeCiArtifactRecord(fixture.state, "demo", id, art);
+    }
+  };
+  makeRun("20260101T000001Z-0001", "refs/heads/main", ckgit::CiRunStatus::Success, 1000, true);
+  makeRun("20260102T000001Z-0002", "refs/tags/v1.0.0", ckgit::CiRunStatus::Success, 2000, true);  // release-backed
+  makeRun("20260103T000001Z-0003", "refs/heads/main", ckgit::CiRunStatus::Failure, 3000, true);
+  makeRun("20260104T000001Z-0004", "refs/heads/main", ckgit::CiRunStatus::Success, 4000, true);
+  makeRun("20260105T000001Z-0005", "refs/heads/main", ckgit::CiRunStatus::Running, 5000, false); // active
+
+  ckgit::prepareCiReleaseDirectory(fixture.state, "demo", "v1.0.0");
+  ckgit::CiReleaseRecord rel;
+  rel.tag = "v1.0.0";
+  rel.commit_id = sha;
+  rel.created_epoch_seconds = 2010;
+  ckgit::writeCiReleaseRecord(fixture.state, "demo", rel);
+
+  // Dry run mutates nothing
+  ckgit::CiPruneOptions dry;
+  dry.keep_runs = 1;
+  dry.dry_run = true;
+  dry.now_epoch_seconds = 10000;
+  const auto preview = ckgit::pruneCiRuns(fixture.state, std::string_view("demo"), dry);
+  require(preview.runs_removed == 2 && preview.preserved_active == 1 && preview.preserved_release == 1,
+          "dry run identifies 2 prunable terminal runs while preserving active and release-backed runs");
+  require(ckgit::loadCiRun(fixture.state, "demo", "20260101T000001Z-0001").has_value(),
+          "dry run mutates nothing on disk");
+
+  // Artifacts-only prune removes ephemeral artifacts but preserves run.ini
+  ckgit::CiPruneOptions art_opts = dry;
+  art_opts.dry_run = false;
+  art_opts.artifacts_only = true;
+  const auto art_res = ckgit::pruneCiRuns(fixture.state, std::string_view("demo"), art_opts);
+  require(art_res.artifacts_removed == 2 && art_res.runs_removed == 0,
+          "artifacts-only prune strips only ephemeral artifacts from older terminal runs");
+  require(ckgit::loadCiRun(fixture.state, "demo", "20260101T000001Z-0001").has_value() &&
+          !ckgit::readCiArtifact(fixture.state, "demo", "20260101T000001Z-0001", "build", 1024).has_value(),
+          "run.ini preserved while artifact removed");
+
+  // Full prune removes oldest 2 terminal runs, preserves newest terminal + active + release-backed
+  ckgit::CiPruneOptions full_opts = dry;
+  full_opts.dry_run = false;
+  const auto full_res = ckgit::pruneCiRuns(fixture.state, std::string_view("demo"), full_opts);
+  require(full_res.runs_removed == 2, "full prune removes 2 oldest terminal runs");
+  require(!ckgit::loadCiRun(fixture.state, "demo", "20260101T000001Z-0001").has_value() &&
+          !ckgit::loadCiRun(fixture.state, "demo", "20260103T000001Z-0003").has_value() &&
+          ckgit::loadCiRun(fixture.state, "demo", "20260102T000001Z-0002").has_value() &&
+          ckgit::loadCiRun(fixture.state, "demo", "20260104T000001Z-0004").has_value() &&
+          ckgit::loadCiRun(fixture.state, "demo", "20260105T000001Z-0005").has_value(),
+          "release-backed, active, and newest terminal runs are all preserved");
+}
+
 }  // namespace
 
 void testCiStore() {
@@ -769,4 +843,5 @@ void testCiStore() {
   testCancelMarkerLifecycle();
   testLogChunkTailing();
   testRemoveProjectCiPurgesStandaloneAndDependencies();
+  testPruneCiRuns();
 }

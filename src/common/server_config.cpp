@@ -150,19 +150,25 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         }
         config.ci_max_log_bytes = number;
       }
-    } else if (key == "ci_artifact_retention_days" || key == "ci_artifact_max_retention_days" ||
+    } else if (key == "ci_artifact_retention_days" || key == "ci_artifact_retain_days" ||
+               key == "ci_artifact_max_retention_days" ||
                key == "ci_artifact_max_bytes" || key == "ci_artifact_max_project_bytes" ||
-               key == "ci_artifact_max_total_bytes" || key == "ci_runs_keep" ||
+               key == "ci_artifact_max_total_bytes" || key == "ci_runs_keep" || key == "ci_retain_runs" ||
                key == "ci_cleanup_interval_seconds" || key == "pages_keep_versions") {
       unsigned long long number = 0;
       const auto [end, parse_error] = std::from_chars(value.data(), value.data() + value.size(), number);
       if (value.empty() || parse_error != std::errc{} || end != value.data() + value.size()) {
         configError(path, line_number, "expected a non-negative integer");
       }
-      if (key == "ci_artifact_retention_days" || key == "ci_artifact_max_retention_days") {
+      if (key == "ci_artifact_retention_days" || key == "ci_artifact_retain_days" ||
+          key == "ci_artifact_max_retention_days") {
         if (number < 1 || number > 3650) configError(path, line_number, "retention days must be 1 to 3650");
-        if (key == "ci_artifact_retention_days") config.ci_artifact_retention_days = static_cast<unsigned>(number);
-        else config.ci_artifact_max_retention_days = static_cast<unsigned>(number);
+        if (key == "ci_artifact_retention_days" || key == "ci_artifact_retain_days") {
+          if (config.ci_artifact_retention_days.has_value()) {
+            configError(path, line_number, "duplicate artifact retention days setting");
+          }
+          config.ci_artifact_retention_days = static_cast<unsigned>(number);
+        } else config.ci_artifact_max_retention_days = static_cast<unsigned>(number);
       } else if (key == "ci_artifact_max_bytes") {
         if (number < 1024) configError(path, line_number, "ci_artifact_max_bytes must be at least 1024");
         config.ci_artifact_max_bytes = number;
@@ -170,8 +176,11 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         config.ci_artifact_max_project_bytes = number;  // 0 disables the per-project budget
       } else if (key == "ci_artifact_max_total_bytes") {
         config.ci_artifact_max_total_bytes = number;  // 0 disables the global budget
-      } else if (key == "ci_runs_keep") {
+      } else if (key == "ci_runs_keep" || key == "ci_retain_runs") {
         if (number > 1000000) configError(path, line_number, "ci_runs_keep must be 0 to 1000000");
+        if (config.ci_runs_keep.has_value()) {
+          configError(path, line_number, "duplicate retained runs setting");
+        }
         config.ci_runs_keep = static_cast<unsigned>(number);
       } else if (key == "pages_keep_versions") {
         if (number < 1 || number > 1000) configError(path, line_number, "pages_keep_versions must be 1 to 1000");

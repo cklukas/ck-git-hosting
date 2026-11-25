@@ -126,6 +126,7 @@ COMMON_SOURCES := \
 	src/common/ref_status.cpp \
 	src/common/runtime_status.cpp \
 	src/common/server_config.cpp \
+	src/common/server_doctor.cpp \
 	src/common/server_identity.cpp \
 	src/common/ssh_command.cpp \
 	src/common/text.cpp \

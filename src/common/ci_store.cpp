@@ -2195,16 +2195,27 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     }
     std::sort(ids.begin(), ids.end(), std::greater<>());  // newest first
 
+    // Never prune a run referenced by a durable release under state/releases/<project>/.
+    std::set<std::pair<std::string, std::string>> release_tag_commits;
+    for (const auto& rel : loadReleases(root, project, 10000)) {
+      if (!rel.tag.empty() && !rel.commit_id.empty()) {
+        release_tag_commits.emplace("refs/tags/" + rel.tag, rel.commit_id);
+      }
+    }
+
     // Retention counts pushes, not their child jobs. Keep a workflow intact,
-    // and never remove an active run (including completed siblings it needs).
+    // and never remove an active run (including completed siblings it needs)
+    // or a run backing a durable release.
     std::map<std::string, std::vector<std::string>, std::greater<>> groups;
     std::map<std::string, std::string> group_of;
     std::set<std::string> active_groups;
+    std::set<std::string> release_groups;
     for (const auto& id : ids) {
       const auto record = loadCiRun(root, project, id);
       const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
       groups[group].push_back(id);
       group_of[id] = group;
+      if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
       if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
       const auto parent_dir = project_entry.path() / group;
       if (std::filesystem::exists(parent_dir / "workflow.ini") &&
@@ -2214,7 +2225,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
       std::set<std::string> removed_ids;
       std::size_t index = 0;
       for (const auto& [group, members] : groups) {
-        const bool retain = index++ < options.runs_keep || active_groups.count(group);
+        const bool retain = index++ < options.runs_keep || active_groups.count(group) || release_groups.count(group);
         if (retain) continue;
         for (const auto& id : members) {
           std::error_code remove_ec;
@@ -2595,6 +2606,178 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
       std::filesystem::remove_all(root / "ci" / "dependencies" / std::string(project_name), error);
     }
   }
+}
+
+CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
+                          std::optional<std::string_view> project_name,
+                          const CiPruneOptions& options) {
+  if (project_name.has_value() && !isValidProjectName(*project_name)) {
+    throw std::invalid_argument("invalid project name for CI prune");
+  }
+  CiPruneResult result;
+  const std::filesystem::path root = validatedMetadataRoot(state_root);
+  const std::uint64_t now =
+      options.now_epoch_seconds != 0 ? options.now_epoch_seconds
+                                     : static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+  const std::uint64_t age_cutoff =
+      (options.keep_days.has_value() && *options.keep_days > 0 && now > (*options.keep_days) * 86400ULL)
+          ? (now - (*options.keep_days) * 86400ULL)
+          : 0ULL;
+
+  Descriptor root_fd(openDir(root));
+  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+  Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
+  lockExclusive(spool_fd);
+
+  const std::filesystem::path runs_root = root / "ci" / "runs";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(runs_root, ec)) return result;
+
+  std::vector<std::string> target_projects;
+  if (project_name.has_value()) {
+    if (std::filesystem::is_directory(runs_root / std::string(*project_name), ec)) {
+      target_projects.emplace_back(*project_name);
+    }
+  } else {
+    for (const auto& entry : std::filesystem::directory_iterator(runs_root, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (entry.is_directory(ec) && !entry.is_symlink(ec) && isValidProjectName(name)) {
+        target_projects.push_back(name);
+      }
+    }
+    std::sort(target_projects.begin(), target_projects.end());
+  }
+
+  const auto treeSize = [](const std::filesystem::path& dir) -> std::uint64_t {
+    std::uint64_t total = 0;
+    std::error_code walk_ec;
+    for (std::filesystem::recursive_directory_iterator it(
+             dir, std::filesystem::directory_options::skip_permission_denied, walk_ec),
+         end;
+         it != end && !walk_ec; it.increment(walk_ec)) {
+      std::error_code file_ec;
+      if (!it->is_symlink(file_ec) && it->is_regular_file(file_ec)) {
+        const auto sz = it->file_size(file_ec);
+        if (!file_ec) total += static_cast<std::uint64_t>(sz);
+      }
+    }
+    return total;
+  };
+
+  for (const auto& project : target_projects) {
+    const std::filesystem::path proj_runs = runs_root / project;
+    std::vector<std::string> ids;
+    std::error_code list_ec;
+    for (const auto& run_entry : std::filesystem::directory_iterator(proj_runs, list_ec)) {
+      const std::string id = run_entry.path().filename().string();
+      if (run_entry.is_directory(list_ec) && !run_entry.is_symlink(list_ec) && isValidCiId(id)) {
+        ids.push_back(id);
+      }
+    }
+    std::sort(ids.begin(), ids.end(), std::greater<>());
+
+    std::set<std::pair<std::string, std::string>> release_tag_commits;
+    for (const auto& rel : loadReleases(root, project, 10000)) {
+      if (!rel.tag.empty() && !rel.commit_id.empty()) {
+        release_tag_commits.emplace("refs/tags/" + rel.tag, rel.commit_id);
+      }
+    }
+
+    std::map<std::string, std::vector<std::string>, std::greater<>> groups;
+    std::map<std::string, std::uint64_t> group_epoch;
+    std::set<std::string> active_groups;
+    std::set<std::string> release_groups;
+
+    for (const auto& id : ids) {
+      const auto record = loadCiRun(root, project, id);
+      const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
+      groups[group].push_back(id);
+      if (record) {
+        const std::uint64_t ts = record->finished_epoch_seconds != 0 ? record->finished_epoch_seconds
+                               : record->started_epoch_seconds != 0 ? record->started_epoch_seconds
+                                                                    : record->heartbeat_epoch_seconds;
+        group_epoch[group] = std::max(group_epoch[group], ts);
+      }
+      if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
+      if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
+      const auto parent_dir = proj_runs / group;
+      if (std::filesystem::exists(parent_dir / "workflow.ini", ec) &&
+          !std::filesystem::exists(parent_dir / "outputs-committed", ec)) {
+        active_groups.insert(group);
+      }
+    }
+
+    std::size_t terminal_rank = 0;
+    for (const auto& [group, members] : groups) {
+      if (active_groups.count(group)) {
+        ++result.preserved_active;
+        continue;
+      }
+      if (release_groups.count(group)) {
+        ++result.preserved_release;
+        continue;
+      }
+      const std::size_t rank = terminal_rank++;
+      const bool exceeds_keep_runs = options.keep_runs.has_value() && rank >= *options.keep_runs;
+      const bool exceeds_keep_days =
+          options.keep_days.has_value() &&
+          (*options.keep_days == 0 || (age_cutoff != 0 && group_epoch[group] != 0 && group_epoch[group] < age_cutoff));
+      if (!exceeds_keep_runs && !exceeds_keep_days) continue;
+
+      if (options.artifacts_only) {
+        for (const auto& id : members) {
+          const auto art_dir = proj_runs / id / "artifacts";
+          std::error_code art_ec;
+          if (!std::filesystem::is_directory(art_dir, art_ec)) continue;
+          bool any_in_run = false;
+          for (const auto& file : std::filesystem::directory_iterator(art_dir, art_ec)) {
+            const std::string fname = file.path().filename().string();
+            if (!endsWith(fname, ".ini")) continue;
+            const std::string base = fname.substr(0, fname.size() - 4);
+            std::ifstream in(file.path(), std::ios::binary);
+            if (!in) continue;
+            const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            try {
+              const CiArtifactRecord rec = parseArtifact(content);
+              if (rec.expires_epoch_seconds == 0) continue;  // durable artifact
+            } catch (const std::exception&) {
+            }
+            const auto tar_path = art_dir / (base + ".tar");
+            std::error_code sz_ec;
+            const std::uint64_t tar_sz =
+                std::filesystem::exists(tar_path, sz_ec) ? std::filesystem::file_size(tar_path, sz_ec) : 0;
+            const std::uint64_t ini_sz = std::filesystem::file_size(file.path(), sz_ec);
+            if (!options.dry_run) {
+              std::error_code rm_ec;
+              std::filesystem::remove(tar_path, rm_ec);
+              std::filesystem::remove(file.path(), rm_ec);
+            }
+            ++result.artifacts_removed;
+            result.bytes_reclaimed += tar_sz + ini_sz;
+            any_in_run = true;
+          }
+          if (any_in_run) result.affected_runs.push_back(project + "/" + id);
+        }
+      } else {
+        for (const auto& id : members) {
+          const auto run_dir = proj_runs / id;
+          const std::uint64_t bytes = treeSize(run_dir);
+          if (!options.dry_run) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(run_dir, rm_ec);
+          }
+          ++result.runs_removed;
+          result.bytes_reclaimed += bytes;
+          result.affected_runs.push_back(project + "/" + id);
+        }
+        if (!options.dry_run) {
+          std::error_code grp_ec;
+          std::filesystem::remove(root / "ci" / "groups" / (group + ".ini"), grp_ec);
+        }
+      }
+    }
+  }
+  return result;
 }
 
 }  // namespace ckgit

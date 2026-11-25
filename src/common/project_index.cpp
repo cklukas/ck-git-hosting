@@ -5,15 +5,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -21,6 +24,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "ckgit/metadata_store.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
@@ -420,6 +424,345 @@ void readReadme(ProjectSummary& summary, const Inspection& inspection) {
   }
 }
 
+// Fast filesystem ref fingerprint (HEAD + packed-refs + loose refs/heads & refs/tags)
+// so steady sweeps and cold restarts skip spawning git when refs have not changed.
+// Returns 0 when the repository uses a non-files ref backend (e.g. reftable) or
+// cannot be read directly, forcing the standard git for-each-ref check.
+std::uint64_t fsRefsFingerprint(const std::filesystem::path& repository) {
+  std::error_code ec;
+  if (std::filesystem::exists(repository / "reftable", ec)) {
+    return 0;
+  }
+  std::uint64_t hash = 14695981039346656037ULL;
+  const auto mix = [&hash](std::string_view bytes) {
+    for (const unsigned char b : bytes) {
+      hash ^= b;
+      hash *= 1099511628211ULL;
+    }
+  };
+  const auto readSmallFile = [](const std::filesystem::path& p, std::size_t cap, bool& ok) -> std::string {
+    ok = false;
+    const int fd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::size_t>(st.st_size) > cap) {
+      ::close(fd);
+      return {};
+    }
+    std::string out(static_cast<std::size_t>(st.st_size), '\0');
+    std::size_t done = 0;
+    while (done < out.size()) {
+      const ssize_t n = ::read(fd, out.data() + done, out.size() - done);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { ::close(fd); return {}; }
+      done += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    ok = true;
+    return out;
+  };
+
+  bool head_ok = false;
+  const std::string head = readSmallFile(repository / "HEAD", 4096, head_ok);
+  if (!head_ok) return 0;
+  mix("HEAD"); mix(std::string_view("\0", 1)); mix(head); mix(std::string_view("\0", 1));
+
+  const auto packed_path = repository / "packed-refs";
+  if (std::filesystem::exists(packed_path, ec)) {
+    bool packed_ok = false;
+    const std::string packed = readSmallFile(packed_path, 8 * 1024 * 1024, packed_ok);
+    if (!packed_ok) return 0;
+    mix("packed-refs"); mix(std::string_view("\0", 1)); mix(packed); mix(std::string_view("\0", 1));
+  }
+
+  std::vector<std::pair<std::string, std::filesystem::path>> loose;
+  for (const char* sub : {"heads", "tags"}) {
+    const auto base = repository / "refs" / sub;
+    if (!std::filesystem::is_directory(base, ec)) continue;
+    for (std::filesystem::recursive_directory_iterator it(base, ec), end; it != end && !ec; it.increment(ec)) {
+      std::error_code st_ec;
+      const auto status = it->symlink_status(st_ec);
+      if (st_ec || std::filesystem::is_symlink(status)) return 0;
+      if (!std::filesystem::is_regular_file(status)) continue;
+      const auto rel = std::filesystem::relative(it->path(), repository, st_ec);
+      if (st_ec || rel.empty()) return 0;
+      loose.emplace_back(rel.generic_string(), it->path());
+    }
+    if (ec) return 0;
+  }
+  std::sort(loose.begin(), loose.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& [rel, full] : loose) {
+    bool ok = false;
+    const std::string val = readSmallFile(full, 1024, ok);
+    if (!ok) return 0;
+    mix(rel); mix(std::string_view("\0", 1)); mix(val); mix(std::string_view("\0", 1));
+  }
+  return hash == 0 ? 1ULL : hash;
+}
+
+std::string escapeIniValue(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  for (const char c : value) {
+    if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else out += c;
+  }
+  return out;
+}
+
+std::optional<std::string> unescapeIniValue(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] == '\\') {
+      if (i + 1 >= value.size()) return std::nullopt;
+      const char next = value[++i];
+      if (next == '\\') out += '\\';
+      else if (next == 'n') out += '\n';
+      else if (next == 'r') out += '\r';
+      else if (next == 't') out += '\t';
+      else return std::nullopt;
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+bool ensurePrivateDir(const std::filesystem::path& path) {
+  if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) return false;
+  if ((st.st_mode & 0077) != 0) {
+    if (::chmod(path.c_str(), 0700) != 0) return false;
+  }
+  return true;
+}
+
+bool atomicWritePrivateFile(const std::filesystem::path& dir, const std::string& filename, std::string_view content) {
+  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) return false;
+  struct DirGuard {
+    int fd;
+    ~DirGuard() { if (fd >= 0) ::close(fd); }
+  } dg{dir_fd};
+  std::random_device rd;
+  const std::string tmp_name = "." + filename + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(rd());
+  const int fd = ::openat(dir_fd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  bool ok = (::fchmod(fd, 0600) == 0);
+  std::size_t done = 0;
+  while (ok && done < content.size()) {
+    const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { ok = false; break; }
+    done += static_cast<std::size_t>(n);
+  }
+  if (ok && ::fsync(fd) != 0) ok = false;
+  if (::close(fd) != 0) ok = false;
+  if (ok && ::renameat(dir_fd, tmp_name.c_str(), dir_fd, filename.c_str()) != 0) ok = false;
+  if (!ok) {
+    ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+    return false;
+  }
+  ::fsync(dir_fd);
+  return true;
+}
+
+std::optional<std::string> readPrivateFileCapped(const std::filesystem::path& path, std::size_t cap) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return std::nullopt;
+  struct Guard {
+    int fd;
+    ~Guard() { if (fd >= 0) ::close(fd); }
+  } g{fd};
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+      (st.st_mode & 0077) != 0 || st.st_size < 0 || static_cast<std::size_t>(st.st_size) > cap) {
+    return std::nullopt;
+  }
+  std::string out(static_cast<std::size_t>(st.st_size), '\0');
+  std::size_t done = 0;
+  while (done < out.size()) {
+    const ssize_t n = ::read(fd, out.data() + done, out.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return std::nullopt;
+    done += static_cast<std::size_t>(n);
+  }
+  return out;
+}
+
+void savePersistedSnapshot(const std::filesystem::path& state_root, const ProjectSummary& summary,
+                           std::uint64_t fs_fp) {
+  if (!isValidProjectName(summary.name)) return;
+  const auto projects_dir = state_root / "projects";
+  const auto proj_dir = projects_dir / summary.name;
+  if (!ensurePrivateDir(projects_dir) || !ensurePrivateDir(proj_dir)) return;
+
+  std::string ini;
+  ini.reserve(2048);
+  ini += "schema_version=1\n";
+  ini += "fingerprint=" + std::to_string(summary.fingerprint) + "\n";
+  ini += "fs_fingerprint=" + std::to_string(fs_fp) + "\n";
+  ini += "generated_epoch_seconds=" + std::to_string(summary.generated_epoch_seconds) + "\n";
+  ini += "default_branch=" + escapeIniValue(summary.default_branch) + "\n";
+  ini += std::string("valid_head=") + (summary.valid_head ? "1\n" : "0\n");
+  ini += "head_id=" + summary.head_id + "\n";
+  ini += "branch_count=" + std::to_string(summary.branch_count) + "\n";
+  ini += "tag_count=" + std::to_string(summary.tag_count) + "\n";
+  ini += "size_bytes=" + std::to_string(summary.size_bytes) + "\n";
+  ini += "object_count=" + std::to_string(summary.object_count) + "\n";
+  ini += "last_commit_epoch_seconds=" + std::to_string(summary.last_commit_epoch_seconds) + "\n";
+  if (summary.last_commit.has_value()) {
+    ini += "last_commit_id=" + summary.last_commit->id + "\n";
+    ini += "last_commit_author=" + escapeIniValue(summary.last_commit->author) + "\n";
+    ini += "last_commit_subject=" + escapeIniValue(summary.last_commit->subject) + "\n";
+    ini += "last_commit_epoch=" + std::to_string(summary.last_commit->epoch_seconds) + "\n";
+  }
+  ini += "readme_path=" + escapeIniValue(summary.readme_path) + "\n";
+  ini += std::string("readme_truncated=") + (summary.readme_truncated ? "1\n" : "0\n");
+  ini += std::string("refs_truncated=") + (summary.refs_truncated ? "1\n" : "0\n");
+  ini += std::string("history_truncated=") + (summary.history_truncated ? "1\n" : "0\n");
+  for (const auto& ref : summary.refs) {
+    ini += std::string("ref=") + (ref.is_tag ? "T\t" : "H\t") + std::to_string(ref.epoch_seconds) + "\t" +
+           ref.id + "\t" + escapeIniValue(ref.name) + "\n";
+  }
+  for (const auto& [day, count] : summary.activity) {
+    ini += "activity=" + day + "\t" + std::to_string(count) + "\n";
+  }
+
+  if (!summary.readme_path.empty() && !summary.readme_truncated) {
+    atomicWritePrivateFile(proj_dir, "readme.md", summary.readme_content);
+  } else {
+    std::error_code ec;
+    std::filesystem::remove(proj_dir / "readme.md", ec);
+  }
+  atomicWritePrivateFile(proj_dir, "index.ini", ini);
+}
+
+struct LoadedSnapshot {
+  ProjectSummary summary;
+  std::uint64_t fs_fingerprint{};
+};
+
+std::optional<LoadedSnapshot> loadPersistedSnapshot(const std::filesystem::path& state_root,
+                                                    const std::string& project_name) {
+  if (!isValidProjectName(project_name)) return std::nullopt;
+  const auto proj_dir = state_root / "projects" / project_name;
+  const auto ini = readPrivateFileCapped(proj_dir / "index.ini", 4 * 1024 * 1024);
+  if (!ini.has_value()) return std::nullopt;
+
+  LoadedSnapshot loaded;
+  loaded.summary.name = project_name;
+  loaded.summary.indexing = false;
+  bool has_schema = false;
+  std::string lc_id, lc_author, lc_subject;
+  std::uint64_t lc_epoch = 0;
+  bool has_lc = false;
+
+  std::size_t pos = 0;
+  while (pos < ini->size()) {
+    const auto nl = ini->find('\n', pos);
+    const std::string_view line(ini->data() + pos, (nl == std::string::npos ? ini->size() : nl) - pos);
+    pos = (nl == std::string::npos) ? ini->size() : nl + 1;
+    if (line.empty()) continue;
+    const auto eq = line.find('=');
+    if (eq == std::string_view::npos || eq == 0) return std::nullopt;
+    const auto key = line.substr(0, eq);
+    const auto val = line.substr(eq + 1);
+    if (key == "schema_version") {
+      if (val != "1") return std::nullopt;
+      has_schema = true;
+    } else if (key == "fingerprint") {
+      loaded.summary.fingerprint = unsignedNumber(val);
+    } else if (key == "fs_fingerprint") {
+      loaded.fs_fingerprint = unsignedNumber(val);
+    } else if (key == "generated_epoch_seconds") {
+      loaded.summary.generated_epoch_seconds = unsignedNumber(val);
+    } else if (key == "default_branch") {
+      const auto decoded = unescapeIniValue(val);
+      if (!decoded) return std::nullopt;
+      loaded.summary.default_branch = *decoded;
+    } else if (key == "valid_head") {
+      if (val != "0" && val != "1") return std::nullopt;
+      loaded.summary.valid_head = (val == "1");
+    } else if (key == "head_id") {
+      if (!val.empty() && !isObjectId(val)) return std::nullopt;
+      loaded.summary.head_id = std::string(val);
+    } else if (key == "branch_count") {
+      loaded.summary.branch_count = static_cast<std::size_t>(unsignedNumber(val));
+    } else if (key == "tag_count") {
+      loaded.summary.tag_count = static_cast<std::size_t>(unsignedNumber(val));
+    } else if (key == "size_bytes") {
+      loaded.summary.size_bytes = unsignedNumber(val);
+    } else if (key == "object_count") {
+      loaded.summary.object_count = unsignedNumber(val);
+    } else if (key == "last_commit_epoch_seconds") {
+      loaded.summary.last_commit_epoch_seconds = unsignedNumber(val);
+    } else if (key == "last_commit_id") {
+      if (!isObjectId(val)) return std::nullopt;
+      lc_id = std::string(val);
+      has_lc = true;
+    } else if (key == "last_commit_author") {
+      const auto decoded = unescapeIniValue(val);
+      if (!decoded) return std::nullopt;
+      lc_author = *decoded;
+    } else if (key == "last_commit_subject") {
+      const auto decoded = unescapeIniValue(val);
+      if (!decoded) return std::nullopt;
+      lc_subject = *decoded;
+    } else if (key == "last_commit_epoch") {
+      lc_epoch = unsignedNumber(val);
+    } else if (key == "readme_path") {
+      const auto decoded = unescapeIniValue(val);
+      if (!decoded) return std::nullopt;
+      loaded.summary.readme_path = *decoded;
+    } else if (key == "readme_truncated") {
+      if (val != "0" && val != "1") return std::nullopt;
+      loaded.summary.readme_truncated = (val == "1");
+    } else if (key == "refs_truncated") {
+      if (val != "0" && val != "1") return std::nullopt;
+      loaded.summary.refs_truncated = (val == "1");
+    } else if (key == "history_truncated") {
+      if (val != "0" && val != "1") return std::nullopt;
+      loaded.summary.history_truncated = (val == "1");
+    } else if (key == "ref") {
+      const auto fields = split(val, '\t');
+      if (fields.size() != 4 || (fields[0] != "H" && fields[0] != "T") || !isObjectId(fields[2])) {
+        return std::nullopt;
+      }
+      const auto decoded_name = unescapeIniValue(fields[3]);
+      if (!decoded_name || decoded_name->empty()) return std::nullopt;
+      ProjectRef ref;
+      ref.is_tag = (fields[0] == "T");
+      ref.epoch_seconds = unsignedNumber(fields[1]);
+      ref.id = std::string(fields[2]);
+      ref.name = *decoded_name;
+      loaded.summary.refs.push_back(std::move(ref));
+    } else if (key == "activity") {
+      const auto fields = split(val, '\t');
+      if (fields.size() != 2 || fields[0].size() != 10) return std::nullopt;
+      loaded.summary.activity[std::string(fields[0])] = static_cast<std::size_t>(unsignedNumber(fields[1]));
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!has_schema) return std::nullopt;
+  if (has_lc) {
+    loaded.summary.last_commit = CommitSummary{lc_id, lc_author, lc_subject, lc_epoch};
+  }
+  if (!loaded.summary.readme_path.empty() && !loaded.summary.readme_truncated) {
+    const auto readme = readPrivateFileCapped(proj_dir / "readme.md", kProjectIndexReadmeLimit);
+    if (!readme.has_value()) return std::nullopt;
+    loaded.summary.readme_content = *readme;
+  }
+  return loaded;
+}
+
 }  // namespace
 
 class ProjectIndex::Impl {
@@ -431,6 +774,21 @@ class ProjectIndex::Impl {
       state_root_ = validatedMetadataRoot(*state_root);
     }
     for (const auto& name : inventory(root_)) {
+      if (state_root_) {
+        if (auto loaded = loadPersistedSnapshot(*state_root_, name)) {
+          try {
+            metadata(loaded->summary);
+          } catch (const std::exception&) {
+          }
+          const auto current_fs_fp = fsRefsFingerprint(root_ / (name + ".git"));
+          fs_fingerprints_[name] = loaded->fs_fingerprint;
+          records_.emplace(name, std::move(loaded->summary));
+          if (current_fs_fp == 0 || loaded->fs_fingerprint != current_fs_fp) {
+            pending_.insert(name);
+          }
+          continue;
+        }
+      }
       ProjectSummary placeholder;
       placeholder.name = name;
       placeholder.indexing = true;
@@ -525,6 +883,7 @@ class ProjectIndex::Impl {
   void erase(std::string_view name) {
     std::lock_guard lock(mutex_);
     records_.erase(std::string(name));
+    fs_fingerprints_.erase(std::string(name));
     pending_.erase(std::string(name));
     urgent_.erase(std::string(name));
     std::erase(urgent_order_, std::string(name));
@@ -740,6 +1099,8 @@ class ProjectIndex::Impl {
       std::lock_guard lock(mutex_);
       metadata_revision = metadata_revisions_[name];
     }
+    const std::uint64_t current_fs_fp = fsRefsFingerprint(repository);
+    bool did_full_rebuild = false;
     try {
       const Inspection inspection(repository);
       const auto refs = inspection.require(
@@ -751,7 +1112,8 @@ class ProjectIndex::Impl {
       if (!force && old && !old->indexing && old->index_error.empty() &&
           old->fingerprint == summary.fingerprint) {
         // Metadata can change without Git refs (e.g. checkout registration).
-        // A no-op sweep preserves the generation time and all Git-derived data.
+        // A no-op sweep preserves the generation time and all Git-derived data
+        // without spawning git rev-parse / log / count-objects / ls-tree / cat-file.
         summary = *old;
         metadata(summary);
       } else {
@@ -771,6 +1133,7 @@ class ProjectIndex::Impl {
         readReadme(summary, inspection);
         metadata(summary);
         summary.generated_epoch_seconds = nowEpoch();
+        did_full_rebuild = true;
       }
     } catch (const std::exception& error) {
       // Keep a previous usable snapshot during transient errors. The error
@@ -786,7 +1149,13 @@ class ProjectIndex::Impl {
       erase(name);
       return;
     }
+    if (state_root_ && did_full_rebuild && summary.index_error.empty()) {
+      savePersistedSnapshot(*state_root_, summary, current_fs_fp);
+    }
     std::lock_guard lock(mutex_);
+    if (summary.index_error.empty()) {
+      fs_fingerprints_[name] = current_fs_fp;
+    }
     // An immediate registration update wins over a rebuild that started
     // earlier and read metadata before that registration was committed.
     if (metadata_revisions_[name] != metadata_revision) {
@@ -851,6 +1220,7 @@ class ProjectIndex::Impl {
   std::mutex work_mutex_;
   std::condition_variable wake_;
   std::map<std::string, ProjectSummary> records_;
+  std::map<std::string, std::uint64_t> fs_fingerprints_;
   std::map<std::string, std::uint64_t> metadata_revisions_;
   std::set<std::string> pending_;
   std::set<std::string> urgent_;

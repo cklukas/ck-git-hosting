@@ -31,12 +31,14 @@
 #include "ckgit/ci_dependency_commit.hpp"
 #include "ckgit/cli_help.hpp"
 #include "ckgit/pages_store.hpp"
+#include "ckgit/web_renderer.hpp"
 #include "ckgit/install_layout.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/recovery.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/server_doctor.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/text.hpp"
 
@@ -58,11 +60,15 @@ void usage(std::ostream& output) {
          << "  ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]\n"
          << "  ckgit-admin restore-backup BACKUP [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin trash list [ROOT OPTIONS]\n"
+         << "  ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] (--config FILE | --repo-root ROOT) [--dry-run] [--yes]\n"
          << "  ckgit-admin restore-project ENTRY [--name NAME] [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
+         << "  ckgit-admin doctor (--config FILE | --repo-root ROOT --state-root ROOT) [--json]\n"
+         << "  ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n"
          << "  ckgit-admin ci (enable|disable|status) NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci log NAME RUN [STEP] [--follow] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci cancel NAME RUN (--config FILE | --state-root ROOT)\n"
+         << "  ckgit-admin ci prune [PROJECT | --all] [--keep-runs N] [--keep-days D] [--artifacts-only] [--dry-run] [--yes] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci dependencies (request|check|register|list|approve|reject|revoke) PROJECT [ARGS] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin runner add NAME --public-key FILE (--config FILE | --state-root ROOT) [--shell PATH]\n"
          << "                     [--labels LABEL[,LABEL...]]\n"
@@ -100,6 +106,297 @@ void usage(std::ostream& output) {
          << "Reflogs, unreachable objects, server OS settings, credentials, and SSH keys need separate backups.\n\n"
          << "authorized-key prints one restricted OpenSSH authorized_keys line for a device key.\n"
          << "It never edits a file; append the line to the installed authorized_keys yourself.\n";
+}
+
+int trashPurgeCommand(int argc, char* argv[]) {
+  std::optional<std::filesystem::path> config;
+  std::filesystem::path repo_root;
+  std::optional<std::string> entry_name;
+  bool all = false, dry_run = false, yes = false, positional_only = false;
+  std::optional<std::uint64_t> older_than_days;
+  for (int i = 3; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (!positional_only && arg == "--") positional_only = true;
+    else if (positional_only) {
+      if (entry_name.has_value()) { std::cerr << "ckgit-admin: unexpected trash purge argument\n"; return kUsage; }
+      entry_name = arg;
+    } else if (arg == "--all") all = true;
+    else if (arg == "--dry-run") dry_run = true;
+    else if (arg == "--yes") yes = true;
+    else if ((arg == "--config" || arg == "--repo-root" || arg == "--older-than-days") && i + 1 < argc) {
+      const std::string val = argv[++i];
+      if (arg == "--config") config = val;
+      else if (arg == "--repo-root") repo_root = val;
+      else {
+        std::uint64_t days = 0;
+        const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), days);
+        if (val.empty() || ec != std::errc{} || end != val.data() + val.size()) {
+          std::cerr << "ckgit-admin: --older-than-days must be a non-negative integer\n";
+          return kUsage;
+        }
+        older_than_days = days;
+      }
+    } else if (!arg.empty() && arg.front() != '-' && !entry_name.has_value()) {
+      entry_name = arg;
+    } else {
+      std::cerr << "ckgit-admin: invalid trash purge option: " << arg << "\n";
+      return kUsage;
+    }
+  }
+  if (all == entry_name.has_value()) {
+    std::cerr << "ckgit-admin: trash purge requires either ENTRY or --all\n";
+    return kUsage;
+  }
+  if (config.has_value() && !repo_root.empty()) {
+    std::cerr << "ckgit-admin: --config cannot be combined with --repo-root\n";
+    return kUsage;
+  }
+  if (config.has_value()) repo_root = ckgit::loadServerConfig(*config).repo_root;
+  if (repo_root.empty()) {
+    std::cerr << "ckgit-admin: trash purge requires --config or --repo-root\n";
+    return kUsage;
+  }
+  const auto validated_root = ckgit::validatedRepositoryRoot(repo_root);
+  const auto trash_dir = validated_root / ".trash";
+  std::error_code ec;
+  if (!std::filesystem::exists(trash_dir, ec)) {
+    std::cout << "No retained repository trash to purge.\n";
+    return 0;
+  }
+  if (std::filesystem::is_symlink(trash_dir, ec) || !std::filesystem::is_directory(trash_dir, ec)) {
+    throw std::runtime_error("trash root is not a real directory");
+  }
+  const std::uint64_t now = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+  const std::uint64_t cutoff = (older_than_days.has_value() && *older_than_days > 0 && now > (*older_than_days) * 86400ULL)
+      ? (now - (*older_than_days) * 86400ULL) : 0ULL;
+  std::vector<std::filesystem::path> targets;
+  if (entry_name.has_value()) {
+    if (entry_name->empty() || *entry_name == "." || *entry_name == ".." ||
+        entry_name->find('/') != std::string::npos || entry_name->find('\\') != std::string::npos) {
+      throw std::invalid_argument("invalid trash entry name");
+    }
+    const auto candidate = trash_dir / *entry_name;
+    const auto st = std::filesystem::symlink_status(candidate, ec);
+    if (ec || !std::filesystem::is_directory(st) || std::filesystem::is_symlink(st)) {
+      throw std::runtime_error("trash entry not found: " + *entry_name);
+    }
+    targets.push_back(candidate);
+  } else {
+    for (const auto& item : std::filesystem::directory_iterator(trash_dir, ec)) {
+      const auto st = item.symlink_status(ec);
+      if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) continue;
+      if (older_than_days.has_value() && *older_than_days > 0) {
+        struct stat pst {};
+        if (::lstat(item.path().c_str(), &pst) == 0 && pst.st_mtime > 0 &&
+            static_cast<std::uint64_t>(pst.st_mtime) >= cutoff) {
+          continue;
+        }
+      }
+      targets.push_back(item.path());
+    }
+    std::sort(targets.begin(), targets.end());
+  }
+  if (targets.empty()) {
+    std::cout << "No matching trash entries to purge.\n";
+    return 0;
+  }
+  std::cout << (dry_run ? "Would permanently purge " : "Permanently purge ") << targets.size()
+            << " trash entr" << (targets.size() == 1 ? "y" : "ies") << ":\n";
+  for (const auto& t : targets) std::cout << "  " << t.filename().string() << "\n";
+  if (dry_run) return 0;
+  if (!yes) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+      std::cout << "Preview only; use --yes to execute this purge.\n";
+      return 0;
+    }
+    std::cout << "Execute this purge? Type yes: " << std::flush;
+    std::string answer;
+    std::getline(std::cin, answer);
+    if (answer != "yes") { std::cout << "Cancelled; nothing changed.\n"; return 0; }
+  }
+  for (const auto& t : targets) {
+    std::filesystem::remove_all(t, ec);
+    if (ec) throw std::runtime_error("could not remove trash entry " + t.filename().string() + ": " + ec.message());
+  }
+  std::cout << "Purged " << targets.size() << " trash entr" << (targets.size() == 1 ? "y" : "ies") << ".\n";
+  return 0;
+}
+
+int doctorCommand(int argc, char* argv[]) {
+  ckgit::ServerDoctorOptions opts;
+  bool json = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") json = true;
+    else if ((arg == "--config" || arg == "--repo-root" || arg == "--state-root" ||
+              arg == "--pages-root" || arg == "--hook-directory") && i + 1 < argc) {
+      const std::string val = argv[++i];
+      if (arg == "--config") opts.config_path = val;
+      else if (arg == "--repo-root") opts.repo_root = val;
+      else if (arg == "--state-root") opts.state_root = val;
+      else if (arg == "--pages-root") opts.pages_root = val;
+      else opts.hook_directory = val;
+    } else {
+      std::cerr << "ckgit-admin: invalid doctor option: " << arg << "\n";
+      return kUsage;
+    }
+  }
+  if (!opts.config_path.has_value() && (opts.repo_root.empty() || opts.state_root.empty())) {
+    std::cerr << "ckgit-admin: doctor requires --config FILE or both --repo-root and --state-root\n";
+    return kUsage;
+  }
+  if (opts.config_path.has_value() && (!opts.repo_root.empty() || !opts.state_root.empty())) {
+    std::cerr << "ckgit-admin: --config cannot be combined with --repo-root or --state-root\n";
+    return kUsage;
+  }
+  const auto report = ckgit::runServerDoctor(opts);
+  std::cout << (json ? ckgit::renderServerDoctorJson(report) : ckgit::renderServerDoctorText(report));
+  return report.healthy() ? 0 : 1;
+}
+
+int keysCommand(int argc, char* argv[]) {
+  if (argc < 3) {
+    std::cerr << "ckgit-admin: usage: ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n";
+    return kUsage;
+  }
+  const std::string action = argv[2];
+  if (action != "list" && action != "audit") {
+    std::cerr << "ckgit-admin: keys action must be list or audit\n";
+    return kUsage;
+  }
+  std::optional<std::filesystem::path> auth_keys;
+  std::optional<std::filesystem::path> config;
+  bool json = false;
+  for (int i = 3; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") json = true;
+    else if ((arg == "--authorized-keys" || arg == "--config") && i + 1 < argc) {
+      if (arg == "--authorized-keys") auth_keys = argv[++i];
+      else config = argv[++i];
+    } else {
+      std::cerr << "ckgit-admin: invalid keys option: " << arg << "\n";
+      return kUsage;
+    }
+  }
+  if (!auth_keys.has_value()) {
+    std::cerr << "ckgit-admin: keys " << action << " requires --authorized-keys FILE\n";
+    return kUsage;
+  }
+  std::optional<std::filesystem::path> exp_repo, exp_state, exp_sock;
+  if (config.has_value()) {
+    const auto server = ckgit::loadServerConfig(*config);
+    exp_repo = server.repo_root;
+    exp_state = server.state_root;
+    if (!server.control_socket.empty()) exp_sock = server.control_socket;
+  }
+  const bool audit = (action == "audit");
+  const auto entries = ckgit::inspectAuthorizedKeysFile(*auth_keys, exp_repo, exp_state, exp_sock);
+  std::cout << (json ? ckgit::renderAuthorizedKeysJson(entries, audit)
+                     : ckgit::renderAuthorizedKeysText(entries, audit));
+  if (audit) {
+    for (const auto& e : entries) {
+      if (!e.warnings.empty()) return 1;
+    }
+  }
+  return 0;
+}
+
+int ciPruneCommand(int argc, char* argv[]) {
+  std::optional<std::filesystem::path> config;
+  std::filesystem::path state_root;
+  std::optional<std::string> project;
+  bool all = false, dry_run = false, yes = false, artifacts_only = false, positional_only = false;
+  std::optional<std::size_t> keep_runs;
+  std::optional<std::uint64_t> keep_days;
+  for (int i = 3; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (!positional_only && arg == "--") positional_only = true;
+    else if (positional_only) {
+      if (project.has_value()) { std::cerr << "ckgit-admin: unexpected ci prune argument\n"; return kUsage; }
+      project = arg;
+    } else if (arg == "--all") all = true;
+    else if (arg == "--dry-run") dry_run = true;
+    else if (arg == "--yes") yes = true;
+    else if (arg == "--artifacts-only") artifacts_only = true;
+    else if ((arg == "--config" || arg == "--state-root" || arg == "--keep-runs" || arg == "--keep-days") &&
+             i + 1 < argc) {
+      const std::string val = argv[++i];
+      if (arg == "--config") config = val;
+      else if (arg == "--state-root") state_root = val;
+      else if (arg == "--keep-runs") {
+        std::size_t n = 0;
+        const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), n);
+        if (val.empty() || ec != std::errc{} || end != val.data() + val.size()) {
+          std::cerr << "ckgit-admin: --keep-runs must be a non-negative integer\n";
+          return kUsage;
+        }
+        keep_runs = n;
+      } else {
+        std::uint64_t d = 0;
+        const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), d);
+        if (val.empty() || ec != std::errc{} || end != val.data() + val.size()) {
+          std::cerr << "ckgit-admin: --keep-days must be a non-negative integer\n";
+          return kUsage;
+        }
+        keep_days = d;
+      }
+    } else if (!arg.empty() && arg.front() != '-' && !project.has_value()) {
+      project = arg;
+    } else {
+      std::cerr << "ckgit-admin: invalid ci prune option: " << arg << "\n";
+      return kUsage;
+    }
+  }
+  if (all == project.has_value()) {
+    std::cerr << "ckgit-admin: ci prune requires either PROJECT or --all\n";
+    return kUsage;
+  }
+  if (config.has_value() && !state_root.empty()) {
+    std::cerr << "ckgit-admin: --config cannot be combined with --state-root\n";
+    return kUsage;
+  }
+  if (config.has_value()) {
+    const auto server = ckgit::loadServerConfig(*config);
+    state_root = server.state_root.value_or(std::filesystem::path{});
+  }
+  if (state_root.empty()) {
+    std::cerr << "ckgit-admin: ci prune requires --config with state_root or --state-root\n";
+    return kUsage;
+  }
+  ckgit::CiPruneOptions opts;
+  opts.keep_runs = keep_runs.has_value() ? keep_runs : (keep_days.has_value() ? std::nullopt : std::optional<std::size_t>(50));
+  opts.keep_days = keep_days;
+  opts.artifacts_only = artifacts_only;
+  opts.dry_run = true;
+  const std::optional<std::string_view> target = project ? std::optional<std::string_view>(*project) : std::nullopt;
+  const auto preview = ckgit::pruneCiRuns(state_root, target, opts);
+  if (dry_run || (preview.runs_removed == 0 && preview.artifacts_removed == 0)) {
+    std::cout << (dry_run ? "Dry run: would remove " : "Nothing to prune: ")
+              << preview.runs_removed << " run(s), " << preview.artifacts_removed << " artifact(s), reclaiming "
+              << ckgit::formatBytes(preview.bytes_reclaimed)
+              << " (preserved: " << preview.preserved_active << " active, " << preview.preserved_release
+              << " release-backed).\n";
+    return 0;
+  }
+  std::cout << "Will remove " << preview.runs_removed << " run(s), " << preview.artifacts_removed
+            << " artifact(s), reclaiming " << ckgit::formatBytes(preview.bytes_reclaimed)
+            << " (preserving " << preview.preserved_active << " active and " << preview.preserved_release
+            << " release-backed).\n";
+  if (!yes) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+      std::cout << "Preview only; use --yes to execute this prune.\n";
+      return 0;
+    }
+    std::cout << "Execute this prune? Type yes: " << std::flush;
+    std::string answer;
+    std::getline(std::cin, answer);
+    if (answer != "yes") { std::cout << "Cancelled; nothing changed.\n"; return 0; }
+  }
+  opts.dry_run = false;
+  const auto done = ckgit::pruneCiRuns(state_root, target, opts);
+  std::cout << "Pruned " << done.runs_removed << " run(s), " << done.artifacts_removed
+            << " artifact(s), reclaimed " << ckgit::formatBytes(done.bytes_reclaimed) << ".\n";
+  return 0;
 }
 
 int recoveryCommand(int argc, char* argv[]) {
@@ -140,7 +437,8 @@ int recoveryCommand(int argc, char* argv[]) {
   bool dry_run = false, yes = false, allow_legacy_fsck = false, positional_only = false;
   int start = 2;
   if (verb == "trash") {
-    if (argc < 3 || std::string(argv[2]) != "list") { std::cerr << "ckgit-admin: usage: ckgit-admin trash list [ROOT OPTIONS]\n"; return kUsage; }
+    if (argc >= 3 && std::string(argv[2]) == "purge") return trashPurgeCommand(argc, argv);
+    if (argc < 3 || std::string(argv[2]) != "list") { std::cerr << "ckgit-admin: usage: ckgit-admin trash (list|purge) [OPTIONS]\n"; return kUsage; }
     start = 3;
   }
   for (int index = start; index < argc; ++index) {
@@ -1158,9 +1456,10 @@ int ciCommand(int argc, char* argv[]) {
   if (argc < 3) { usage(std::cerr); return kUsage; }
   const std::string action = argv[2];
   if (action == "dependencies") return ciDependencyCommand(argc, argv);
+  if (action == "prune") return ciPruneCommand(argc, argv);
   if (action != "enable" && action != "disable" && action != "status" && action != "runs" &&
       action != "log" && action != "cancel") {
-    std::cerr << "ckgit-admin: ci action must be enable, disable, status, runs, log, or cancel\n";
+    std::cerr << "ckgit-admin: ci action must be enable, disable, status, runs, log, cancel, prune, or dependencies\n";
     return kUsage;
   }
   std::optional<std::filesystem::path> config;
@@ -1366,6 +1665,12 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 2 && std::string(argv[1]) == "remove-project") {
       return removeProject(argc, argv);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "doctor") {
+      return doctorCommand(argc, argv);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "keys") {
+      return keysCommand(argc, argv);
     }
     if (argc >= 2 && std::string(argv[1]) == "ci") {
       return ciCommand(argc, argv);

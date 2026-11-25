@@ -4,6 +4,7 @@
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/recovery.hpp"
+#include "ckgit/server_doctor.hpp"
 #include "ckgit/repository_store.hpp"
 
 #include <algorithm>
@@ -539,6 +540,62 @@ int testRecovery() {
     const auto legacy_restored = destination(fixture.root / "legacy-restored", target_hooks);
     require(ckgit::restoreBackup(legacy_restored, legacy_backup, false, true) == std::vector<std::string>{"legacy"},
             "allow_legacy_fsck restores the legacy backup");
+  }
+
+  // FEAT-09 (WP7): runServerDoctor + authorized_keys audit
+  {
+    const auto doc_root = fixture.root / "doctor";
+    const auto doc_repos = doc_root / "repos";
+    const auto doc_state = doc_root / "state";
+    const auto doc_hooks = doc_root / "hooks";
+    std::filesystem::create_directories(doc_repos);
+    std::filesystem::create_directories(doc_state);
+    std::filesystem::create_directories(doc_hooks);
+    require(chmod(doc_state.c_str(), 0700) == 0, "chmod doctor state");
+    writeFile(doc_hooks / "post-receive", "#!/bin/sh\nexit 0\n");
+    require(chmod((doc_hooks / "post-receive").c_str(), 0755) == 0, "chmod hook");
+    ckgit::createBareRepository(doc_repos, "healthy", "main", false, doc_hooks);
+
+    ckgit::ServerDoctorOptions opts;
+    opts.repo_root = doc_repos;
+    opts.state_root = doc_state;
+    opts.hook_directory = doc_hooks;
+    const auto healthy = ckgit::runServerDoctor(opts);
+    require(healthy.healthy(), "clean fixture passes runServerDoctor with zero warnings/errors: " +
+                                   ckgit::renderServerDoctorText(healthy));
+    const auto json = ckgit::renderServerDoctorJson(healthy);
+    require(json.find("\"healthy\":true") != std::string::npos, "doctor JSON renders healthy:true");
+
+    // Detect permissive state_root mode
+    require(chmod(doc_state.c_str(), 0755) == 0, "widen state_root mode");
+    const auto bad_mode = ckgit::runServerDoctor(opts);
+    require(bad_mode.hasErrors() &&
+            ckgit::renderServerDoctorText(bad_mode).find("state_root.mode") != std::string::npos,
+            "doctor flags overly permissive state_root mode");
+    require(chmod(doc_state.c_str(), 0700) == 0, "restore state_root mode");
+
+    // Detect broken HEAD and missing post-receive hook
+    writeFile(doc_repos / "healthy.git" / "HEAD", "deadbeef\n");
+    std::filesystem::remove(doc_hooks / "post-receive");
+    const auto broken = ckgit::runServerDoctor(opts);
+    const auto broken_txt = ckgit::renderServerDoctorText(broken);
+    require(broken.hasErrors() && broken.hasWarnings() &&
+            broken_txt.find("repos.head") != std::string::npos &&
+            broken_txt.find("repos.hooks") != std::string::npos,
+            "doctor detects broken HEAD and missing hook");
+
+    // Authorized keys list + audit
+    const auto ak_file = doc_root / "authorized_keys";
+    writeFile(ak_file,
+              "restrict,command=\"/bin/sh --client-id laptop --repo-root " + doc_repos.string() +
+              " --state-root " + doc_state.string() + "\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey laptop\n"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnrestrictedKey raw-user\n");
+    const auto keys = ckgit::inspectAuthorizedKeysFile(ak_file, doc_repos, doc_state);
+    require(keys.size() == 2 && keys[0].role == "device" && keys[0].warnings.empty() &&
+            keys[1].role == "unrestricted" && !keys[1].warnings.empty(),
+            "authorized_keys inspection distinguishes restricted devices and flags unrestricted keys");
+    require(ckgit::renderAuthorizedKeysJson(keys, true).find("\"role\":\"unrestricted\"") != std::string::npos,
+            "authorized_keys JSON output includes roles and warnings");
   }
   return 0;
 }
