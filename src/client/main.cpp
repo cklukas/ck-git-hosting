@@ -1138,11 +1138,23 @@ void printStatusTable(const std::vector<StatusTableRow>& rows) {
   std::cout << "\n";
 }
 
+const char* pairedStateName(PairedStatus::State state) {
+  switch (state) {
+    case PairedStatus::State::kInSync: return "in-sync";
+    case PairedStatus::State::kUnpublished: return "unpublished";
+    case PairedStatus::State::kDiffers: return "differs";
+    case PairedStatus::State::kUnpaired: return "unpaired";
+    case PairedStatus::State::kProblem: return "unavailable";
+  }
+  return "unavailable";
+}
+
 int statusCommand(const std::vector<std::string>& arguments) {
   std::optional<std::filesystem::path> config_path;
   std::optional<std::filesystem::path> repository_path;
   bool scan = false;
   bool verbose = false;
+  bool json = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
       const auto option = arguments[index++];
@@ -1151,6 +1163,8 @@ int statusCommand(const std::vector<std::string>& arguments) {
       scan = true;
     } else if (arguments[index] == "--verbose") {
       verbose = true;
+    } else if (arguments[index] == "--json") {
+      json = true;
     } else {
       std::cerr << "ckgit: invalid status option; see ckgit status --help\n";
       return kUsage;
@@ -1161,14 +1175,45 @@ int statusCommand(const std::vector<std::string>& arguments) {
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
+  struct JsonStatusEntry {
+    std::string project;
+    std::string state;
+    bool attention = false;
+    std::string path;
+    std::string remote_url;
+    std::size_t equal = 0, local_only = 0, server_only = 0, mismatched = 0;
+    std::string problem;
+  };
+  const auto emitStatusJson = [&](const char* scope, bool attention, const std::vector<JsonStatusEntry>& entries) {
+    std::cout << "{\"schema_version\":1,\"scope\":\"" << scope << "\",\"server\":\"" << jsonEscape(config.server)
+              << "\",\"attention\":" << (attention ? "true" : "false") << ",\"checkouts\":[";
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      if (i) std::cout << ",";
+      const auto& e = entries[i];
+      std::cout << "{\"project\":\"" << jsonEscape(e.project)
+                << "\",\"state\":\"" << jsonEscape(e.state)
+                << "\",\"attention\":" << (e.attention ? "true" : "false")
+                << ",\"path\":\"" << jsonEscape(e.path)
+                << "\",\"remote_url\":\"" << jsonEscape(e.remote_url)
+                << "\",\"equal\":" << e.equal
+                << ",\"local_only\":" << e.local_only
+                << ",\"server_only\":" << e.server_only
+                << ",\"mismatched\":" << e.mismatched
+                << ",\"problem\":\"" << jsonEscape(e.problem) << "\"}";
+    }
+    std::cout << "]}\n";
+  };
   if (!scan && !repository_path.has_value()) {
     const auto inventory = managedInventory(config);
-    printManagedScope(inventory, config);
+    if (!json) printManagedScope(inventory, config);
     bool attention = inventory.attention;
     std::vector<StatusTableRow> rows;
+    std::vector<JsonStatusEntry> json_entries;
     for (const auto& [project, checkout] : inventory.projects) {
       if (!checkout.audit.has_value()) {
-        if (verbose) {
+        if (json) {
+          json_entries.push_back({project, "missing", true, ckgit::pathToUtf8(checkout.path), {}, 0, 0, 0, 0, checkout.problem});
+        } else if (verbose) {
           printUnavailableCheckout(project, checkout);
         } else {
           rows.push_back({project, PairedStatus::State::kProblem, "! missing", checkout.problem,
@@ -1178,7 +1223,11 @@ int statusCommand(const std::vector<std::string>& arguments) {
       }
       const PairedStatus status = collectPairedStatus(*checkout.audit, config);
       attention = status.attention || attention;
-      if (verbose) {
+      if (json) {
+        json_entries.push_back({project, pairedStateName(status.state), status.attention, ckgit::pathToUtf8(status.path),
+                                status.remote_url, status.equal, status.local_only, status.server_only, status.mismatched,
+                                status.problem});
+      } else if (verbose) {
         std::cout << "Main checkout on this device" << (checkout.legacy ? " (legacy registration)" : "") << ":\n";
         printPairedStatusBlock(status);
       } else {
@@ -1187,11 +1236,14 @@ int statusCommand(const std::vector<std::string>& arguments) {
         rows.push_back(std::move(row));
       }
     }
-    printStatusTable(rows);
+    if (json) emitStatusJson("managed", attention, json_entries);
+    else printStatusTable(rows);
     return attention ? kPartial : 0;
   }
-  std::cout << "Scope: " << (scan ? "discovered repositories under configured scan roots" : "requested repository")
-            << " on " << config.display_name << " → " << config.server << "\n";
+  if (!json) {
+    std::cout << "Scope: " << (scan ? "discovered repositories under configured scan roots" : "requested repository")
+              << " on " << config.display_name << " → " << config.server << "\n";
+  }
   bool attention = false;
   std::vector<std::filesystem::path> paths;
   if (repository_path.has_value()) {
@@ -1200,34 +1252,125 @@ int statusCommand(const std::vector<std::string>& arguments) {
     const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
     paths = discovery.repositories;
     for (const auto& warning : discovery.warnings) {
-      std::cerr << "warning: " << warning << "\n";
+      if (!json) std::cerr << "warning: " << warning << "\n";
       attention = true;
     }
   }
   // A single requested repository is always shown in full.
   const bool detailed = verbose || repository_path.has_value();
   std::vector<StatusTableRow> rows;
+  std::vector<JsonStatusEntry> json_entries;
   for (const auto& path : paths) {
     try {
       const auto audit = repository_path.has_value() ? ckgit::inspectRepository(path)
                                                    : ckgit::inspectDiscoveredRepository(path);
       const PairedStatus status = collectPairedStatus(audit, config);
       attention = status.attention || attention;
-      if (detailed) {
+      if (json) {
+        const std::string proj = status.project.empty() ? ckgit::pathToUtf8(audit.path.filename()) : status.project;
+        json_entries.push_back({proj, pairedStateName(status.state), status.attention, ckgit::pathToUtf8(status.path),
+                                status.remote_url, status.equal, status.local_only, status.server_only, status.mismatched,
+                                status.problem});
+      } else if (detailed) {
         printPairedStatusBlock(status);
       } else {
         rows.push_back(statusTableRow(status, ckgit::pathToUtf8(audit.path.filename())));
       }
     } catch (const std::exception& error) {
-      std::cerr << "ckgit: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
+      if (json) {
+        json_entries.push_back({ckgit::pathToUtf8(path.filename()), "unavailable", true, ckgit::pathToUtf8(path), {}, 0, 0, 0, 0, error.what()});
+      } else {
+        std::cerr << "ckgit: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
+      }
       attention = true;
     }
   }
-  printStatusTable(rows);
-  if (paths.empty()) {
-    std::cout << "No repositories found in this scope.\n";
+  if (json) {
+    emitStatusJson(scan ? "scan" : "repo", attention, json_entries);
+  } else {
+    printStatusTable(rows);
+    if (paths.empty()) {
+      std::cout << "No repositories found in this scope.\n";
+    }
   }
   return attention ? kPartial : 0;
+}
+
+int branchesCommand(const std::vector<std::string>& arguments) {
+  std::optional<std::filesystem::path> config_path;
+  std::filesystem::path repository_path = ".";
+  bool json = false;
+  for (std::size_t index = 0; index < arguments.size(); ++index) {
+    if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
+      const auto option = arguments[index++];
+      if (option == "--config") config_path = ckgit::pathFromUtf8(arguments[index]);
+      else repository_path = ckgit::pathFromUtf8(arguments[index]);
+    } else if (arguments[index] == "--json") {
+      json = true;
+    } else {
+      std::cerr << "ckgit: invalid branches option; see ckgit branches --help\n";
+      return kUsage;
+    }
+  }
+  const auto config = loadConfiguredClient(resolveConfigPath(config_path));
+  const auto audit = ckgit::inspectRepository(repository_path);
+  bool invalid = false;
+  const auto project = pairedProjectForAudit(audit, config, &invalid);
+  if (!project.has_value()) {
+    std::cerr << "ckgit: repository " << ckgit::pathToUtf8(audit.path)
+              << " is not paired with configured server " << config.server << "\n";
+    return 1;
+  }
+  const auto server_refs = fetchServerRefs(config, *project);
+  std::vector<ckgit::RefTip> local_heads;
+  for (const auto& tip : localRefTips(audit)) {
+    if (tip.name.rfind("refs/heads/", 0) == 0) local_heads.push_back(tip);
+  }
+  std::vector<ckgit::RefTip> server_heads;
+  for (const auto& tip : server_refs) {
+    if (tip.name.rfind("refs/heads/", 0) == 0) server_heads.push_back(tip);
+  }
+  const auto compared = ckgit::compareRefTips(local_heads, server_heads);
+  const auto relationName = [](ckgit::RefRelation r) -> const char* {
+    switch (r) {
+      case ckgit::RefRelation::kEqual: return "equal";
+      case ckgit::RefRelation::kLocalOnly: return "local-only";
+      case ckgit::RefRelation::kServerOnly: return "server-only";
+      case ckgit::RefRelation::kMismatched: return "mismatched";
+    }
+    return "unknown";
+  };
+  if (json) {
+    std::cout << "{\"schema_version\":1,\"project\":\"" << jsonEscape(*project)
+              << "\",\"path\":\"" << jsonEscape(ckgit::pathToUtf8(audit.path))
+              << "\",\"current_branch\":\"" << jsonEscape(audit.current_branch)
+              << "\",\"branches\":[";
+    for (std::size_t i = 0; i < compared.size(); ++i) {
+      if (i) std::cout << ",";
+      const auto& c = compared[i];
+      const std::string short_name = c.name.rfind("refs/heads/", 0) == 0 ? c.name.substr(11) : c.name;
+      const bool is_cur = !audit.detached_head && !audit.current_branch.empty() && audit.current_branch == short_name;
+      std::cout << "{\"name\":\"" << jsonEscape(short_name)
+                << "\",\"current\":" << (is_cur ? "true" : "false")
+                << ",\"relation\":\"" << relationName(c.relation)
+                << "\",\"local_oid\":\"" << jsonEscape(c.local_object_id)
+                << "\",\"server_oid\":\"" << jsonEscape(c.server_object_id) << "\"}";
+    }
+    std::cout << "]}\n";
+    return 0;
+  }
+  std::cout << "Project: " << *project << " (" << ckgit::pathToUtf8(audit.path) << ")\n";
+  if (compared.empty()) {
+    std::cout << "No branches found.\n";
+    return 0;
+  }
+  for (const auto& c : compared) {
+    const std::string short_name = c.name.rfind("refs/heads/", 0) == 0 ? c.name.substr(11) : c.name;
+    const bool is_cur = !audit.detached_head && !audit.current_branch.empty() && audit.current_branch == short_name;
+    const std::string oid = !c.local_object_id.empty() ? c.local_object_id.substr(0, 8) : c.server_object_id.substr(0, 8);
+    std::cout << (is_cur ? "* " : "  ") << short_name << "\t" << relationName(c.relation) << "\t" << oid << "\n";
+  }
+  return 0;
 }
 
 int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged = false) {
@@ -1921,6 +2064,7 @@ int syncCommand(const std::vector<std::string>& arguments) {
   bool verbose = false;
   bool scan = false;
   bool replace_checkout = false;
+  bool json = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
@@ -1937,8 +2081,10 @@ int syncCommand(const std::vector<std::string>& arguments) {
       scan = true;
     } else if (arguments[index] == "--replace-checkout") {
       replace_checkout = true;
+    } else if (arguments[index] == "--json") {
+      json = true;
     } else {
-      std::cerr << "ckgit: usage: ckgit sync [--config PATH] [--repo PATH] [--scan] [--replace-checkout] [--dry-run]\n";
+      std::cerr << "ckgit: invalid sync option; see ckgit sync --help\n";
       return kUsage;
     }
   }
@@ -1950,7 +2096,83 @@ int syncCommand(const std::vector<std::string>& arguments) {
     std::cerr << "ckgit: --replace-checkout needs --repo PATH to name the new main checkout\n";
     return kUsage;
   }
+  if (json && !dry_run) {
+    std::cerr << "ckgit: --json on sync requires --dry-run\n";
+    return kUsage;
+  }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
+  if (json) {
+    struct SyncJsonItem {
+      std::string project;
+      std::string path;
+      std::string state;
+      bool ready = false;
+      std::size_t equal = 0, local_only = 0, server_only = 0, mismatched = 0;
+      std::string problem;
+    };
+    std::vector<SyncJsonItem> items;
+    bool partial = false;
+    const auto inspectAndAdd = [&](const std::string& fallback_name, const ckgit::RepositoryAudit& audit) {
+      const PairedStatus st = collectPairedStatus(audit, config);
+      const bool ready = (st.state == PairedStatus::State::kInSync || st.state == PairedStatus::State::kUnpublished);
+      if (!ready) partial = true;
+      items.push_back({st.project.empty() ? fallback_name : st.project, ckgit::pathToUtf8(audit.path),
+                       pairedStateName(st.state), ready, st.equal, st.local_only, st.server_only, st.mismatched,
+                       st.problem});
+    };
+    const char* scope = repository_path.has_value() ? "repo" : (scan ? "scan" : "managed");
+    if (repository_path.has_value()) {
+      try {
+        const auto audit = ckgit::inspectRepository(*repository_path);
+        inspectAndAdd(ckgit::pathToUtf8(audit.path.filename()), audit);
+      } catch (const std::exception& error) {
+        partial = true;
+        items.push_back({ckgit::pathToUtf8(repository_path->filename()), ckgit::pathToUtf8(*repository_path),
+                         "unavailable", false, 0, 0, 0, 0, error.what()});
+      }
+    } else if (!scan) {
+      const auto inventory = managedInventory(config);
+      if (inventory.attention) partial = true;
+      for (const auto& [project, checkout] : inventory.projects) {
+        if (!checkout.audit.has_value()) {
+          partial = true;
+          items.push_back({project, ckgit::pathToUtf8(checkout.path), "missing", false, 0, 0, 0, 0, checkout.problem});
+        } else {
+          inspectAndAdd(project, *checkout.audit);
+        }
+      }
+    } else {
+      const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
+      if (!discovery.warnings.empty()) partial = true;
+      for (const auto& p : discovery.repositories) {
+        try {
+          const auto audit = ckgit::inspectDiscoveredRepository(p);
+          inspectAndAdd(ckgit::pathToUtf8(audit.path.filename()), audit);
+        } catch (const std::exception& error) {
+          partial = true;
+          items.push_back({ckgit::pathToUtf8(p.filename()), ckgit::pathToUtf8(p), "unavailable", false, 0, 0, 0, 0, error.what()});
+        }
+      }
+    }
+    std::cout << "{\"schema_version\":1,\"dry_run\":true,\"scope\":\"" << scope
+              << "\",\"server\":\"" << jsonEscape(config.server)
+              << "\",\"partial\":" << (partial ? "true" : "false") << ",\"projects\":[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i) std::cout << ",";
+      const auto& it = items[i];
+      std::cout << "{\"project\":\"" << jsonEscape(it.project)
+                << "\",\"path\":\"" << jsonEscape(it.path)
+                << "\",\"state\":\"" << jsonEscape(it.state)
+                << "\",\"ready\":" << (it.ready ? "true" : "false")
+                << ",\"equal\":" << it.equal
+                << ",\"local_only\":" << it.local_only
+                << ",\"server_only\":" << it.server_only
+                << ",\"mismatched\":" << it.mismatched
+                << ",\"problem\":\"" << jsonEscape(it.problem) << "\"}";
+    }
+    std::cout << "]}\n";
+    return partial ? kPartial : 0;
+  }
   std::optional<ckgit::SyncLock> lock;
   if (!dry_run) {
     lock = acquireSyncLock(config, "sync");
@@ -2016,34 +2238,47 @@ int syncCommand(const std::vector<std::string>& arguments) {
   return partial ? kPartial : 0;
 }
 
-int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::string>& only_project, bool scan) {
+int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::string>& only_project, bool scan,
+                 bool json = false) {
   const auto inventory = managedInventory(config);
-  printManagedScope(inventory, config);
+  if (!json) printManagedScope(inventory, config);
   bool attention = !inventory.server_available;
   std::size_t listed = 0;
+  struct JsonCheckout {
+    std::string project, path, reported, problem;
+    bool available = false, legacy = false;
+  };
+  std::vector<JsonCheckout> json_checkouts;
+  std::vector<std::pair<std::string, std::string>> json_discovered;
   for (const auto& [project, checkout] : inventory.projects) {
     if (only_project.has_value() && *only_project != project) {
       continue;
     }
     ++listed;
+    const auto report = inventory.reported.find(project);
+    const std::string reported_str = report != inventory.reported.end() ? ckgit::pathToUtf8(report->second) : std::string{};
     if (!checkout.audit.has_value()) {
-      printUnavailableCheckout(project, checkout);
+      if (json) json_checkouts.push_back({project, ckgit::pathToUtf8(checkout.path), reported_str, checkout.problem, false, checkout.legacy});
+      else printUnavailableCheckout(project, checkout);
       attention = true;
       continue;
     }
-    std::cout << project << "\n  main       " << ckgit::pathToUtf8(checkout.path) << checkoutMarkers(*checkout.audit)
-              << (checkout.legacy ? " [legacy registration; private path saved on next sync]" : " [private local inventory]")
-              << "\n";
-    const auto report = inventory.reported.find(project);
-    if (report != inventory.reported.end()) {
-      std::cout << "  reported to server: " << ckgit::pathToUtf8(report->second) << "\n";
+    if (json) {
+      json_checkouts.push_back({project, ckgit::pathToUtf8(checkout.path), reported_str, {}, true, checkout.legacy});
+    } else {
+      std::cout << project << "\n  main       " << ckgit::pathToUtf8(checkout.path) << checkoutMarkers(*checkout.audit)
+                << (checkout.legacy ? " [legacy registration; private path saved on next sync]" : " [private local inventory]")
+                << "\n";
+      if (!reported_str.empty()) {
+        std::cout << "  reported to server: " << reported_str << "\n";
+      }
     }
   }
   if (scan) {
-    std::cout << "Additional discovery under configured scan roots (does not change the main checkout):\n";
+    if (!json) std::cout << "Additional discovery under configured scan roots (does not change the main checkout):\n";
     const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
     for (const auto& warning : discovery.warnings) {
-      std::cerr << "warning: " << warning << "\n";
+      if (!json) std::cerr << "warning: " << warning << "\n";
       attention = true;
     }
     for (const auto& path : discovery.repositories) {
@@ -2061,13 +2296,40 @@ int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::str
         if (selected) {
           continue;
         }
-        std::cout << "  " << *project << "  " << ckgit::pathToUtf8(audit.path) << checkoutMarkers(audit)
-                  << " [additional copy; not selected for ordinary sync]\n";
+        if (json) {
+          json_discovered.emplace_back(*project, ckgit::pathToUtf8(audit.path));
+        } else {
+          std::cout << "  " << *project << "  " << ckgit::pathToUtf8(audit.path) << checkoutMarkers(audit)
+                    << " [additional copy; not selected for ordinary sync]\n";
+        }
       } catch (const std::exception& error) {
-        std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
+        if (!json) std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
         attention = true;
       }
     }
+  }
+  if (json) {
+    std::cout << "{\"schema_version\":1,\"server\":\"" << jsonEscape(config.server)
+              << "\",\"server_available\":" << (inventory.server_available ? "true" : "false")
+              << ",\"attention\":" << (attention ? "true" : "false") << ",\"checkouts\":[";
+    for (std::size_t i = 0; i < json_checkouts.size(); ++i) {
+      if (i) std::cout << ",";
+      const auto& c = json_checkouts[i];
+      std::cout << "{\"project\":\"" << jsonEscape(c.project)
+                << "\",\"path\":\"" << jsonEscape(c.path)
+                << "\",\"available\":" << (c.available ? "true" : "false")
+                << ",\"legacy\":" << (c.legacy ? "true" : "false")
+                << ",\"reported\":\"" << jsonEscape(c.reported)
+                << "\",\"problem\":\"" << jsonEscape(c.problem) << "\"}";
+    }
+    std::cout << "],\"discovered\":[";
+    for (std::size_t i = 0; i < json_discovered.size(); ++i) {
+      if (i) std::cout << ",";
+      std::cout << "{\"project\":\"" << jsonEscape(json_discovered[i].first)
+                << "\",\"path\":\"" << jsonEscape(json_discovered[i].second) << "\"}";
+    }
+    std::cout << "]}\n";
+    return attention ? kPartial : 0;
   }
   if (listed == 0 && only_project.has_value()) {
     std::cout << "No managed checkout found for " << *only_project << ". Use --scan to look for additional copies.\n";
@@ -2172,6 +2434,7 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
   std::vector<std::string> positional;
   bool scan = false;
   bool dry_run = false;
+  bool json = false;
   bool positional_only = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     if (!positional_only && arguments[index] == "--") {
@@ -2182,6 +2445,8 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
       scan = true;
     } else if (!positional_only && arguments[index] == "--dry-run") {
       dry_run = true;
+    } else if (!positional_only && arguments[index] == "--json") {
+      json = true;
     } else if (!positional_only && !arguments[index].empty() && arguments[index].front() == '-') {
       std::cerr << "ckgit: invalid checkout option; see ckgit checkout --help\n";
       return kUsage;
@@ -2192,15 +2457,15 @@ int checkoutCommand(const std::vector<std::string>& arguments) {
   const bool list = positional.size() >= 1 && positional.size() <= 2 && positional[0] == "list" &&
                     (positional.size() == 1 || ckgit::isValidProjectName(positional[1])) && !dry_run;
   const bool set_canonical = positional.size() == 3 && positional[0] == "set-canonical" &&
-                             ckgit::isValidProjectName(positional[1]) && !positional[2].empty() && !scan && !dry_run;
-  const bool migrate = positional.size() == 1 && positional[0] == "migrate" && !scan;
+                             ckgit::isValidProjectName(positional[1]) && !positional[2].empty() && !scan && !dry_run && !json;
+  const bool migrate = positional.size() == 1 && positional[0] == "migrate" && !scan && !json;
   if (!list && !set_canonical && !migrate) {
     std::cerr << "ckgit: invalid checkout arguments; see ckgit checkout --help\n";
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
   if (list) {
-    return checkoutList(config, positional.size() == 2 ? std::optional<std::string>(positional[1]) : std::nullopt, scan);
+    return checkoutList(config, positional.size() == 2 ? std::optional<std::string>(positional[1]) : std::nullopt, scan, json);
   }
   std::optional<ckgit::SyncLock> lock;
   if (!dry_run) {
@@ -3005,7 +3270,8 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
   std::string project;
   std::optional<std::string> tag_filter;
   std::optional<std::string> asset_filter;
-  std::filesystem::path into_dir = ".";
+  std::optional<std::filesystem::path> into_dir;
+  std::optional<std::filesystem::path> output_path;
   std::optional<std::string> dashboard_url;
   bool positional_only = false;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
@@ -3014,13 +3280,14 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
       positional_only = true;
     } else if (!positional_only &&
                (argument == "--config" || argument == "--tag" || argument == "--asset" || argument == "--into" ||
-                argument == "--dashboard-url") &&
+                argument == "--output" || argument == "--dashboard-url") &&
                index + 1 < arguments.size()) {
       const std::string value = arguments[++index];
       if (argument == "--config") config_path = ckgit::pathFromUtf8(value);
       else if (argument == "--tag") tag_filter = value;
       else if (argument == "--asset") asset_filter = value;
       else if (argument == "--into") into_dir = ckgit::pathFromUtf8(value);
+      else if (argument == "--output") output_path = ckgit::pathFromUtf8(value);
       else dashboard_url = value;
     } else if (!positional_only && !argument.empty() && argument.front() == '-') {
       std::cerr << "ckgit: invalid release download option: " << argument << "\n";
@@ -3081,14 +3348,28 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
     std::cerr << "\n";
     return 1;
   }
+  if (into_dir.has_value() && output_path.has_value()) {
+    std::cerr << "ckgit: choose --into DIR or --output PATH, not both\n";
+    return kUsage;
+  }
+  std::filesystem::path target_dir = into_dir.value_or(std::filesystem::path("."));
+  std::string target_filename = asset->name + ".tar";
+  if (output_path.has_value()) {
+    if (output_path->filename().empty() || output_path->filename() == "." || output_path->filename() == "..") {
+      std::cerr << "ckgit: --output must name a file path\n";
+      return kUsage;
+    }
+    target_dir = output_path->parent_path().empty() ? std::filesystem::path(".") : output_path->parent_path();
+    target_filename = ckgit::pathToUtf8(output_path->filename());
+  }
   std::error_code directory_error;
-  if (!std::filesystem::is_directory(into_dir, directory_error)) {
-    std::cerr << "ckgit: --into " << ckgit::pathToUtf8(into_dir) << " is not a directory\n";
+  if (!std::filesystem::is_directory(target_dir, directory_error)) {
+    std::cerr << "ckgit: destination directory " << ckgit::pathToUtf8(target_dir) << " does not exist\n";
     return 1;
   }
   const std::string target = "/project/" + project + "/releases/" + release->tag + "/" + asset->name;
   const auto destination = downloadVerifiedDashboardAsset(
-      config, dashboard_url, target, asset->bytes, into_dir, asset->name + ".tar", asset->sha256,
+      config, dashboard_url, target, asset->bytes, target_dir, target_filename, asset->sha256,
       "release " + release->tag + " asset " + asset->name);
   if (!destination.has_value()) return 1;
   std::cout << "Downloaded " << release->tag << "/" << asset->name << " to " << ckgit::pathToUtf8(*destination) << " ("
@@ -3209,6 +3490,9 @@ int main(int argc, char* argv[]) {
     }
     if (command == "status") {
       return statusCommand(arguments);
+    }
+    if (command == "branches") {
+      return branchesCommand(arguments);
     }
     if (command == "clone") {
       return cloneEntryCommand(arguments);

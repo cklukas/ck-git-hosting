@@ -42,7 +42,7 @@ void expectError(const std::vector<std::string>& arguments, const std::string& d
 void testCliHelp() {
   const std::vector<std::vector<std::string>> command_paths{
       {"setup"}, {"doctor"}, {"projects"}, {"fetch"}, {"update"}, {"checkout", "forget"},
-      {"publish"}, {"sync"}, {"status"}, {"clone"}, {"scan"}, {"web"}, {"open"},
+      {"publish"}, {"sync"}, {"status"}, {"branches"}, {"clone"}, {"scan"}, {"web"}, {"open"},
       {"release"}, {"release", "list"}, {"release", "download"},
       {"checkout"}, {"checkout", "list"}, {"checkout", "set-canonical"},
       {"checkout", "migrate"}, {"register"}, {"create"}, {"default-branch"}, {"config"},
@@ -136,7 +136,7 @@ void testCliHelp() {
   expectError({"sync", "--repo", ".", "--scan"}, "--repo and --scan", " sync");
   expectError({"status", "--repo", ".", "--scan"}, "--repo and --scan", " status");
   expectError({"sync", "--replace-checkout"}, "--replace-checkout requires --repo PATH", " sync");
-  expectError({"completion", "fish"}, "SHELL must be bash or zsh", " completion");
+  expectError({"completion", "tcsh"}, "SHELL must be bash, zsh, fish, or powershell", " completion");
   expectError({"release"}, "a release subcommand is required", " release");
   expectError({"release", "list"}, "missing required argument PROJECT", " release list");
   expectError({"release", "download", "demo", "--bogus"}, "unknown option '--bogus'", " release download");
@@ -226,7 +226,7 @@ void testCliHelp() {
   require(!ckgit::prepareClientInvocation({"publish", "--verbose", "--dry-run"}).exit_code &&
               !ckgit::prepareClientInvocation({"sync", "--verbose", "--dry-run"}).exit_code,
           "both ref plans should offer explicit expansion");
-  for (const auto* shell : {"bash", "zsh"}) {
+  for (const auto* shell : {"bash", "zsh", "fish", "powershell"}) {
     const auto completion = ckgit::prepareClientInvocation({"completion", shell});
     require(completion.exit_code == 0 && completion.standard_error.empty(), "completion should work offline");
     for (const auto& path : command_paths) {
@@ -234,12 +234,24 @@ void testCliHelp() {
               "completion should include all declared commands");
     }
     for (const auto* option : {"--verbose", "--dry-run", "--remote-port", "--no-tags", "--replace-checkout",
-                               "--follow", "--interval", "--limit", "--rev"})
-      require(completion.standard_output.find(option) != std::string::npos,
+                               "--follow", "--interval", "--limit", "--rev"}) {
+      const std::string opt_needle = std::string(shell) == "fish" ? std::string(option).substr(2) : std::string(option);
+      require(completion.standard_output.find(opt_needle) != std::string::npos,
               "completion should share current option definitions");
+    }
     require(completion.standard_output.find("--dashboard-url") == std::string::npos,
             "a hidden option should not appear in completion");
   }
+  require(!ckgit::prepareClientInvocation({"status", "--json"}).exit_code, "status accepts --json");
+  require(!ckgit::prepareClientInvocation({"checkout", "list", "--json"}).exit_code, "checkout list accepts --json");
+  require(!ckgit::prepareClientInvocation({"sync", "--dry-run", "--json"}).exit_code, "sync --dry-run accepts --json");
+  expectError({"sync", "--json"}, "--json on sync requires --dry-run", " sync");
+  require(!ckgit::prepareClientInvocation({"doctor", "--json"}).exit_code, "doctor accepts --json");
+  require(!ckgit::prepareClientInvocation({"branches", "--json", "--repo", "."}).exit_code, "branches accepts --json and --repo");
+  require(!ckgit::prepareClientInvocation({"release", "download", "demo", "--output", "out.tar"}).exit_code,
+          "release download accepts --output");
+  expectError({"release", "download", "demo", "--into", ".", "--output", "out.tar"},
+              "choose --into DIR or --output PATH", " release download");
 
   // CLI-12: doctor --timeout validation, duplicate single-value options, ci help accuracy, zsh _files guard.
   expectError({"doctor", "--timeout", "0"}, "--timeout must be a number from 1 to 60", " doctor");

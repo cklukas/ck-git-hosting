@@ -116,8 +116,9 @@ const std::vector<Command>& commands() {
        "Read-only: sends a control ping and opens a short-lived loopback tunnel for an HTTP probe. No browser is opened or project data changed. SSH host keys must already be trusted. Failures include the next repair step and return nonzero.",
        {{"--web-host", "HOST", "Override the dashboard SSH login.", ValueKind::kHost},
         {"--remote-port", "PORT", "Override the remote dashboard port.", ValueKind::kPort},
-        {"--timeout", "SECONDS", "Timeout per connection check, 1–60 seconds (default: 10).", ValueKind::kNumber, false, false, {1, 60}}}, {},
-       {"ckgit doctor", "ckgit doctor --web-host admin@server --timeout 15"}},
+        {"--timeout", "SECONDS", "Timeout per connection check, 1–60 seconds (default: 10).", ValueKind::kNumber, false, false, {1, 60}},
+        kJson}, {},
+       {"ckgit doctor", "ckgit doctor --json", "ckgit doctor --web-host admin@server --timeout 15"}},
       {{"version"}, "Show this CLI's version and the versions running on the server.",
        "Print this ckgit build, then query the configured server for the running versions of the host daemon and its CI-runner and Pages services, so all four are visible at once.",
        "Read-only: sends one control query over the restricted SSH transport. With no configured or reachable server it prints only the local build. `ckgit --version` prints just the local build without contacting the server.",
@@ -155,14 +156,20 @@ const std::vector<Command>& commands() {
        "By default, use the private managed-project inventory for this configuration and device, with one main checkout per project. --repo selects one checkout; --scan explicitly discovers paired repositories under configured scan roots.",
        "Upload all local branches and tags after a non-forcing Git preflight. This does not fetch, pull, merge, copy uncommitted files, or upload remote-tracking branches. Earlier publish --branch/--no-tags choices do not limit sync. A conflicting project is skipped while other projects continue. --dry-run shows the same ref and management plan without changing either.",
        {kRepo, {"--scan", "", "Discover paired checkouts under configured scan roots; use each project's effective main selection."},
-        kReplace, kDryRun, kVerbose}, {},
-       {"ckgit sync --dry-run", "ckgit sync", "ckgit sync --repo . --dry-run --verbose", "ckgit sync --repo /path/to/moved-project --replace-checkout"}},
+        kReplace, kDryRun, kVerbose, kJson}, {},
+       {"ckgit sync --dry-run", "ckgit sync --dry-run --json", "ckgit sync", "ckgit sync --repo . --dry-run --verbose", "ckgit sync --repo /path/to/moved-project --replace-checkout"}},
       {{"status"}, "Show managed projects, checkout availability, and local/server ref differences.",
        "By default, report the same managed projects and main checkout selections as sync, including missing folders, as one table row each: in sync, unpublished (local-only refs that sync would push), or marked ! when it needs attention, then a summary line. Use --repo . for the current repository in full, or --scan to inspect additional discovered checkouts.",
        "Read-only: compares committed refs with the configured server. A differing tip is not a verified safe update; sync --dry-run performs Git's preflight. Missing folders, unresolved legacy registrations, and connection failures need attention and remain visible.",
        {kRepo, {"--scan", "", "Inspect repositories under configured scan roots instead of the managed inventory."},
-        {"--verbose", "", "Show each checkout as a detailed block (paired remote and every ref count) instead of the table."}}, {},
-       {"ckgit status", "ckgit status --verbose", "ckgit status --repo .", "ckgit status --scan"}},
+        {"--verbose", "", "Show each checkout as a detailed block (paired remote and every ref count) instead of the table."},
+        kJson}, {},
+       {"ckgit status", "ckgit status --json", "ckgit status --verbose", "ckgit status --repo .", "ckgit status --scan"}},
+      {{"branches"}, "Show local and hosted branches for a paired checkout.",
+       "Inspect the current repository (or --repo PATH) and compare its local branches with the hosted branches on the configured server.",
+       "Read-only: queries the hosted project's refs over SSH and prints each branch with its local/server relation (equal, local-only, server-only, mismatched). Does not fetch, push, or modify any ref.",
+       {kRepo, kJson}, {},
+       {"ckgit branches", "ckgit branches --json", "ckgit branches --repo /path/to/project"}},
       {{"clone"}, "Download a hosted project into a new local folder.",
        "Clone NAME from the configured server. DESTINATION defaults to NAME and must not already exist. For bulk clone, choose --all or repeated --project NAME, plus --into DIR; omit positional arguments. Already managed projects are skipped. Missing selections or destination collisions need attention and are never overwritten. Bulk clone previews and prompts on a terminal; --yes executes without prompting.",
        "Creates a Git working tree with the configured remote name. If this device has no other main checkout for the project, the new checkout joins ordinary status and sync automatically. If another main checkout exists, keep that selection and explain how to select the new copy. Cloning does not recurse into submodules.",
@@ -216,10 +223,11 @@ const std::vector<Command>& commands() {
        {{"--tag", "TAG", "Release to download from (default: the newest).", ValueKind::kText},
         {"--asset", "NAME", "Asset to download (default: the release's only asset).", ValueKind::kText},
         {"--into", "DIR", "Directory to write NAME.tar into (default: the current directory).", ValueKind::kPath},
+        {"--output", "PATH", "Exact destination file path to write the asset tarball to (mutually exclusive with --into).", ValueKind::kPath},
         {"--dashboard-url", "URL", "Test seam: fetch from this base URL instead of opening an SSH tunnel.",
          ValueKind::kText, false, true}},
        {{"PROJECT", "Hosted project to download a release asset from.", ValueKind::kProject, true}},
-       {"ckgit release download my-project --asset packages", "ckgit release download my-project --tag v1.2.0 --asset packages --into /tmp"}},
+       {"ckgit release download my-project --asset packages", "ckgit release download my-project --tag v1.2.0 --asset packages --output ./packages.tar"}},
       {{"ci"}, "Inspect, follow, and cancel a hosted project's CI runs.",
        "Every command but lint queries the configured server over the restricted SSH control channel. The project defaults to the hosted project paired with the current repository; --project NAME selects another. lint checks a workflow locally without the server.",
        "Read-only, except cancel, which previews the run and asks before it requests a stop. Enabling or disabling CI and managing runners stay administrator-only: ckgit-admin on the server. download fetches through a short-lived dashboard tunnel like release download.",
@@ -281,9 +289,9 @@ const std::vector<Command>& commands() {
       {{"checkout", "list"}, "List managed projects and their main checkouts on this device.",
        "Use the same inventory as status and sync, optionally filtered to NAME. Missing or unresolved folders remain listed. --scan additionally exposes discovered copies.",
        "Read-only. Displays the effective main checkout selection; listing another copy does not make it participate in ordinary sync.",
-       {{"--scan", "", "Include additional paired copies found under configured scan roots."}},
+       {{"--scan", "", "Include additional paired copies found under configured scan roots."}, kJson},
        {{"NAME", "Show only this hosted project.", ValueKind::kProject}},
-       {"ckgit checkout list", "ckgit checkout list my-project", "ckgit checkout list --scan"}},
+       {"ckgit checkout list", "ckgit checkout list --json", "ckgit checkout list my-project", "ckgit checkout list --scan"}},
       {{"checkout", "set-canonical"}, "Select a project's main checkout on this device.",
        "Select PATH for hosted project NAME. The folder must already be a Git checkout with a matching configured remote.",
        "Updates the private local selection and server registration used by status, publish, and sync. The command name is retained for compatibility; canonical means main checkout on this device. No commits are uploaded and no other folder is deleted.",
@@ -326,10 +334,10 @@ const std::vector<Command>& commands() {
        "Read-only and local: displays the device identity, target server, remote name, scan roots, exclusions, and path privacy. Does not contact the server.",
        {}, {}, {"ckgit config show", "ckgit --config /path/to/client.ini config show"}},
       {{"completion"}, "Print shell completion definitions.",
-       "Generate completion for bash or zsh from the same command and option definitions used by help and argument parsing.",
+       "Generate completion for bash, zsh, fish, or powershell from the same command and option definitions used by help and argument parsing.",
        "Writes shell code to stdout without reading configuration or contacting the server. Load it into the named shell; it completes commands, options, and local paths without publishing anything.",
-       {}, {{"SHELL", "Shell to generate for: bash or zsh.", ValueKind::kShell, true}},
-       {"source <(ckgit completion bash)", "autoload -Uz compinit; compinit", "source <(ckgit completion zsh)"}, false},
+       {}, {{"SHELL", "Shell to generate for: bash, zsh, fish, or powershell.", ValueKind::kShell, true}},
+       {"source <(ckgit completion bash)", "source <(ckgit completion zsh)", "ckgit completion fish | source", "ckgit completion powershell | Out-String | Invoke-Expression"}, false},
   };
   return definitions;
 }
@@ -402,7 +410,8 @@ std::string valueError(ValueKind kind, const std::string& value, NumberRange ran
     if (error != std::errc{} || end != value.data() + value.size() || port == 0 || port > 65535)
       return "must be a port between 1 and 65535";
   }
-  if (kind == ValueKind::kShell && value != "bash" && value != "zsh") return "must be bash or zsh";
+  if (kind == ValueKind::kShell && value != "bash" && value != "zsh" && value != "fish" && value != "powershell")
+    return "must be bash, zsh, fish, or powershell";
   if (kind == ValueKind::kHost && !isValidSshTarget(value)) {
     return "must be an SSH host alias or user@host";
   }
@@ -464,7 +473,7 @@ std::vector<std::string> completionChoices(const std::vector<std::string>& path)
     if (command->uses_config) choices.push_back("--config");
     for (const auto& option : command->options)
       if (!option.hidden) choices.push_back(option.name);
-    if (path == std::vector<std::string>{"completion"}) choices.insert(choices.end(), {"bash", "zsh"});
+    if (path == std::vector<std::string>{"completion"}) choices.insert(choices.end(), {"bash", "zsh", "fish", "powershell"});
   }
   for (const auto* child : children(path)) choices.push_back(child->path.back());
   return choices;
@@ -517,7 +526,7 @@ std::string shellCompletion(const std::string& shell) {
               "  fi\n"
               "}\n"
               "complete -o filenames -F _ckgit_complete ckgit\n";
-  } else {
+  } else if (shell == "zsh") {
     output << "#compdef ckgit\n# Generated by ckgit completion zsh; no server access.\n"
               "_ckgit_complete() {\n"
               "  local context='' word candidate index skip=0 in_help=0\n"
@@ -551,6 +560,87 @@ std::string shellCompletion(const std::string& shell) {
               "  if [[ $PREFIX != -* && $in_help == 0 ]]; then _files; fi\n"
               "}\n"
               "compdef _ckgit_complete ckgit\n";
+  } else if (shell == "fish") {
+    output << "# Generated by ckgit completion fish; no server access.\n";
+    for (const auto* child : children({})) {
+      output << "complete -c ckgit -f -n '__fish_use_subcommand' -a '" << child->path.front()
+             << "' -d '" << child->purpose << "'\n";
+    }
+    output << "complete -c ckgit -f -n '__fish_use_subcommand' -a 'help' -d 'Show command help'\n"
+              "complete -c ckgit -l help -s h -d 'Show help'\n"
+              "complete -c ckgit -l version -d 'Show client build version'\n"
+              "complete -c ckgit -l config -r -F -d 'Client configuration path'\n";
+    for (const auto& command : commands()) {
+      std::string cond;
+      if (command.path.size() == 1) {
+        cond = "__fish_seen_subcommand_from " + command.path[0];
+        const auto subs = children(command.path);
+        if (!subs.empty()) {
+          std::vector<std::string> sub_names;
+          for (const auto* sub : subs) sub_names.push_back(sub->path.back());
+          cond += "; and not __fish_seen_subcommand_from " + join(sub_names);
+        }
+      } else {
+        cond = "__fish_seen_subcommand_from " + command.path[0] + "; and __fish_seen_subcommand_from " + command.path[1];
+      }
+      for (const auto* sub : children(command.path)) {
+        output << "complete -c ckgit -f -n '" << cond << "' -a '" << sub->path.back() << "'\n";
+      }
+      if (command.path == std::vector<std::string>{"completion"}) {
+        output << "complete -c ckgit -f -n '" << cond << "' -a 'bash zsh fish powershell'\n";
+      }
+      for (const auto& option : command.options) {
+        if (option.hidden) continue;
+        const std::string opt_name = option.name.rfind("--", 0) == 0 ? option.name.substr(2) : option.name;
+        output << "complete -c ckgit -n '" << cond << "' -l '" << opt_name << "'";
+        if (option.kind == ValueKind::kPath) output << " -r -F";
+        else if (option.kind != ValueKind::kFlag) output << " -r";
+        output << "\n";
+      }
+    }
+  } else if (shell == "powershell") {
+    output << "# Generated by ckgit completion powershell; no server access.\n"
+              "Register-ArgumentCompleter -Native -CommandName ckgit -ScriptBlock {\n"
+              "  param($wordToComplete, $commandAst, $cursorPosition)\n"
+              "  $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })\n"
+              "  if ($wordToComplete -ne '' -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {\n"
+              "    if ($tokens.Count -gt 1) { $tokens = $tokens[0..($tokens.Count - 2)] } else { $tokens = @() }\n"
+              "  }\n"
+              "  $valued = @(";
+    for (std::size_t i = 0; i < valued.size(); ++i) output << (i ? ", " : "") << "'" << valued[i] << "'";
+    output << ")\n"
+              "  $context = ''\n"
+              "  $skip = $false\n"
+              "  foreach ($t in $tokens) {\n"
+              "    if ($skip) { $skip = $false; continue }\n"
+              "    if ($valued -contains $t) { $skip = $true; continue }\n"
+              "    if ($t.StartsWith('-')) { continue }\n"
+              "    $cand = if ($context -eq '') { $t } else { \"$context $t\" }\n"
+              "    switch ($cand) {\n";
+    for (const auto& command : commands()) {
+      output << "      '" << join(command.path) << "' { $context = $cand }\n";
+    }
+    output << "    }\n"
+              "  }\n"
+              "  $choices = switch ($context) {\n"
+              "    '' { @(";
+    const auto root_choices = completionChoices({});
+    for (std::size_t i = 0; i < root_choices.size(); ++i) output << (i ? ", " : "") << "'" << root_choices[i] << "'";
+    output << ") }\n";
+    for (const auto& command : commands()) {
+      const auto ch = completionChoices(command.path);
+      output << "    '" << join(command.path) << "' { @(";
+      for (std::size_t i = 0; i < ch.size(); ++i) output << (i ? ", " : "") << "'" << ch[i] << "'";
+      output << ") }\n";
+    }
+    output << "    default { @() }\n"
+              "  }\n"
+              "  if (-not $skip) {\n"
+              "    $choices | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n"
+              "      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
+              "    }\n"
+              "  }\n"
+              "}\n";
   }
   return output.str();
 }
@@ -754,6 +844,11 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
     return failure(path, "--repo and --scan select different scopes; choose one");
   if (first == "sync" && present_options.contains("--replace-checkout") && !present_options.contains("--repo"))
     return failure(path, "--replace-checkout requires --repo PATH");
+  if (first == "sync" && present_options.contains("--json") && !present_options.contains("--dry-run"))
+    return failure(path, "--json on sync requires --dry-run");
+  if (path == std::vector<std::string>{"release", "download"} &&
+      present_options.contains("--into") && present_options.contains("--output"))
+    return failure(path, "choose --into DIR or --output PATH, not both");
   const bool bulk_clone = first == "clone" &&
       (present_options.contains("--all") || present_options.contains("--project"));
   if (bulk_clone && (present_options.contains("--all") && present_options.contains("--project")))

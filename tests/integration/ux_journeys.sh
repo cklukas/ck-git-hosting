@@ -549,4 +549,51 @@ for route in '/project/empty' '/project/empty/tree/heads/main:' \
   lacks "$body" 'href="/project/empty/commits/'
 done
 
+# FEAT-11: --json output, ckgit branches, fish/powershell completions, and admin --json lists.
+capture client status --json
+[ "$command_status" -eq 0 ] || [ "$command_status" -eq 3 ] || fail 'status --json failed'
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"checkouts":['
+contains "$command_output" '"project":"hosted"'
+
+capture client checkout list --json
+[ "$command_status" -eq 0 ] || [ "$command_status" -eq 3 ] || fail 'checkout list --json failed'
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"checkouts":['
+contains "$command_output" '"project":"hosted"'
+
+capture client sync --dry-run --json
+[ "$command_status" -eq 0 ] || [ "$command_status" -eq 3 ] || fail 'sync --dry-run --json failed'
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"dry_run":true'
+contains "$command_output" '"projects":['
+
+capture client branches --repo "$source" --json
+succeeded
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"project":"hosted"'
+contains "$command_output" '"name":"main"'
+
+capture "$CKGIT" completion fish
+succeeded
+contains "$command_output" 'complete -c ckgit'
+capture "$CKGIT" completion powershell
+succeeded
+contains "$command_output" 'Register-ArgumentCompleter -Native -CommandName ckgit'
+
+capture "$CKGIT_ADMIN" trash list --repo-root "$test_root/repos" --state-root "$test_root/state" --json
+succeeded
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"entries":['
+
+capture "$CKGIT_ADMIN" runner list --state-root "$test_root/state" --json
+succeeded
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"runners":['
+
+capture "$CKGIT_ADMIN" ci runs hosted --state-root "$test_root/state" --json
+succeeded
+contains "$command_output" '"schema_version":1'
+contains "$command_output" '"runs":['
+
 echo 'UX journeys integration test passed'

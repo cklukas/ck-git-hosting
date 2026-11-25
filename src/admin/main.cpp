@@ -48,6 +48,26 @@ namespace {
 constexpr int kUsage = 2;
 constexpr std::size_t kMaximumKeyFileBytes = 8 * 1024;
 
+std::string adminJsonEscape(std::string_view input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (const unsigned char c : input) {
+    if (c == '"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if (c < 0x20) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+      out += buf;
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+
 void usage(std::ostream& output) {
   output << "Usage:\n"
          << "  ckgit-admin create NAME (--config FILE | --repo-root ROOT) [--default-branch BRANCH] [--hook-directory PATH] [--dry-run]\n"
@@ -60,13 +80,13 @@ void usage(std::ostream& output) {
          << "  ckgit-admin backup --output DIR [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]\n"
          << "  ckgit-admin restore-backup BACKUP [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
-         << "  ckgit-admin trash list [ROOT OPTIONS]\n"
+         << "  ckgit-admin trash list [ROOT OPTIONS] [--json]\n"
          << "  ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] (--config FILE | --repo-root ROOT) [--dry-run] [--yes]\n"
          << "  ckgit-admin restore-project ENTRY [--name NAME] [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin doctor (--config FILE | --repo-root ROOT --state-root ROOT) [--json]\n"
          << "  ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n"
          << "  ckgit-admin ci (enable|disable|status) NAME (--config FILE | --state-root ROOT)\n"
-         << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT)\n"
+         << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT) [--json]\n"
          << "  ckgit-admin ci log NAME RUN [STEP] [--follow] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci cancel NAME RUN (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci trigger NAME [--ref REF] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
@@ -76,7 +96,7 @@ void usage(std::ostream& output) {
          << "  ckgit-admin runner add NAME --public-key FILE (--config FILE | --state-root ROOT) [--shell PATH]\n"
          << "                     [--labels LABEL[,LABEL...]]\n"
          << "  ckgit-admin runner labels NAME LABEL[,LABEL...]|- (--config FILE | --state-root ROOT)\n"
-         << "  ckgit-admin runner (list | enable NAME | disable NAME | remove NAME) (--config FILE | --state-root ROOT)\n"
+         << "  ckgit-admin runner (list [--json] | enable NAME | disable NAME | remove NAME) (--config FILE | --state-root ROOT)\n"
 #ifdef __APPLE__
          << "  ckgit-admin runner macos-native setup --config RUNNER.INI --broker-user USER --work-root DIR [--toolchain DIR] [--dry-run]\n"
 #ifdef CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM
@@ -439,7 +459,7 @@ int recoveryCommand(int argc, char* argv[]) {
   std::optional<std::string> name;
   std::vector<std::string> positional;
   ckgit::RecoveryPaths paths;
-  bool dry_run = false, yes = false, allow_legacy_fsck = false, positional_only = false;
+  bool dry_run = false, yes = false, allow_legacy_fsck = false, json = false, positional_only = false;
   int start = 2;
   if (verb == "trash") {
     if (argc >= 3 && std::string(argv[2]) == "purge") return trashPurgeCommand(argc, argv);
@@ -452,6 +472,7 @@ int recoveryCommand(int argc, char* argv[]) {
     else if (positional_only) positional.push_back(argument);
     else if (argument == "--dry-run") dry_run = true;
     else if (argument == "--yes") yes = true;
+    else if (verb == "trash" && argument == "--json") json = true;
     else if (verb != "trash" && argument == "--allow-legacy-fsck") allow_legacy_fsck = true;
     else if (argument == "--config" || argument == "--repo-root" || argument == "--state-root" ||
              argument == "--hook-directory" || (verb == "backup" && argument == "--output") ||
@@ -492,8 +513,17 @@ int recoveryCommand(int argc, char* argv[]) {
   }
   if (verb == "trash") {
     const auto entries = ckgit::listTrashedRepositories(paths);
-    if (entries.empty()) std::cout << "No retained repository trash.\n";
-    else {
+    if (json) {
+      std::cout << "{\"schema_version\":1,\"entries\":[";
+      for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i) std::cout << ",";
+        std::cout << "{\"entry\":\"" << adminJsonEscape(entries[i].entry)
+                  << "\",\"project\":\"" << adminJsonEscape(entries[i].project) << "\"}";
+      }
+      std::cout << "]}\n";
+    } else if (entries.empty()) {
+      std::cout << "No retained repository trash.\n";
+    } else {
       std::cout << "Entry\tProject\n";
       for (const auto& entry : entries) std::cout << entry.entry << "\t" << entry.project << "\n";
     }
@@ -929,8 +959,26 @@ std::string ciTiming(const ckgit::CiRunRecord& run) {
   return seconds != 0 ? ckgit::formatDuration(seconds) : "-";
 }
 
-int ciRunsList(const std::filesystem::path& state_root, const std::string& name) {
+int ciRunsList(const std::filesystem::path& state_root, const std::string& name, bool json = false) {
   const auto runs = ckgit::loadCiRuns(state_root, name, 20);
+  if (json) {
+    std::cout << "{\"schema_version\":1,\"project\":\"" << adminJsonEscape(name) << "\",\"runs\":[";
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+      if (i) std::cout << ",";
+      const auto& r = runs[i];
+      std::cout << "{\"run_id\":\"" << adminJsonEscape(r.run_id)
+                << "\",\"status\":\"" << adminJsonEscape(ckgit::ciRunStatusName(r.status))
+                << "\",\"ref\":\"" << adminJsonEscape(r.ref)
+                << "\",\"commit\":\"" << adminJsonEscape(r.commit_id)
+                << "\",\"started_epoch\":" << r.started_epoch_seconds
+                << ",\"finished_epoch\":" << r.finished_epoch_seconds
+                << ",\"attempt\":" << r.attempt
+                << ",\"runner\":\"" << adminJsonEscape(r.runner)
+                << "\",\"detail\":\"" << adminJsonEscape(r.detail) << "\"}";
+    }
+    std::cout << "]}\n";
+    return 0;
+  }
   if (runs.empty()) {
     std::cout << "No CI runs recorded for " << name << ".\n";
     return 0;
@@ -1160,6 +1208,7 @@ int runnerCommand(int argc, char* argv[]) {
   std::optional<std::filesystem::path> public_key;
   std::filesystem::path shell(ckgit::kInstalledShellPath);
   bool shell_set = false;
+  bool json = false;
   std::optional<std::string> labels_text;
   std::vector<std::string> positional;
   bool positional_only = false;
@@ -1178,6 +1227,8 @@ int runnerCommand(int argc, char* argv[]) {
       else if (argument == "--public-key") public_key = value;
       else if (argument == "--labels") labels_text = value;
       else { shell = value; shell_set = true; }
+    } else if (argument == "--json" && action == "list") {
+      json = true;
     } else if (argument == "-" && action == "labels") {
       positional.push_back(argument);
     } else if (!argument.empty() && argument.front() != '-') {
@@ -1221,6 +1272,45 @@ int runnerCommand(int argc, char* argv[]) {
       if (std::find(names.begin(), names.end(), claim.lease.runner) == names.end()) names.push_back(claim.lease.runner);
     }
     std::sort(names.begin(), names.end());
+    if (json) {
+      std::cout << "{\"schema_version\":1,\"runners\":[";
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        if (i) std::cout << ",";
+        const std::string& name = names[i];
+        const auto record = std::find_if(records.begin(), records.end(),
+                                         [&](const ckgit::CiRunnerRecord& r) { return r.name == name; });
+        const bool is_primary = (name == ckgit::kCiPrimaryRunnerName);
+        const bool registered = (record != records.end());
+        const bool enabled = is_primary || (registered && record->enabled);
+        const std::vector<std::string>& rlabels =
+            (is_primary && server.has_value()) ? server->ci_runner_labels
+            : (registered ? record->labels : std::vector<std::string>{});
+        std::cout << "{\"name\":\"" << adminJsonEscape(name)
+                  << "\",\"primary\":" << (is_primary ? "true" : "false")
+                  << ",\"registered\":" << (registered ? "true" : "false")
+                  << ",\"enabled\":" << (enabled ? "true" : "false")
+                  << ",\"last_seen_epoch\":" << (registered ? record->last_seen_epoch_seconds : 0)
+                  << ",\"version\":\"" << adminJsonEscape(registered ? record->version : std::string{})
+                  << "\",\"labels\":[";
+        for (std::size_t li = 0; li < rlabels.size(); ++li) {
+          if (li) std::cout << ",";
+          std::cout << "\"" << adminJsonEscape(rlabels[li]) << "\"";
+        }
+        std::cout << "],\"active_jobs\":[";
+        bool first_job = true;
+        for (const auto& claim : claims) {
+          if (claim.lease.runner != name) continue;
+          if (!first_job) std::cout << ",";
+          first_job = false;
+          std::cout << "{\"project\":\"" << adminJsonEscape(claim.job.project_name)
+                    << "\",\"job_id\":\"" << adminJsonEscape(claim.job.job_id)
+                    << "\",\"attempt\":" << claim.job.attempt << "}";
+        }
+        std::cout << "]}";
+      }
+      std::cout << "]}\n";
+      return 0;
+    }
     if (names.empty()) std::cout << "No CI runners registered; the primary runs every job.\n";
     for (const std::string& name : names) {
       const auto record = std::find_if(records.begin(), records.end(),
@@ -1481,6 +1571,7 @@ int ciCommand(int argc, char* argv[]) {
   std::optional<std::string> job_opt;
   std::vector<std::string> positional;
   bool follow = false;
+  bool json = false;
   bool positional_only = false;
   for (int index = 3; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -1502,6 +1593,8 @@ int ciCommand(int argc, char* argv[]) {
       else control_socket = value;
     } else if (argument == "--follow" && action == "log") {
       follow = true;
+    } else if (argument == "--json" && action == "runs") {
+      json = true;
     } else if (!argument.empty() && argument.front() != '-') {
       positional.push_back(argument);
     } else {
@@ -1542,7 +1635,7 @@ int ciCommand(int argc, char* argv[]) {
     std::cout << name << ": CI " << (ckgit::isProjectCiEnabled(state_root, name) ? "enabled" : "disabled") << "\n";
     return 0;
   }
-  if (action == "runs") return ciRunsList(state_root, name);
+  if (action == "runs") return ciRunsList(state_root, name, json);
   if (action == "cancel") {
     return ciCancelRun(state_root, name, positional[1], control_socket);
   }

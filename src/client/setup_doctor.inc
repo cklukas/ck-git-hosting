@@ -245,9 +245,11 @@ int doctorCommand(const std::vector<std::string>& arguments) {
   std::optional<std::string> web_host;
   std::optional<unsigned short> web_port;
   unsigned int seconds = 10;
+  bool json = false;
   try {
     for (std::size_t index = 0; index < arguments.size(); ++index) {
       const auto& option = arguments[index];
+      if (option == "--json") { json = true; continue; }
       if (index + 1 == arguments.size()) throw std::invalid_argument(option + " requires a value");
       const auto value = arguments[++index];
       if (option == "--config") requested = ckgit::pathFromUtf8(value);
@@ -266,15 +268,18 @@ int doctorCommand(const std::vector<std::string>& arguments) {
     return kUsage;
   }
   bool failed = false;
+  struct DoctorCheck { std::string check; bool ok; std::string detail; std::string next; };
+  std::vector<DoctorCheck> checks;
   const auto report = [&](bool success, const std::string& check, const std::string& detail,
                           const std::string& recovery = "") {
-    std::cout << (success ? "OK   " : "FAIL ") << check << ": " << detail << "\n";
-    if (!success) {
-      failed = true;
-      if (!recovery.empty()) std::cout << "     Next: " << recovery << "\n";
+    if (!success) failed = true;
+    checks.push_back({check, success, detail, success ? std::string{} : recovery});
+    if (!json) {
+      std::cout << (success ? "OK   " : "FAIL ") << check << ": " << detail << "\n";
+      if (!success && !recovery.empty()) std::cout << "     Next: " << recovery << "\n";
     }
   };
-  std::cout << "ckgit doctor · build " << ckgit::buildVersion() << "\n";
+  if (!json) std::cout << "ckgit doctor · build " << ckgit::buildVersion() << "\n";
   std::optional<ckgit::ClientConfig> config;
   try {
     const auto path = requested ? *requested : defaultClientConfigPath();
@@ -364,7 +369,21 @@ int doctorCommand(const std::vector<std::string>& arguments) {
       report(false, "Dashboard", failure.what(), "check web_host, SSH forwarding permission, and the server dashboard port");
     }
   }
-  std::cout << (failed ? "Some checks need attention. No configuration or server data was changed.\n"
-                       : "All checks passed. Git access and dashboard forwarding both work.\n");
+  if (json) {
+    std::cout << "{\"schema_version\":1,\"build\":\"" << jsonEscape(ckgit::buildVersion())
+              << "\",\"ok\":" << (failed ? "false" : "true") << ",\"checks\":[";
+    for (std::size_t i = 0; i < checks.size(); ++i) {
+      if (i) std::cout << ",";
+      std::cout << "{\"name\":\"" << jsonEscape(checks[i].check)
+                << "\",\"ok\":" << (checks[i].ok ? "true" : "false")
+                << ",\"detail\":\"" << jsonEscape(checks[i].detail) << "\"";
+      if (!checks[i].next.empty()) std::cout << ",\"next\":\"" << jsonEscape(checks[i].next) << "\"";
+      std::cout << "}";
+    }
+    std::cout << "]}\n";
+  } else {
+    std::cout << (failed ? "Some checks need attention. No configuration or server data was changed.\n"
+                         : "All checks passed. Git access and dashboard forwarding both work.\n");
+  }
   return failed ? 1 : 0;
 }
