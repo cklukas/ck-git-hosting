@@ -138,6 +138,8 @@ struct CiJob {
   std::vector<std::string> needs;
   // Subset of `needs` whose published artifacts are extracted into the workspace before steps run.
   std::vector<std::string> needs_artifacts;
+  // Optional safe relative path to a committed dependency lock file (permit-v1 admission).
+  std::string dependency_lock;
 };
 
 // How much Git history a checkout carries. Every checkout is a shallow Git

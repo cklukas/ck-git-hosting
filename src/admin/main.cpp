@@ -79,6 +79,7 @@ void usage(std::ostream& output) {
          << "  ckgit-admin runner (list | enable NAME | disable NAME | remove NAME) (--config FILE | --state-root ROOT)\n"
 #ifdef __APPLE__
          << "  ckgit-admin runner macos-native setup --config RUNNER.INI --broker-user USER --work-root DIR [--toolchain DIR] [--dry-run]\n"
+#ifdef CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM
          << "  ckgit-admin runner macos-vm restore-info\n"
          << "  ckgit-admin runner macos-vm install RESTORE-IPSW NEW-BASE DISK-GIB\n"
          << "  ckgit-admin runner macos-vm prepare-share NEW-DIRECTORY\n"
@@ -86,6 +87,7 @@ void usage(std::ostream& output) {
          << "  ckgit-admin runner macos-vm validate VM-BUNDLE EXCHANGE-DIRECTORY\n"
          << "  ckgit-admin runner macos-vm status --config RUNNER.INI\n"
          << "  ckgit-admin runner macos-vm configure --config RUNNER.INI --base DIR --work-root DIR [--min-free-gib N]\n"
+#endif
 #endif
          << "\n"
          << "ROOT OPTIONS: --config FILE or --repo-root ROOT --state-root ROOT;\n"
@@ -1041,7 +1043,7 @@ std::string ageText(std::uint64_t then) {
 }
 
 // ckgit-admin runner ...: the main host's registry of remote CI runners.
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
 void prepareMacosVmShare(const std::filesystem::path& bin, const std::filesystem::path& destination) {
   namespace fs = std::filesystem;
   if (!destination.is_absolute() || destination != destination.lexically_normal() || destination == destination.root_path())
@@ -1119,6 +1121,11 @@ int runnerCommand(int argc, char* argv[]) {
     return ckgit::execProcess(command);
   }
   if (action == "macos-vm") {
+#ifndef CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM
+    std::cerr << "ckgit-admin: experimental macos-vm runner is disabled in default builds; "
+                 "use 'runner macos-native' or rebuild with -DCKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=ON\n";
+    return 1;
+#else
     if (argc < 4) { usage(std::cerr); return kUsage; }
     const std::string subcommand = argv[3];
     if (subcommand != "restore-info" && subcommand != "install" && subcommand != "prepare-share" && subcommand != "setup" && subcommand != "configure" && subcommand != "validate" && subcommand != "status") {
@@ -1140,6 +1147,7 @@ int runnerCommand(int argc, char* argv[]) {
                                      subcommand == "status" ? "status-macos-vm" : subcommand};
     for (int i = 4; i < argc; ++i) command.emplace_back(argv[i]);
     return ckgit::execProcess(command);
+#endif
   }
 #endif
   if (action != "add" && action != "list" && action != "enable" && action != "disable" && action != "remove" &&

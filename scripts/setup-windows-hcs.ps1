@@ -154,7 +154,7 @@ finally {if($mounted){Dismount-VHD -Path $work -ErrorAction Stop}}
 $sdkLock=[IO.File]::Open($SdkDisk,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 try {
  $sdkHash=(Get-FileHash -LiteralPath $SdkDisk -Algorithm SHA256).Hash.ToLowerInvariant()
- & $hostCheck --initialize-base $os $work $SdkDisk $accept
+ & $hostCheck --initialize-base $os $work $SdkDisk $accept $actualLicense
  if($LASTEXITCODE){throw 'First boot did not complete; the image has not been admitted'}
  if((Get-FileHash -LiteralPath $SdkDisk -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sdkHash){throw 'SDK disk changed during first boot'}
 } finally {$sdkLock.Dispose()}

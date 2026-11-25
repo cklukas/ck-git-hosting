@@ -336,9 +336,14 @@ std::string sanitizeMatrixToken(std::string_view token) {
 
 std::vector<CiJob> interpretJob(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "each job to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix"});
-  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix", "dependency_lock"});
+  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix", "dependency_lock"});
   CiJob job;
+  if (const Node* dep_lock = findEntry(node, "dependency_lock")) {
+    const std::string& val = requireKind(*dep_lock, Node::Kind::Scalar, "dependency_lock to be a relative path").scalar;
+    if (!isSafeRelativePath(val)) malformed("unsafe or absolute dependency_lock path '" + val + "'", dep_lock->line);
+    job.dependency_lock = val;
+  }
   const auto shell = interpretShell(findEntry(node, "shell"));
   job.runs_on = interpretLabels(findEntry(node, "runs_on"));
   if (const Node* needs = findEntry(node, "needs")) {

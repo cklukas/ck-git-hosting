@@ -41,7 +41,7 @@ inline constexpr std::size_t kMaximumCiClaimResponseBytes = 256 * 1024;
 // A stream's log frame carries at most this many bytes.
 inline constexpr std::size_t kMaximumCiLogFrameBytes = 64 * 1024;
 
-enum class CiRunnerOp { kHello, kClaim, kUploadPack, kStream, kHeartbeat, kPut, kFinish, kAbandon };
+enum class CiRunnerOp { kHello, kClaim, kUploadPack, kStream, kHeartbeat, kPut, kFinish, kAbandon, kStartPermit, kConsumePermit };
 
 struct CiRunnerCommand {
   unsigned protocol_version = 1;  // legacy default until explicitly negotiated
@@ -57,6 +57,8 @@ struct CiRunnerCommand {
   std::uint64_t offset = 0;
   std::uint64_t total = 0;
   std::string sha256;
+  std::string platform;      // start-permit: linux, macos, windows
+  std::string architecture;  // start-permit: x64, arm64
 };
 
 // Parses a complete `ckgit-runner 1 ...` command line; std::nullopt (with a

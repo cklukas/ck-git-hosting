@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "ckgit/control_rpc.hpp"
+#include "ckgit/ci_dependency_store.hpp"
 #include "ckgit/ci_workflow.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/text.hpp"
@@ -874,9 +875,21 @@ std::optional<CiClaim> claimCiJob(const std::filesystem::path& state_root, const
           cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
           continue;
         }
-        // No current runner protocol supplies a verified inventory and a
-        // revocation-aware start permit. Never lease these jobs to any runner.
-        if (!queued->dependency_lock_sha256.empty()) continue;
+        // Dependency-gated jobs require protocol >= 3 AND a completely approved
+        // dependency review recorded for this exact commit before claiming.
+        if (!queued->dependency_lock_sha256.empty()) {
+          if (options.protocol_version < 3) continue;
+          try {
+            const auto review = getCiDependencyRequest(root, queued->project_name, queued->dependency_lock_sha256);
+            if (!review.has_value() ||
+                ciDependencyApprovalStatus(*review) != "approved" ||
+                std::find(review->commits.begin(), review->commits.end(), queued->commit_id) == review->commits.end()) {
+              continue;
+            }
+          } catch (const std::exception&) {
+            continue;
+          }
+        }
         bool waiting = false;
         bool failed_dependency = false;
         for (const auto& dependency : queued->needs) {

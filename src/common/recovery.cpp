@@ -403,7 +403,7 @@ void validateState(const fs::path& state, const std::vector<std::string>& names,
     const auto name = entry.path().filename().string();
     if (!fs::is_directory(entry.symlink_status()) ||
         (name != "spool" && name != "working" && name != "runs" && name != "projects" && name != "leases" &&
-         name != "runners" && name != "groups" && name != "dependencies")) {
+         name != "runners" && name != "groups" && name != "dependencies" && name != "permits")) {
       throw std::runtime_error("unsupported CI metadata entry: " + name);
     }
   }

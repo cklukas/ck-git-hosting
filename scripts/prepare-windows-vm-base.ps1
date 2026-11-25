@@ -35,7 +35,9 @@ try {
  if(!$already){Mount-DiskImage -ImagePath $Iso -NoDriveLetter -Access ReadOnly|Out-Null;$isoMounted=$true}
  $volume=Get-DiskImage -ImagePath $Iso|Get-Volume;$root=$volume.Path;if(!$root){$root=$volume.UniqueId}
  $wim=Join-Path $root 'sources\install.wim';$image=Get-WindowsImage -ImagePath $wim -Index $ImageIndex -ScratchDirectory $Scratch -LogPath (Join-Path $Destination 'inspect.log')
- if($image.Architecture -ne 9 -or $image.EditionId -ne 'EnterpriseEval'){throw 'Expected inspected Windows x64 Enterprise Evaluation image index1'}
+ if($image.Architecture -ne 9){throw "Expected Windows x64 image at index $ImageIndex"}
+ $editionId=[string]$image.EditionId
+ if(!$editionId){$editionId='Unknown'}
  New-VHD -Path $vhd -Dynamic -SizeBytes 80GB -BlockSizeBytes 2MB|Out-Null
  $disk=Mount-VHD -Path $vhd -NoDriveLetter -PassThru|Get-Disk;$diskMounted=$true
  if($disk.PartitionStyle -ne 'RAW'){throw 'New base disk is not blank'}
@@ -47,7 +49,7 @@ try {
  $partition=New-Partition -DiskNumber $disk.Number -UseMaximumSize
  $partition|Format-Volume -FileSystem NTFS -NewFileSystemLabel 'CKGIT_OS' -Confirm:$false|Out-Null
  $partition|Add-PartitionAccessPath -AccessPath $os
- Expand-WindowsImage -ImagePath $wim -Index 1 -ApplyPath $os -CheckIntegrity -ScratchDirectory $Scratch -LogPath (Join-Path $Destination 'apply.log')|Out-Null
+ Expand-WindowsImage -ImagePath $wim -Index $ImageIndex -ApplyPath $os -CheckIntegrity -ScratchDirectory $Scratch -LogPath (Join-Path $Destination 'apply.log')|Out-Null
  . (Join-Path $PSScriptRoot 'windows-vm-image-policy.ps1')
  $buildPolicy=Set-CkGitOfflineWindowsBuildPolicy -OsRoot $os -Scratch $Scratch
  $buildPolicy|ConvertTo-Json -Depth 4|Set-Content (Join-Path $Destination 'build-policy.json')
@@ -64,9 +66,24 @@ try {
   $stdout.Result|Set-Content (Join-Path $Destination 'boot-files.stdout.log');$stderr.Result|Set-Content (Join-Path $Destination 'boot-files.stderr.log')
   if($process.ExitCode -ne 0 -or !(Test-Path (Join-Path $esp 'EFI\Microsoft\Boot\BCD')) -or !(Test-Path (Join-Path $esp 'EFI\Boot\bootx64.efi'))){throw 'Offline boot file creation failed; no fallback permitted'}
  } finally {$process.Dispose()}
- $license=Join-Path $os 'Windows\System32\en-US\Licenses\Eval\EnterpriseEval\license.rtf'
- if(!(Test-Path $license -PathType Leaf)){throw 'Expected evaluation license absent from selected image'}
- if(Test-Path $license){Copy-Item $license (Join-Path $Destination 'windows-evaluation-license.rtf');$licenseHash=(Get-FileHash $license).Hash.ToLowerInvariant()}
+ $licenseCandidates=@(
+  (Join-Path $os ("Windows\System32\en-US\Licenses\Eval\$editionId\license.rtf")),
+  (Join-Path $os ("Windows\System32\en-US\Licenses\Volume\$editionId\license.rtf")),
+  (Join-Path $os ("Windows\System32\en-US\Licenses\Retail\$editionId\license.rtf")),
+  (Join-Path $os ("Windows\System32\en-US\Licenses\OEM\$editionId\license.rtf"))
+ )
+ $license=$licenseCandidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+ if(!$license){
+  $licensesRoot=Join-Path $os 'Windows\System32\en-US\Licenses'
+  if(Test-Path $licensesRoot -PathType Container){
+   $found=Get-ChildItem -LiteralPath $licensesRoot -Recurse -Filter 'license.rtf' -File | Select-Object -First 1
+   if($found){$license=$found.FullName}
+  }
+ }
+ if(!$license -or !(Test-Path $license -PathType Leaf)){throw "Expected Windows license absent from selected image ($editionId, index $ImageIndex)"}
+ Copy-Item $license (Join-Path $Destination 'windows-evaluation-license.rtf')
+ Copy-Item $license (Join-Path $Destination 'windows-license.rtf')
+ $licenseHash=(Get-FileHash $license).Hash.ToLowerInvariant()
  # DISM and boot-file creation can refresh the storage provider's partition
  # objects or remove a temporary mount themselves. Re-query the actual paths
  # instead of asking Windows to remove an access path that is already gone.
@@ -80,5 +97,5 @@ try {
  if($diskMounted){foreach($part in @($efi,$partition)){if($null -ne $part){foreach($path in @($esp,$os)){try{$part|Remove-PartitionAccessPath -AccessPath $path -ErrorAction Stop}catch{}}}};Dismount-VHD -Path $vhd -ErrorAction Stop}
  if($isoMounted){Dismount-DiskImage -ImagePath $Iso -ErrorAction Stop|Out-Null}
  $isoLock.Dispose();$finished=[DateTime]::UtcNow
- @{schema=1;status=$status;scope='Offline OS expansion only; no VM boot or license acceptance; not an admitted CI base';source_iso=$Iso;iso_sha256=$IsoSha256;image_index=1;edition='EnterpriseEval';os_disk=$vhd;license_sha256=$licenseHash;started_utc=$started.ToString('o');finished_utc=$finished.ToString('o');elapsed_seconds=($finished-$started).TotalSeconds;script_sha256=$scriptHash;error=$failure}|ConvertTo-Json -Depth 3|Set-Content (Join-Path $Destination 'base-expansion.json')
+ @{schema=1;status=$status;scope='Offline OS expansion only; no VM boot or license acceptance; not an admitted CI base';source_iso=$Iso;iso_sha256=$IsoSha256;image_index=$ImageIndex;edition=$editionId;os_disk=$vhd;license_sha256=$licenseHash;started_utc=$started.ToString('o');finished_utc=$finished.ToString('o');elapsed_seconds=($finished-$started).TotalSeconds;script_sha256=$scriptHash;error=$failure}|ConvertTo-Json -Depth 3|Set-Content (Join-Path $Destination 'base-expansion.json')
 }

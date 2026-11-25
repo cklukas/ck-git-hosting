@@ -19,10 +19,12 @@
 
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_runner.hpp"
+#include "ckgit/ci_start_permit.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/dir_watch.hpp"
+#include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/text.hpp"
@@ -156,8 +158,10 @@ int hello(const ServerConfig& config, const std::string& runner, const CiRunnerC
   std::string version;
   if (std::optional<std::string> decoded = hexDecode(command.version_hex, 128)) version = *decoded;
   noteCiRunnerSeen(stateRoot(config), runner, version);
+  const std::string admission = command.protocol_version >= 3 ? "permit-v1" : "0";
   writeAll(out, "ok\nprotocol=" + std::to_string(command.protocol_version) + "\nrunner=" + runner +
-                    "\nserver_version_hex=" + hexEncode(buildVersion()) + "\nexecution_report=1\ndependency_admission=0\nisolation_claim=1\n");
+                    "\nserver_version_hex=" + hexEncode(buildVersion()) +
+                    "\nexecution_report=1\ndependency_admission=" + admission + "\nisolation_claim=1\n");
   return 0;
 }
 
@@ -645,6 +649,30 @@ int stream(const ServerConfig& config, const std::string& runner, const CiRunner
   }
 }
 
+int startPermit(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int out) {
+  const auto permit = issueCiDependencyStartPermit(
+      stateRoot(config), runner, command.job_id, command.token,
+      command.sha256, command.platform, command.architecture);
+  writeAll(out, "ok\n" + formatCiDependencyStartPermit(permit));
+  return 0;
+}
+
+int consumePermit(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int in, int out) {
+  const std::optional<CiClaim> claim = heldClaim(config, runner, command);
+  if (!claim.has_value()) {
+    writeAll(out, "lease-lost\n");
+    return 0;
+  }
+  const std::string payload = readBounded(in, 4096);
+  const CiDependencyStartPermit permit = parseCiDependencyStartPermit(payload);
+  if (permit.job_id != command.job_id || permit.lease_sha256 != sha256Hex(command.token)) {
+    return refuse(out, "permit does not match active job lease");
+  }
+  consumeCiDependencyStartPermit(stateRoot(config), permit);
+  writeAll(out, "ok\n");
+  return 0;
+}
+
 }  // namespace
 
 int runCiGateway(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int in,
@@ -660,6 +688,8 @@ int runCiGateway(const ServerConfig& config, const std::string& runner, const Ci
       case CiRunnerOp::kPut: return put(config, runner, command, in, out);
       case CiRunnerOp::kFinish: return finish(config, runner, command, in, out);
       case CiRunnerOp::kAbandon: return abandon(config, runner, command, out);
+      case CiRunnerOp::kStartPermit: return startPermit(config, runner, command, out);
+      case CiRunnerOp::kConsumePermit: return consumePermit(config, runner, command, in, out);
     }
   } catch (const std::exception& error) {
     return refuse(out, error.what());

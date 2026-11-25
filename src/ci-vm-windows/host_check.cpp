@@ -13,10 +13,16 @@
 namespace fs=std::filesystem;
 namespace {
 struct Lock{HANDLE value=INVALID_HANDLE_VALUE;explicit Lock(const fs::path& p){value=CreateFileW(p.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(value==INVALID_HANDLE_VALUE)throw std::runtime_error("image initialization already active");}~Lock(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};
-int initialize(const fs::path& os,const fs::path& work,const fs::path& sdk,const fs::path& acceptance){
+bool isLowerHex64(const std::string& s){
+ if(s.size()!=64)return false;
+ for(unsigned char c:s)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+ return true;
+}
+int initialize(const fs::path& os,const fs::path& work,const fs::path& sdk,const fs::path& acceptance,const std::string& expected_license_sha256){
+ if(!isLowerHex64(expected_license_sha256))throw std::runtime_error("expected license SHA-256 must be 64 lowercase hex digits");
  if(os.root_name()!=L"V:" || work.root_name()!=L"V:" || sdk.root_name()!=L"V:" || acceptance.root_name()!=L"V:" || !fs::is_regular_file(acceptance) || fs::file_size(acceptance)>4096)throw std::runtime_error("explicit V: images and human license acceptance record required");
  std::ifstream input(acceptance,std::ios::binary);std::string accepted((std::istreambuf_iterator<char>(input)),{});
- if(accepted.find("Accept the Windows license and initialize this VM")==std::string::npos || accepted.find("6b5d4b32236a921bacdefe19852ec0699ca2eacd72d4e57f50a2de06ede21c8e")==std::string::npos)throw std::runtime_error("expected human Windows license acceptance absent");
+ if(accepted.find("Accept the Windows license and initialize this VM")==std::string::npos || accepted.find(expected_license_sha256)==std::string::npos)throw std::runtime_error("expected human Windows license acceptance absent");
  ckgit::WindowsVmConnection::preflight();
  Lock lock(os.parent_path()/L"first-boot.lock");const auto instances=os.parent_path()/L"first-boot-instances";fs::create_directory(instances);ckgit::WindowsVmImages::recover(instances);
  for(unsigned attempt=1;attempt<=5;++attempt){
@@ -64,6 +70,9 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;std::cerr<<std::unitb
  if(argc==4 && std::wstring(argv[1])==L"--storage-check"){
   fs::path parent=argv[3];ckgit::WindowsVmImages::recover(parent);ckgit::WindowsVmImages images(argv[2]);auto disks=images.createWorkspace(parent);ckgit::WindowsVmImages::cleanup(disks.os_disk.parent_path(),disks.id);std::cout<<"Image hashes, deny-write locks, differencing disks and absence-checked cleanup passed\n";return 0;
  }
- if(argc==6 && std::wstring(argv[1])==L"--initialize-base")return initialize(argv[2],argv[3],argv[4],argv[5]);
- std::cerr<<"Use --preflight, --absence-check GUID, --recover WORKROOT, --storage-check PROFILE WORKROOT, or --initialize-base OS WORK SDK ACCEPTANCE.\n";return 2;
+ if((argc==6 || argc==7) && std::wstring(argv[1])==L"--initialize-base"){
+  const std::string expected=argc==7?ckgit::wideToUtf8(argv[6]):"6b5d4b32236a921bacdefe19852ec0699ca2eacd72d4e57f50a2de06ede21c8e";
+  return initialize(argv[2],argv[3],argv[4],argv[5],expected);
+ }
+ std::cerr<<"Use --preflight, --absence-check GUID, --recover WORKROOT, --storage-check PROFILE WORKROOT, or --initialize-base OS WORK SDK ACCEPTANCE [LICENSE_SHA256].\n";return 2;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

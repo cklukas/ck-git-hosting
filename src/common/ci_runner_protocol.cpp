@@ -182,14 +182,14 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
     reject("command is not a ckgit-runner operation", reason);
     return std::nullopt;
   }
-  if (tokens[1] != "1" && tokens[1] != "2") {
+  if (tokens[1] != "1" && tokens[1] != "2" && tokens[1] != "3") {
     reject("unsupported ckgit-runner protocol version", reason);
     return std::nullopt;
   }
   const std::string_view op = tokens[2];
   const std::size_t arguments = tokens.size() - 3;
   CiRunnerCommand parsed;
-  parsed.protocol_version = tokens[1] == "2" ? 2 : 1;
+  parsed.protocol_version = tokens[1] == "3" ? 3 : (tokens[1] == "2" ? 2 : 1);
   const auto jobAndToken = [&](std::size_t first) {
     if (!isValidCiId(tokens[first]) || !isLeaseToken(tokens[first + 1])) return false;
     parsed.job_id = std::string(tokens[first]);
@@ -201,7 +201,7 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
     parsed.op = CiRunnerOp::kHello;
     ok = hexDecode(tokens[3], 128).has_value();
     parsed.version_hex = std::string(tokens[3]);
-  } else if (op == "claim" && (arguments == 1 || (arguments == 2 && parsed.protocol_version == 2))) {
+  } else if (op == "claim" && (arguments == 1 || (arguments == 2 && parsed.protocol_version >= 2))) {
     parsed.op = CiRunnerOp::kClaim;
     const auto wait = canonicalNumber(tokens[3]);
     ok = wait.has_value() && *wait <= kMaximumCiClaimWaitSeconds;
@@ -219,6 +219,22 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
               : op == "heartbeat" ? CiRunnerOp::kHeartbeat
               : op == "finish" ? CiRunnerOp::kFinish
                                : CiRunnerOp::kAbandon;
+    ok = jobAndToken(3);
+  } else if (op == "start-permit" && arguments == 5 && parsed.protocol_version >= 3) {
+    parsed.op = CiRunnerOp::kStartPermit;
+    const std::string_view inv = tokens[5];
+    const std::string_view plat = tokens[6];
+    const std::string_view arch = tokens[7];
+    ok = jobAndToken(3) && isValidSha256Hex(inv) &&
+         (plat == "windows" || plat == "macos" || plat == "linux") &&
+         (arch == "x64" || arch == "arm64");
+    if (ok) {
+      parsed.sha256 = std::string(inv);
+      parsed.platform = std::string(plat);
+      parsed.architecture = std::string(arch);
+    }
+  } else if (op == "consume-permit" && arguments == 2 && parsed.protocol_version >= 3) {
+    parsed.op = CiRunnerOp::kConsumePermit;
     ok = jobAndToken(3);
   } else if (op == "put" && arguments == 7) {
     parsed.op = CiRunnerOp::kPut;
@@ -243,13 +259,13 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
 }
 
 std::string formatCiRunnerCommand(const CiRunnerCommand& command) {
-  if (command.protocol_version != 1 && command.protocol_version != 2)
+  if (command.protocol_version != 1 && command.protocol_version != 2 && command.protocol_version != 3)
     throw std::invalid_argument("unsupported runner protocol version");
   std::string line = "ckgit-runner " + std::to_string(command.protocol_version) + " ";
   switch (command.op) {
     case CiRunnerOp::kHello: return line + "hello " + command.version_hex;
     case CiRunnerOp::kClaim:
-      if (!command.isolation.empty() && (command.protocol_version != 2 ||
+      if (!command.isolation.empty() && (command.protocol_version < 2 ||
           (command.isolation != "lpac" && command.isolation != "hyperv-hcs")))
         throw std::invalid_argument("unsupported claim isolation");
       return line + "claim " + std::to_string(command.wait_seconds) +
@@ -260,6 +276,13 @@ std::string formatCiRunnerCommand(const CiRunnerCommand& command) {
     case CiRunnerOp::kHeartbeat: return line + "heartbeat " + command.job_id + " " + command.token;
     case CiRunnerOp::kFinish: return line + "finish " + command.job_id + " " + command.token;
     case CiRunnerOp::kAbandon: return line + "abandon " + command.job_id + " " + command.token;
+    case CiRunnerOp::kStartPermit:
+      if (command.protocol_version < 3) throw std::invalid_argument("start-permit requires protocol 3");
+      return line + "start-permit " + command.job_id + " " + command.token + " " + command.sha256 + " " +
+             command.platform + " " + command.architecture;
+    case CiRunnerOp::kConsumePermit:
+      if (command.protocol_version < 3) throw std::invalid_argument("consume-permit requires protocol 3");
+      return line + "consume-permit " + command.job_id + " " + command.token;
     case CiRunnerOp::kPut:
       return line + "put " + command.job_id + " " + command.token + " " + command.kind + " " + command.name + " " +
              std::to_string(command.offset) + " " + std::to_string(command.total) + " " + command.sha256;
@@ -269,12 +292,14 @@ std::string formatCiRunnerCommand(const CiRunnerCommand& command) {
 
 std::string formatCiClaimResponse(const CiPreparedJob& prepared, const CiLease& lease, const CiRemotePolicy& policy,
                                   unsigned protocol_version) {
-  if (protocol_version != 1 && protocol_version != 2)
+  if (protocol_version < 1 || protocol_version > 3)
     throw std::invalid_argument("unsupported runner claim protocol");
   const CiJobRequest& job = prepared.job;
   if (protocol_version == 1 && !job.parent_run_id.empty())
     throw std::invalid_argument("protocol 1 cannot carry a child assignment");
-  std::string out = protocol_version == 2 ? "job2\n" : "job\n";
+  if (protocol_version < 3 && !job.dependency_lock_sha256.empty())
+    throw std::invalid_argument("dependency-gated job requires protocol 3");
+  std::string out = protocol_version == 3 ? "job3\n" : (protocol_version == 2 ? "job2\n" : "job\n");
   out += "job_id=" + job.job_id + "\n";
   out += "project=" + job.project_name + "\n";
   out += "ref_hex=" + hexEncode(job.ref) + "\n";
@@ -291,9 +316,12 @@ std::string formatCiClaimResponse(const CiPreparedJob& prepared, const CiLease& 
   out += "sister_count=" + std::to_string(prepared.sisters.size()) + "\n";
   for (const CiResolvedSister& sister : prepared.sisters) out += "sister=" + sister.name + " " + sister.commit + "\n";
   out += "workflow_hex=" + hexEncode(prepared.workflow_text) + "\n";
-  if (protocol_version == 2) {
+  if (protocol_version >= 2) {
     out += "parent_run_id=" + job.parent_run_id + "\n";
     out += "workflow_job=" + job.workflow_job + "\n";
+  }
+  if (protocol_version >= 3) {
+    out += "dependency_lock_sha256=" + job.dependency_lock_sha256 + "\n";
   }
   return out;
 }
@@ -302,8 +330,10 @@ std::optional<CiRemoteJob> parseCiClaimResponse(std::string_view response) {
   if (response == "none\n") return std::nullopt;
   if (response.size() > kMaximumCiClaimResponseBytes) throw std::invalid_argument("claim response too large");
   const std::vector<std::string_view> lines = splitLines(response);
-  const bool v2 = !lines.empty() && lines[0] == "job2";
-  if (lines.size() < (v2 ? 18u : 16u) || (!v2 && lines[0] != "job")) throw std::invalid_argument("malformed claim response");
+  const bool v3 = !lines.empty() && lines[0] == "job3";
+  const bool v2 = v3 || (!lines.empty() && lines[0] == "job2");
+  const std::size_t base_lines = v3 ? 19u : (v2 ? 18u : 16u);
+  if (lines.size() < base_lines || (!v2 && lines[0] != "job")) throw std::invalid_argument("malformed claim response");
   CiRemoteJob remote;
   CiPreparedJob& prepared = remote.prepared;
   CiJobRequest& job = prepared.job;
@@ -324,7 +354,7 @@ std::optional<CiRemoteJob> parseCiClaimResponse(std::string_view response) {
   remote.policy.artifact_max_bytes = number(field(lines[12], "artifact_max_bytes="), "artifact cap");
   remote.policy.allow_network = field(lines[13], "allow_network=") == "1";
   const std::uint64_t sisters = number(field(lines[14], "sister_count="), "sister count");
-  if (sisters > kMaximumCiSisters || lines.size() != (v2 ? 18u : 16u) + sisters) throw std::invalid_argument("malformed sister list");
+  if (sisters > kMaximumCiSisters || lines.size() != base_lines + sisters) throw std::invalid_argument("malformed sister list");
   std::vector<CiResolvedSister> resolved;
   for (std::uint64_t index = 0; index < sisters; ++index) {
     const std::string_view value = field(lines[15 + index], "sister=");
@@ -346,6 +376,12 @@ std::optional<CiRemoteJob> parseCiClaimResponse(std::string_view response) {
   if (v2) {
     job.parent_run_id = std::string(field(lines[16 + sisters], "parent_run_id="));
     job.workflow_job = std::string(field(lines[17 + sisters], "workflow_job="));
+  }
+  if (v3) {
+    job.dependency_lock_sha256 = std::string(field(lines[18 + sisters], "dependency_lock_sha256="));
+    if (!job.dependency_lock_sha256.empty() && !isValidSha256Hex(job.dependency_lock_sha256)) {
+      throw std::invalid_argument("invalid dependency_lock_sha256 in claim response");
+    }
   }
   if (prepared.workflow.version == 2) {
     if (!v2 || !isValidCiId(job.parent_run_id) || job.parent_run_id == job.job_id || job.workflow_job.empty())

@@ -69,6 +69,7 @@ COMMON_SOURCES := \
 	src/common/ci_dependency_lock.cpp \
 	src/common/ci_dependency_store.cpp \
 	src/common/ci_provisioned_inventory.cpp \
+	src/common/ci_start_permit.cpp \
 	src/common/ci_control.cpp \
 	src/common/ci_remote.cpp \
 	src/common/ci_remote_transport.cpp \
@@ -163,8 +164,13 @@ RECEIVE_HOOK_SOURCES := src/receive-hook/main.cpp
 SERVER_SOURCES := src/server/main.cpp
 CI_RUNNER_SOURCES := src/ci-runner/main.cpp
 UNAME_S := $(shell uname -s)
+CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM ?= 0
 ifeq ($(UNAME_S),Darwin)
 CI_RUNNER_SOURCES += src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp
+ifeq ($(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM),1)
+CPPFLAGS += -DCKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=1
+endif
+CKGIT_MACOS_NATIVE := $(BUILD_DIR_ABS)/bin/ckgit-macos-native
 endif
 PAGES_SERVER_SOURCES := src/pages-server/main.cpp
 CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
@@ -190,7 +196,7 @@ TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-unit-tests
 .DEFAULT_GOAL := all
 .PHONY: all client check test force-build-version
 
-all: $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CKDOCS)
+all: $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
 
 # The macOS/Linux client and ckdocs; used by the Homebrew formula, which
 # packages both from one `make client`.
@@ -228,6 +234,11 @@ $(CK_PAGES): $(COMMON_LINK_INPUTS) $(PAGES_SERVER_SOURCES) $(COMMON_HEADERS) | $
 
 $(CKDOCS): $(COMMON_LINK_INPUTS) $(MERMAID_OBJECTS) $(CKDOCS_SOURCES) src/ckdocs/mermaid.hpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(MERMAID_CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(MERMAID_OBJECTS) $(CKDOCS_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+
+ifeq ($(UNAME_S),Darwin)
+$(CKGIT_MACOS_NATIVE): $(COMMON_LINK_INPUTS) src/ci-native-macos/main.cpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) src/ci-native-macos/main.cpp $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+endif
 
 $(MERMAID_TEST_BIN): $(MERMAID_OBJECTS) $(MERMAID_TEST_SOURCES) src/ckdocs/mermaid.cpp src/ckdocs/mermaid.hpp tests/mermaid/cworks/microtest.hpp $(wildcard tests/mermaid/*.hpp) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(MERMAID_CPPFLAGS) -Itests/mermaid -Isrc/ckdocs -I$(MERMAID_ROOT)/cdiagram/src $(CXXFLAGS) $(MERMAID_OBJECTS) src/ckdocs/mermaid.cpp $(MERMAID_TEST_SOURCES) $(LDFLAGS) -o $@

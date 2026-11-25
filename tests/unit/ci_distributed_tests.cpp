@@ -1058,7 +1058,8 @@ void testRunnerCommandGrammar() {
   require(ckgit::formatCiRunnerCommand(*put) == "ckgit-runner 1 put " + id + " " + token + " artifact bundle 0 10 " + sha,
           "a command formats back to its line");
   require(parse("ckgit-runner 2 claim 60")->protocol_version == 2, "protocol 2 is accepted explicitly");
-  require(!parse("ckgit-runner 3 claim 60").has_value(), "unknown protocol version is refused");
+  require(parse("ckgit-runner 3 claim 60")->protocol_version == 3, "protocol 3 is accepted explicitly");
+  require(!parse("ckgit-runner 4 claim 60").has_value(), "unknown protocol version is refused");
   require(!parse("ckgit-runner 1 claim 600").has_value(), "a claim wait over the bound is refused");
   require(!parse("ckgit-runner 1 claim 060").has_value(), "a non-canonical number is refused");
   require(!parse("ckgit-runner 1 stream " + id + " short").has_value(), "a malformed token is refused");

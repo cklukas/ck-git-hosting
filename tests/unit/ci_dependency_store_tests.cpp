@@ -13,6 +13,12 @@
 #include <vector>
 
 #include "ckgit/ci_dependency_store.hpp"
+#include "ckgit/ci_gateway.hpp"
+#include "ckgit/ci_runner_protocol.hpp"
+#include "ckgit/ci_start_permit.hpp"
+#include "ckgit/ci_store.hpp"
+#include "ckgit/hash.hpp"
+#include "ckgit/server_config.hpp"
 
 namespace {
 void require(bool ok, const char* why) {
@@ -190,4 +196,88 @@ void testCiDependencyStore() {
           "fixture symlink");
   require(rejects([&] { (void)ckgit::listCiDependencyRequests(f.root, "linked"); }),
           "symlink project rejected");
+
+  // WP8: end-to-end permit-v1 admission (hold -> approve -> claim v3 -> issue -> consume -> replay/revocation rejected).
+  {
+    Fixture pf;
+    const auto state = pf.root / "state";
+    std::filesystem::create_directories(state);
+    require(chmod(state.c_str(), 0700) == 0, "chmod permit fixture state");
+    const std::string lock_yaml = lockText();
+    const std::string commit_id(40, 'd');
+    const std::string lock_sha = ckgit::registerCiDependencyRequest(state, "demo", lock_yaml, commit_id);
+
+    ckgit::CiJobRequest job;
+    job.job_id = ckgit::generateCiId();
+    job.project_name = "demo";
+    job.ref = "refs/heads/main";
+    job.commit_id = commit_id;
+    job.client_id = "test";
+    job.queued_epoch_seconds = 1700000000;
+    job.auto_cancel = false;
+    job.dependency_lock_sha256 = lock_sha;
+    ckgit::enqueueCiJob(state, job);
+
+    // Unapproved lock is held even on protocol 3.
+    ckgit::CiClaimOptions opts;
+    opts.runner = "win-runner";
+    opts.protocol_version = 3;
+    require(!ckgit::claimCiJob(state, opts).has_value(), "unapproved lock held on protocol 3");
+
+    // Approve all packages -> protocol 2 still holds, protocol 3 claims.
+    ckgit::decideCiDependency(state, "demo", lock_sha, "foo", "approve");
+    opts.protocol_version = 2;
+    require(!ckgit::claimCiJob(state, opts).has_value(), "protocol 2 cannot claim dependency-gated job");
+    opts.protocol_version = 3;
+    const auto claimed = ckgit::claimCiJob(state, opts);
+    require(claimed.has_value() && claimed->job.job_id == job.job_id,
+            "approved lock is claimable on protocol 3");
+
+    const std::string inv_sha(64, 'e');
+    const std::uint64_t t0 = 1750000000;
+    const auto permit = ckgit::issueCiDependencyStartPermit(
+        state, "win-runner", job.job_id, claimed->lease.token, inv_sha, "windows", "x64", t0, 60);
+    require(permit.project == "demo" && permit.commit == commit_id && permit.lock_sha256 == lock_sha &&
+                permit.inventory_sha256 == inv_sha && permit.lease_sha256 == ckgit::sha256Hex(claimed->lease.token) &&
+                permit.nonce.size() == 32 && permit.expires_epoch == t0 + 60,
+            "issued permit carries exact identity, nonce, and hashed lease");
+    require(rejects([&] {
+              (void)ckgit::issueCiDependencyStartPermit(
+                  state, "win-runner", job.job_id, claimed->lease.token, inv_sha, "windows", "x64", t0 + 1, 60);
+            }),
+            "duplicate permit issuance for same lease/attempt is rejected");
+
+    // Revocation before consumption blocks consumption.
+    ckgit::decideCiDependency(state, "demo", lock_sha, "foo", "revoke");
+    require(rejects([&] { ckgit::consumeCiDependencyStartPermit(state, permit, t0 + 5); }),
+            "revocation blocks permit consumption");
+
+    // Re-approve -> expired timestamp rejected, valid timestamp succeeds once, replay fails.
+    ckgit::decideCiDependency(state, "demo", lock_sha, "foo", "approve");
+    require(rejects([&] { ckgit::consumeCiDependencyStartPermit(state, permit, t0 + 60); }),
+            "expired permit rejected");
+    ckgit::consumeCiDependencyStartPermit(state, permit, t0 + 10);
+    require(rejects([&] { ckgit::consumeCiDependencyStartPermit(state, permit, t0 + 11); }),
+            "permit replay rejected");
+
+    // Protocol-3 gateway hello advertises permit-v1.
+    ckgit::ServerConfig cfg;
+    cfg.repo_root = pf.root / "repos";
+    cfg.state_root = state;
+    const auto parsed_hello = ckgit::parseCiRunnerCommand("ckgit-runner 3 hello 74657374");
+    require(parsed_hello.has_value() && parsed_hello->protocol_version == 3, "parse protocol-3 hello");
+    int in_p[2], out_p[2];
+    require(pipe(in_p) == 0 && pipe(out_p) == 0, "gateway pipes");
+    close(in_p[1]);
+    const int rc = ckgit::runCiGateway(cfg, "win-runner", *parsed_hello, in_p[0], out_p[1]);
+    close(in_p[0]);
+    close(out_p[1]);
+    std::string hello_out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(out_p[0], buf, sizeof(buf))) > 0) hello_out.append(buf, static_cast<std::size_t>(n));
+    close(out_p[0]);
+    require(rc == 0 && ckgit::ciServerAdvertisesDependencyPermitV1(hello_out, 3),
+            "protocol-3 gateway hello advertises dependency_admission=permit-v1");
+  }
 }

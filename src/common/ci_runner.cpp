@@ -36,6 +36,7 @@
 #endif
 
 #include "ckgit/archive.hpp"
+#include "ckgit/ci_dependency_commit.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
@@ -1730,6 +1731,10 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
     child.runs_on = job.runs_on;
     child.needs.clear();
     for (const auto& dependency : job.needs) child.needs.push_back(ids.at(dependency));
+    if (!job.dependency_lock.empty()) {
+      const auto committed = readCiDependencyCommitLock(repository, parent.commit_id, job.dependency_lock);
+      child.dependency_lock_sha256 = committed.lock.sha256;
+    }
     children.push_back(std::move(child));
   }
   enqueueCiWorkflowJobs(state_root, parent, children);

@@ -14,7 +14,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 include(CTest)
-if(APPLE)
+option(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM "Build experimental Apple Virtualization macOS VM runner targets" OFF)
+if(APPLE AND CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
   enable_language(OBJCXX)
   add_executable(ckgit-macos-vm src/ci-vm-macos/main.mm)
   set_target_properties(ckgit-macos-vm PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
@@ -41,6 +42,9 @@ find_package(Threads REQUIRED)
 add_library(ckgit_options INTERFACE)
 target_include_directories(ckgit_options INTERFACE include)
 target_link_libraries(ckgit_options INTERFACE Threads::Threads)
+if(APPLE AND CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
+  target_compile_definitions(ckgit_options INTERFACE CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=1)
+endif()
 if(MSVC)
   target_compile_options(ckgit_options INTERFACE /W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
   target_compile_definitions(ckgit_options INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
@@ -145,50 +149,56 @@ if(NOT WIN32)
   if(APPLE)
     add_executable(ckgit-macos-native src/ci-native-macos/main.cpp src/common/macos_native.cpp)
     target_link_libraries(ckgit-macos-native PRIVATE ckgit_process)
-    add_executable(ckgit-macos-vm-guest src/ci-vm-guest-macos/main.cpp
-      src/ci-vm-guest-macos/staged_source.cpp src/ci-vm-guest-macos/result_sink.cpp
-      src/ci-vm-guest-macos/tool_environment.cpp)
-    target_link_libraries(ckgit-macos-vm-guest PRIVATE ckgit_host)
+    install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-native
+      RUNTIME DESTINATION bin COMPONENT macos-native-runner)
     target_sources(ck-ci-runnerd PRIVATE src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp)
-    # Keep the helper adjacent to the administrator and runner executables:
-    # both resolve it from their own installed executable directory.
-    install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-native ckgit-macos-vm ckgit-macos-vm-guest
-      RUNTIME DESTINATION bin COMPONENT macos-vm-runner)
-    install(PROGRAMS packaging/macos/install-vm-guest.sh
-      DESTINATION share/ck-git-hosting/macos COMPONENT macos-vm-runner)
-    if(BUILD_TESTING)
-      add_executable(ckgit-macos-vm-guest-test tests/platform/macos_vm_guest_test.cpp)
-      target_link_libraries(ckgit-macos-vm-guest-test PRIVATE ckgit_portable)
-      add_test(NAME macos-vm-guest COMMAND ckgit-macos-vm-guest-test "$<TARGET_FILE:ckgit-macos-vm-guest>")
-      add_executable(ckgit-macos-vm-staged-source-test tests/platform/macos_vm_staged_source_test.cpp
-        src/ci-vm-guest-macos/staged_source.cpp)
-      target_link_libraries(ckgit-macos-vm-staged-source-test PRIVATE ckgit_host)
-      add_test(NAME macos-vm-staged-source COMMAND ckgit-macos-vm-staged-source-test)
-      add_executable(ckgit-macos-vm-tool-environment-test tests/platform/macos_vm_tool_environment_test.cpp
+    if(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
+      add_executable(ckgit-macos-vm-guest src/ci-vm-guest-macos/main.cpp
+        src/ci-vm-guest-macos/staged_source.cpp src/ci-vm-guest-macos/result_sink.cpp
         src/ci-vm-guest-macos/tool_environment.cpp)
-      target_link_libraries(ckgit-macos-vm-tool-environment-test PRIVATE ckgit_options)
-      add_test(NAME macos-vm-tool-environment COMMAND ckgit-macos-vm-tool-environment-test)
-      add_executable(ckgit-macos-vm-result-relay-test tests/platform/macos_vm_result_relay_test.cpp
-        src/ci-vm-host-macos/result_relay.cpp src/ci-vm-guest-macos/result_sink.cpp)
-      target_link_libraries(ckgit-macos-vm-result-relay-test PRIVATE ckgit_host)
-      add_test(NAME macos-vm-result-relay COMMAND ckgit-macos-vm-result-relay-test)
-      add_executable(ckgit-macos-vm-run-job-test tests/platform/macos_vm_run_job_test.cpp
-        src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp src/ci-vm-guest-macos/result_sink.cpp)
-      target_link_libraries(ckgit-macos-vm-run-job-test PRIVATE ckgit_host)
-      add_test(NAME macos-vm-run-job COMMAND ckgit-macos-vm-run-job-test)
-      add_test(NAME macos-vm-startup COMMAND /bin/sh
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_vm_startup.sh" "$<TARGET_FILE:ck-ci-runnerd>" "$<TARGET_FILE:ckgit-admin>")
-      add_test(NAME macos-vm-prepare-share COMMAND /bin/sh
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_vm_prepare_share.sh" "$<TARGET_FILE:ckgit-admin>"
-        "$<TARGET_FILE:ckgit-macos-vm-guest>" "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/install-vm-guest.sh")
-      add_executable(ckgit-macos-vm-real-job-test tests/platform/macos_vm_real_job_test.cpp
-        src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp)
-      target_link_libraries(ckgit-macos-vm-real-job-test PRIVATE ckgit_host)
-      add_executable(ckgit-macos-vm-guest-fd-probe tests/platform/macos_vm_guest_fd_probe.cpp)
-      set_tests_properties(macos-vm-staged-source macos-vm-result-relay macos-vm-run-job macos-vm-startup macos-vm-prepare-share PROPERTIES
-        ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" TIMEOUT 60)
+      target_link_libraries(ckgit-macos-vm-guest PRIVATE ckgit_host)
+      # Keep the helper adjacent to the administrator and runner executables:
+      # both resolve it from their own installed executable directory.
+      install(TARGETS ckgit-admin ck-ci-runnerd ckgit-macos-native ckgit-macos-vm ckgit-macos-vm-guest
+        RUNTIME DESTINATION bin COMPONENT macos-vm-runner)
+      install(PROGRAMS packaging/macos/install-vm-guest.sh
+        DESTINATION share/ck-git-hosting/macos COMPONENT macos-vm-runner)
+      if(BUILD_TESTING)
+        add_executable(ckgit-macos-vm-guest-test tests/platform/macos_vm_guest_test.cpp)
+        target_link_libraries(ckgit-macos-vm-guest-test PRIVATE ckgit_portable)
+        add_test(NAME macos-vm-guest COMMAND ckgit-macos-vm-guest-test "$<TARGET_FILE:ckgit-macos-vm-guest>")
+        add_executable(ckgit-macos-vm-staged-source-test tests/platform/macos_vm_staged_source_test.cpp
+          src/ci-vm-guest-macos/staged_source.cpp)
+        target_link_libraries(ckgit-macos-vm-staged-source-test PRIVATE ckgit_host)
+        add_test(NAME macos-vm-staged-source COMMAND ckgit-macos-vm-staged-source-test)
+        add_executable(ckgit-macos-vm-tool-environment-test tests/platform/macos_vm_tool_environment_test.cpp
+          src/ci-vm-guest-macos/tool_environment.cpp)
+        target_link_libraries(ckgit-macos-vm-tool-environment-test PRIVATE ckgit_options)
+        add_test(NAME macos-vm-tool-environment COMMAND ckgit-macos-vm-tool-environment-test)
+        add_executable(ckgit-macos-vm-result-relay-test tests/platform/macos_vm_result_relay_test.cpp
+          src/ci-vm-host-macos/result_relay.cpp src/ci-vm-guest-macos/result_sink.cpp)
+        target_link_libraries(ckgit-macos-vm-result-relay-test PRIVATE ckgit_host)
+        add_test(NAME macos-vm-result-relay COMMAND ckgit-macos-vm-result-relay-test)
+        add_executable(ckgit-macos-vm-run-job-test tests/platform/macos_vm_run_job_test.cpp
+          src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp src/ci-vm-guest-macos/result_sink.cpp)
+        target_link_libraries(ckgit-macos-vm-run-job-test PRIVATE ckgit_host)
+        add_test(NAME macos-vm-run-job COMMAND ckgit-macos-vm-run-job-test)
+        add_test(NAME macos-vm-startup COMMAND /bin/sh
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_vm_startup.sh" "$<TARGET_FILE:ck-ci-runnerd>" "$<TARGET_FILE:ckgit-admin>")
+        add_test(NAME macos-vm-prepare-share COMMAND /bin/sh
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_vm_prepare_share.sh" "$<TARGET_FILE:ckgit-admin>"
+          "$<TARGET_FILE:ckgit-macos-vm-guest>" "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/install-vm-guest.sh")
+        add_executable(ckgit-macos-vm-real-job-test tests/platform/macos_vm_real_job_test.cpp
+          src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp)
+        target_link_libraries(ckgit-macos-vm-real-job-test PRIVATE ckgit_host)
+        add_executable(ckgit-macos-vm-guest-fd-probe tests/platform/macos_vm_guest_fd_probe.cpp)
+        set_tests_properties(macos-vm-staged-source macos-vm-result-relay macos-vm-run-job macos-vm-startup macos-vm-prepare-share PROPERTIES
+          ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" TIMEOUT 60)
+      endif()
+      add_dependencies(ckgit-admin ckgit-macos-native ckgit-macos-vm ckgit-macos-vm-guest ck-ci-runnerd)
+    else()
+      add_dependencies(ckgit-admin ckgit-macos-native ck-ci-runnerd)
     endif()
-    add_dependencies(ckgit-admin ckgit-macos-native ckgit-macos-vm ckgit-macos-vm-guest ck-ci-runnerd)
     if(BUILD_TESTING)
       add_test(NAME macos-native-policy COMMAND /bin/sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_native_policy.sh"
@@ -219,7 +229,7 @@ if(NOT WIN32)
     set_tests_properties(ci-dependency PROPERTIES ENVIRONMENT
       "CKGIT_TEST_ROOT=${CMAKE_BINARY_DIR};CKGIT_SOURCE_ROOT=${CMAKE_SOURCE_DIR};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" TIMEOUT 60)
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-tmp")
-    if(APPLE)
+    if(APPLE AND CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
       add_executable(ckgit-macos-vm-offline-probe tests/platform/macos_vm_offline_probe.cpp)
       target_link_libraries(ckgit-macos-vm-offline-probe PRIVATE ckgit_host)
       add_executable(ckgit-macos-vm-disconnect-test tests/platform/macos_vm_disconnect_test.cpp)
