@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <ctime>
 #include <initializer_list>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -53,6 +55,22 @@ bool isValidEnvName(std::string_view name) {
   return std::all_of(name.begin(), name.end(), [](unsigned char character) {
     return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
            (character >= '0' && character <= '9') || character == '_';
+  });
+}
+
+// A branch trigger pattern: an exact valid branch name or a glob containing '*'
+// (for example "release/*", "feat/*"). Forbids leading '-', leading/trailing '/',
+// "..", whitespace, and control characters.
+bool isValidBranchPattern(std::string_view pattern) {
+  if (pattern.find('*') == std::string_view::npos) return isValidBranchName(pattern);
+  if (pattern.empty() || pattern.size() > 255 || pattern.front() == '-' ||
+      pattern.front() == '/' || pattern.back() == '/' ||
+      pattern.find("..") != std::string_view::npos || pattern.find("//") != std::string_view::npos) {
+    return false;
+  }
+  return std::all_of(pattern.begin(), pattern.end(), [](unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '.' || c == '_' || c == '-' || c == '/' || c == '*';
   });
 }
 
@@ -244,12 +262,28 @@ std::string interpretShell(const Node* node) {
   return shell;
 }
 
+CiStepCondition interpretStepCondition(const Node& node) {
+  const Node* when_node = findEntry(node, "when");
+  const Node* if_node = findEntry(node, "if");
+  if (when_node != nullptr && if_node != nullptr) {
+    malformed("give either 'when' or 'if' on a step, not both", node.line);
+  }
+  const Node* cond = when_node ? when_node : if_node;
+  if (cond == nullptr) return CiStepCondition::OnSuccess;
+  const std::string& val = requireKind(*cond, Node::Kind::Scalar, "step condition to be a scalar").scalar;
+  if (val == "on_success" || val == "success") return CiStepCondition::OnSuccess;
+  if (val == "on_failure" || val == "failure") return CiStepCondition::OnFailure;
+  if (val == "always") return CiStepCondition::Always;
+  malformed("step condition must be on_success, on_failure, or always", cond->line);
+}
+
 CiStep interpretStep(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "a step to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "run", "script"});
-  else rejectUnknownKeys(node, {"name", "run", "script", "shell"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "run", "script", "when", "if"});
+  else rejectUnknownKeys(node, {"name", "run", "script", "shell", "when", "if"});
   CiStep step;
   step.shell = interpretShell(findEntry(node, "shell"));
+  step.condition = interpretStepCondition(node);
   if (const Node* name = findEntry(node, "name")) {
     step.name = requireKind(*name, Node::Kind::Scalar, "a step name to be a scalar").scalar;
     if (step.name.empty() || step.name.size() > kMaximumCiNameBytes) {
@@ -284,10 +318,26 @@ CiStep interpretStep(const Node& node, int version) {
   return step;
 }
 
-CiJob interpretJob(const Node& node, int version) {
+std::string sanitizeMatrixToken(std::string_view token) {
+  std::string out;
+  out.reserve(token.size());
+  for (const unsigned char c : token) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '_' || c == '-') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('-');
+    }
+  }
+  while (!out.empty() && out.front() == '.') out.erase(out.begin());
+  if (out.empty()) out = "v";
+  return out;
+}
+
+std::vector<CiJob> interpretJob(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "each job to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts"});
-  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "shell"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix"});
+  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix"});
   CiJob job;
   const auto shell = interpretShell(findEntry(node, "shell"));
   job.runs_on = interpretLabels(findEntry(node, "runs_on"));
@@ -300,6 +350,17 @@ CiJob interpretJob(const Node& node, int version) {
       if (!isValidCiName(value) || !seen.insert(value).second)
         malformed("invalid or duplicate job dependency", item.line);
       job.needs.push_back(value);
+    }
+  }
+  if (const Node* needs_art = findEntry(node, "needs_artifacts")) {
+    requireKind(*needs_art, Node::Kind::Sequence, "needs_artifacts to be a list of job names");
+    if (needs_art->items.size() > kMaximumCiJobs) tooLarge("too many artifact dependencies");
+    std::set<std::string> seen;
+    for (const Node& item : needs_art->items) {
+      const auto& value = requireKind(item, Node::Kind::Scalar, "artifact dependency to be a job name").scalar;
+      if (!isValidCiName(value) || !seen.insert(value).second)
+        malformed("invalid or duplicate needs_artifacts entry", item.line);
+      job.needs_artifacts.push_back(value);
     }
   }
   const Node* name = findEntry(node, "name");
@@ -322,7 +383,66 @@ CiJob interpretJob(const Node& node, int version) {
     job.steps.push_back(std::move(parsed));
   }
   if (const Node* artifacts = findEntry(node, "artifacts")) job.artifact = interpretArtifact(*artifacts, job.name);
-  return job;
+
+  const Node* matrix = findEntry(node, "matrix");
+  if (matrix == nullptr) return {std::move(job)};
+
+  requireKind(*matrix, Node::Kind::Mapping, "matrix to be a mapping of axis: [values...]");
+  if (matrix->entries.empty()) malformed("matrix is empty", matrix->line);
+  if (matrix->entries.size() > 8) tooLarge("matrix has too many axes");
+  std::vector<std::pair<std::string, std::vector<std::string>>> axes;
+  std::size_t total_combinations = 1;
+  for (const auto& entry : matrix->entries) {
+    if (!isValidEnvName(entry.key)) malformed("invalid matrix axis name '" + entry.key + "'", matrix->line);
+    requireKind(entry.value, Node::Kind::Sequence, "each matrix axis to be a non-empty list");
+    if (entry.value.items.empty()) malformed("matrix axis '" + entry.key + "' is empty", entry.value.line);
+    if (entry.value.items.size() > kMaximumCiJobs) tooLarge("matrix axis has too many values");
+    std::vector<std::string> values;
+    for (const Node& item : entry.value.items) {
+      const auto& val = requireKind(item, Node::Kind::Scalar, "each matrix value to be a scalar").scalar;
+      if (val.empty()) malformed("matrix axis value is empty", item.line);
+      values.push_back(val);
+    }
+    if (total_combinations > kMaximumCiJobs / values.size()) {
+      tooLarge("matrix expansion exceeds maximum job count");
+    }
+    total_combinations *= values.size();
+    axes.emplace_back(entry.key, std::move(values));
+  }
+
+  std::vector<CiJob> expanded;
+  expanded.reserve(total_combinations);
+  std::vector<std::size_t> indices(axes.size(), 0);
+  for (std::size_t combo = 0; combo < total_combinations; ++combo) {
+    CiJob variant = job;
+    std::string suffix;
+    for (std::size_t a = 0; a < axes.size(); ++a) {
+      const auto& [key, vals] = axes[a];
+      const std::string& val = vals[indices[a]];
+      suffix += "-" + sanitizeMatrixToken(val);
+      // Merge matrix axis into env (replacing any job-level default for the same key).
+      auto existing = std::find_if(variant.env.begin(), variant.env.end(),
+                                   [&](const auto& kv) { return kv.first == key; });
+      if (existing != variant.env.end()) existing->second = val;
+      else variant.env.emplace_back(key, val);
+    }
+    variant.name = job.name + suffix;
+    if (!isValidCiName(variant.name)) {
+      malformed("expanded matrix job name '" + variant.name + "' is invalid or too long", node.line);
+    }
+    if (variant.artifact.has_value()) {
+      variant.artifact->name = job.artifact->name + suffix;
+      if (!isValidCiName(variant.artifact->name) || variant.artifact->name == "release") {
+        malformed("expanded matrix artifact name '" + variant.artifact->name + "' is invalid", node.line);
+      }
+    }
+    expanded.push_back(std::move(variant));
+    for (std::size_t a = axes.size(); a-- > 0;) {
+      if (++indices[a] < axes[a].second.size()) break;
+      indices[a] = 0;
+    }
+  }
+  return expanded;
 }
 
 CiWorkflow interpret(const Node& root) {
@@ -346,13 +466,13 @@ CiWorkflow interpret(const Node& root) {
 
   if (const Node* on = findEntry(root, "on")) {
     requireKind(*on, Node::Kind::Mapping, "'on' to be a mapping");
-    rejectUnknownKeys(*on, {"branches", "tags"});
+    rejectUnknownKeys(*on, {"branches", "tags", "workflow_dispatch", "schedule"});
     if (const Node* branches = findEntry(*on, "branches")) {
       requireKind(*branches, Node::Kind::Sequence, "branches to be a list");
       if (branches->items.size() > kMaximumCiBranches) tooLarge("too many branches");
       for (const Node& branch : branches->items) {
         const std::string& value = requireKind(branch, Node::Kind::Scalar, "each branch to be a scalar").scalar;
-        if (!isValidBranchName(value)) malformed("invalid branch name '" + value + "'", on->line);
+        if (!isValidBranchPattern(value)) malformed("invalid branch name '" + value + "'", on->line);
         workflow.branches.push_back(value);
       }
     }
@@ -365,9 +485,37 @@ CiWorkflow interpret(const Node& root) {
         workflow.tags.push_back(value);
       }
     }
+    if (const Node* dispatch = findEntry(*on, "workflow_dispatch")) {
+      if (dispatch->kind == Node::Kind::Mapping) {
+        rejectUnknownKeys(*dispatch, {});
+        workflow.workflow_dispatch = true;
+      } else {
+        workflow.workflow_dispatch = interpretBoolean(*dispatch, "workflow_dispatch must be true, false, or {}");
+      }
+    }
+    if (const Node* schedule = findEntry(*on, "schedule")) {
+      requireKind(*schedule, Node::Kind::Sequence, "schedule to be a list of cron expressions");
+      if (schedule->items.size() > 16) tooLarge("too many scheduled cron triggers");
+      for (const Node& item : schedule->items) {
+        std::string cron;
+        if (item.kind == Node::Kind::Scalar) {
+          cron = item.scalar;
+        } else if (item.kind == Node::Kind::Mapping) {
+          rejectUnknownKeys(item, {"cron"});
+          const Node* expr = findEntry(item, "cron");
+          if (expr == nullptr) malformed("schedule entry needs a 'cron' field", item.line);
+          cron = requireKind(*expr, Node::Kind::Scalar, "cron to be a scalar").scalar;
+        } else {
+          malformed("each schedule entry must be a cron string or { cron: ... }", item.line);
+        }
+        if (!isValidCiCron(cron)) malformed("invalid cron expression '" + cron + "'", item.line);
+        workflow.schedules.push_back(std::move(cron));
+      }
+    }
   } else {
-    // No `on:` — build the default branch and cut a release on any tag.
+    // No `on:` — build the default branch, cut a release on any tag, and allow manual dispatch.
     workflow.triggers_default_branch = true;
+    workflow.workflow_dispatch = true;
     workflow.tags.push_back("*");
   }
 
@@ -464,18 +612,61 @@ CiWorkflow interpret(const Node& root) {
   if (jobs->items.empty()) malformed("the workflow has no jobs", root.line);
   if (jobs->items.size() > kMaximumCiJobs) tooLarge("too many jobs");
   std::set<std::string> job_names;
+  std::map<std::string, std::vector<std::string>> matrix_groups;
   for (const Node& job_node : jobs->items) {
-    CiJob job = interpretJob(job_node, workflow.version);
-    if (!job_names.insert(job.name).second) malformed("duplicate job name '" + job.name + "'", job_node.line);
-    workflow.jobs.push_back(std::move(job));
+    const Node* raw_name = findEntry(job_node, "name");
+    const std::string base_name = (raw_name && raw_name->kind == Node::Kind::Scalar) ? raw_name->scalar : std::string{};
+    auto expanded = interpretJob(job_node, workflow.version);
+    if (workflow.jobs.size() + expanded.size() > kMaximumCiJobs) tooLarge("too many jobs after matrix expansion");
+    if (expanded.size() > 1 && !base_name.empty()) {
+      for (const auto& variant : expanded) matrix_groups[base_name].push_back(variant.name);
+    }
+    for (auto& job : expanded) {
+      if (!job_names.insert(job.name).second) malformed("duplicate job name '" + job.name + "'", job_node.line);
+      workflow.jobs.push_back(std::move(job));
+    }
+  }
+  // Expand needs / needs_artifacts referencing a matrix job's base name into all its variants.
+  for (auto& job : workflow.jobs) {
+    const auto expandList = [&](std::vector<std::string>& list) {
+      std::vector<std::string> out;
+      std::set<std::string> seen;
+      for (const auto& dep : list) {
+        if (const auto it = matrix_groups.find(dep); it != matrix_groups.end() && !job_names.count(dep)) {
+          for (const auto& variant : it->second) {
+            if (seen.insert(variant).second) out.push_back(variant);
+          }
+        } else if (seen.insert(dep).second) {
+          out.push_back(dep);
+        }
+      }
+      list = std::move(out);
+    };
+    expandList(job.needs);
+    expandList(job.needs_artifacts);
   }
   if (workflow.version == 2) {
     if (!workflow.pages_job.empty() && !job_names.count(workflow.pages_job))
       malformed("pages names an unknown producing job", jobs->line);
     std::set<std::string> artifacts;
-    for (const auto& job : workflow.jobs)
-      if (job.artifact && !artifacts.insert(job.artifact->name).second)
-        malformed("distributed jobs must use unique artifact names", jobs->line);
+    std::set<std::string> jobs_with_artifacts;
+    for (const auto& job : workflow.jobs) {
+      if (job.artifact) {
+        if (!artifacts.insert(job.artifact->name).second)
+          malformed("distributed jobs must use unique artifact names", jobs->line);
+        jobs_with_artifacts.insert(job.name);
+      }
+    }
+    for (const auto& job : workflow.jobs) {
+      for (const auto& need_art : job.needs_artifacts) {
+        if (std::find(job.needs.begin(), job.needs.end(), need_art) == job.needs.end()) {
+          malformed("needs_artifacts '" + need_art + "' in job '" + job.name + "' must also appear in needs", jobs->line);
+        }
+        if (!jobs_with_artifacts.count(need_art)) {
+          malformed("needs_artifacts '" + need_art + "' in job '" + job.name + "' does not publish an artifact", jobs->line);
+        }
+      }
+    }
   }
   // Resolve the full graph after all names are known; forward references are legal.
   // Kahn's algorithm is bounded by the schema's 64 jobs, without recursion.
@@ -513,6 +704,130 @@ CiWorkflow selectCiWorkflowJob(CiWorkflow workflow, std::string_view name) {
   workflow.runs_on = selected.runs_on;
   workflow.jobs = {std::move(selected)};
   return workflow;
+}
+
+bool ciPatternMatches(std::string_view value, std::string_view pattern) {
+  std::size_t vi = 0, pi = 0;
+  std::size_t star_pi = std::string_view::npos;
+  std::size_t star_vi = 0;
+  while (vi < value.size()) {
+    if (pi < pattern.size() && pattern[pi] == '*') {
+      star_pi = pi++;
+      star_vi = vi;
+    } else if (pi < pattern.size() && pattern[pi] == value[vi]) {
+      ++pi;
+      ++vi;
+    } else if (star_pi != std::string_view::npos) {
+      pi = star_pi + 1;
+      vi = ++star_vi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
+  return pi == pattern.size();
+}
+
+namespace {
+
+bool parseCronField(std::string_view field, int min_val, int max_val, bool wrap_sunday, int test_value, bool* matched) {
+  if (field.empty()) return false;
+  bool any_match = false;
+  std::size_t pos = 0;
+  while (pos <= field.size()) {
+    const std::size_t comma = field.find(',', pos);
+    const std::string_view part =
+        field.substr(pos, comma == std::string_view::npos ? field.size() - pos : comma - pos);
+    if (part.empty()) return false;
+    const std::size_t slash = part.find('/');
+    const std::string_view range_part = slash == std::string_view::npos ? part : part.substr(0, slash);
+    int step = 1;
+    if (slash != std::string_view::npos) {
+      const std::string_view step_sv = part.substr(slash + 1);
+      if (step_sv.empty() || part.find('/', slash + 1) != std::string_view::npos) return false;
+      const auto [end, ec] = std::from_chars(step_sv.data(), step_sv.data() + step_sv.size(), step);
+      if (ec != std::errc{} || end != step_sv.data() + step_sv.size() || step <= 0 || step > max_val - min_val + 1) {
+        return false;
+      }
+    }
+    int lo = min_val, hi = max_val;
+    if (range_part != "*") {
+      const std::size_t dash = range_part.find('-');
+      const auto parseNum = [](std::string_view s, int& out) {
+        if (s.empty()) return false;
+        const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+        return ec == std::errc{} && end == s.data() + s.size();
+      };
+      if (dash == std::string_view::npos) {
+        if (!parseNum(range_part, lo)) return false;
+        hi = slash != std::string_view::npos ? max_val : lo;
+      } else {
+        if (range_part.find('-', dash + 1) != std::string_view::npos) return false;
+        if (!parseNum(range_part.substr(0, dash), lo) || !parseNum(range_part.substr(dash + 1), hi)) return false;
+      }
+      if (lo < min_val || hi > max_val || lo > hi) return false;
+    }
+    if (matched) {
+      for (int v = lo; v <= hi; v += step) {
+        const int normalized = (wrap_sunday && v == 7) ? 0 : v;
+        if (normalized == test_value) {
+          any_match = true;
+          break;
+        }
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  if (matched) *matched = any_match;
+  return true;
+}
+
+bool splitCronFields(std::string_view expr, std::vector<std::string_view>& out) {
+  out.clear();
+  std::size_t i = 0;
+  while (i < expr.size()) {
+    while (i < expr.size() && (expr[i] == ' ' || expr[i] == '\t')) ++i;
+    if (i >= expr.size()) break;
+    const std::size_t start = i;
+    while (i < expr.size() && expr[i] != ' ' && expr[i] != '\t') ++i;
+    out.push_back(expr.substr(start, i - start));
+    if (out.size() > 5) return false;
+  }
+  return out.size() == 5;
+}
+
+}  // namespace
+
+bool isValidCiCron(std::string_view expr) {
+  std::vector<std::string_view> fields;
+  if (!splitCronFields(expr, fields)) return false;
+  return parseCronField(fields[0], 0, 59, false, 0, nullptr) &&
+         parseCronField(fields[1], 0, 23, false, 0, nullptr) &&
+         parseCronField(fields[2], 1, 31, false, 0, nullptr) &&
+         parseCronField(fields[3], 1, 12, false, 0, nullptr) &&
+         parseCronField(fields[4], 0, 7, true, 0, nullptr);
+}
+
+bool ciCronMatches(std::string_view expr, std::uint64_t epoch_seconds) {
+  std::vector<std::string_view> fields;
+  if (!splitCronFields(expr, fields)) return false;
+  const std::time_t ts = static_cast<std::time_t>(epoch_seconds);
+  std::tm utc{};
+#ifdef _WIN32
+  if (gmtime_s(&utc, &ts) != 0) return false;
+#else
+  if (gmtime_r(&ts, &utc) == nullptr) return false;
+#endif
+  bool m0 = false, m1 = false, m2 = false, m3 = false, m4 = false;
+  if (!parseCronField(fields[0], 0, 59, false, utc.tm_min, &m0) ||
+      !parseCronField(fields[1], 0, 23, false, utc.tm_hour, &m1) ||
+      !parseCronField(fields[2], 1, 31, false, utc.tm_mday, &m2) ||
+      !parseCronField(fields[3], 1, 12, false, utc.tm_mon + 1, &m3) ||
+      !parseCronField(fields[4], 0, 7, true, utc.tm_wday, &m4)) {
+    return false;
+  }
+  return m0 && m1 && m2 && m3 && m4;
 }
 
 }  // namespace ckgit

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -96,6 +97,9 @@ inline constexpr YamlDialect kCiWorkflowYamlDialect{kCiWorkflowYamlBounds, "ci w
 // never expands `$VAR` or any other reference when applying them.
 using CiEnv = std::vector<std::pair<std::string, std::string>>;
 
+// When a step executes relative to earlier step outcomes in the same job.
+enum class CiStepCondition { OnSuccess, OnFailure, Always };
+
 // One step of a job. Exactly one execution form is set:
 //   - `argv` non-empty: run this exact argument vector, without a shell.
 //   - `script` non-empty: run this text with `sh -ec` inside the sandbox.
@@ -106,6 +110,8 @@ struct CiStep {
 
   // Version 2 only: resolved job/step shell; empty selects sh on POSIX, pwsh on Windows.
   std::string shell;  // sh, powershell, or pwsh; illegal with exact argv
+
+  CiStepCondition condition = CiStepCondition::OnSuccess;
 
   bool usesShell() const { return argv.empty(); }
 };
@@ -130,6 +136,8 @@ struct CiJob {
   // Version 2: independently placed jobs; empty needs means runnable immediately.
   std::vector<std::string> runs_on;
   std::vector<std::string> needs;
+  // Subset of `needs` whose published artifacts are extracted into the workspace before steps run.
+  std::vector<std::string> needs_artifacts;
 };
 
 // How much Git history a checkout carries. Every checkout is a shallow Git
@@ -180,6 +188,8 @@ struct CiWorkflow {
   std::vector<std::string> branches;
   std::vector<std::string> tags;
   bool triggers_default_branch = false;
+  bool workflow_dispatch = false;
+  std::vector<std::string> schedules;  // 5-field UTC cron expressions from `on.schedule`
   CiEnv env;
   // Other projects hosted on this same server whose source this build needs
   // (e.g. a shared library checked out beside the repository). The runner
@@ -216,5 +226,16 @@ CiWorkflow parseCiWorkflow(std::string_view content);
 // Reduce a validated version-2 workflow to precisely the assigned job.
 // The original workflow text remains authoritative for wire transport.
 CiWorkflow selectCiWorkflowJob(CiWorkflow workflow, std::string_view name);
+
+// Wildcard glob matcher ('*' matches any sequence of characters) used for
+// branch and tag trigger patterns (for example "release/*", "v*").
+bool ciPatternMatches(std::string_view value, std::string_view pattern);
+
+// Validates a standard 5-field UTC cron expression ("min hour dom month dow").
+bool isValidCiCron(std::string_view expr);
+
+// True when the UTC timestamp (epoch seconds, evaluated at minute granularity)
+// satisfies a valid 5-field cron expression.
+bool ciCronMatches(std::string_view expr, std::uint64_t epoch_seconds);
 
 }  // namespace ckgit

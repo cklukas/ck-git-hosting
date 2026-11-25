@@ -35,6 +35,8 @@ struct CiRunnerOptions {
   std::string run_id;
   std::string parent_run_id;
   std::string workflow_job;
+  std::vector<std::string> needs;
+  std::string client_id;
   unsigned attempt = 1;                  // the queued job's attempt, for the record
 
   unsigned timeout_seconds = 1800;       // per-step wall-clock budget
@@ -268,6 +270,9 @@ struct CiExecutionOptions {
   // empty tmpfs inside its mount namespace); the build root's other runs and
   // the cache root's other projects are always added.
   std::vector<std::filesystem::path> hidden_paths;
+  // Optional state root used on the primary runner to materialize cross-job
+  // `needs_artifacts` from completed sibling jobs before steps execute.
+  std::filesystem::path state_root;
 };
 
 // Executes a prepared job: checkout, sisters, caches, steps in the sandbox,
@@ -338,6 +343,33 @@ CiQueuePolicy ciWorkflowQueuePolicy(const std::filesystem::path& repository, con
 // Queue the pushed workflow as one legacy job or a durable distributed graph.
 void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::filesystem::path& repository,
                        CiJobRequest parent);
+
+// Manually triggers a workflow (FEAT-07, workflow_dispatch) for `ref` (or the
+// repository's default branch when `ref` is empty). Returns the newly queued
+// parent/run ID. Throws std::runtime_error if CI is disabled, the ref cannot be
+// resolved, or the workflow does not permit manual dispatch.
+std::string triggerCiWorkflow(const std::filesystem::path& state_root,
+                              const std::filesystem::path& repository,
+                              std::string_view project_name,
+                              std::string_view ref = {},
+                              std::string_view client_id = "workflow-dispatch");
+
+// Re-runs an existing terminal CI run (whole workflow, or one specific job in a
+// version-2 workflow when `job_name` is non-empty). Returns the new run ID.
+std::string rerunCiWorkflow(const std::filesystem::path& state_root,
+                            const std::filesystem::path& repository,
+                            std::string_view project_name,
+                            std::string_view run_id,
+                            std::string_view job_name = {},
+                            std::string_view client_id = "admin-rerun");
+
+// Evaluates `on.schedule` cron expressions for all CI-enabled repositories
+// under `repo_root` at UTC timestamp `now_epoch_seconds` and enqueues matching
+// default-branch runs with client_id="schedule". Returns (project, job_id) pairs.
+std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
+    const std::filesystem::path& state_root,
+    const std::filesystem::path& repo_root,
+    std::uint64_t now_epoch_seconds);
 
 
 // Runs the workflow found at .ckgit/ci.yml in `commit` and records the result

@@ -1064,6 +1064,145 @@ void testCheckoutHeartbeatsAndMacNativeErrorSettled() {
 #endif
 }
 
+void testFeat07And08Runner() {
+  RunnerFixture fixture;
+  ckgit::setProjectCiEnabled(fixture.state, "demo", true);
+
+  // 1. Branch glob trigger + step conditions (on_failure + always).
+  const std::string cond_commit = fixture.commit(
+      "version: 1\n"
+      "on:\n"
+      "  branches: ['release/*']\n"
+      "  workflow_dispatch: true\n"
+      "  schedule:\n"
+      "    - cron: '15 3 * * 1'\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    steps:\n"
+      "      - name: fail-step\n"
+      "        run: sh -c 'echo primary-fail; exit 7'\n"
+      "      - name: skipped-on-fail\n"
+      "        run: echo should-not-run\n"
+      "      - name: diag\n"
+      "        when: on_failure\n"
+      "        run: echo diag-ran\n"
+      "      - name: cleanup\n"
+      "        if: always\n"
+      "        run: echo cleanup-ran\n");
+
+  // Non-matching branch is skipped.
+  auto skip_opts = fixture.options(cond_commit);
+  skip_opts.ref = "refs/heads/wip/foo";
+  require(ckgit::runCiWorkflow(skip_opts).status == ckgit::CiRunStatus::Skipped,
+          "non-matching branch is skipped with branch glob");
+
+  // Matching release/* branch runs and executes on_failure + always steps while staying Failure.
+  auto glob_opts = fixture.options(cond_commit);
+  glob_opts.ref = "refs/heads/release/2.0";
+  const auto glob_rec = ckgit::runCiWorkflow(glob_opts);
+  require(glob_rec.status == ckgit::CiRunStatus::Failure,
+          "primary step failure preserved after on_failure/always steps");
+  require(glob_rec.steps.size() == 3 &&
+              glob_rec.steps[0].name == "fail-step" &&
+              glob_rec.steps[1].name == "diag" &&
+              glob_rec.steps[2].name == "cleanup",
+          "on_failure and always steps ran while on_success step was skipped");
+
+  // 2. Manual workflow_dispatch + scheduled cron trigger + rerun.
+  const std::filesystem::path git_dir = fixture.repo / ".git";
+  const std::string dispatched_id =
+      ckgit::triggerCiWorkflow(fixture.state, git_dir, "demo", "main");
+  require(ckgit::isValidCiId(dispatched_id), "triggerCiWorkflow returns valid run id");
+  const auto dispatched_claim = ckgit::claimCiJob(fixture.state, ckgit::CiClaimOptions{});
+  require(dispatched_claim.has_value() && dispatched_claim->job.job_id == dispatched_id &&
+              dispatched_claim->job.client_id == "workflow-dispatch",
+          "dispatched job is queued with workflow-dispatch client_id");
+  auto disp_opts = fixture.options(cond_commit);
+  disp_opts.run_id = dispatched_claim->job.job_id;
+  disp_opts.client_id = dispatched_claim->job.client_id;
+  disp_opts.ref = dispatched_claim->job.ref;
+  const auto disp_rec = ckgit::runCiWorkflow(disp_opts);
+  ckgit::releaseCiClaim(fixture.state, dispatched_claim->job.job_id, dispatched_claim->lease.token);
+  require(disp_rec.status == ckgit::CiRunStatus::Failure,
+          "workflow_dispatch bypassed branch glob filter on main");
+
+  const std::string rerun_id =
+      ckgit::rerunCiWorkflow(fixture.state, git_dir, "demo", dispatched_id);
+  require(ckgit::isValidCiId(rerun_id) && rerun_id != dispatched_id, "rerunCiWorkflow queues new run id");
+  const auto rerun_claim = ckgit::claimCiJob(fixture.state, ckgit::CiClaimOptions{});
+  require(rerun_claim.has_value() && rerun_claim->job.job_id == rerun_id &&
+              rerun_claim->job.client_id == "admin-rerun",
+          "rerun job queued with admin-rerun client_id");
+  ckgit::releaseCiClaim(fixture.state, rerun_claim->job.job_id, rerun_claim->lease.token);
+
+  // Schedule check at 2026-01-05 03:15:00 UTC (Monday) vs 03:16:00 UTC.
+  const std::filesystem::path sched_repos = fixture.root / "sched-repos";
+  std::filesystem::create_directories(sched_repos);
+  const auto clone_res = ckgit::runProcess(
+      {"git", "clone", "--bare", "-q", fixture.repo.string(), (sched_repos / "demo.git").string()},
+      std::chrono::seconds(20));
+  require(clone_res.exit_code == 0, "bare clone for schedule scan");
+  const std::uint64_t mon_0315 = 1767582900ULL;
+  const auto sched_none = ckgit::enqueueScheduledCiWorkflows(fixture.state, sched_repos, mon_0315 + 60);
+  require(sched_none.empty(), "non-matching minute queues no scheduled runs");
+  const auto sched_hit = ckgit::enqueueScheduledCiWorkflows(fixture.state, sched_repos, mon_0315);
+  require(sched_hit.size() == 1 && sched_hit[0].first == "demo", "matching cron minute queues scheduled run");
+
+  // 3. Cross-job needs_artifacts in a v2 workflow.
+  const std::string v2_commit = fixture.commit(
+      "version: 2\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    runs_on: [primary]\n"
+      "    steps:\n"
+      "      - run: sh -ec 'mkdir -p out && printf hello-artifact > out/data.txt'\n"
+      "    artifacts:\n"
+      "      name: payload\n"
+      "      paths: [out]\n"
+      "  - name: package\n"
+      "    runs_on: [primary]\n"
+      "    needs: [build]\n"
+      "    needs_artifacts: [build]\n"
+      "    steps:\n"
+      "      - run: sh -ec 'test \"$(cat \"$CKGIT_NEED_BUILD/out/data.txt\")\" = hello-artifact && test -f \"$CKGIT_NEEDS_DIR/build/out/data.txt\"'\n");
+
+  // Drain any previously queued job before enqueueing the v2 workflow.
+  ckgit::CiClaimOptions v2_claim;
+  v2_claim.protocol_version = 2;
+  while (auto c = ckgit::claimCiJob(fixture.state, v2_claim)) {
+    ckgit::releaseCiClaim(fixture.state, c->job.job_id, c->lease.token);
+  }
+  ckgit::CiJobRequest parent;
+  parent.job_id = ckgit::generateCiId();
+  parent.project_name = "demo";
+  parent.ref = "refs/heads/main";
+  parent.commit_id = v2_commit;
+  parent.client_id = "test";
+  ckgit::enqueueCiWorkflow(fixture.state, git_dir, parent);
+
+  const auto c1 = ckgit::claimCiJob(fixture.state, v2_claim);
+  require(c1.has_value() && c1->job.workflow_job == "build", "first claimed v2 job is build");
+  auto o1 = fixture.options(v2_commit);
+  o1.run_id = c1->job.job_id;
+  o1.parent_run_id = c1->job.parent_run_id;
+  o1.workflow_job = c1->job.workflow_job;
+  const auto r1 = ckgit::runCiWorkflow(o1);
+  ckgit::releaseCiClaim(fixture.state, c1->job.job_id, c1->lease.token);
+  require(r1.status == ckgit::CiRunStatus::Success, "build job succeeded and stored artifact (detail=" + r1.detail + ")");
+
+  const auto c2 = ckgit::claimCiJob(fixture.state, v2_claim);
+  require(c2.has_value() && c2->job.workflow_job == "package", "second claimed v2 job is package");
+  auto o2 = fixture.options(v2_commit);
+  o2.run_id = c2->job.job_id;
+  o2.parent_run_id = c2->job.parent_run_id;
+  o2.workflow_job = c2->job.workflow_job;
+  o2.needs = c2->job.needs;
+  const auto r2 = ckgit::runCiWorkflow(o2);
+  ckgit::releaseCiClaim(fixture.state, c2->job.job_id, c2->lease.token);
+  require(r2.status == ckgit::CiRunStatus::Success,
+          "package job materialized cross-job needs_artifacts via CKGIT_NEED_BUILD (detail=" + r2.detail + ")");
+}
+
 void testCiRunner() {
   testSuccess();
   testFailureStops();
@@ -1096,4 +1235,5 @@ void testCiRunner() {
   testCheckoutIsShallowClone();
   testCheckoutTagAndSisterDepth();
   testCheckoutHeartbeatsAndMacNativeErrorSettled();
+  testFeat07And08Runner();
 }

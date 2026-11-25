@@ -26,6 +26,7 @@
 #endif
 
 #include "ckgit/authorized_keys.hpp"
+#include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_dependency_store.hpp"
 #include "ckgit/ci_dependency_commit.hpp"
@@ -68,6 +69,8 @@ void usage(std::ostream& output) {
          << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci log NAME RUN [STEP] [--follow] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci cancel NAME RUN (--config FILE | --state-root ROOT)\n"
+         << "  ckgit-admin ci trigger NAME [--ref REF] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
+         << "  ckgit-admin ci rerun NAME RUN [--job JOB] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
          << "  ckgit-admin ci prune [PROJECT | --all] [--keep-runs N] [--keep-days D] [--artifacts-only] [--dry-run] [--yes] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci dependencies (request|check|register|list|approve|reject|revoke) PROJECT [ARGS] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin runner add NAME --public-key FILE (--config FILE | --state-root ROOT) [--shell PATH]\n"
@@ -1458,14 +1461,16 @@ int ciCommand(int argc, char* argv[]) {
   if (action == "dependencies") return ciDependencyCommand(argc, argv);
   if (action == "prune") return ciPruneCommand(argc, argv);
   if (action != "enable" && action != "disable" && action != "status" && action != "runs" &&
-      action != "log" && action != "cancel") {
-    std::cerr << "ckgit-admin: ci action must be enable, disable, status, runs, log, cancel, prune, or dependencies\n";
+      action != "log" && action != "cancel" && action != "trigger" && action != "rerun") {
+    std::cerr << "ckgit-admin: ci action must be enable, disable, status, runs, log, cancel, trigger, rerun, prune, or dependencies\n";
     return kUsage;
   }
   std::optional<std::filesystem::path> config;
   std::filesystem::path state_root;
   std::optional<std::filesystem::path> repo_root;
   std::optional<std::filesystem::path> control_socket;
+  std::optional<std::string> ref_opt;
+  std::optional<std::string> job_opt;
   std::vector<std::string> positional;
   bool follow = false;
   bool positional_only = false;
@@ -1476,12 +1481,16 @@ int ciCommand(int argc, char* argv[]) {
     } else if (positional_only) {
       positional.push_back(argument);
     } else if ((argument == "--config" || argument == "--state-root" || argument == "--repo-root" ||
-                argument == "--control-socket") &&
+                argument == "--control-socket" ||
+                (argument == "--ref" && action == "trigger") ||
+                (argument == "--job" && action == "rerun")) &&
                index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
       else if (argument == "--state-root") state_root = value;
       else if (argument == "--repo-root") repo_root = value;
+      else if (argument == "--ref") ref_opt = value;
+      else if (argument == "--job") job_opt = value;
       else control_socket = value;
     } else if (argument == "--follow" && action == "log") {
       follow = true;
@@ -1493,13 +1502,13 @@ int ciCommand(int argc, char* argv[]) {
     }
   }
   if (positional.empty()) { std::cerr << "ckgit-admin: ci " << action << " requires a project name\n"; return kUsage; }
-  if ((action == "enable" || action == "disable" || action == "status" || action == "runs") &&
+  if ((action == "enable" || action == "disable" || action == "status" || action == "runs" || action == "trigger") &&
       positional.size() != 1) {
     std::cerr << "ckgit-admin: ci " << action << " takes exactly one project name\n";
     return kUsage;
   }
-  if (action == "cancel" && positional.size() != 2) {
-    std::cerr << "ckgit-admin: ci cancel requires a project name and a run id\n";
+  if ((action == "cancel" || action == "rerun") && positional.size() != 2) {
+    std::cerr << "ckgit-admin: ci " << action << " requires a project name and a run id\n";
     return kUsage;
   }
   if (action == "log" && (positional.size() < 2 || positional.size() > 3)) {
@@ -1528,6 +1537,26 @@ int ciCommand(int argc, char* argv[]) {
   if (action == "runs") return ciRunsList(state_root, name);
   if (action == "cancel") {
     return ciCancelRun(state_root, name, positional[1], control_socket);
+  }
+  if (action == "trigger" || action == "rerun") {
+    if (!repo_root.has_value() || repo_root->empty()) {
+      std::cerr << "ckgit-admin: ci " << action << " requires --config or both --repo-root and --state-root\n";
+      return kUsage;
+    }
+    const auto validated_root = ckgit::validatedRepositoryRoot(*repo_root);
+    const auto repository = ckgit::bareRepositoryPath(validated_root, name);
+    const std::string queued_id = (action == "trigger")
+        ? ckgit::triggerCiWorkflow(state_root, repository, name, ref_opt.value_or(std::string{}))
+        : ckgit::rerunCiWorkflow(state_root, repository, name, positional[1], job_opt.value_or(std::string{}));
+    if (control_socket.has_value()) {
+      try {
+        ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {name}, nullptr, std::chrono::seconds(2));
+      } catch (const std::exception&) {
+      }
+    }
+    std::cout << (action == "trigger" ? "Triggered CI run " : "Queued CI rerun ") << queued_id
+              << " for project " << name << "\n";
+    return 0;
   }
   if (action == "log") {
     std::optional<std::size_t> step;

@@ -491,6 +491,105 @@ void testReferenceDocMatchesConstants() {
   }
 }
 
+void testFeat07TriggersAndSchedule() {
+  require(ckgit::ciPatternMatches("release/1.0", "release/*"), "glob matches slash suffix");
+  require(ckgit::ciPatternMatches("release/1.0/rc1", "release/*"), "glob matches nested suffix");
+  require(!ckgit::ciPatternMatches("main", "release/*"), "glob does not match unrelated branch");
+  require(ckgit::ciPatternMatches("v1.2.3", "v*.3"), "glob matches middle star");
+
+  const auto wf = ckgit::parseCiWorkflow(
+      "version: 1\n"
+      "on:\n"
+      "  branches: [main, 'release/*']\n"
+      "  workflow_dispatch: true\n"
+      "  schedule:\n"
+      "    - cron: '15 3 * * 1-5'\n"
+      "    - '0 */6 * * *'\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    steps:\n"
+      "      - run: [true]\n");
+  require(wf.workflow_dispatch, "workflow_dispatch parsed as true");
+  require(wf.branches.size() == 2 && wf.branches[1] == "release/*", "branch glob preserved");
+  require(wf.schedules.size() == 2 && wf.schedules[0] == "15 3 * * 1-5" && wf.schedules[1] == "0 */6 * * *",
+          "schedule cron entries parsed");
+
+  const auto disabled_dispatch = ckgit::parseCiWorkflow(
+      "version: 1\n"
+      "on:\n"
+      "  branches: [main]\n"
+      "  workflow_dispatch: false\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    steps:\n"
+      "      - run: [true]\n");
+  require(!disabled_dispatch.workflow_dispatch, "workflow_dispatch can be disabled");
+
+  // 2026-01-05 03:15:00 UTC is Monday (wday=1)
+  const std::uint64_t mon_0315 = 1767582900ULL;
+  require(ckgit::isValidCiCron("15 3 * * 1-5"), "weekday cron valid");
+  require(ckgit::ciCronMatches("15 3 * * 1-5", mon_0315), "weekday cron matches Monday 03:15 UTC");
+  require(!ckgit::ciCronMatches("16 3 * * 1-5", mon_0315), "wrong minute does not match");
+  require(!ckgit::ciCronMatches("15 3 * * 0", mon_0315), "Sunday does not match Monday");
+  // 2026-01-04 00:00:00 UTC is Sunday (wday=0, also 7)
+  const std::uint64_t sun_0000 = 1767484800ULL;
+  require(ckgit::ciCronMatches("0 0 * * 7", sun_0000), "weekday 7 matches Sunday");
+  require(ckgit::ciCronMatches("0 */6 * * *", sun_0000), "step cron matches midnight");
+  require(!ckgit::isValidCiCron("60 0 * * *"), "minute 60 rejected");
+  require(!ckgit::isValidCiCron("* * * *"), "4-field cron rejected");
+  require(rejected("version: 1\non:\n  schedule: ['bad cron']\njobs:\n  - name: a\n    steps:\n      - run: [true]\n"),
+          "invalid cron in workflow rejected");
+}
+
+void testFeat08MatrixConditionsAndNeedsArtifacts() {
+  const auto wf = ckgit::parseCiWorkflow(
+      "version: 2\n"
+      "jobs:\n"
+      "  - name: build\n"
+      "    runs_on: [linux]\n"
+      "    matrix:\n"
+      "      arch: [arm64, x86_64]\n"
+      "      mode: [debug, release]\n"
+      "    steps:\n"
+      "      - run: [echo, build]\n"
+      "      - name: diag\n"
+      "        when: on_failure\n"
+      "        run: [echo, failed]\n"
+      "      - name: cleanup\n"
+      "        if: always\n"
+      "        run: [echo, done]\n"
+      "    artifacts:\n"
+      "      name: bin\n"
+      "      paths: [out]\n"
+      "  - name: package\n"
+      "    runs_on: [linux]\n"
+      "    needs: [build]\n"
+      "    needs_artifacts: [build]\n"
+      "    steps:\n"
+      "      - run: [echo, pack]\n");
+  require(wf.jobs.size() == 5, "2x2 matrix expands to 4 build jobs + 1 package job");
+  require(wf.jobs[0].name == "build-arm64-debug" && wf.jobs[3].name == "build-x86_64-release",
+          "matrix job names expanded deterministically");
+  require(wf.jobs[0].steps.size() == 3 &&
+              wf.jobs[0].steps[0].condition == ckgit::CiStepCondition::OnSuccess &&
+              wf.jobs[0].steps[1].condition == ckgit::CiStepCondition::OnFailure &&
+              wf.jobs[0].steps[2].condition == ckgit::CiStepCondition::Always,
+          "step conditions parsed");
+  require(wf.jobs[0].artifact.has_value() && wf.jobs[0].artifact->name == "bin-arm64-debug",
+          "matrix artifact names suffixed to remain unique");
+  require(wf.jobs[4].name == "package" && wf.jobs[4].needs.size() == 4 && wf.jobs[4].needs_artifacts.size() == 4,
+          "downstream job fans in all expanded matrix jobs in needs and needs_artifacts");
+
+  require(rejected("version: 2\njobs:\n  - name: a\n    runs_on: [linux]\n    steps:\n      - run: [true]\n"
+                   "  - name: b\n    runs_on: [linux]\n    needs: [a]\n    needs_artifacts: [a]\n    steps:\n      - run: [true]\n"),
+          "needs_artifacts referencing job without artifacts rejected");
+  require(rejected("version: 2\njobs:\n  - name: a\n    runs_on: [linux]\n    steps:\n      - run: [true]\n    artifacts:\n      name: out\n      paths: [x]\n"
+                   "  - name: b\n    runs_on: [linux]\n    needs_artifacts: [a]\n    steps:\n      - run: [true]\n"),
+          "needs_artifacts referencing job not in needs rejected");
+  require(rejected("version: 1\njobs:\n  - name: a\n    steps:\n      - when: bogus\n        run: [true]\n"),
+          "unknown step condition rejected");
+}
+
 }  // namespace
 
 void testCiWorkflow() {
@@ -510,4 +609,6 @@ void testCiWorkflow() {
   testRejections();
   testBounds();
   testReferenceDocMatchesConstants();
+  testFeat07TriggersAndSchedule();
+  testFeat08MatrixConditionsAndNeedsArtifacts();
 }

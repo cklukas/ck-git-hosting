@@ -242,8 +242,23 @@ int serve(const std::filesystem::path& config_path, bool once) {
   bool warned_degraded = false;
   bool warned_loopback = false;
   bool warned_unmasked = false;
+  std::uint64_t last_schedule_minute = nowEpoch() / 60;
   while (g_stop == 0) {
     reapLeases(false);
+    if (!once) {
+      const std::uint64_t now = nowEpoch();
+      const std::uint64_t current_minute = now / 60;
+      if (current_minute != last_schedule_minute) {
+        last_schedule_minute = current_minute;
+        try {
+          for (const auto& [proj, jid] : ckgit::enqueueScheduledCiWorkflows(state_root, repo_root, now)) {
+            std::cout << "ck-ci-runnerd: scheduled " << proj << " " << jid << "\n";
+          }
+        } catch (const std::exception& error) {
+          std::cerr << "ck-ci-runnerd: schedule scan failed: " << error.what() << "\n";
+        }
+      }
+    }
     try {
       for (const auto& error : ckgit::recoverCiWorkflowResults(publication, repo_root))
         std::cerr << "ck-ci-runnerd: workflow publication: " << error << "\n";
@@ -287,6 +302,8 @@ int serve(const std::filesystem::path& config_path, bool once) {
     options.run_id = job->job_id;
     options.parent_run_id = job->parent_run_id;
     options.workflow_job = job->workflow_job;
+    options.needs = job->needs;
+    options.client_id = job->client_id;
     options.attempt = job->attempt;
     options.state_root = state_root;
     options.build_root = build_root;
