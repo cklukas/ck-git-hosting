@@ -786,10 +786,12 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
     slot.count = &downloads;
     deadline = std::chrono::steady_clock::now() + std::chrono::hours(4);
   }
-  const auto reason = response.status == 200 ? "OK" : response.status == 302 ? "Found" : response.status == 303 ? "See Other" :
+  const auto reason = response.status == 200 ? "OK" : response.status == 206 ? "Partial Content" :
+      response.status == 302 ? "Found" : response.status == 303 ? "See Other" :
       response.status == 304 ? "Not Modified" : response.status == 400 ? "Bad Request" : response.status == 403 ? "Forbidden" :
-      response.status == 404 ? "Not Found" : response.status == 405 ? "Method Not Allowed" : response.status == 413 ? "Content Too Large" :
-      "Service Unavailable";
+      response.status == 404 ? "Not Found" : response.status == 405 ? "Method Not Allowed" : response.status == 409 ? "Conflict" :
+      response.status == 413 ? "Content Too Large" : response.status == 415 ? "Unsupported Media Type" :
+      response.status == 416 ? "Range Not Satisfiable" : "Service Unavailable";
   std::string policy;
   if (!response.csp.empty()) {
     policy = response.csp;  // a page (the log follow view) that needs a scoped relaxation
@@ -1228,6 +1230,29 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         // same-origin EventSource; every other page keeps the strict default.
         response.csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +
                        "'; connect-src 'self'";
+      } else if (route.kind == ckgit::RouteKind::kSearch && route.ref.empty() && !parsed->query_string.empty()) {
+        const auto q_param = ckgit::parseQueryParameter(parsed->query_string, "q");
+        if (q_param.has_value() && !q_param->empty()) {
+          if (q_param->size() > ckgit::kMaximumSearchQueryBytes) {
+            throw ckgit::WebError(400, "Search query exceeds the 256-byte limit.");
+          }
+          const auto ref_param = ckgit::parseQueryParameter(parsed->query_string, "ref");
+          std::string target_ref = ref_param.value_or(std::string{});
+          if (target_ref.empty() && project->valid_head) {
+            target_ref = !project->default_branch.empty() ? "heads/" + project->default_branch : project->head_id;
+          }
+          const std::string destination = "/project/" + route.project + "/search/" +
+              ckgit::encodePathSegment(target_ref) + ":" + ckgit::encodeRouteToken(*q_param);
+          if (ckgit::parseHttpRoute(destination).kind != ckgit::RouteKind::kSearch) {
+            throw ckgit::WebError(400, "Invalid search parameters.");
+          }
+          response.status = 303;
+          response.location = destination;
+          response.body = ckgit::pageLayout("Search", "<p><a href=\"" + ckgit::htmlEscape(destination) +
+              "\">View search results</a></p>", &*project);
+        } else {
+          response = ckgit::renderDashboard(route, *project, repository, deadline, parsed->if_none_match);
+        }
       } else {
         response = ckgit::renderDashboard(route, *project, repository, deadline, parsed->if_none_match);
         if (response.status == 302 && (response.raw || response.location.empty() ||

@@ -60,25 +60,47 @@ std::string filePreview(WebRepository& repo, const ProjectSummary& p, const std:
   if (e.type == "commit") return out + " · submodule</p><code>" + htmlEscape(e.id) + "</code>";
   if (e.type != "blob") throw WebError(404, "This path is a directory; open it in Files.");
   const auto raw = sourceUrl(p.name, "raw", id, path);
+  const auto history_url = sourceUrl(p.name, "history", ref, path);
+  const auto blame_url = sourceUrl(p.name, "blame", ref, path);
   const auto content_type = rawContentType(path);
   out += " · " + htmlEscape(e.mode == "120000" ? "symlink (target is never followed)" : content_type) + "</p>";
-  if (e.size <= kMaximumRawBytes)
-    out += "<p class=\"file-actions\">" + link(raw, "Download raw file") + " · " + link(sourceUrl(p.name, "commits", ref), "Commit history") + "</p>";
-  else out += "<p class=\"notice\">File exceeds the 16 MiB download limit. Use Git to retrieve it.</p>";
+  const bool can_text_preview = e.mode != "120000" && !isImageType(content_type) && e.size <= kMaximumPreviewBytes;
+  std::string content;
+  bool text_blob = false;
+  if (can_text_preview) {
+    content = repo.blob(e, kMaximumPreviewBytes);
+    text_blob = isTextBlob(content);
+  }
+  std::string actions;
+  if (e.size <= kMaximumRawBytes) actions += link(raw, "Download raw file");
+  if (text_blob) {
+    if (!actions.empty()) actions += " · ";
+    actions += link(blame_url, "Blame");
+  }
+  if (!actions.empty()) actions += " · ";
+  actions += link(history_url, "History");
+  actions += " · " + link(sourceUrl(p.name, "commits", ref), "Commit history");
+  out += "<p class=\"file-actions\">" + actions + "</p>";
+  if (e.size > kMaximumRawBytes)
+    out += "<p class=\"notice\">File exceeds the 16 MiB download limit. Use Git to retrieve it.</p>";
   if (e.mode != "120000" && isImageType(content_type)) {
     if (e.size <= kMaximumInlineImageBytes)
       out += "<img src=\"" + htmlEscape(raw) + "\" alt=\"" + htmlEscape(e.name) + "\">";
     else out += "<p class=\"notice\">Image exceeds the 4 MiB inline preview limit.</p>";
   } else if (e.size <= kMaximumPreviewBytes) {
-    auto content = repo.blob(e, kMaximumPreviewBytes);
-    if (isTextBlob(content)) {
+    if (!can_text_preview) {
+      content = repo.blob(e, kMaximumPreviewBytes);
+      text_blob = isTextBlob(content);
+    }
+    if (text_blob) {
       auto lower = path;
       for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
       const bool markdown = e.mode != "120000" && (lower.ends_with(".md") || lower.ends_with(".markdown"));
       if (markdown) {
         out += "<nav class=\"view-mode\" aria-label=\"File view\"><a href=\"" +
             htmlEscape(sourceUrl(p.name, "blob", ref, path)) + "\"" + (source ? "" : " aria-current=\"page\"") + ">Rendered</a><a href=\"" +
-            htmlEscape(sourceUrl(p.name, "source", ref, path)) + "\"" + (source ? " aria-current=\"page\"" : "") + ">Source</a></nav>";
+            htmlEscape(sourceUrl(p.name, "source", ref, path)) + "\"" + (source ? " aria-current=\"page\"" : "") + ">Source</a><a href=\"" +
+            htmlEscape(blame_url) + "\">Blame</a><a href=\"" + htmlEscape(history_url) + "\">History</a></nav>";
       }
       if (markdown && !source)
         out += "<section class=\"readme\">" + renderMarkdown(markdownBody(content), LinkContext{p.name, id, parentPath(path), ref}) + "</section>";
@@ -269,6 +291,10 @@ std::string sectionForRoute(const Route& route) {
     case RouteKind::kTree: return "tree";
     case RouteKind::kBlob: return "blob";
     case RouteKind::kSource: return "source";
+    case RouteKind::kHistory: return "history";
+    case RouteKind::kBlame: return "blame";
+    case RouteKind::kCompare: return "compare";
+    case RouteKind::kSearch: return "search";
     case RouteKind::kCommits: return "commits";
     case RouteKind::kGraph: return "graph";
     case RouteKind::kCalendar: return "calendar";
@@ -277,6 +303,105 @@ std::string sectionForRoute(const Route& route) {
     case RouteKind::kReleases: return "releases";
     default: return "commit";
   }
+}
+std::string renderSearchForm(const std::string& project, const std::string& ref, const std::string& current_query = {}) {
+  return "<form class=\"search-form\" method=\"GET\" action=\"/project/" + htmlEscape(project) +
+         "/search\"><input type=\"hidden\" name=\"ref\" value=\"" + htmlEscape(ref) +
+         "\"><input type=\"search\" name=\"q\" value=\"" + htmlEscape(current_query) +
+         "\" placeholder=\"Search repository…\" aria-label=\"Search repository\" maxlength=\"256\" required>"
+         "<button type=\"submit\">Search</button></form>";
+}
+std::string highlightLiteralMatches(std::string_view text, std::string_view query) {
+  if (query.empty()) return escapePre(text);
+  std::string out;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const auto found = text.find(query, pos);
+    if (found == std::string_view::npos) {
+      out += escapePre(text.substr(pos));
+      break;
+    }
+    out += escapePre(text.substr(pos, found - pos));
+    out += "<mark>" + escapePre(text.substr(found, query.size())) + "</mark>";
+    pos = found + query.size();
+  }
+  return out;
+}
+std::string renderBlameTable(const ProjectSummary& project, const std::string& path, const BlamePage& blame) {
+  if (blame.lines.empty()) {
+    return "<p class=\"muted\">Empty file.</p>";
+  }
+  std::string joined;
+  for (std::size_t i = 0; i < blame.lines.size(); ++i) {
+    if (i > 0) joined.push_back('\n');
+    joined += blame.lines[i].content;
+  }
+  const Language lang = detectLanguage(path, joined);
+  std::vector<std::string> highlighted;
+  if (lang != Language::None) {
+    const std::string html = highlightHtml(joined, lang);
+    std::size_t start = 0;
+    while (start <= html.size()) {
+      const auto nl = html.find('\n', start);
+      if (nl == std::string::npos) {
+        highlighted.emplace_back(html.substr(start));
+        break;
+      }
+      highlighted.emplace_back(html.substr(start, nl - start));
+      start = nl + 1;
+    }
+  }
+  std::string out;
+  if (blame.truncated) {
+    out += "<p class=\"notice\">Blame view truncated at " + std::to_string(kMaximumBlameLines) + " lines.</p>";
+  }
+  out += "<div class=\"blame-wrap\"><table class=\"blame-table\"><tbody>";
+  for (std::size_t i = 0; i < blame.lines.size();) {
+    std::size_t end = i + 1;
+    while (end < blame.lines.size() && blame.lines[end].commit_id == blame.lines[i].commit_id) {
+      ++end;
+    }
+    const std::size_t span = end - i;
+    const auto& head = blame.lines[i];
+    const auto clamped_epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, head.author_epoch));
+    const std::string date = utcDate(head.author_epoch);
+    const std::string commit_url = sourceUrl(project.name, "commit", head.commit_id);
+    for (std::size_t row = i; row < end; ++row) {
+      const auto& bl = blame.lines[row];
+      const std::string ln = std::to_string(bl.line_number);
+      const std::string code_html =
+          (lang != Language::None && row < highlighted.size()) ? highlighted[row] : escapePre(bl.content);
+      out += "<tr class=\"blame-row";
+      if (row == i) out += " blame-group-start";
+      out += "\">";
+      if (row == i) {
+        out += "<td class=\"blame-meta\" rowspan=\"" + std::to_string(span) + "\" title=\"" +
+               htmlEscape(head.summary) + "\"><a href=\"" + htmlEscape(commit_url) + "\"><code>" +
+               htmlEscape(head.commit_id.substr(0, 8)) + "</code></a> <span class=\"muted\">" +
+               htmlEscape(date.empty() ? formatUtcTimestamp(clamped_epoch) : date) +
+               "</span><span class=\"blame-author\">" + htmlEscape(head.author) + "</span></td>";
+      }
+      out += "<td class=\"blame-num\" id=\"L" + ln + "\"><a href=\"#L" + ln + "\" aria-label=\"Line " + ln + "\">" +
+             ln + "</a></td><td class=\"blame-code\">" + code_html + "</td></tr>";
+      bounded(out);
+    }
+    i = end;
+  }
+  return out + "</tbody></table></div>";
+}
+std::string renderPagination(const std::string& base_url, const CommitPage& page) {
+  std::string out = "<div class=\"pagination\"><span>" + link(base_url, "Newest");
+  if (page.has_newer && !page.commits.empty()) {
+    out += " · " + link(base_url + "/after/" + page.commits.front().id, "← Newer");
+  }
+  out += "</span><span>";
+  if (page.has_more && !page.commits.empty()) {
+    out += link(base_url + "/before/" + page.commits.back().id, "Older →");
+  } else {
+    out += "End of history";
+  }
+  out += "</span></div>";
+  return out;
 }
 std::string latestLink(const ProjectSummary& project, const std::string& ref) {
   if (!project.valid_head || project.default_branch.empty() || ref == "heads/" + project.default_branch) return {};
@@ -308,6 +433,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     if (project.indexing && project.head_id.empty()) {
       response.status = 503;
     } else if (route.kind == RouteKind::kBlob || route.kind == RouteKind::kSource ||
+               route.kind == RouteKind::kBlame || route.kind == RouteKind::kHistory ||
+               route.kind == RouteKind::kCompare || route.kind == RouteKind::kSearch ||
                route.kind == RouteKind::kCommit || route.kind == RouteKind::kDay ||
                (route.kind == RouteKind::kTree && !route.path.empty())) {
       response.status = 404;
@@ -316,6 +443,66 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     return response;
   }
   WebRepository repo(repository, deadline);
+  if (route.kind == RouteKind::kCompare) {
+    const auto cmp = repo.compare(route.ref, route.cursor);
+    const bool immutable_compare = isObjectId(route.ref) && isObjectId(route.cursor);
+    if (immutable_compare) {
+      std::string key = "compare";
+      key.push_back('\0'); key += cmp.base.id;
+      key.push_back('\0'); key += cmp.head.id;
+      key.push_back('\0'); key += project.head_id;
+      key.push_back('\0'); key += project.pages_site_url;
+      key.push_back('\0'); key += buildVersion();
+      response.etag = "\"compare-" + sha256Hex(key).substr(0, 32) + "\"";
+      if (etagMatches(if_none_match, response.etag)) {
+        response.status = 304;
+        return response;
+      }
+    }
+    PageContext cmp_context{cmp.head.name, cmp.head.id, "compare", {}, 0, 0};
+    const std::string swap_url = "/project/" + project.name + "/compare/" +
+        encodePathSegment(cmp.head.name) + "..." + encodePathSegment(cmp.base.name);
+    const std::string ahead_label = std::to_string(cmp.ahead) + (cmp.ahead == 1 ? " commit ahead" : " commits ahead");
+    const std::string behind_label = std::to_string(cmp.behind) + (cmp.behind == 1 ? " commit behind" : " commits behind");
+    std::string body = "<h1>Compare " + htmlEscape(refLabel(cmp.base.name)) + " … " + htmlEscape(refLabel(cmp.head.name)) + "</h1>";
+    body += "<p class=\"compare-summary\"><span><strong>" + htmlEscape(ahead_label) + "</strong>, " +
+            htmlEscape(behind_label) + "</span> · " +
+            link(sourceUrl(project.name, "commit", cmp.base.id), cmp.base.id.substr(0, 8)) + " … " +
+            link(sourceUrl(project.name, "commit", cmp.head.id), cmp.head.id.substr(0, 8)) + " · " +
+            link(swap_url, "Swap base & head") + "</p>";
+    if (cmp.commits.empty()) {
+      body += "<p class=\"muted\">No commits in " + htmlEscape(refLabel(cmp.head.name)) +
+              " that are not already in " + htmlEscape(refLabel(cmp.base.name)) + ".</p>";
+    } else {
+      body += "<h2>Commits (" + std::to_string(cmp.commits.size()) + (cmp.commits_truncated ? "+" : "") + ")</h2>";
+      if (cmp.commits_truncated) {
+        body += "<p class=\"notice\">Showing the newest " + std::to_string(kMaximumCompareCommits) + " commits.</p>";
+      }
+      body += renderCommitRows(project.name, cmp.commits);
+    }
+    if (cmp.diff.output.empty()) {
+      body += "<h2>Diff</h2><p class=\"muted\">No file differences between these revisions.</p>";
+    } else {
+      body += "<h2>Changed files</h2>" + renderChangedFiles(cmp.stat) + "<h2>Diff</h2>" + renderDiff(cmp.diff);
+    }
+    response.body = pageLayout(project.name + " · Compare", body, &project, &cmp_context);
+    return response;
+  }
+  if (route.kind == RouteKind::kSearch && route.ref.empty()) {
+    const std::string default_ref = project.valid_head
+        ? (!project.default_branch.empty() ? "heads/" + project.default_branch : project.head_id)
+        : std::string{};
+    PageContext search_context{default_ref, project.head_id, "search", {}, 0, 0};
+    std::string body = "<h1>Search " + htmlEscape(project.name) + "</h1>";
+    if (default_ref.empty()) {
+      body += "<p class=\"muted\">No default branch is available to search.</p>";
+    } else {
+      body += renderSearchForm(project.name, default_ref);
+      body += "<p class=\"muted\">Literal fixed-string search across text files in the selected revision (up to 100 matches).</p>";
+    }
+    response.body = pageLayout(project.name + " · Search", body, &project, &search_context);
+    return response;
+  }
   const bool indexed_calendar = route.kind == RouteKind::kCalendar && !project.indexing && project.index_error.empty() &&
       !project.head_id.empty() &&
       (route.ref == project.head_id ||
@@ -404,7 +591,9 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     }
     const auto directory = is_tree ? route.path : parentPath(route.path);
     body += "<div class=\"toolbar\">" + refPicker(project, ref, context.section, route.path) +
+        renderSearchForm(project.name, ref) +
         "<span class=\"muted\">" + link(sourceUrl(project.name, context.section, id, route.path), "Permalink") + " · " +
+        link(sourceUrl(project.name, "history", ref, route.path), "History") + " · " +
         link(sourceUrl(project.name, "commit", id), id.substr(0, 8)) + "</span></div>" +
         breadcrumbs(project, ref, route.path) + "<p>" + link("#file-preview", "Jump to file") + "</p><div class=\"browser\">"
         "<input class=\"tree-switch\" type=\"checkbox\" id=\"show-files\"><label class=\"tree-toggle\" for=\"show-files\">"
@@ -420,15 +609,90 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
       } else body += "<h2>" + htmlEscape(route.path.empty() ? project.name : route.path) + "</h2><p class=\"muted\">No README in this directory. Select a file to preview it.</p>";
     } else body += filePreview(repo, project, id, ref, route.path, entry, route.kind == RouteKind::kSource);
     body += "</section></div>";
+  } else if (route.kind == RouteKind::kBlame) {
+    const auto entry = repo.entry(id, route.path);
+    if (entry.type == "tree") {
+      response.status = 302;
+      response.location = sourceUrl(project.name, "tree", ref, route.path);
+      response.body = pageLayout(project.name, "<p>" + link(response.location, "Open directory") + "</p>", &project, &context);
+      return response;
+    }
+    if (immutable_ref) {
+      std::string key = "blame";
+      key.push_back('\0'); key += id;
+      key.push_back('\0'); key += entry.id;
+      key.push_back('\0'); key += route.path;
+      key.push_back('\0'); key += project.head_id;
+      key.push_back('\0'); key += project.pages_site_url;
+      key.push_back('\0'); key += buildVersion();
+      response.etag = "\"blame-" + sha256Hex(key).substr(0, 32) + "\"";
+      if (etagMatches(if_none_match, response.etag)) {
+        response.status = 304;
+        return response;
+      }
+    }
+    const auto blame = repo.blame(id, route.path, entry);
+    body += "<div class=\"toolbar\">" + refPicker(project, ref, "blame", route.path) +
+        "<span class=\"muted\">" + link(sourceUrl(project.name, "blame", id, route.path), "Permalink") + " · " +
+        link(sourceUrl(project.name, "commit", id), id.substr(0, 8)) + "</span></div>" +
+        breadcrumbs(project, ref, route.path) +
+        "<h1>Blame · " + htmlEscape(entry.name) + "</h1><p class=\"file-actions\">" +
+        link(sourceUrl(project.name, "blob", ref, route.path), "Blob") + " · " +
+        link(sourceUrl(project.name, "source", ref, route.path), "Source") + " · " +
+        link(sourceUrl(project.name, "history", ref, route.path), "History") + " · " +
+        link(sourceUrl(project.name, "raw", id, route.path), "Raw") + "</p>" +
+        renderBlameTable(project, route.path, blame);
+  } else if (route.kind == RouteKind::kHistory) {
+    bool is_file = false;
+    if (!route.path.empty()) {
+      const auto entry = repo.entry(id, route.path);
+      is_file = entry.type == "blob";
+    }
+    const auto page = repo.pathCommits(id, route.path, is_file, route.cursor, route.cursor_after);
+    const std::string base_url = sourceUrl(project.name, "history", ref, route.path);
+    const std::string back_url = route.path.empty()
+        ? sourceUrl(project.name, "tree", ref)
+        : sourceUrl(project.name, is_file ? "blob" : "tree", ref, route.path);
+    body += "<div class=\"toolbar\">" + refPicker(project, ref, "history", route.path) +
+        "<span class=\"muted\">" + link(back_url, is_file ? "View file" : "View directory") + " · " +
+        link(sourceUrl(project.name, "commits", ref), "Full repository history") + "</span></div>" +
+        breadcrumbs(project, ref, route.path) +
+        "<h1>History · " + htmlEscape(route.path.empty() ? project.name : route.path) + "</h1>" +
+        renderCommitRows(project.name, page.commits) +
+        renderPagination(base_url, page);
+  } else if (route.kind == RouteKind::kSearch) {
+    const auto results = repo.search(id, route.query);
+    body += "<h1>Search results</h1><div class=\"toolbar\">" + refPicker(project, ref, "tree") +
+        renderSearchForm(project.name, ref, route.query) + "</div>";
+    body += "<p class=\"muted\">Literal matches for <code>" + htmlEscape(route.query) + "</code> in " +
+            htmlEscape(refLabel(ref)) + " (" + std::to_string(results.matches.size()) +
+            (results.truncated ? "+" : "") + (results.matches.size() == 1 && !results.truncated ? " match" : " matches") + ").</p>";
+    if (results.truncated) {
+      body += "<p class=\"notice\">Showing the first " + std::to_string(kMaximumSearchMatches) + " matches (up to 20 per file).</p>";
+    }
+    if (results.matches.empty()) {
+      body += "<p class=\"muted\">No matching text lines found.</p>";
+    } else {
+      body += "<ul class=\"search-results\">";
+      for (const auto& match : results.matches) {
+        const std::string blob_url = sourceUrl(project.name, "blob", ref, match.path);
+        const std::string line_anchor = blob_url + "#L" + std::to_string(match.line_number);
+        body += "<li class=\"search-match\">" + link(blob_url, match.path) + ":" +
+                link(line_anchor, std::to_string(match.line_number)) +
+                "<pre><code>" + highlightLiteralMatches(match.text, route.query) + "</code></pre></li>";
+        bounded(body);
+      }
+      body += "</ul>";
+    }
   } else if (route.kind == RouteKind::kCommits || route.kind == RouteKind::kGraph) {
     // Both routes render the same commit table with its graph column; only
     // Commits is offered from navigation, but an existing /graph/... link
     // keeps working with its own consistent pagination and heading.
-    const auto page = repo.commits(id, route.cursor);
+    const auto page = repo.commits(id, route.cursor, route.cursor_after);
+    const std::string base_url = sourceUrl(project.name, context.section, ref);
     body += "<h1>" + std::string(route.kind == RouteKind::kGraph ? "Commit graph" : "Commits") + "</h1>" +
-        refPicker(project, ref, context.section) + renderCommitRows(project.name, page.commits);
-    body += "<div class=\"pagination\">" + link(sourceUrl(project.name, context.section, ref), "Newest") +
-        (page.has_more ? link(sourceUrl(project.name, context.section, ref) + "/before/" + page.commits.back().id, "Older →") : "<span>End of history</span>") + "</div>";
+        refPicker(project, ref, context.section) + renderCommitRows(project.name, page.commits) +
+        renderPagination(base_url, page);
   } else if (route.kind == RouteKind::kCommit) {
     if (immutable_ref) {
       std::string key = "commit";
@@ -517,10 +781,12 @@ DashboardResponse renderDashboardError(const Route& route, const ProjectSummary&
       : std::string{};
   const auto ref = route.ref.empty() ? fallback_ref : route.ref;
   const char* heading = "Content not found";
-  if (status == 403) heading = "Forbidden";
+  if (status == 400) heading = "Bad request";
+  else if (status == 403) heading = "Forbidden";
   else if (status == 405) heading = "Method not allowed";
   else if (status == 409) heading = "Conflict";
   else if (status == 413) heading = "Content too large";
+  else if (status == 415) heading = "Unsupported media type";
   else if (status == 503) heading = "Temporarily unavailable";
   std::string body = "<h1>" + std::string(heading) + "</h1>";
   body += "<p class=\"notice\">" + htmlEscape(message) + "</p>";

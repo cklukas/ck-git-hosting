@@ -23,6 +23,52 @@ int hexDigit(unsigned char byte) {
   return -1;
 }
 
+int hexDigitAnyCase(unsigned char byte) {
+  if (byte >= '0' && byte <= '9') return byte - '0';
+  if (byte >= 'A' && byte <= 'F') return byte - 'A' + 10;
+  if (byte >= 'a' && byte <= 'f') return byte - 'a' + 10;
+  return -1;
+}
+
+bool unreservedNoSlash(unsigned char byte) {
+  return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+         (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' ||
+         byte == '.' || byte == '~';
+}
+
+bool hasC1Control(std::string_view decoded) {
+  for (std::size_t position = 1; position < decoded.size(); ++position) {
+    if (static_cast<unsigned char>(decoded[position - 1]) == 0xc2 &&
+        static_cast<unsigned char>(decoded[position]) >= 0x80 &&
+        static_cast<unsigned char>(decoded[position]) <= 0x9f) return true;
+  }
+  return false;
+}
+
+std::optional<std::string> decodeCompareRef(std::string_view value) {
+  if (value.empty() || value.size() > kMaximumRouteBytes) return std::nullopt;
+  std::string decoded;
+  decoded.reserve(value.size());
+  for (std::size_t position = 0; position < value.size(); ++position) {
+    unsigned char byte = value[position];
+    if (byte == '%') {
+      if (position + 2 >= value.size()) return std::nullopt;
+      const int high = hexDigit(value[position + 1]);
+      const int low = hexDigit(value[position + 2]);
+      if (high < 0 || low < 0) return std::nullopt;
+      byte = static_cast<unsigned char>((high << 4) | low);
+      if (unreservedNoSlash(byte)) return std::nullopt;
+      position += 2;
+    } else if (!unreserved(byte)) {
+      return std::nullopt;
+    }
+    if (byte < 0x20 || byte == 0x7f || byte == '\\') return std::nullopt;
+    decoded += static_cast<char>(byte);
+  }
+  if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
+  return decoded;
+}
+
 bool validComponents(std::string_view value, bool allow_empty) {
   if (value.empty()) return allow_empty;
   std::size_t depth = 0;
@@ -108,14 +154,84 @@ std::optional<std::string> decodePathSegment(std::string_view value) {
     if (byte < 0x20 || byte == 0x7f || byte == '\\') return std::nullopt;
     decoded += static_cast<char>(byte);
   }
-  if (!isValidUtf8(decoded)) return std::nullopt;
-  // U+0080..U+009F are controls too, although their UTF-8 bytes are printable.
-  for (std::size_t position = 1; position < decoded.size(); ++position) {
-    if (static_cast<unsigned char>(decoded[position - 1]) == 0xc2 &&
-        static_cast<unsigned char>(decoded[position]) >= 0x80 &&
-        static_cast<unsigned char>(decoded[position]) <= 0x9f) return std::nullopt;
-  }
+  if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
   return decoded;
+}
+
+std::string encodeRouteToken(std::string_view value) {
+  static constexpr char hex[] = "0123456789ABCDEF";
+  std::string encoded;
+  encoded.reserve(value.size());
+  for (const unsigned char byte : value) {
+    if (unreservedNoSlash(byte)) {
+      encoded += static_cast<char>(byte);
+    } else {
+      encoded += '%';
+      encoded += hex[byte >> 4];
+      encoded += hex[byte & 15];
+    }
+  }
+  return encoded;
+}
+
+std::optional<std::string> decodeRouteToken(std::string_view value) {
+  if (value.empty() || value.size() > kMaximumRouteBytes) return std::nullopt;
+  std::string decoded;
+  decoded.reserve(value.size());
+  for (std::size_t position = 0; position < value.size(); ++position) {
+    unsigned char byte = value[position];
+    if (byte == '%') {
+      if (position + 2 >= value.size()) return std::nullopt;
+      const int high = hexDigitAnyCase(value[position + 1]);
+      const int low = hexDigitAnyCase(value[position + 2]);
+      if (high < 0 || low < 0) return std::nullopt;
+      byte = static_cast<unsigned char>((high << 4) | low);
+      position += 2;
+    } else if (byte < 0x21 || byte > 0x7e) {
+      return std::nullopt;
+    }
+    if (byte < 0x20 || byte == 0x7f) return std::nullopt;
+    decoded += static_cast<char>(byte);
+  }
+  if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
+  return decoded;
+}
+
+std::optional<std::string> parseQueryParameter(std::string_view query_string, std::string_view key) {
+  if (key.empty() || query_string.size() > kMaximumRouteBytes) return std::nullopt;
+  std::size_t pos = 0;
+  while (pos <= query_string.size()) {
+    const std::size_t amp = query_string.find('&', pos);
+    const std::string_view part = query_string.substr(
+        pos, amp == std::string_view::npos ? query_string.size() - pos : amp - pos);
+    const std::size_t eq = part.find('=');
+    const std::string_view name = eq == std::string_view::npos ? part : part.substr(0, eq);
+    if (name == key) {
+      const std::string_view raw = eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+      std::string decoded;
+      decoded.reserve(raw.size());
+      for (std::size_t i = 0; i < raw.size(); ++i) {
+        unsigned char byte = raw[i];
+        if (byte == '+') {
+          byte = ' ';
+        } else if (byte == '%') {
+          if (i + 2 >= raw.size()) return std::nullopt;
+          const int hi = hexDigitAnyCase(raw[i + 1]);
+          const int lo = hexDigitAnyCase(raw[i + 2]);
+          if (hi < 0 || lo < 0) return std::nullopt;
+          byte = static_cast<unsigned char>((hi << 4) | lo);
+          i += 2;
+        }
+        if (byte < 0x20 || byte == 0x7f) return std::nullopt;
+        decoded += static_cast<char>(byte);
+      }
+      if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
+      return decoded;
+    }
+    if (amp == std::string_view::npos) break;
+    pos = amp + 1;
+  }
+  return std::nullopt;
 }
 
 Route parseHttpRoute(std::string_view target) {
@@ -150,6 +266,10 @@ Route parseHttpRoute(std::string_view target) {
   }
   if (target == "releases") {
     route.kind = RouteKind::kReleases;
+    return route;
+  }
+  if (target == "search") {
+    route.kind = RouteKind::kSearch;
     return route;
   }
   const auto operation_end = target.find('/');
@@ -233,7 +353,8 @@ Route parseHttpRoute(std::string_view target) {
     route.path = std::string(name);
     return route;
   }
-  if (operation == "tree" || operation == "blob" || operation == "source" || operation == "raw") {
+  if (operation == "tree" || operation == "blob" || operation == "source" || operation == "raw" ||
+      operation == "blame") {
     const auto colon = target.find(':');
     if (colon == std::string_view::npos || target.find(':', colon + 1) != std::string_view::npos) return {};
     const auto ref = decodePathSegment(target.substr(0, colon));
@@ -242,13 +363,74 @@ Route parseHttpRoute(std::string_view target) {
     if (operation == "raw" && !isObjectId(*ref)) return {};
     route.kind = operation == "tree" ? RouteKind::kTree :
                  operation == "blob" ? RouteKind::kBlob :
-                 operation == "source" ? RouteKind::kSource : RouteKind::kRaw;
+                 operation == "source" ? RouteKind::kSource :
+                 operation == "blame" ? RouteKind::kBlame : RouteKind::kRaw;
     route.ref = *ref;
     route.path = *path;
     return route;
   }
-  // Git refs may themselves end in /YYYY/MM or /before/<object>. An explicit
-  // colon separates those ref names from an optional calendar/paging suffix.
+  if (operation == "history") {
+    // /project/<id>/history/<ref>:<path>[/(before|after)/<oid>]
+    const auto colon = target.find(':');
+    if (colon == std::string_view::npos || target.find(':', colon + 1) != std::string_view::npos) return {};
+    const auto ref = decodePathSegment(target.substr(0, colon));
+    if (!ref || !validRef(*ref)) return {};
+    std::string_view tail = target.substr(colon + 1);
+    const auto before_pos = tail.rfind("/before/");
+    const auto after_pos = tail.rfind("/after/");
+    if (before_pos != std::string_view::npos && (after_pos == std::string_view::npos || before_pos > after_pos)) {
+      const auto cand = tail.substr(before_pos + 8);
+      if (isObjectId(cand)) {
+        route.cursor = std::string(cand);
+        route.cursor_after = false;
+        tail = tail.substr(0, before_pos);
+      } else if (before_pos == 0) {
+        return {};
+      }
+    } else if (after_pos != std::string_view::npos) {
+      const auto cand = tail.substr(after_pos + 7);
+      if (isObjectId(cand)) {
+        route.cursor = std::string(cand);
+        route.cursor_after = true;
+        tail = tail.substr(0, after_pos);
+      } else if (after_pos == 0) {
+        return {};
+      }
+    }
+    const auto path = decodePathSegment(tail);
+    if (!path || !validComponents(*path, true)) return {};
+    route.kind = RouteKind::kHistory;
+    route.ref = *ref;
+    route.path = *path;
+    return route;
+  }
+  if (operation == "compare") {
+    // /project/<id>/compare/<base>...<head>
+    const auto dots = target.find("...");
+    if (dots == std::string_view::npos || dots == 0 || dots + 3 >= target.size()) return {};
+    if (target.find("...", dots + 3) != std::string_view::npos) return {};
+    const auto base = decodeCompareRef(target.substr(0, dots));
+    const auto head = decodeCompareRef(target.substr(dots + 3));
+    if (!base || !validRef(*base) || !head || !validRef(*head)) return {};
+    route.kind = RouteKind::kCompare;
+    route.ref = *base;
+    route.cursor = *head;
+    return route;
+  }
+  if (operation == "search") {
+    // /project/<id>/search/<ref>:<encoded-query>
+    const auto colon = target.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= target.size()) return {};
+    const auto ref = decodePathSegment(target.substr(0, colon));
+    const auto query = decodeRouteToken(target.substr(colon + 1));
+    if (!ref || !validRef(*ref) || !query || query->empty() || query->size() > 256) return {};
+    route.kind = RouteKind::kSearch;
+    route.ref = *ref;
+    route.query = *query;
+    return route;
+  }
+  // Git refs may themselves end in /YYYY/MM or /before/<object> or /after/<object>.
+  // An explicit colon separates those ref names from an optional calendar/paging suffix.
   // Existing unambiguous routes retain their original spelling below.
   const auto ref_boundary = target.find(':');
   if (ref_boundary != std::string_view::npos &&
@@ -265,20 +447,35 @@ Route parseHttpRoute(std::string_view target) {
           !parseDecimal(suffix.substr(1, 4), 4, 1, 9999, route.year) ||
           !parseDecimal(suffix.substr(6), 2, 1, 12, route.month)) return {};
     } else {
-      if (!suffix.starts_with("/before/") || !isObjectId(suffix.substr(8))) return {};
-      route.cursor = suffix.substr(8);
+      if (suffix.starts_with("/before/") && isObjectId(suffix.substr(8))) {
+        route.cursor = suffix.substr(8);
+        route.cursor_after = false;
+      } else if (suffix.starts_with("/after/") && isObjectId(suffix.substr(7))) {
+        route.cursor = suffix.substr(7);
+        route.cursor_after = true;
+      } else {
+        return {};
+      }
     }
     return route;
   }
   if (operation == "overview") {
     route.kind = RouteKind::kOverview;
   } else if (operation == "commits" || operation == "graph") {
-    const auto cursor_start = target.rfind("/before/");
-    if (cursor_start != std::string_view::npos) {
-      const auto cursor = target.substr(cursor_start + 8);
+    const auto before_start = target.rfind("/before/");
+    const auto after_start = target.rfind("/after/");
+    if (before_start != std::string_view::npos && (after_start == std::string_view::npos || before_start > after_start)) {
+      const auto cursor = target.substr(before_start + 8);
       if (!isObjectId(cursor)) return {};
       route.cursor = cursor;
-      target = target.substr(0, cursor_start);
+      route.cursor_after = false;
+      target = target.substr(0, before_start);
+    } else if (after_start != std::string_view::npos) {
+      const auto cursor = target.substr(after_start + 7);
+      if (!isObjectId(cursor)) return {};
+      route.cursor = cursor;
+      route.cursor_after = true;
+      target = target.substr(0, after_start);
     }
     route.kind = operation == "commits" ? RouteKind::kCommits : RouteKind::kGraph;
   } else if (operation == "calendar") {

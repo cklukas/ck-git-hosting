@@ -18,6 +18,7 @@ inline constexpr std::size_t kMaximumRoutePathDepth = 32;
 
 enum class RouteKind {
   kNotFound, kTable, kOverview, kCommits, kCommit, kTree, kBlob, kSource, kRaw,
+  kHistory, kBlame, kCompare, kSearch,
   kCalendar, kDay, kGraph, kCiRuns, kCiRun, kCiCancel, kCiLog, kCiLogStream, kCiArtifact, kReleases, kReleaseAsset,
   kCiRunners
 };
@@ -28,6 +29,8 @@ struct Route {
   std::string ref;
   std::string path;
   std::string cursor;
+  bool cursor_after = false;
+  std::string query;
   int year = 0;
   int month = 0;
   int day = 0;
@@ -43,6 +46,14 @@ std::string encodePathSegment(std::string_view value);
 // Decode only the canonical uppercase escape spelling; encoded slashes,
 // controls, invalid UTF-8 and backslashes are rejected.
 std::optional<std::string> decodePathSegment(std::string_view value);
+// Encode a single route token (such as a search query or encoded compare ref),
+// percent-encoding slashes and delimiters as well as non-unreserved bytes.
+std::string encodeRouteToken(std::string_view value);
+// Decode a search query token from a route segment (accepting uppercase or
+// lowercase hex escapes, rejecting control bytes and invalid UTF-8).
+std::optional<std::string> decodeRouteToken(std::string_view value);
+// Decode a single parameter from an application/x-www-form-urlencoded query string.
+std::optional<std::string> parseQueryParameter(std::string_view query_string, std::string_view key);
 Route parseHttpRoute(std::string_view target);
 
 }  // namespace ckgit

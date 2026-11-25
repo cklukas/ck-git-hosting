@@ -135,13 +135,25 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
   }
   const std::string_view method_text = request_line.substr(0, first_space);
   std::string_view target = request_line.substr(first_space + 1, second_space - first_space - 1);
-  // A read-only server routes and serves by path alone; drop any ?query or
+  // A read-only server routes and serves by path alone; separate any ?query or
   // #fragment. Static sites request assets with a cache-busting query
-  // (theme.css?digest=..., pygments.css?v=...), so rejecting those would leave
-  // every generated site unstyled. Stripping here keeps both the dashboard
-  // router and the pages server working on the path.
-  const std::size_t query_or_fragment = target.find_first_of("?#");
-  if (query_or_fragment != std::string_view::npos) target = target.substr(0, query_or_fragment);
+  // (theme.css?digest=..., pygments.css?v=...), and the dashboard search form
+  // submits ?ref=...&q=... to redirect to a canonical path-only route.
+  std::string query_string;
+  const std::size_t fragment = target.find('#');
+  if (fragment != std::string_view::npos) target = target.substr(0, fragment);
+  const std::size_t query = target.find('?');
+  if (query != std::string_view::npos) {
+    const std::string_view raw_query = target.substr(query + 1);
+    if (raw_query.size() > kMaximumRouteBytes ||
+        std::any_of(raw_query.begin(), raw_query.end(), [](unsigned char character) {
+          return character < 0x21 || character > 0x7e;
+        })) {
+      return std::nullopt;
+    }
+    query_string = std::string(raw_query);
+    target = target.substr(0, query);
+  }
   if (!isSafeTarget(target, target_mode)) {
     return std::nullopt;
   }
@@ -217,7 +229,7 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
   if (!http10 && !host_seen) {
     return std::nullopt;
   }
-  return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match};
+  return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match, std::move(query_string)};
 }
 
 bool httpEtagMatches(std::string_view if_none_match, std::string_view etag) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "ckgit/dashboard.hpp"
 #include "ckgit/project_index.hpp"
+#include "ckgit/repository_store.hpp"
 #include "ckgit/web_renderer.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -451,5 +452,142 @@ void testDashboard() {
   const auto independent = ckgit::renderGraphRows({graph.front(), unrelated});
   require(graphBoundaries(independent.front()).second == graphBoundaries(independent.back()).first,
           "introducing an unrelated root does not invent another incoming lane");
+
+  // FEAT-01..FEAT-04: per-file history (--follow across rename), blame (multi-commit,
+  // binary refusal, HTML escaping, ETag), compare (ahead/behind + diff), bidirectional
+  // Older<->Newer pagination, and bounded literal git grep search.
+  {
+    const auto feat_root = root / "feat01-04";
+    const auto feat_repos = feat_root / "repos";
+    const auto feat_work = feat_root / "work";
+    std::filesystem::create_directories(feat_repos);
+    std::filesystem::create_directories(feat_work);
+    ckgit::createBareRepository(feat_repos, "review", "main");
+    const auto feat_bare = ckgit::bareRepositoryPath(feat_repos, "review");
+    git(feat_work, {"init", "-b", "main"});
+    git(feat_work, {"config", "user.name", "Alice & \"Co\" Inc"});
+    git(feat_work, {"config", "user.email", "alice@example.invalid"});
+    write(feat_work / "orig.cpp", "int alpha = 1;\nint beta = 2;\n");
+    write(feat_work / "other.txt", "unrelated line\n");
+    write(feat_work / "bin.dat", std::string("\x00\x01\x02\x03", 4));
+    git(feat_work, {"add", "."});
+    git(feat_work, {"commit", "-m", "Initial <script>alpha</script> commit"});
+    git(feat_work, {"tag", "v1.0.0"});
+
+    git(feat_work, {"mv", "orig.cpp", "renamed.cpp"});
+    git(feat_work, {"commit", "-m", "Rename orig.cpp to renamed.cpp"});
+
+    git(feat_work, {"config", "user.name", "Bob"});
+    write(feat_work / "renamed.cpp", "int alpha = 1;\nint beta = 42;\nconst char* flag = \"-e --literal\";\n");
+    git(feat_work, {"add", "renamed.cpp"});
+    git(feat_work, {"commit", "-m", "Update beta and add literal flag"});
+
+    git(feat_work, {"checkout", "-b", "feature/delta"});
+    write(feat_work / "delta.txt", "branch addition\n");
+    git(feat_work, {"add", "delta.txt"});
+    git(feat_work, {"commit", "-m", "Add delta on feature branch"});
+
+    // Create 55 commits on main so we can test Older -> Newer round-trip pagination (> kCommitPageSize=50).
+    git(feat_work, {"checkout", "main"});
+    for (int i = 0; i < 55; ++i) {
+      write(feat_work / "counter.txt", "step " + std::to_string(i) + "\n");
+      git(feat_work, {"add", "counter.txt"});
+      git(feat_work, {"commit", "-m", "Counter " + std::to_string(i)});
+    }
+    git(feat_work, {"remote", "add", "origin", feat_bare.string()});
+    git(feat_work, {"push", "origin", "--all"});
+    git(feat_work, {"push", "origin", "--tags"});
+
+    ckgit::ProjectIndex feat_index(feat_repos, std::nullopt);
+    feat_index.sweep();
+    const auto feat_project = feat_index.find("review");
+    require(feat_project.has_value(), "review project indexed");
+
+    ckgit::WebRepository feat_repo(feat_bare);
+    const auto main_ref = feat_repo.resolve("heads/main");
+
+    // FEAT-01: Per-file history with --follow across rename
+    const auto renamed_hist = feat_repo.pathCommits(main_ref.id, "renamed.cpp", true);
+    require(renamed_hist.commits.size() == 3, "file history follows rename across all 3 touching commits");
+    const auto hist_resp = ckgit::renderDashboard(
+        ckgit::parseHttpRoute("/project/review/history/heads/main:renamed.cpp"), *feat_project, feat_bare);
+    require(hist_resp.status == 200 &&
+            hist_resp.body.find("Rename orig.cpp to renamed.cpp") != std::string::npos &&
+            hist_resp.body.find("Initial &lt;script&gt;alpha&lt;/script&gt; commit") != std::string::npos &&
+            hist_resp.body.find("View file") != std::string::npos,
+            "history dashboard page renders renamed file commits and back link");
+
+    // FEAT-02: Blame view attribution, HTML escaping, binary refusal, ETag
+    const auto renamed_entry = feat_repo.entry(main_ref.id, "renamed.cpp");
+    const auto blame_data = feat_repo.blame(main_ref.id, "renamed.cpp", renamed_entry);
+    require(blame_data.lines.size() == 3 &&
+            blame_data.lines[0].author == "Alice & \"Co\" Inc" &&
+            blame_data.lines[0].summary == "Initial <script>alpha</script> commit" &&
+            blame_data.lines[1].author == "Bob" &&
+            blame_data.lines[2].author == "Bob",
+            "blame attributes lines across multiple commits and authors");
+    bool binary_refused = false;
+    try {
+      const auto bin_entry = feat_repo.entry(main_ref.id, "bin.dat");
+      static_cast<void>(feat_repo.blame(main_ref.id, "bin.dat", bin_entry));
+    } catch (const ckgit::WebError& e) {
+      binary_refused = (e.status == 415);
+    }
+    require(binary_refused, "blame refuses binary files cleanly with 415");
+    const auto blame_resp = ckgit::renderDashboard(
+        ckgit::parseHttpRoute("/project/review/blame/" + main_ref.id + ":renamed.cpp"), *feat_project, feat_bare);
+    require(blame_resp.status == 200 && !blame_resp.etag.empty() &&
+            blame_resp.body.find("Alice &amp; &quot;Co&quot; Inc") != std::string::npos &&
+            blame_resp.body.find("Initial &lt;script&gt;alpha&lt;/script&gt; commit") != std::string::npos &&
+            blame_resp.body.find("<script>") == std::string::npos &&
+            blame_resp.body.find("rowspan=\"2\"") != std::string::npos,
+            "blame page escapes author/summary, groups contiguous lines, and sets immutable ETag");
+    const auto blame_304 = ckgit::renderDashboard(
+        ckgit::parseHttpRoute("/project/review/blame/" + main_ref.id + ":renamed.cpp"), *feat_project, feat_bare,
+        std::chrono::steady_clock::now() + std::chrono::seconds(25), blame_resp.etag);
+    require(blame_304.status == 304, "blame ETag honors If-None-Match with 304");
+
+    // FEAT-03: Compare view
+    const auto cmp_data = feat_repo.compare("heads/main", "heads/feature/delta");
+    require(cmp_data.ahead == 1 && cmp_data.behind == 55 && cmp_data.commits.size() == 1,
+            "compare computes exact ahead/behind counts and commits");
+    const auto cmp_resp = ckgit::renderDashboard(
+        ckgit::parseHttpRoute("/project/review/compare/heads%2Fmain...heads%2Ffeature%2Fdelta"), *feat_project, feat_bare);
+    require(cmp_resp.status == 200 &&
+            cmp_resp.body.find("1 commit ahead") != std::string::npos &&
+            cmp_resp.body.find("55 commits behind") != std::string::npos &&
+            cmp_resp.body.find("Add delta on feature branch") != std::string::npos &&
+            cmp_resp.body.find("delta.txt") != std::string::npos &&
+            cmp_resp.body.find("diff-split") != std::string::npos,
+            "compare page renders summary, commits, changed files, and unified/split diff");
+
+    // FEAT-04: Bidirectional Older -> Newer pagination round-trip
+    const auto page1 = feat_repo.commits(main_ref.id);
+    require(page1.commits.size() == ckgit::kCommitPageSize && page1.has_more && !page1.has_newer,
+            "first page has 50 commits, Older available, no Newer");
+    const auto page2 = feat_repo.commits(main_ref.id, page1.commits.back().id, false);
+    require(!page2.commits.empty() && page2.has_newer && page2.commits.front().id != page1.commits.back().id,
+            "second page steps older with Newer available");
+    const auto back_to_page1 = feat_repo.commits(main_ref.id, page2.commits.front().id, true);
+    require(back_to_page1.commits.size() == page1.commits.size() &&
+            back_to_page1.commits.front().id == page1.commits.front().id &&
+            back_to_page1.commits.back().id == page1.commits.back().id &&
+            !back_to_page1.has_newer && back_to_page1.has_more,
+            "Older -> Newer round-trip returns the exact prior page");
+
+    // FEAT-04: Bounded literal git grep search (flag-like and HTML-special query)
+    const auto flag_search = feat_repo.search(main_ref.id, "-e --literal");
+    require(flag_search.matches.size() == 1 && flag_search.matches[0].path == "renamed.cpp" &&
+            flag_search.matches[0].line_number == 3,
+            "literal search finds flag-shaped string without interpreting it as a git grep flag");
+    const auto search_resp = ckgit::renderDashboard(
+        ckgit::parseHttpRoute("/project/review/search/heads/main:" + ckgit::encodeRouteToken("-e --literal")),
+        *feat_project, feat_bare);
+    require(search_resp.status == 200 &&
+            search_resp.body.find("<mark>-e --literal</mark>") != std::string::npos &&
+            search_resp.body.find("#L3") != std::string::npos,
+            "search page highlights literal match and links to #L<n>");
+  }
+
   testClassicTreeLimits(root);
 }

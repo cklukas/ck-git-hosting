@@ -20,6 +20,10 @@ inline constexpr std::size_t kMaximumInlineImageBytes = 4 * 1024 * 1024;
 inline constexpr std::size_t kMaximumDiffBytes = 512 * 1024;
 inline constexpr std::size_t kCommitPageSize = 50;
 inline constexpr std::size_t kMaximumDayCommits = 200;
+inline constexpr std::size_t kMaximumCompareCommits = 200;
+inline constexpr std::size_t kMaximumBlameLines = 10000;
+inline constexpr std::size_t kMaximumSearchMatches = 100;
+inline constexpr std::size_t kMaximumSearchQueryBytes = 256;
 class WebError : public std::runtime_error {
  public:
   WebError(int status, const std::string& message) : std::runtime_error(message), status(status) {}
@@ -41,7 +45,42 @@ struct TreeEntry {
   std::uint64_t size{};
 };
 struct ResolvedRef { std::string id, name; bool ambiguous{false}; };
-struct CommitPage { std::vector<WebCommit> commits; bool has_more{false}; };
+struct CommitPage {
+  std::vector<WebCommit> commits;
+  bool has_more{false};
+  bool has_newer{false};
+};
+struct BlameLine {
+  std::string commit_id;
+  std::string author;
+  std::int64_t author_epoch{};
+  std::string summary;
+  std::size_t line_number{};
+  std::string content;
+};
+struct BlamePage {
+  std::vector<BlameLine> lines;
+  bool truncated{false};
+};
+struct CompareData {
+  ResolvedRef base;
+  ResolvedRef head;
+  std::size_t behind{};
+  std::size_t ahead{};
+  std::vector<WebCommit> commits;
+  bool commits_truncated{false};
+  ProcessResult stat;
+  ProcessResult diff;
+};
+struct SearchMatch {
+  std::string path;
+  std::size_t line_number{};
+  std::string text;
+};
+struct SearchResult {
+  std::vector<SearchMatch> matches;
+  bool truncated{false};
+};
 struct ActivityData { std::map<std::string, std::size_t> counts; bool truncated{false}; };
 // A request owns one reader and one absolute deadline for all its Git calls.
 class WebRepository {
@@ -56,7 +95,12 @@ class WebRepository {
   TreeEntry entry(const std::string& id, const std::string& path) const;
   std::string blob(const TreeEntry& entry, std::size_t limit) const;
   WebCommit commit(const std::string& id) const;
-  CommitPage commits(const std::string& id, const std::string& cursor = {}) const;
+  CommitPage commits(const std::string& id, const std::string& cursor = {}, bool after = false) const;
+  CommitPage pathCommits(const std::string& id, const std::string& path, bool is_file,
+                         const std::string& cursor = {}, bool after = false) const;
+  BlamePage blame(const std::string& id, const std::string& path, const TreeEntry& entry) const;
+  CompareData compare(const std::string& base_ref, const std::string& head_ref) const;
+  SearchResult search(const std::string& id, const std::string& query) const;
   ActivityData activity(const std::string& id) const;
   CommitPage day(const std::string& id, const std::string& date) const;
   std::string asOf(const std::string& id, const std::string& date) const;

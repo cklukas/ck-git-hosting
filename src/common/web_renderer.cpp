@@ -210,8 +210,16 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
   const PageContext default_context{default_ref, project.head_id, "overview", "", 0, 0};
   const auto& context = requested_context ? *requested_context : default_context;
   std::string body = "<h1>" + htmlEscape(project.name) + "</h1>";
-  if (project.branch_count || project.tag_count || !context.commit_id.empty())
-    body += refPicker(project, context.ref, "overview");
+  if (project.branch_count || project.tag_count || !context.commit_id.empty()) {
+    body += "<div class=\"toolbar\">" + refPicker(project, context.ref, "overview");
+    if (!context.ref.empty()) {
+      body += "<form class=\"search-form\" method=\"GET\" action=\"/project/" + htmlEscape(project.name) +
+              "/search\"><input type=\"hidden\" name=\"ref\" value=\"" + htmlEscape(context.ref) +
+              "\"><input type=\"search\" name=\"q\" placeholder=\"Search repository…\" aria-label=\"Search repository\" maxlength=\"256\" required>"
+              "<button type=\"submit\">Search</button></form>";
+    }
+    body += "</div>";
+  }
   if (isObjectId(context.commit_id))
     body += "<p><a href=\"" + htmlEscape(sourceUrl(project.name, "overview", context.commit_id)) + "\">Permalink</a>" +
         (project.valid_head && !project.default_branch.empty() && context.ref != "heads/" + project.default_branch ?
@@ -239,14 +247,23 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
   if (!project.readme_path.empty() && !project.readme_truncated)
     body += renderReadme(project, context.commit_id, project.readme_path, project.readme_content, context.ref);
   else body += "<p class=\"muted\">" + std::string(project.readme_truncated ? "README exceeds the 512 KiB preview limit." : "No README at this revision.") + "</p>";
+  const std::string compare_base =
+      project.valid_head && !project.default_branch.empty() ? "heads/" + project.default_branch : std::string{};
   body += "<div class=\"columns\">";
   for (bool tags : {false, true}) {
     body += tags ? "<section id=\"tags\"><h2>Tags</h2><ul>" : "<section id=\"branches\"><h2>Branches</h2><ul>";
     bool found = false;
     for (const auto& ref : project.refs) if (ref.is_tag == tags) {
       found = true;
-      body += "<li><a href=\"" + htmlEscape(sourceUrl(project.name, "tree", (tags ? "tags/" : "heads/") + ref.name)) + "\">" + htmlEscape(ref.name) +
-          "</a> <span class=\"muted\">" + formatUtcTimestamp(ref.epoch_seconds) + "</span></li>";
+      const std::string full_ref = (tags ? "tags/" : "heads/") + ref.name;
+      body += "<li><a href=\"" + htmlEscape(sourceUrl(project.name, "tree", full_ref)) + "\">" + htmlEscape(ref.name) +
+          "</a> <span class=\"muted\">" + formatUtcTimestamp(ref.epoch_seconds) + "</span>";
+      if (!compare_base.empty() && full_ref != compare_base) {
+        const std::string compare_url = "/project/" + project.name + "/compare/" +
+            encodePathSegment(compare_base) + "..." + encodePathSegment(full_ref);
+        body += " <a class=\"ref-compare\" href=\"" + htmlEscape(compare_url) + "\">Compare</a>";
+      }
+      body += "</li>";
     }
     if (!found) body += "<li class=\"muted\">none</li>";
     body += "</ul></section>";

@@ -170,6 +170,63 @@ void testRouterMarkdown() {
   check(!parseReadOnlyHttpRequest("GET " + project + "blob/main:a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n"),
         "HTTP rejects noncanonical escaped route");
 
+  // FEAT-01..FEAT-04 routes: history, blame, compare, bidirectional /after/<oid>, search
+  {
+    const auto hist = parseHttpRoute(project + "history/main:src/app.cpp");
+    check(hist.kind == RouteKind::kHistory && hist.ref == "main" && hist.path == "src/app.cpp" && hist.cursor.empty(),
+          "file history route parses ref and path");
+    const auto hist_before = parseHttpRoute(project + "history/main:src/app.cpp/before/" + sha);
+    check(hist_before.kind == RouteKind::kHistory && hist_before.path == "src/app.cpp" &&
+          hist_before.cursor == sha && !hist_before.cursor_after,
+          "file history /before/<oid> route parses cursor");
+    const auto hist_after = parseHttpRoute(project + "history/main:src/app.cpp/after/" + sha256);
+    check(hist_after.kind == RouteKind::kHistory && hist_after.path == "src/app.cpp" &&
+          hist_after.cursor == sha256 && hist_after.cursor_after,
+          "file history /after/<oid> route parses forward cursor");
+    check(parseHttpRoute(project + "history/main:a/../b").kind == RouteKind::kNotFound &&
+          parseHttpRoute(project + "history/-bad:src/app.cpp").kind == RouteKind::kNotFound,
+          "history route rejects path traversal and invalid refs");
+
+    const auto blame = parseHttpRoute(project + "blame/heads/main:src/app.cpp");
+    check(blame.kind == RouteKind::kBlame && blame.ref == "heads/main" && blame.path == "src/app.cpp",
+          "blame route parses ref and path");
+    check(parseHttpRoute(project + "blame/main:").kind == RouteKind::kNotFound &&
+          parseHttpRoute(project + "blame/main:../secret").kind == RouteKind::kNotFound,
+          "blame route rejects empty path and traversal");
+
+    const auto cmp1 = parseHttpRoute(project + "compare/v1.0.0...main");
+    check(cmp1.kind == RouteKind::kCompare && cmp1.ref == "v1.0.0" && cmp1.cursor == "main",
+          "compare route parses base and head refs");
+    const auto cmp2 = parseHttpRoute(project + "compare/feature%2Ftest...heads/main");
+    check(cmp2.kind == RouteKind::kCompare && cmp2.ref == "feature/test" && cmp2.cursor == "heads/main",
+          "compare route accepts encoded slash-bearing branch names");
+    check(parseHttpRoute(project + "compare/...main").kind == RouteKind::kNotFound &&
+          parseHttpRoute(project + "compare/main...").kind == RouteKind::kNotFound &&
+          parseHttpRoute(project + "compare/a...b...c").kind == RouteKind::kNotFound,
+          "compare route rejects malformed ranges");
+
+    const auto commits_after = parseHttpRoute(project + "commits/heads/main/after/" + sha);
+    check(commits_after.kind == RouteKind::kCommits && commits_after.ref == "heads/main" &&
+          commits_after.cursor == sha && commits_after.cursor_after,
+          "commits /after/<oid> parses forward paging cursor");
+    const auto commits_colon_after = parseHttpRoute(project + "commits/heads/topic/after/" + sha + ":/after/" + sha256);
+    check(commits_colon_after.kind == RouteKind::kCommits && commits_colon_after.ref == "heads/topic/after/" + sha &&
+          commits_colon_after.cursor == sha256 && commits_colon_after.cursor_after,
+          "explicit ref boundary preserves /after/-shaped branch names");
+
+    const auto search_bare = parseHttpRoute(project + "search");
+    check(search_bare.kind == RouteKind::kSearch && search_bare.ref.empty() && search_bare.query.empty(),
+          "bare search endpoint parses");
+    const auto search_q = parseHttpRoute(project + "search/heads/main:" + encodeRouteToken("-e foo/bar:baz"));
+    check(search_q.kind == RouteKind::kSearch && search_q.ref == "heads/main" && search_q.query == "-e foo/bar:baz",
+          "canonical search route decodes literal query containing flags, spaces, slashes, and colons");
+    const auto req_search = parseReadOnlyHttpRequest("GET " + project + "search?ref=heads%2Fmain&q=hello+world HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    check(req_search.has_value() && req_search->target == project + "search" &&
+          parseQueryParameter(req_search->query_string, "ref") == "heads/main" &&
+          parseQueryParameter(req_search->query_string, "q") == "hello world",
+          "HTTP request preserves query string for search form redirect");
+  }
+
   const auto formatting = renderMarkdown("# Hello, world!\n\nA *small* **bold** ***both*** and `a < b` paragraph.  \nNext\\\nline.\n\n---\n\n# Hello, world!\n", root_context);
   check(contains(formatting, "<h1 id=\"hello-world\">Hello, world!</h1>") && contains(formatting, "id=\"hello-world-1\""),
         "headings have stable distinct anchors");

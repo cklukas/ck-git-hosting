@@ -62,7 +62,8 @@ std::string escapePre(std::string_view value) {
 std::string sourceUrl(const std::string& project, const std::string& kind,
                       const std::string& ref, const std::string& path) {
   auto result = "/project/" + project + "/" + kind + "/" + encodePathSegment(ref);
-  if (kind == "tree" || kind == "blob" || kind == "source" || kind == "raw") result += ":" + encodePathSegment(path);
+  if (kind == "tree" || kind == "blob" || kind == "source" || kind == "raw" ||
+      kind == "history" || kind == "blame") result += ":" + encodePathSegment(path);
   else if ((kind == "calendar" || kind == "commits" || kind == "graph") &&
            parseHttpRoute(result).ref != ref) result += ':';
   return result;
@@ -137,7 +138,7 @@ std::string pageLayout(std::string_view title, std::string_view body, const Proj
         std::string path;
         if (std::string_view(item.first) == "tree" && context) {
           if (context->section == "tree") path = context->path;
-          else if (context->section == "blob" || context->section == "source") {
+          else if (context->section == "blob" || context->section == "source" || context->section == "blame") {
             const auto slash = context->path.rfind('/');
             if (slash != std::string::npos) path = context->path.substr(0, slash);
           }
@@ -148,7 +149,8 @@ std::string pageLayout(std::string_view title, std::string_view body, const Proj
           url += date.str();
         }
         const bool active = context && (context->section == item.first ||
-            (std::string_view(item.first) == "tree" && (context->section == "blob" || context->section == "source")) ||
+            (std::string_view(item.first) == "commits" && (context->section == "history" || context->section == "compare")) ||
+            (std::string_view(item.first) == "tree" && (context->section == "blob" || context->section == "source" || context->section == "blame" || context->section == "search")) ||
             (std::string_view(item.first) == "calendar" && context->section == "day"));
         out += "<a href=\"" + htmlEscape(url) + "\"" + (active ? " aria-current=\"page\"" : "") + ">" + item.second + "</a>";
       }

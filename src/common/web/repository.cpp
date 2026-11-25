@@ -7,6 +7,7 @@
 #include <ctime>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
 #include "ckgit/http_router.hpp"
 #include "ckgit/validation.hpp"
 
@@ -167,18 +168,43 @@ WebCommit WebRepository::commit(const std::string& id) const {
   if (commits.size() != 1) throw WebError(404, "Commit was not found.");
   return commits.front();
 }
-CommitPage WebRepository::commits(const std::string& id, const std::string& cursor) const {
+CommitPage WebRepository::commits(const std::string& id, const std::string& cursor, bool after) const {
+  return pathCommits(id, {}, false, cursor, after);
+}
+CommitPage WebRepository::pathCommits(const std::string& id, const std::string& path, bool is_file,
+                                      const std::string& cursor, bool after) const {
+  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
+  const bool has_path = !path.empty();
+  const bool follow = has_path && is_file;
   std::size_t skip = 0;
+  std::size_t page_limit = kCommitPageSize;
+  bool known_has_more = false;
   if (!cursor.empty()) {
-    // A cursor's own ancestry omits the other side of a merge. Stream the
-    // pinned tip's bounded date-order traversal and stop as soon as the cursor
-    // is located rather than walking all 200k commits on every page click.
+    // Stream the pinned tip's bounded date-order traversal and stop as soon as
+    // the cursor is located rather than walking all 200k commits on every click.
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline_ - std::chrono::steady_clock::now());
     if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
     std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
-        "-c", "core.quotePath=false", "-c", "log.showSignature=false",
-        "rev-list", "--date-order", "--max-count=" + std::to_string(kHistoryLimit + 1), id, "--"};
+        "-c", "core.quotePath=false", "-c", "log.showSignature=false"};
+    if (has_path) {
+      command.push_back("log");
+      command.push_back("--date-order");
+      command.push_back("--no-notes");
+      if (follow) command.push_back("--follow");
+      command.push_back("--format=%H");
+      command.push_back("--max-count=" + std::to_string(kHistoryLimit + 1));
+      command.push_back("--end-of-options");
+      command.push_back(id);
+      command.push_back("--");
+      command.push_back(path);
+    } else {
+      command.push_back("rev-list");
+      command.push_back("--date-order");
+      command.push_back("--max-count=" + std::to_string(kHistoryLimit + 1));
+      command.push_back(id);
+      command.push_back("--");
+    }
     std::size_t count = 0;
     std::optional<std::size_t> found_index;
     std::string line_buf;
@@ -212,18 +238,203 @@ CommitPage WebRepository::commits(const std::string& id, const std::string& curs
     }
     if (*found_index >= kHistoryLimit)
       throw WebError(503, "History exceeds the 200000-commit paging limit.");
-    skip = *found_index + 1;
+    if (after) {
+      if (*found_index == 0) {
+        return {{}, true, false};
+      }
+      skip = *found_index > kCommitPageSize ? (*found_index - kCommitPageSize) : 0;
+      page_limit = *found_index - skip;
+      known_has_more = true;
+    } else {
+      skip = *found_index + 1;
+    }
   }
   if (skip >= kHistoryLimit) throw WebError(503, "History exceeds the 200000-commit paging limit.");
   const std::size_t remaining_budget = kHistoryLimit - skip;
-  const std::size_t page_limit = std::min(kCommitPageSize, remaining_budget);
-  const std::size_t fetch_limit = std::min(page_limit + 1, remaining_budget);
-  auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "-n", std::to_string(fetch_limit),
-                                "--skip=" + std::to_string(skip),
-                                kFormat, "--end-of-options", id, "--"}, 1024 * 1024).output);
-  const bool more = rows.size() > page_limit;
-  if (more) rows.resize(page_limit);
-  return {std::move(rows), more};
+  page_limit = std::min(page_limit, remaining_budget);
+  const std::size_t fetch_limit = known_has_more ? page_limit : std::min(page_limit + 1, remaining_budget);
+  std::vector<std::string> log_args{"log", "--date-order", "--no-notes"};
+  if (follow) log_args.push_back("--follow");
+  log_args.push_back("-n");
+  log_args.push_back(std::to_string(fetch_limit));
+  if (skip > 0) log_args.push_back("--skip=" + std::to_string(skip));
+  log_args.push_back(kFormat);
+  log_args.push_back("--end-of-options");
+  log_args.push_back(id);
+  log_args.push_back("--");
+  if (has_path) log_args.push_back(path);
+  auto rows = parseCommits(git(std::move(log_args), 1024 * 1024).output);
+  const bool more = known_has_more || rows.size() > page_limit;
+  if (rows.size() > page_limit) rows.resize(page_limit);
+  return {std::move(rows), more, skip > 0};
+}
+BlamePage WebRepository::blame(const std::string& id, const std::string& path, const TreeEntry& e) const {
+  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
+  if (e.type != "blob") throw WebError(404, "This entry is not a file.");
+  if (e.mode == "120000") throw WebError(415, "Blame is unavailable for symbolic links.");
+  if (e.size > kMaximumPreviewBytes) throw WebError(413, "File exceeds the 512 KiB blame preview limit.");
+  const std::string raw = blob(e, kMaximumPreviewBytes);
+  if (!isTextBlob(raw)) throw WebError(415, "Binary file; blame is unavailable.");
+  if (raw.empty()) return {};
+  const auto result = git({"blame", "--porcelain", id, "--", path}, 8 * 1024 * 1024, false, true);
+  struct CommitMeta {
+    std::string author;
+    std::int64_t author_epoch{};
+    std::string summary;
+  };
+  std::unordered_map<std::string, CommitMeta> meta_cache;
+  BlamePage page;
+  page.truncated = result.output_truncated;
+  std::string_view text(result.output);
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const auto nl = text.find('\n', pos);
+    const std::string_view header = text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+    if (header.empty()) continue;
+    const auto sp1 = header.find(' ');
+    if (sp1 == std::string_view::npos) break;
+    const std::string oid(header.substr(0, sp1));
+    if (!isObjectId(oid)) throw WebError(503, "Invalid blame commit header.");
+    const auto sp2 = header.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos) break;
+    const auto sp3 = header.find(' ', sp2 + 1);
+    const std::string_view final_line_sv = header.substr(sp2 + 1, sp3 == std::string_view::npos ? header.size() - sp2 - 1 : sp3 - sp2 - 1);
+    std::size_t final_line = 0;
+    const auto [lend, lec] = std::from_chars(final_line_sv.data(), final_line_sv.data() + final_line_sv.size(), final_line);
+    if (lec != std::errc{} || lend != final_line_sv.data() + final_line_sv.size()) {
+      throw WebError(503, "Invalid blame line number.");
+    }
+    auto& meta = meta_cache[oid];
+    std::string content;
+    bool got_content = false;
+    while (pos < text.size()) {
+      const auto lnl = text.find('\n', pos);
+      const std::string_view line = text.substr(pos, lnl == std::string_view::npos ? text.size() - pos : lnl - pos);
+      if (lnl == std::string_view::npos) {
+        if (!line.empty() && line.front() == '\t') {
+          content.assign(line.substr(1));
+          got_content = true;
+        }
+        pos = text.size();
+        break;
+      }
+      pos = lnl + 1;
+      if (!line.empty() && line.front() == '\t') {
+        content.assign(line.substr(1));
+        got_content = true;
+        break;
+      }
+      if (line.starts_with("author ")) {
+        meta.author.assign(line.substr(7));
+      } else if (line.starts_with("author-time ")) {
+        meta.author_epoch = number(line.substr(12));
+      } else if (line.starts_with("summary ")) {
+        meta.summary.assign(line.substr(8));
+      }
+    }
+    if (!got_content) break;
+    if (page.lines.size() >= kMaximumBlameLines) {
+      page.truncated = true;
+      break;
+    }
+    page.lines.push_back(BlameLine{oid, meta.author, meta.author_epoch, meta.summary, final_line, std::move(content)});
+  }
+  return page;
+}
+CompareData WebRepository::compare(const std::string& base_ref, const std::string& head_ref) const {
+  CompareData data;
+  data.base = resolve(base_ref);
+  data.head = resolve(head_ref);
+  const std::string triple = data.base.id + "..." + data.head.id;
+  const std::string range = data.base.id + ".." + data.head.id;
+  const auto counts = trim(git({"rev-list", "--left-right", "--count", "--end-of-options", triple}, 4096).output);
+  const auto tab = counts.find('\t');
+  if (tab != std::string::npos) {
+    data.behind = static_cast<std::size_t>(std::max<std::int64_t>(0, number(std::string_view(counts).substr(0, tab))));
+    data.ahead = static_cast<std::size_t>(std::max<std::int64_t>(0, number(std::string_view(counts).substr(tab + 1))));
+  }
+  auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "-n",
+                                std::to_string(kMaximumCompareCommits + 1),
+                                kFormat, "--end-of-options", range, "--"}, 2 * 1024 * 1024).output);
+  data.commits_truncated = rows.size() > kMaximumCompareCommits;
+  if (data.commits_truncated) rows.resize(kMaximumCompareCommits);
+  data.commits = std::move(rows);
+  data.stat = git({"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--stat-width=100",
+                   triple, "--"}, 128 * 1024, true, true);
+  if (data.stat.exit_code != 0) {
+    data.stat = git({"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--stat-width=100",
+                     data.base.id, data.head.id, "--"}, 128 * 1024, false, true);
+  }
+  data.diff = git({"diff", "--no-ext-diff", "--no-textconv", "--no-color", "-p",
+                   triple, "--"}, kMaximumDiffBytes, true, true);
+  if (data.diff.exit_code != 0) {
+    data.diff = git({"diff", "--no-ext-diff", "--no-textconv", "--no-color", "-p",
+                     data.base.id, data.head.id, "--"}, kMaximumDiffBytes, false, true);
+  }
+  return data;
+}
+SearchResult WebRepository::search(const std::string& id, const std::string& query) const {
+  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
+  if (query.empty() || query.size() > kMaximumSearchQueryBytes) {
+    throw WebError(400, "Search query must be between 1 and 256 bytes.");
+  }
+  for (const unsigned char c : query) {
+    if (c < 0x20 || c == 0x7f) throw WebError(400, "Search query contains invalid control characters.");
+  }
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline_ - std::chrono::steady_clock::now());
+  if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
+  std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
+      "-c", "core.quotePath=false", "grep", "-I", "-n", "-z", "--fixed-strings",
+      "--max-count=20", "-e", query, id, "--"};
+  const auto result = runProcess(command, std::min(remaining, std::chrono::milliseconds(2000)), 512 * 1024);
+  if (result.timed_out) throw WebError(503, "Repository search exceeded the 2-second time limit.");
+  if (result.exit_code != 0 && result.exit_code != 1) {
+    throw WebError(503, "Repository search could not be completed.");
+  }
+  SearchResult out;
+  out.truncated = result.output_truncated;
+  if (result.exit_code == 1) return out;
+  const std::string prefix = id + ":";
+  std::string_view text(result.output);
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const auto nl = text.find('\n', pos);
+    const std::string_view line = text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
+    if (nl == std::string_view::npos) {
+      if (result.output_truncated) break;
+      pos = text.size();
+    } else {
+      pos = nl + 1;
+    }
+    if (!line.starts_with(prefix)) continue;
+    const std::string_view rest = line.substr(prefix.size());
+    const auto nul1 = rest.find('\0');
+    if (nul1 == std::string_view::npos) continue;
+    const auto nul2 = rest.find('\0', nul1 + 1);
+    if (nul2 == std::string_view::npos) continue;
+    const std::string_view path_sv = rest.substr(0, nul1);
+    const std::string_view num_sv = rest.substr(nul1 + 1, nul2 - nul1 - 1);
+    const std::string_view snippet_sv = rest.substr(nul2 + 1);
+    std::size_t line_num = 0;
+    const auto [nend, nec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), line_num);
+    if (nec != std::errc{} || nend != num_sv.data() + num_sv.size()) continue;
+    if (out.matches.size() >= kMaximumSearchMatches) {
+      out.truncated = true;
+      break;
+    }
+    std::string snippet(snippet_sv);
+    if (!snippet.empty() && snippet.back() == '\r') snippet.pop_back();
+    if (snippet.size() > 400) {
+      snippet.resize(400);
+      while (!snippet.empty() && !isValidUtf8(snippet)) snippet.pop_back();
+      snippet += "…";
+    }
+    out.matches.push_back(SearchMatch{std::string(path_sv), line_num, std::move(snippet)});
+  }
+  return out;
 }
 std::string utcDate(std::int64_t epoch) {
   if (epoch < 0 || epoch > static_cast<std::int64_t>(std::numeric_limits<std::time_t>::max())) return {};

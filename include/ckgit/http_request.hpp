@@ -35,6 +35,9 @@ struct HttpRequest {
   // The If-None-Match header value, or empty. Used by ck-pagesd to answer
   // conditional GET/HEAD requests with 304 Not Modified.
   std::string if_none_match;
+  // Optional raw query string (without the leading '?') preserved for routes
+  // that redirect GET search forms to canonical path-only routes.
+  std::string query_string;
 };
 
 // Parses the complete header block for the deliberately small, one-request
