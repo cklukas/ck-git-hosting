@@ -271,10 +271,13 @@ void testDashboard() {
   const auto& initial_commit_page = initial_commit_resp.body;
   require(initial_commit_page.find("class=\"diff-file-header\" id=\"diff-file-0\"") != std::string::npos &&
           initial_commit_page.find("<td class=\"diff-num\"></td><td class=\"diff-num\">1</td>") != std::string::npos &&
+          initial_commit_page.find("<span class=\"diff-sign\">+</span>") != std::string::npos &&
           initial_commit_page.find("<span class=\"hl-a\">enabled</span>") != std::string::npos &&
           initial_commit_page.find("id=\"diff-split\"") != std::string::npos &&
-          initial_commit_page.find("class=\"diff-delta\"") != std::string::npos,
-          "commit diff renders file header, line number columns, side-by-side toggle, delta blocks, and syntax-highlighted code");
+          initial_commit_page.find("class=\"diff-delta\"") != std::string::npos &&
+          initial_commit_page.find("--diff-add-bar:") != std::string::npos &&
+          initial_commit_page.find("--diff-rem-bar:") != std::string::npos,
+          "commit diff renders file header, line number columns, diff signs, side-by-side toggle, delta blocks, diff palette tokens, and syntax-highlighted code");
   require(!initial_commit_resp.etag.empty(), "immutable commit route carries an ETag");
   const auto commit_304 = ckgit::renderDashboard(ckgit::parseHttpRoute("/project/demo/commit/" + initial), *project,
                                                  repos / "demo.git", std::chrono::steady_clock::now() + std::chrono::seconds(25),

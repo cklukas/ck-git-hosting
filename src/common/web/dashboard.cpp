@@ -193,19 +193,19 @@ std::string renderDiff(const ProcessResult& diff) {
         setGroup(GroupState::DeltaAdd);
         kind = "add";
         new_col = std::to_string(dl.new_num);
-        code_cell = "+" + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
+        code_cell = "<span class=\"diff-sign\">+</span>" + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
         ++ni;
       } else if (dl.prefix == '-') {
         setGroup(GroupState::DeltaRemove);
         kind = "remove";
         old_col = std::to_string(dl.old_num);
-        code_cell = "-" + (lang != Language::None && oi < old_hl.size() ? old_hl[oi] : escapePre(dl.raw.substr(1)));
+        code_cell = "<span class=\"diff-sign\">-</span>" + (lang != Language::None && oi < old_hl.size() ? old_hl[oi] : escapePre(dl.raw.substr(1)));
         ++oi;
       } else if (dl.prefix == ' ') {
         setGroup(GroupState::Normal);
         old_col = std::to_string(dl.old_num);
         new_col = std::to_string(dl.new_num);
-        code_cell = " " + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
+        code_cell = "<span class=\"diff-sign\"> </span>" + (lang != Language::None && ni < new_hl.size() ? new_hl[ni] : escapePre(dl.raw.substr(1)));
         ++oi;
         ++ni;
       } else {
