@@ -304,7 +304,10 @@ if(BUILD_TESTING)
   target_include_directories(ckdocs-mermaid-tests PRIVATE tests/mermaid src/ckdocs src/ckdocs/mermaid/cdiagram/src)
   target_link_libraries(ckdocs-mermaid-tests PRIVATE ckdocs_mermaid)
   add_test(NAME mermaid COMMAND ckdocs-mermaid-tests)
-  set_tests_properties(mermaid PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  # MICROTEST_TRACE names each case before it runs, so a crash (which skips
+  # the summary line) still shows in --output-on-failure which case it was.
+  set_tests_properties(mermaid PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    ENVIRONMENT "MICROTEST_TRACE=1")
   if(WIN32)
     add_test(NAME windows-hcs-setup COMMAND powershell -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_SOURCE_DIR}/tests/integration/windows_hcs_setup.ps1"

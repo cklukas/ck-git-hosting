@@ -375,15 +375,16 @@ cplot::Scene build_heatmap(std::string_view source, const RenderOptions& options
     configure(chart, matter, options);
 
     // The table sizes itself; the canvas is exactly what it asks for.
+    // As in render_chart: rethrow after the handler, never from inside it.
     cplot::TableHeatmapSize size;
+    std::optional<cworks::AppError> failure;
     try {
         size = cplot::table_heatmap_size(chart, chart_theme_for(options));
     } catch (const cplot::Error& error) {
-        cworks::AppError e = error.structured() != nullptr ? *error.structured()
-                                                           : cworks::validation_failed({});
-        e.summary = std::string(kType) + ": " + error.what();
-        throw Error(std::move(e));
+        failure = error.structured() != nullptr ? *error.structured() : cworks::validation_failed({});
+        failure->summary = std::string(kType) + ": " + error.what();
     }
+    if (failure) throw Error(std::move(*failure));
     cplot::Scene scene = render_chart(options, kType, size.width, size.height,
                                       [chart = std::move(chart)](cplot::Figure& figure) mutable {
                                           figure.table_heatmap(std::move(chart));

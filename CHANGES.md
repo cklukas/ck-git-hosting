@@ -33,6 +33,13 @@
   names the failing stage and its error, e.g. `could not start step 'build'
   (writing /proc/self/uid_map: Operation not permitted)`.
 
+### Documentation (ckdocs)
+
+- Mermaid charts: a chart that cplot refuses (for example a sankey cycle) no
+  longer crashes the Windows build. The renderer rethrew its framed
+  `cdiagram::Error` from inside the `catch` handler, which crashed the
+  Windows C++ exception runtime; it now leaves the handler first.
+
 ## 1.0.0 — 2026-11-25
 
 ### Web Dashboard & Pages

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -83,8 +84,15 @@ inline bool check_approx(double a, double b, double eps, const char* file, int l
 }
 
 inline int run_all() {
+    // MICROTEST_TRACE=1 names each test case on stderr before it runs, so a
+    // crash (which skips the summary) still shows which case was running.
+    const bool trace = std::getenv("MICROTEST_TRACE") != nullptr;
     for (const auto& test : registry()) {
         state().current_test = test.name.c_str();
+        if (trace) {
+            std::fprintf(stderr, "[microtest] running: %s\n", test.name.c_str());
+            std::fflush(stderr);
+        }
         try {
             test.fn();
         } catch (const RequireFailed&) {

@@ -7,6 +7,7 @@
 #include <variant>
 #include <algorithm>
 #include <numeric>
+#include <optional>
 
 #include <string>
 #include <utility>
@@ -22,6 +23,12 @@ cplot::Scene render_chart(const RenderOptions& options,
                           std::string_view diagram_name, double width,
                           double height,
                           const std::function<void(cplot::Figure&)>& configure) {
+    // The cdiagram::Error is thrown after the handler has finished, never from
+    // inside it. Throwing from within this catch block crashed the Windows C++
+    // exception runtime while it dispatched the new exception (an access
+    // violation inside VCRUNTIME140, first seen in the sankey cycle test under
+    // clang-cl AddressSanitizer; MSVC 19.52 builds crash in the same suite).
+    std::optional<cworks::AppError> failure;
     try {
         cplot::Figure figure;
         figure.size(width, height).theme(chart_theme_for(options));
@@ -36,12 +43,10 @@ cplot::Scene render_chart(const RenderOptions& options,
         // the diagram framing the author needs in order to place the message.
         // Rebuilding this message-only is what stranded cplot's codes before
         // they existed to strand.
-        std::string framed = std::string(diagram_name) + ": " + error.what();
-        cworks::AppError e = error.structured() != nullptr ? *error.structured()
-                                                           : cworks::validation_failed({});
-        e.summary = std::move(framed);
-        throw Error(std::move(e));
+        failure = error.structured() != nullptr ? *error.structured() : cworks::validation_failed({});
+        failure->summary = std::string(diagram_name) + ": " + error.what();
     }
+    throw Error(std::move(*failure));
 }
 
 std::vector<std::size_t> chart_source_order(std::size_t count) {
