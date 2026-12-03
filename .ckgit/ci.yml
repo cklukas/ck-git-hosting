@@ -3,6 +3,12 @@
 # Linux and Windows jobs run independently for each selected push. The Windows
 # job builds this project's own installers natively and retains them in the
 # windows-installers artifact; tagged runs combine both platforms' outputs.
+# The Windows job is optional (see "Optional jobs" in
+# docs/operations/06-ci-yml-reference.md): the run's status, and a tag's
+# release, come from the Linux job alone. When no Windows runner is online by
+# the time the Linux job finishes, the Windows job is skipped instead of
+# keeping the run pending; a busy Windows runner still gets to build it, and
+# its installers then join the release as usual.
 # Every push to master runs the full Linux build and test suite: `make check`, the
 # unit binary plus every tests/integration/*.sh script, including the ones
 # that need loopback networking (the runner brings the sandbox's isolated
@@ -125,6 +131,7 @@ jobs:
       paths: [dist]
   - name: windows-installers
     runs_on: [windows, x64]
+    optional: true
     steps:
       - name: build-native-windows-installers
         run: [cmake.exe, -P, packaging/windows/build-ci.cmake]
