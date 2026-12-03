@@ -37,6 +37,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake git curl python3
+      - name: Allow the CI sandbox's user namespaces
+        # The tour renders a real CI run. Ubuntu 24.04 restricts unprivileged
+        # user namespaces through AppArmor: the namespace can be created, but
+        # the id maps cannot be written inside it, so ck-ci-runnerd finds no
+        # usable sandbox and (without ci_allow_degraded) refuses to run the
+        # demo jobs. Lift that restriction on this throwaway runner so the
+        # demo runs isolated, exactly as on a Linux ckgit server.
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Build tools and render the web tour
         run: |
           make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" all

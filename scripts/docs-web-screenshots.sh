@@ -201,8 +201,29 @@ weather_run_ini=$(find "$fixture/state/ci/runs/weather-widget" -name run.ini -pr
   echo "Demo CI did not record both runs." >&2
   exit 1
 }
-grep -q '^status=success$' "$garden_run_ini"
-grep -q '^status=failure$' "$weather_run_ini"
+# Each demo run must end exactly as designed (garden-notes passes, the weather
+# widget's sample test fails). Say why when it does not, instead of letting
+# `set -e` end the script silently: a sandbox that cannot start a step shows
+# up here as status=error with the reason in detail=.
+expect_run_status() {
+  if ! grep -q "^status=$2\$" "$1"; then
+    run_directory=$(dirname "$1")
+    echo "Demo CI run $run_directory did not end with status=$2:" >&2
+    cat "$1" >&2
+    for step_log in "$run_directory"/steps/*.log; do
+      [ -f "$step_log" ] || continue
+      echo "--- $step_log" >&2
+      cat "$step_log" >&2
+    done
+    for runner_log in "$fixture"/*-runner.log; do
+      echo "--- $runner_log" >&2
+      cat "$runner_log" >&2
+    done
+    exit 1
+  fi
+}
+expect_run_status "$garden_run_ini" success
+expect_run_status "$weather_run_ini" failure
 garden_run=$(basename "$(dirname "$garden_run_ini")")
 
 "$CKGIT_HOSTINGD" --repo-root "$fixture/repos" --state-root "$fixture/state" \
