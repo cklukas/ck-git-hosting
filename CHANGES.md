@@ -23,6 +23,15 @@
   namespace's `/proc`. Before, `/proc` still listed the host's processes under
   host PIDs, so `ps`, `pgrep` and `pkill` inside a step misbehaved; `pgrep -f`
   even matched its own command line.
+- The Linux CI sandbox probe now checks what a step's setup really needs (the
+  namespaces, the id maps and a private mount tree), not only that the
+  namespaces can be created. On hosts that allow the namespace but deny the id
+  maps (Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1`,
+  e.g. GitHub-hosted runners) the runner now reports "no sandbox" (and so
+  requires `ci_allow_degraded=true`) instead of failing every step with
+  "could not start step". When a step's setup does fail, the run detail now
+  names the failing stage and its error, e.g. `could not start step 'build'
+  (writing /proc/self/uid_map: Operation not permitted)`.
 
 ## 1.0.0 — 2026-11-25
 

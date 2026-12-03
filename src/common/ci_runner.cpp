@@ -186,16 +186,52 @@ std::vector<std::string> buildEnv(const CiWorkflow& workflow, const CiJob& ci_jo
   return env;
 }
 
+// Which part of a step's sandbox setup failed, reported (with its errno) from
+// the forked child so "could not start step" names the actual cause.
+enum SandboxStage : int {
+  kSandboxStageNone = 0,
+  kSandboxStageUnshare,
+  kSandboxStageSetgroups,
+  kSandboxStageUidMap,
+  kSandboxStageGidMap,
+  kSandboxStagePrivateMounts,
+  kSandboxStageCacheBind,
+  kSandboxStageWorkspaceBind,
+  kSandboxStageMask,
+  kSandboxStageWorkdir,
+  kSandboxStagePidInit,
+};
+
+const char* sandboxStageName(int stage) {
+  switch (stage) {
+    case kSandboxStageUnshare: return "creating the step namespaces";
+    case kSandboxStageSetgroups: return "writing /proc/self/setgroups";
+    case kSandboxStageUidMap: return "writing /proc/self/uid_map";
+    case kSandboxStageGidMap: return "writing /proc/self/gid_map";
+    case kSandboxStagePrivateMounts: return "making the mount namespace private";
+    case kSandboxStageCacheBind: return "binding a persistent cache";
+    case kSandboxStageWorkspaceBind: return "binding the workspace";
+    case kSandboxStageMask: return "masking the service tree";
+    case kSandboxStageWorkdir: return "entering the step's working directory";
+    case kSandboxStagePidInit: return "starting the PID namespace's first process";
+    default: return "sandbox setup";
+  }
+}
+
 struct SandboxEntry {
   bool namespaces = false;
   bool loopback = false;
   bool pid_namespace = false;
   bool setup_failed = false;
+  int failed_stage = kSandboxStageNone;
+  int error = 0;
 };
 
 struct SandboxAck {
   char mode = 0;        // 'H', 'U', 'L', 'D', or 'F' (sandbox setup failed)
   pid_t inner_pid = 0;  // host PID of PID-1 inside CLONE_NEWPID, or 0
+  int failed_stage = kSandboxStageNone;  // with 'F': the SandboxStage that failed
+  int error = 0;                         // with 'F': errno at that stage
 };
 
 bool writeAllFd(int fd, const void* data, std::size_t size) {
@@ -233,7 +269,9 @@ bool writeProcFile(const char* path, const std::string& content, bool allow_enoe
   const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
   if (fd < 0) return allow_enoent && errno == ENOENT;
   const bool ok = writeAllFd(fd, content.data(), content.size());
+  const int write_error = errno;
   const bool closed = ::close(fd) == 0;
+  if (!ok) errno = write_error;  // report the write's errno, not close()'s
   return ok && closed;
 }
 
@@ -265,28 +303,46 @@ bool bringUpLoopback() {
 // past exit/timeout/cancel. Every required map and mount is checked; any
 // failure sets setup_failed=true so the caller aborts instead of running
 // unmasked while claiming isolation.
-SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_source,
-                          const SandboxMounts& mounts) {
+// The namespace part of a step's sandbox, before any mount: unshare the user,
+// mount, PID (when permitted) and (unless allowed) network namespaces, map the
+// caller to root inside, and make the mount tree private. Returns the
+// SandboxStage that failed (errno still set), or kSandboxStageNone.
+//
+// probeUserNamespaces runs exactly this, so a host that lets an unprivileged
+// user create the namespaces but then refuses the id maps or the private
+// remount -- Ubuntu 24.04 with kernel.apparmor_restrict_unprivileged_userns=1,
+// as on GitHub-hosted runners, denies every capability inside a new user
+// namespace and so fails the uid_map write with EPERM -- is reported as having
+// no usable sandbox (the service then requires ci_allow_degraded=true) rather
+// than claiming isolation and failing every step at setup.
+int enterStepNamespaces(bool allow_network, bool& pid_namespace) {
   const uid_t uid = ::getuid();
   const gid_t gid = ::getgid();
   int base_flags = CLONE_NEWUSER | CLONE_NEWNS;
   if (!allow_network) base_flags |= CLONE_NEWNET;
-  bool pid_namespace = false;
+  pid_namespace = false;
   if (::unshare(base_flags | CLONE_NEWPID) == 0) {
     pid_namespace = true;
   } else if ((errno != EPERM && errno != EINVAL) || ::unshare(base_flags) != 0) {
-    return {};
+    return kSandboxStageUnshare;
   }
-  if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-      !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
-      !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
-    return {true, false, pid_namespace, true};
+  if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true)) return kSandboxStageSetgroups;
+  if (!writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n")) return kSandboxStageUidMap;
+  if (!writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) return kSandboxStageGidMap;
+  // Keep our mount changes from propagating back to the host namespace.
+  if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return kSandboxStagePrivateMounts;
+  return kSandboxStageNone;
+}
+
+SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_source,
+                          const SandboxMounts& mounts) {
+  bool pid_namespace = false;
+  const int namespace_stage = enterStepNamespaces(allow_network, pid_namespace);
+  if (namespace_stage == kSandboxStageUnshare) return {};  // no namespaces at all: host mode
+  if (namespace_stage != kSandboxStageNone) {
+    return {true, false, pid_namespace, true, namespace_stage, errno};
   }
   const bool loopback = allow_network || bringUpLoopback();
-  // Keep our mount changes from propagating back to the host namespace.
-  if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
-    return {true, loopback, pid_namespace, true};
-  }
   if (!bind_source.empty()) {
     // Bind each persistent cache into the scratch tree at its fixed relative
     // location first, so it is carried into kSandboxRoot by the whole-scratch
@@ -298,14 +354,14 @@ SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_
       std::error_code error;
       std::filesystem::create_directories(target, error);
       if (error || ::mount(real.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
-        return {true, loopback, pid_namespace, true};
+        return {true, loopback, pid_namespace, true, kSandboxStageCacheBind, error ? error.value() : errno};
       }
     }
     // Present the scratch tree at one fixed path (kSandboxRoot). The bind
     // lives only in this namespace: it never touches the host and is gone
     // when the step exits.
     if (::mount(bind_source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
-      return {true, loopback, pid_namespace, true};
+      return {true, loopback, pid_namespace, true, kSandboxStageWorkspaceBind, errno};
     }
   }
   // Cover the service tree — the state root, sibling scratch/cache trees,
@@ -323,28 +379,27 @@ SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_
     struct stat info {};
     if (::lstat(path.c_str(), &info) != 0) {
       if (errno == ENOENT || errno == ENOTDIR) continue;
-      return {true, loopback, pid_namespace, true};
+      return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
     }
     if (S_ISDIR(info.st_mode)) {
       if (::mount("tmpfs", path.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536") != 0) {
-        return {true, loopback, pid_namespace, true};
+        return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
       }
     } else if (!S_ISLNK(info.st_mode)) {
       if (::mount("/dev/null", path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
-        return {true, loopback, pid_namespace, true};
+        return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
       }
     }
   }
-  return {true, loopback, pid_namespace, false};
+  return {true, loopback, pid_namespace, false, kSandboxStageNone, 0};
 }
 
 bool probeUserNamespaces(bool allow_network) {
   const pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
-    int flags = CLONE_NEWUSER | CLONE_NEWNS;
-    if (!allow_network) flags |= CLONE_NEWNET;
-    _exit(::unshare(flags) == 0 ? 0 : 1);
+    bool pid_namespace = false;
+    _exit(enterStepNamespaces(allow_network, pid_namespace) == kSandboxStageNone ? 0 : 1);
   }
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
@@ -479,6 +534,7 @@ struct StepOutcome {
   bool timed_out = false;
   bool truncated = false;
   bool spawn_failed = false;
+  std::string spawn_detail;  // why the step could not start, when known
   bool cancelled = false;
   std::string error_detail;
   std::optional<CiExecutionReport> execution;
@@ -506,7 +562,7 @@ struct StepHooks {
 StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesystem::path& cwd,
                         const std::vector<std::string>& env, const CiExecutionOptions& options,
                         CiResultSink& sink, std::size_t step_index, const std::filesystem::path& bind_source,
-                        const SandboxMounts& mounts, const StepHooks& hooks) {
+                        const SandboxMounts& mounts, const StepHooks& hooks, bool use_namespaces) {
   StepOutcome outcome;
 #ifdef __APPLE__
   if (options.macos_native_socket) {
@@ -545,39 +601,43 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     }
   }
 #endif
-  int pipe_fd[2];
-  if (::pipe(pipe_fd) != 0) {
+  const auto spawnFailed = [&outcome](const std::string& what, int error) {
     outcome.spawn_failed = true;
+    outcome.spawn_detail = what + ": " + std::strerror(error);
     return outcome;
-  }
+  };
+  int pipe_fd[2];
+  if (::pipe(pipe_fd) != 0) return spawnFailed("creating the output pipe", errno);
   int setup_fd[2];
   if (::pipe(setup_fd) != 0) {
+    const int error = errno;
     ::close(pipe_fd[0]); ::close(pipe_fd[1]);
-    outcome.spawn_failed = true;
-    return outcome;
+    return spawnFailed("creating the setup pipe", error);
   }
   if (::fcntl(setup_fd[0], F_SETFD, FD_CLOEXEC) != 0 ||
       ::fcntl(setup_fd[1], F_SETFD, FD_CLOEXEC) != 0) {
+    const int error = errno;
     ::close(setup_fd[0]); ::close(setup_fd[1]);
     ::close(pipe_fd[0]); ::close(pipe_fd[1]);
-    outcome.spawn_failed = true;
-    return outcome;
+    return spawnFailed("protecting the setup pipe", error);
   }
   const pid_t pid = ::fork();
   if (pid < 0) {
+    const int error = errno;
     ::close(setup_fd[0]); ::close(setup_fd[1]);
     ::close(pipe_fd[0]);
     ::close(pipe_fd[1]);
-    outcome.spawn_failed = true;
-    return outcome;
+    return spawnFailed("forking the step", error);
   }
   if (pid == 0) {
     ::close(setup_fd[0]);
     ::close(pipe_fd[0]);
     ::setpgid(0, 0);
-    const auto applied = enterSandbox(options.allow_network, bind_source, mounts);
+    // Host mode when the run's probe found no usable namespaces: entering them
+    // would only fail part-way (see enterStepNamespaces).
+    const auto applied = use_namespaces ? enterSandbox(options.allow_network, bind_source, mounts) : SandboxEntry{};
     if (applied.setup_failed) {
-      const SandboxAck failed{'F', 0};
+      const SandboxAck failed{'F', 0, applied.failed_stage, applied.error};
       static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
       ::close(setup_fd[1]);
       _exit(126);
@@ -592,7 +652,7 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     ::dup2(pipe_fd[1], STDERR_FILENO);
     ::close(pipe_fd[1]);
     if (::chdir(cwd.c_str()) != 0) {
-      const SandboxAck failed{'F', 0};
+      const SandboxAck failed{'F', 0, kSandboxStageWorkdir, errno};
       static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
       ::close(setup_fd[1]);
       _exit(126);
@@ -614,16 +674,17 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
       int go_pipe[2];
       if (::pipe(go_pipe) != 0 || ::fcntl(go_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
           ::fcntl(go_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
-        const SandboxAck failed{'F', 0};
+        const SandboxAck failed{'F', 0, kSandboxStagePidInit, errno};
         static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
         ::close(setup_fd[1]);
         _exit(126);
       }
       const pid_t inner = ::fork();
       if (inner < 0) {
+        const int error = errno;
         ::close(go_pipe[0]);
         ::close(go_pipe[1]);
-        const SandboxAck failed{'F', 0};
+        const SandboxAck failed{'F', 0, kSandboxStagePidInit, error};
         static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
         ::close(setup_fd[1]);
         _exit(126);
@@ -649,7 +710,7 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
         _exit(127);
       }
       ::close(go_pipe[0]);
-      const SandboxAck ack{mode, inner};
+      const SandboxAck ack{mode, inner, kSandboxStageNone, 0};
       const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
       ::close(setup_fd[1]);
       if (!ack_written) {
@@ -673,7 +734,7 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
       _exit(1);
     }
 #endif
-    const SandboxAck ack{mode, 0};
+    const SandboxAck ack{mode, 0, kSandboxStageNone, 0};
     const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
     ::close(setup_fd[1]);
     if (!ack_written) _exit(126);
@@ -703,6 +764,12 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     outcome.spawn_failed = true;
+    if (!ack_ok) {
+      outcome.spawn_detail = "the step's setup process exited before reporting";
+    } else {
+      outcome.spawn_detail = sandboxStageName(ack.failed_stage);
+      if (ack.error != 0) outcome.spawn_detail += std::string(": ") + std::strerror(ack.error);
+    }
     return outcome;
   }
   const auto deadline =
@@ -1406,7 +1473,8 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
       sink.stepStarted(record, step_index);
       const SandboxMounts step_mounts = buildSandboxMounts();
       const StepOutcome outcome =
-          executeStep(argv, work_visible, env, options, sink, step_index, bind_source, step_mounts, hooks);
+          executeStep(argv, work_visible, env, options, sink, step_index, bind_source, step_mounts, hooks,
+                      report.namespaces_available);
       if (outcome.execution && consistent_execution) {
         if (record.execution && record.execution != outcome.execution) {
           record.execution.reset();
@@ -1441,7 +1509,8 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
       if (outcome.spawn_failed) {
         if (!job_failed) {
           status = CiRunStatus::Error;
-          detail = "could not start step '" + result.name + "'";
+          detail = "could not start step '" + result.name + "'" +
+                   (outcome.spawn_detail.empty() ? std::string() : " (" + outcome.spawn_detail + ")");
         }
         job_failed = true;
         stop = true;
