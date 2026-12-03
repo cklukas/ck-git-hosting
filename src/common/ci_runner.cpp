@@ -632,6 +632,15 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
         ::close(setup_fd[1]);
         ::close(go_pipe[1]);
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        // Give the step a /proc of its own PID namespace (this is its PID 1;
+        // the mount lives only in the step's private mount namespace).
+        // Without it /proc still lists the host's PID namespace: ps, pgrep
+        // and pkill then see host processes under host PIDs that mean
+        // nothing (or something else) inside -- `pgrep -f PATTERN` even
+        // matches its own command line, because its own PID in that
+        // listing is not the one getpid() returns. Best effort: a kernel
+        // that refuses the mount leaves the step as it ran before.
+        static_cast<void>(::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr));
         char go = 0;
         while (::read(go_pipe[0], &go, 1) < 0 && errno == EINTR) {
         }

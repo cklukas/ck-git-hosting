@@ -985,6 +985,33 @@ void testPidNamespaceKillsDetachedDescendant() {
           "PID namespace kills detached setsid descendants when the step exits");
 }
 
+// A step in its own PID namespace must also get that namespace's /proc: with
+// the host's /proc, ps/pgrep/pkill list host processes under host PIDs, and
+// `pgrep -f PATTERN` even matches itself (its PID there is not getpid()).
+// `read` is a shell builtin, so /proc/self/stat describes the shell itself and
+// its first field must equal $$. Holds trivially without a PID namespace.
+// Skipped when this suite itself runs as a CI step (CKGIT_CI): the nested
+// namespace's /proc mount then depends on the outer runner's /proc.
+void testStepProcMatchesItsPidNamespace() {
+#if defined(__linux__)
+  if (std::getenv("CKGIT_CI") != nullptr) return;
+  RunnerFixture fixture;
+  const std::string id = fixture.commit(
+      "version: 1\n"
+      "jobs:\n"
+      "  - name: proc\n"
+      "    steps:\n"
+      "      - script: |\n"
+      "          read -r proc_pid _ </proc/self/stat\n"
+      "          echo \"shell=$$ proc=$proc_pid\"\n"
+      "          test \"$proc_pid\" = \"$$\"\n");
+  const ckgit::CiRunRecord record = ckgit::runCiWorkflow(fixture.options(id));
+  require(record.status == ckgit::CiRunStatus::Success,
+          "a step's /proc describes its own PID namespace (detail=" + record.detail + ", log=" +
+              readFile(fixture.stepLog(record, 0)) + ")");
+#endif
+}
+
 // CI-03 & CI-07: executeCiJob forwards should_continue heartbeats/cancel checks
 // into source.checkout (main and sister), and catches macOS native supervisor
 // errors inside executeStep so sink.finish() settles the run immediately.
@@ -1335,6 +1362,7 @@ void testCiRunner() {
   testCacheStillPersists();
   testUndeclaredCacheMasked();
   testPidNamespaceKillsDetachedDescendant();
+  testStepProcMatchesItsPidNamespace();
   testSkippedWithoutWorkflow();
   testRunIdReusedFromOptions();
   testCancelledBeforeStart();

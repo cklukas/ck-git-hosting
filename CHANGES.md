@@ -19,6 +19,10 @@
   `docs/operations/06-ci-yml-reference.md`.
   The server and every remote runner must be upgraded before a workflow uses
   the key.
+- A Linux CI step that runs in its own PID namespace now also gets that
+  namespace's `/proc`. Before, `/proc` still listed the host's processes under
+  host PIDs, so `ps`, `pgrep` and `pkill` inside a step misbehaved; `pgrep -f`
+  even matched its own command line.
 
 ## 1.0.0 — 2026-11-25
 

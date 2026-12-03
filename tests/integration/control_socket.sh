@@ -520,7 +520,7 @@ mkdir "$test_root/slow-bin"
 printf '%s\n' \
   '#!/bin/sh' \
   'for argument do request=$argument; done' \
-  'case "$request" in *register*) : >"$TEST_ROOT/lock-marker"; sleep 3 ;; esac' \
+  'case "$request" in *register*) echo "$$" >"$TEST_ROOT/slow-ssh.pid"; : >"$TEST_ROOT/lock-marker"; sleep "${SLOW_SSH_SECONDS:-3}" ;; esac' \
   'SSH_ORIGINAL_COMMAND="$request" exec "$CK_GIT_SHELL" --client-id mac-studio --repo-root "$TEST_ROOT" --control-socket "$TEST_ROOT/control.sock" --state-root "$TEST_ROOT/state"' \
   >"$test_root/slow-bin/ssh"
 chmod 0700 "$test_root/slow-bin/ssh"
@@ -549,9 +549,11 @@ grep -q 'another ckgit operation for this configuration is running' "$test_root/
 [ "$slow_sync_status" -eq 0 ]
 [ -f "$test_root/dup/sync.lock" ]
 
-# Interrupting the client must also end the child tree it is waiting on.
-rm -f "$test_root/lock-marker"
-PATH="$test_root/slow-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" sync \
+# Interrupting the client must also end the child tree it is waiting on. The
+# stub sleeps far longer than the deadline below, so only the client's signal
+# forwarding (not the stub finishing on its own) can make its tree disappear.
+rm -f "$test_root/lock-marker" "$test_root/slow-ssh.pid"
+PATH="$test_root/slow-bin:$PATH" TEST_ROOT="$test_root" SLOW_SSH_SECONDS=60 "$CKGIT" sync \
   --config "$test_root/dup/client.ini" --repo "$test_root/publish-work" >/dev/null 2>&1 &
 interrupted_pid=$!
 attempt=0
@@ -569,12 +571,27 @@ wait "$interrupted_pid"
 interrupted_status=$?
 set -e
 [ "$interrupted_status" -ne 0 ]
-sleep 1
-if pgrep -f "slow-bin/ssh" >/dev/null 2>&1; then
-  echo "child tree survived the client's interruption" >&2
-  pkill -f "slow-bin/ssh" || true
-  exit 1
-fi
+# The stub recorded its own PID; ckgit starts every child in a session of its
+# own, so that PID is also the process group of the whole child tree (the
+# stub and its `sleep`). Track that group by PID rather than with
+# `pgrep -f`: inside a CI step's PID namespace whose /proc still lists the
+# host's processes (as the runner left it before it mounted a /proc of the
+# step's own), pgrep's own PID there is not getpid(), so `pgrep -f PATTERN`
+# matched its own command line and always reported a survivor. Poll with a
+# bounded deadline instead of one fixed second, for slow hosts.
+slow_ssh_group=$(cat "$test_root/slow-ssh.pid")
+attempt=0
+while kill -0 -"$slow_ssh_group" 2>/dev/null; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 50 ]; then
+    echo "child tree survived the client's interruption (process group $slow_ssh_group):" >&2
+    ps -A -o pid= -o ppid= -o pgid= -o stat= -o args= 2>/dev/null |
+      awk -v group="$slow_ssh_group" '$3 == group' >&2 || true
+    kill -KILL -"$slow_ssh_group" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.2
+done
 
 # ckgit web: the tunnel is a shell-free ssh child; here a stub "ssh" answers the
 # forwarded local port with a second daemon so the readiness probe, URL, and
