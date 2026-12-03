@@ -54,6 +54,7 @@ constexpr std::array kOperations{
     OperationGrammar{"ci-placement", 2, {kProject, kRunId}},
     OperationGrammar{"ci-execution", 2, {kProject, kRunId}},
     OperationGrammar{"ci-jobs", 2, {kProject, kRunId}},
+    OperationGrammar{"ci-jobs2", 2, {kProject, kRunId}},
     OperationGrammar{"ci-log", 4, {kProject, kRunId, ArgumentKind::kStepIndex, ArgumentKind::kByteOffset}},
 };
 

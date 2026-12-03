@@ -526,6 +526,9 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
           fail("collected artifact does not match the child result");
       } catch (const std::exception& error) { output.note = firstLine(error.what()); }
     }
+    // An optional job never blocks the release: its output joins it when it
+    // can be collected intact and is left out (not listed) when it cannot.
+    if (job.optional && !output.note.empty()) continue;
     if (parent.is_release && !output.note.empty()) inputFailure("incomplete release: " + output.note);
     outputs.push_back(std::move(output));
   }

@@ -155,6 +155,7 @@ exact same subset — one syntax, two schemas.
 | `jobs[].runs_on` | label or non-empty label list | required in version 2; forbidden in version 1 | — | runner must carry every label; no workflow-level default |
 | `jobs[].needs` | list of job names | no; version 2 only | empty | existing distinct jobs (naming a matrix job's base name expands to all of its variants); no self-dependency or cycles |
 | `jobs[].needs_artifacts` | list of job names | no; version 2 only | empty | subset of `needs` whose jobs declare `artifacts:`; extracted into `$CKGIT_NEEDS_DIR/<job>` and exported as `CKGIT_NEED_<JOB>` on the primary runner |
+| `jobs[].optional` | boolean | no; version 2 only | `false` | `true` or `false`; inherited by matrix variants; a required job may not `needs:` an optional one, `pages.job` may not be optional, and at least one job must stay required (see [Optional jobs](#optional-jobs-optional)) |
 | `jobs[].dependency_lock` | string | no; version 2 only | empty | safe relative path to a committed dependency lock file; requires approved `permit-v1` admission before execution |
 | `jobs[].steps` | list of mappings | required, non-empty | — | — |
 | `jobs[].artifacts` | mapping | no | none | see below |
@@ -323,6 +324,58 @@ For Pages in version 2, select exactly one producer with
 `pages: { job: linux, path: public }`. A successful tag workflow combines its
 jobs' release outputs; it does not publish a successful release while another
 required job remains pending or has failed.
+
+### Optional jobs: `optional`
+
+A version-2 job marked `optional: true` builds when it can, but never decides
+or holds up the run. Use it for a platform whose runner is not always online,
+such as a Windows machine that is switched off now and then:
+
+```yaml
+  - name: windows-installers
+    runs_on: [windows, x64]
+    optional: true
+    steps:
+      - run: [cmake.exe, -P, packaging/windows/build-ci.cmake]
+    artifacts:
+      name: windows-installers
+      paths: [dist]
+```
+
+- **Status.** The run's status comes from its required jobs alone. When an
+  optional job fails, times out, errors, or is cancelled, the run still
+  succeeds if every required job did, and the run's detail says so, for
+  example `2/2 jobs completed, optional windows-installers failed`.
+- **A job nobody started.** Once every required job has finished, an optional
+  job that no runner has claimed yet is marked `skipped` (detail: *optional
+  job not started: no runner took it before the required jobs finished*) and
+  the run completes. It keeps waiting instead while a runner that could take
+  it is live: an enabled runner carrying all of its labels that was seen in
+  the last 10 minutes or holds a job right now. A Windows runner that is only
+  busy therefore still gets to build it; the detail then reads
+  `waiting for optional windows-installers (a matching runner is online)`.
+  When that runner stops being seen for 10 minutes, the job is skipped.
+- **A started job.** An optional job a runner has claimed is waited for like
+  any other job.
+- **Releases.** A tag build publishes its release from the required jobs. A
+  successful optional job's artifact joins the release as usual; a failed or
+  skipped optional job (or one whose artifact cannot be collected intact) is
+  simply left out and never blocks publication.
+- **Rules.** A required job may not `needs:` an optional job, because it would
+  then depend on something that may never run; make it optional too, or drop
+  the dependency. An optional job may need required or optional jobs. The
+  Pages producer (`pages.job`) may not be optional, and a workflow needs at
+  least one required job. Matrix variants inherit the flag. Rerunning one
+  named job (`ckgit-admin ci rerun --job`) treats it as required, because
+  that job is then the whole run.
+- **Display.** `ckgit ci show` and `ckgit ci watch` mark such jobs
+  `[optional]` (and `"optional": true` in `--json`), `ckgit ci lint` lists
+  them the same way, and the web run page shows *(optional)*. A skipped job
+  shows `skipped` and *not started* where a runner would be.
+
+A server older than this key rejects `optional:` as unknown, and so does an
+older remote runner, which parses the workflow it is handed. Upgrade the
+server and every remote runner before committing a workflow that uses it.
 
 ## Checkout and history
 

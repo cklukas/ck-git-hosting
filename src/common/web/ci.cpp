@@ -227,9 +227,12 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
            "<th>Runner</th><th>Attempt</th></tr></thead><tbody>";
     for (const auto& job : jobs) {
       out += "<tr><td><a href=\"" + project_url + "/ci/" + htmlEscape(job.run_id) + "\">" + htmlEscape(job.name) +
-             "</a></td><td>" + htmlEscape(ciRunStatusName(job.status)) + "</td><td>" +
+             "</a>" + (job.optional ? std::string(" <span class=\"muted\">(optional)</span>") : std::string()) +
+             "</td><td>" + htmlEscape(ciRunStatusName(job.status)) + "</td><td>" +
              htmlEscape(formatCiLabelList(job.runs_on)) + "</td><td>" +
-             (job.placement.runner.empty() ? "Waiting for matching labels" : htmlEscape(job.placement.runner)) +
+             (!job.placement.runner.empty()          ? htmlEscape(job.placement.runner)
+              : ciRunStatusIsActive(job.status) ? std::string("Waiting for matching labels")
+                                                : std::string("Not started")) +
              "</td><td>" + std::to_string(job.placement.attempt) + "</td></tr>";
     }
     out += "</tbody></table>";

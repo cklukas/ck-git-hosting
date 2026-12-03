@@ -227,7 +227,8 @@ bool validJobMembership(std::string_view id, std::string_view parent, std::strin
 bool validDependencies(const CiJobRequest& job) {
   if (!validJobMembership(job.job_id, job.parent_run_id, job.workflow_job) ||
       (!job.dependency_lock_sha256.empty() && !isValidSha256Hex(job.dependency_lock_sha256)) ||
-      job.needs.size() > kMaximumCiJobs || (job.parent_run_id.empty() && !job.needs.empty())) return false;
+      job.needs.size() > kMaximumCiJobs || (job.parent_run_id.empty() && !job.needs.empty()) ||
+      (job.parent_run_id.empty() && job.optional)) return false;
   std::set<std::string> seen;
   for (const auto& id : job.needs) {
     if (!isValidCiId(id) || id == job.job_id || id == job.parent_run_id || !seen.insert(id).second) return false;
@@ -272,11 +273,20 @@ std::string serializeJob(const CiJobRequest& job) {
          "parent_run_id=" + job.parent_run_id + "\n" +
          "workflow_job=" + job.workflow_job + "\n" +
          "needs=" + dependencyList(job.needs) + "\n" +
-         (job.dependency_lock_sha256.empty() ? std::string() : "dependency_lock_sha256=" + job.dependency_lock_sha256 + "\n");
+         (job.dependency_lock_sha256.empty() ? std::string() : "dependency_lock_sha256=" + job.dependency_lock_sha256 + "\n") +
+         (job.optional ? "optional=true\n" : "");
 }
 
 CiJobRequest parseJob(std::string_view content) {
-  const std::vector<std::string_view> lines = frame(content);
+  std::vector<std::string_view> lines = frame(content);
+  // A v5/v6 child may end with `optional=true` (an optional workflow job);
+  // records without it, including every older one, are required jobs.
+  bool optional = false;
+  if (!lines.empty() && (lines[0] == "schema_version=5" || lines[0] == "schema_version=6") &&
+      lines.back() == "optional=true") {
+    optional = true;
+    lines.pop_back();
+  }
   const bool v6 = !lines.empty() && lines[0] == "schema_version=6";
   const bool v5 = v6 || (!lines.empty() && lines[0] == "schema_version=5");
   const bool v4 = v5 || (!lines.empty() && lines[0] == "schema_version=4");
@@ -317,6 +327,7 @@ CiJobRequest parseJob(std::string_view content) {
     job.dependency_lock_sha256 = std::string(expectField(lines[13], "dependency_lock_sha256="));
     if (!isValidSha256Hex(job.dependency_lock_sha256)) fail("invalid dependency lock identity");
   }
+  job.optional = optional;
   if (!validDependencies(job) || !isValidCiId(job.job_id) || !isValidProjectName(job.project_name) ||
       !isValidClientId(job.client_id) || !isValidObjectId(job.commit_id)) {
     fail("a CI job record contains invalid data");
@@ -653,6 +664,87 @@ void cancelQueuedJob(const std::filesystem::path& root, int spool, const CiJobRe
   if (::fsync(spool) != 0) fail("could not commit CI cancellation");
 }
 
+// The primary runner has no registry record (the registry holds remote
+// runners only), so it leaves its own trace at ci/runners/primary.seen: when
+// it last asked for work or finished a job, and the labels it claims with.
+// The name is not a `.ini` record (the registry never lists it) and "primary"
+// can never be a remote runner's name. Only the optional-job decision in
+// reconcileWorkflowGroups reads it.
+constexpr const char* kPrimaryRunnerSeenName = "primary.seen";
+
+struct PrimaryRunnerSeen {
+  std::uint64_t last_seen_epoch_seconds = 0;
+  std::vector<std::string> labels;
+};
+
+std::optional<PrimaryRunnerSeen> readPrimaryRunnerSeen(int ci) {
+  try {
+    bool missing = false;
+    Descriptor runners(openDirAt(ci, "runners", &missing));
+    if (missing) return std::nullopt;
+    const std::string content = readCappedAt(runners, kPrimaryRunnerSeenName, 4096, &missing);
+    if (missing) return std::nullopt;
+    const auto lines = frame(content);
+    if (lines.size() != 3 || lines[0] != "schema_version=1") return std::nullopt;
+    PrimaryRunnerSeen seen;
+    seen.last_seen_epoch_seconds = parseEpoch(expectField(lines[1], "last_seen_epoch="));
+    auto labels = parseCiLabelList(expectField(lines[2], "labels="));
+    if (!labels) return std::nullopt;
+    seen.labels = std::move(*labels);
+    return seen;
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+// Best effort: a lost trace only makes an optional job's wait shorter.
+// `labels` null keeps the labels last recorded.
+void notePrimaryRunnerSeen(int ci, const std::vector<std::string>* labels) {
+  try {
+    PrimaryRunnerSeen seen = readPrimaryRunnerSeen(ci).value_or(PrimaryRunnerSeen{});
+    seen.last_seen_epoch_seconds = currentEpoch();
+    if (labels != nullptr) seen.labels = *labels;
+    Descriptor runners(ensureDirAt(ci, "runners"));
+    atomicWriteAt(runners, kPrimaryRunnerSeenName,
+                  "schema_version=1\nlast_seen_epoch=" + std::to_string(seen.last_seen_epoch_seconds) +
+                      "\nlabels=" + formatCiLabelList(seen.labels) + "\n");
+  } catch (const std::exception&) {
+  }
+}
+
+// True when some runner that could take a job with these labels is live: an
+// enabled registered runner carrying all of them, or the primary when its own
+// labels match, that was seen within kCiOptionalRunnerLiveSeconds or holds an
+// unexpired lease right now (it is busy, and will ask again when done).
+bool matchingCiRunnerLive(const std::filesystem::path& root, int ci, const std::vector<std::string>& runs_on) {
+  const std::uint64_t now = currentEpoch();
+  const auto recent = [&](std::uint64_t seen) { return seen + kCiOptionalRunnerLiveSeconds >= now; };
+  std::set<std::string> leased;
+  try {
+    bool missing = false;
+    Descriptor leases(openDirAt(ci, "leases", &missing));
+    if (!missing) {
+      for (const std::string& name : listNames(leases)) {
+        if (!endsWith(name, ".ini")) continue;
+        const auto lease = readLeaseAt(leases, name.substr(0, name.size() - 4));
+        if (lease && lease->expires_epoch_seconds >= now) leased.insert(lease->runner);
+      }
+    }
+  } catch (const std::exception&) {
+  }
+  if (const auto primary = readPrimaryRunnerSeen(ci)) {
+    if (ciRunnerMatches(kCiPrimaryRunnerName, primary->labels, runs_on) &&
+        (recent(primary->last_seen_epoch_seconds) || leased.count(kCiPrimaryRunnerName)))
+      return true;
+  }
+  for (const auto& runner : loadCiRunnerRecords(root)) {
+    if (runner.enabled && ciRunnerMatches(runner.name, runner.labels, runs_on) &&
+        (recent(runner.last_seen_epoch_seconds) || leased.count(runner.name)))
+      return true;
+  }
+  return false;
+}
+
 void supersedeCiJobsBatch(const std::filesystem::path& root, int spool, int working,
                           const std::vector<CiJobRequest>& requests) {
   if (requests.empty()) return;
@@ -832,6 +924,7 @@ std::optional<CiClaim> claimCiJob(const std::filesystem::path& state_root, const
   Descriptor leases_fd(ensureDirAt(ci_fd, "leases"));
 
   lockExclusive(spool_fd);
+  if (options.runner == kCiPrimaryRunnerName) notePrimaryRunnerSeen(ci_fd, &options.labels);
   reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
   std::vector<std::string> names;
   for (std::string& name : listNames(spool_fd)) {
@@ -1109,6 +1202,11 @@ bool releaseCiClaim(const std::filesystem::path& state_root, std::string_view jo
   const std::string id(job_id);
   const std::optional<CiLease> lease = readLeaseAt(leases_fd, id);
   if (!lease.has_value() || lease->token != token) return false;
+  // The runner is about to ask for its next job: it stays live for any
+  // optional job the reconciliation below would otherwise skip, even when it
+  // last reported in before a long job.
+  if (lease->runner == kCiPrimaryRunnerName) notePrimaryRunnerSeen(ci_fd, nullptr);
+  else noteCiRunnerSeen(root, lease->runner, {});
   const std::string name = id + ".ini";
   if (::unlinkat(working_fd, name.c_str(), 0) != 0 && errno != ENOENT) fail("could not release a CI job");
   if (::unlinkat(leases_fd, name.c_str(), 0) != 0 && errno != ENOENT) fail("could not release a CI lease");
@@ -1685,6 +1783,19 @@ void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spoo
     std::size_t done = 0;
     bool running = false;
     CiRunStatus terminal = CiRunStatus::Success;
+    // Per child: its current status, and whether it is still unstarted
+    // (queued, held by no runner). Optional children never set `terminal`.
+    struct ChildState {
+      const CiJobRequest* request;
+      CiRunStatus status;
+      bool unstarted;
+    };
+    std::vector<ChildState> states;
+    // A group whose children are all optional (never produced by the parser,
+    // which requires one required job) treats them all as required.
+    const bool any_required = std::any_of(group.children.begin(), group.children.end(),
+                                           [](const CiJobRequest& child) { return !child.optional; });
+    const auto counts = [&](const CiJobRequest& child) { return !child.optional || !any_required; };
     const auto priority = [](CiRunStatus status) {
       switch (status) {
         case CiRunStatus::Error: return 6;
@@ -1721,9 +1832,11 @@ void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spoo
         if (!held && ::unlinkat(spool, (child.job_id + ".ini").c_str(), 0) != 0 && errno != ENOENT)
           fail("could not retire terminal child queue entry");
         ++done;
-        if (priority(record->status) > priority(terminal)) terminal = record->status;
+        if (counts(child) && priority(record->status) > priority(terminal)) terminal = record->status;
       }
       running = running || held.has_value() || record->status == CiRunStatus::Running;
+      states.push_back({&child, record->status,
+                        ciRunStatusIsActive(record->status) && !held && record->status != CiRunStatus::Running});
       if (record->started_epoch_seconds &&
           (!summary.started_epoch_seconds || record->started_epoch_seconds < summary.started_epoch_seconds))
         summary.started_epoch_seconds = record->started_epoch_seconds;
@@ -1731,10 +1844,67 @@ void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spoo
       summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, record->finished_epoch_seconds);
     }
     supersedeCiJobsBatch(root, spool, working, group.children);
+    // Once every required job is finished, an optional job no runner has
+    // started is skipped unless a runner that could take it is live: a busy
+    // or briefly idle matching runner still gets to build it, an absent one
+    // never holds the run open. A started optional job is waited for.
+    const bool required_done = std::none_of(states.begin(), states.end(), [&](const ChildState& state) {
+      return counts(*state.request) && ciRunStatusIsActive(state.status);
+    });
+    std::vector<std::string> waiting_for;
+    if (required_done && any_required) {
+      std::map<std::vector<std::string>, bool> live;  // runs_on -> a matching runner is live
+      for (auto& state : states) {
+        if (!state.request->optional || !state.unstarted) continue;
+        // A requeued or recovered job may sit in a supersede or cancel path
+        // that already ended it; only a still-queued child is skipped here.
+        const auto current = loadCiRun(root, state.request->project_name, state.request->job_id);
+        if (!current || !ciRunStatusIsActive(current->status)) continue;
+        auto found = live.find(state.request->runs_on);
+        if (found == live.end())
+          found = live.emplace(state.request->runs_on, matchingCiRunnerLive(root, ci, state.request->runs_on)).first;
+        if (found->second) {
+          waiting_for.push_back(state.request->workflow_job);
+          continue;
+        }
+        cancelQueuedJob(root, spool, *state.request,
+                        "optional job not started: no runner took it before the required jobs finished",
+                        CiRunStatus::Skipped);
+        state.status = CiRunStatus::Skipped;
+        state.unstarted = false;
+        ++done;
+        summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, currentEpoch());
+      }
+    }
     summary.status = done == group.children.size() ? terminal : (running ? CiRunStatus::Running : CiRunStatus::Pending);
     if (ciRunStatusIsActive(summary.status)) summary.finished_epoch_seconds = 0;
     else if (!summary.finished_epoch_seconds) summary.finished_epoch_seconds = currentEpoch();
     summary.detail = std::to_string(done) + "/" + std::to_string(group.children.size()) + " jobs completed";
+    {
+      // Say which optional jobs did not succeed (or are still awaited), so a
+      // green run with a failed optional job never reads as a clean one.
+      std::string notes;
+      std::size_t noted = 0;
+      for (const auto& state : states) {
+        if (!state.request->optional || !any_required || ciRunStatusIsActive(state.status) ||
+            state.status == CiRunStatus::Success)
+          continue;
+        const char* word = state.status == CiRunStatus::Failure   ? "failed"
+                           : state.status == CiRunStatus::Timeout ? "timed out"
+                           : state.status == CiRunStatus::Error   ? "errored"
+                           : state.status == CiRunStatus::Skipped ? "skipped"
+                                                                  : "cancelled";
+        notes += ", optional " + state.request->workflow_job + " " + word;
+        ++noted;
+      }
+      for (const auto& name : waiting_for) {
+        notes += ", waiting for optional " + name + " (a matching runner is online)";
+        ++noted;
+      }
+      if (summary.detail.size() + notes.size() > 200)
+        notes = ", " + std::to_string(noted) + " optional jobs not succeeded or still awaited";
+      summary.detail += notes;
+    }
     writeCiRunRecord(root, summary);
     if (!ciRunStatusIsActive(summary.status)) {
       bool committed_missing = false;
@@ -1805,7 +1975,7 @@ CiJobsReport loadCiJobsReport(const std::filesystem::path& state_root,
     if (!child || child->parent_run_id != parent_run_id || child->workflow_job != job.workflow_job)
       throw std::runtime_error("workflow child record is unavailable");
     report.jobs.push_back({job.workflow_job, job.job_id, child->status,
-                          {child->runner, child->attempt}, job.runs_on});
+                          {child->runner, child->attempt}, job.runs_on, job.optional});
   }
   return report;
 }

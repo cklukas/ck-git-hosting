@@ -103,6 +103,13 @@ struct CiJobRequest {
   // not implemented. Older record readers reject its version rather than
   // treating it as an ordinary job.
   std::string dependency_lock_sha256;
+  // A version-2 child whose workflow job says `optional: true`: its outcome
+  // never decides the parent run's status, and once every required sibling is
+  // finished it is skipped if it has not started and no matching runner is
+  // live. Recorded as a trailing `optional=true` line only when set, so
+  // records of required jobs keep their exact earlier bytes; a record without
+  // the line is a required job.
+  bool optional = false;
 };
 
 struct CiStepResult {
@@ -261,6 +268,13 @@ void releaseCiJob(const std::filesystem::path& state_root, std::string_view job_
 // renewals, and the reaper all hold the spool lock, so they never interleave.
 
 inline constexpr unsigned kCiDefaultLeaseSeconds = 90;
+// How recently a runner must have been seen (asked for work, renewed a lease,
+// or finished a job) to count as live for an optional workflow job that has
+// not started when its run's required jobs are done. It covers a remote
+// runner's longest claim long-poll (120 s) and the primary's default idle
+// rescan (300 s) with room to spare; a runner holding a live lease counts as
+// live whatever its last-seen time.
+inline constexpr std::uint64_t kCiOptionalRunnerLiveSeconds = 600;
 inline constexpr unsigned kCiDefaultMaxAttempts = 2;
 // The runner name the server's own (local) runner uses in leases and records.
 inline constexpr char kCiPrimaryRunnerName[] = "primary";

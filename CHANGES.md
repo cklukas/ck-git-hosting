@@ -1,5 +1,25 @@
 # Changes
 
+## Unreleased
+
+### CI/CD
+
+- Added `optional: true` for version-2 workflow jobs. An optional job's
+  failure, timeout, error, or cancellation no longer decides the run's status;
+  the run's detail names it instead (`optional windows-installers failed`).
+  Once every required job has finished, an optional job that no runner has
+  started is skipped, unless an enabled runner carrying its labels was seen in
+  the last 10 minutes or is busy, so a run no longer waits forever for an
+  offline runner. Tag builds publish their release from the required jobs; a
+  successful optional job's artifact is still included. A required job may not
+  need an optional one, and the Pages job may not be optional. `ckgit ci show`,
+  `ckgit ci watch`, `ckgit ci lint`, and the web run page mark optional jobs;
+  the new `ci-jobs2` control operation carries the flag (older clients keep
+  using `ci-jobs`). See "Optional jobs" in
+  `docs/operations/06-ci-yml-reference.md`.
+  The server and every remote runner must be upgraded before a workflow uses
+  the key.
+
 ## 1.0.0 — 2026-11-25
 
 ### Web Dashboard & Pages

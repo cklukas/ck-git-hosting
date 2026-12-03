@@ -67,6 +67,9 @@ struct CiWorkflowJobSummary {
   CiRunStatus status = CiRunStatus::Pending;
   CiRunPlacement placement;
   std::vector<std::string> runs_on;
+  // The workflow job says `optional: true`. Carried only by `ci-jobs2`; a
+  // `ci-jobs` reply (and an older server) reports every job as required.
+  bool optional = false;
 };
 struct CiJobsReport {
   std::string parent_run_id;
@@ -75,8 +78,10 @@ struct CiJobsReport {
 // Hosting-side reader; immutable job mapping plus current child placement/status.
 CiJobsReport loadCiJobsReport(const std::filesystem::path& state_root,
     std::string_view project, std::string_view parent_run_id);
-std::string formatCiJobsControlResponse(const CiJobsReport& report);
-CiJobsReport parseCiJobsControlResponse(std::string_view response);
+// `ci-jobs` replies with seven fields per job; `ci-jobs2` (with_roles) adds an
+// eighth, "optional" or "required". The two differ in nothing else.
+std::string formatCiJobsControlResponse(const CiJobsReport& report, bool with_roles = false);
+CiJobsReport parseCiJobsControlResponse(std::string_view response, bool with_roles = false);
 
 // `ci-log`: up to kMaximumControlLogChunkBytes of one step's log starting at
 // `offset`. `complete` means the step's log has ended and this chunk reaches

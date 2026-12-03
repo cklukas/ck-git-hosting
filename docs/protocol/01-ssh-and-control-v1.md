@@ -42,6 +42,7 @@ ckgit-rpc 1 ci-status project
 ckgit-rpc 1 ci-run project run-id
 ckgit-rpc 1 ci-placement project run-id
 ckgit-rpc 1 ci-jobs project run-id
+ckgit-rpc 1 ci-jobs2 project run-id
 ckgit-rpc 1 ci-log project run-id step offset
 ckgit-rpc 1 ci-cancel project run-id
 ```
@@ -118,7 +119,7 @@ operation, and at most four arguments.
 For version 1, `operation` is `ping`, `version`, `versions`, `list-projects`,
 `checkouts`, `refs`, `refresh`, `create`, `default-branch`,
 `set-default-branch`, `register`, `replace-checkout`, `forget-checkout`,
-`releases`, `ci-overview`, `ci-status`, `ci-run`, `ci-placement`, `ci-jobs`, `ci-log`, or
+`releases`, `ci-overview`, `ci-status`, `ci-run`, `ci-placement`, `ci-jobs`, `ci-jobs2`, `ci-log`, or
 `ci-cancel`,
 each with exactly the arguments the SSH forms above
 show. `ping`, `version`, `versions`, `list-projects`, `checkouts`, and
@@ -297,6 +298,12 @@ ok <more|end> <offset> <byte-count>
   Clients use it for `ci show` job summaries and explicit `--job NAME`
   selection on `show`, `log`, `artifacts` and `download`. An older server still
   supports ordinary run inspection; named-job selection requires an upgrade.
+- `ci-jobs2 project run-id` is `ci-jobs` with one more field at the end of
+  each `job` line: `optional` for a workflow job marked `optional: true`,
+  `required` otherwise. Everything else, including the limits and errors, is
+  as for `ci-jobs`, whose reply stays unchanged. Clients ask for `ci-jobs2`
+  first and fall back to `ci-jobs` when an older server's SSH dispatcher
+  refuses it; every job then reads as required.
 - `ci-placement project run-id` returns which runner executes or executed
   the run -- `primary` for the server's own runner, a remote runner's name
   (the client-ID grammar) otherwise, `-` while the run is queued -- and its

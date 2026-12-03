@@ -611,6 +611,65 @@ void testFeat08MatrixConditionsAndNeedsArtifacts() {
           "single-element matrix expands downstream needs reference cleanly");
 }
 
+// `optional: true` (version 2 only): accepted with a boolean, false by
+// default, inherited by matrix variants; a required job may not need an
+// optional one, the Pages job may not be optional, and at least one job must
+// stay required.
+void testOptionalJobs() {
+  const std::string build = "  - name: build\n    runs_on: [linux]\n    steps:\n      - run: [make]\n";
+  const auto wf = ckgit::parseCiWorkflow(
+      "version: 2\njobs:\n" + build +
+      "  - name: windows-installers\n    runs_on: [windows, x64]\n    optional: true\n"
+      "    steps:\n      - run: [cmake.exe]\n"
+      "  - name: lint\n    runs_on: [linux]\n    optional: false\n    steps:\n      - run: [true]\n"
+      "  - name: sign\n    runs_on: [windows]\n    optional: true\n    needs: [windows-installers, build]\n"
+      "    steps:\n      - run: [true]\n");
+  require(wf.jobs.size() == 4 && !wf.jobs[0].optional && wf.jobs[1].optional && !wf.jobs[2].optional &&
+              wf.jobs[3].optional,
+          "optional parsed per job; absent and false mean required");
+  require(wf.jobs[3].needs == std::vector<std::string>{"windows-installers", "build"},
+          "an optional job may need optional and required jobs");
+  const auto selected = ckgit::selectCiWorkflowJob(wf, "windows-installers");
+  require(selected.jobs.size() == 1 && selected.jobs[0].optional, "job selection keeps the optional flag");
+
+  const auto matrix = ckgit::parseCiWorkflow(
+      "version: 2\njobs:\n" + build +
+      "  - name: extra\n    runs_on: [linux]\n    optional: true\n    matrix:\n      arch: [arm64, x86_64]\n"
+      "    steps:\n      - run: [true]\n");
+  require(matrix.jobs.size() == 3 && matrix.jobs[1].optional && matrix.jobs[2].optional,
+          "matrix variants inherit optional");
+
+  require(rejected("version: 1\njobs:\n  - name: a\n    optional: true\n    steps:\n      - run: [true]\n"),
+          "optional is rejected on version 1");
+  require(rejected("version: 2\njobs:\n" + build +
+                   "  - name: b\n    runs_on: [linux]\n    optional: yes-please\n    steps:\n      - run: [true]\n"),
+          "optional must be a boolean");
+  bool named = false;
+  try {
+    ckgit::parseCiWorkflow("version: 2\njobs:\n" + build +
+                           "  - name: win\n    runs_on: [windows]\n    optional: true\n    steps:\n      - run: [true]\n"
+                           "  - name: publish\n    runs_on: [linux]\n    needs: [build, win]\n    steps:\n      - run: [true]\n");
+  } catch (const std::exception& error) {
+    named = std::string(error.what()).find("required job 'publish' cannot need optional job 'win'") != std::string::npos;
+  }
+  require(named, "a required job needing an optional job is rejected with a clear message");
+  require(rejected("version: 2\njobs:\n" + build +
+                   "  - name: extra\n    runs_on: [linux]\n    optional: true\n    matrix:\n      arch: [a, b]\n"
+                   "    steps:\n      - run: [true]\n"
+                   "  - name: publish\n    runs_on: [linux]\n    needs: [extra]\n    steps:\n      - run: [true]\n"),
+          "a required job needing an optional matrix job is rejected");
+  require(rejected("version: 2\njobs:\n" + build +
+                   "  - name: site\n    runs_on: [linux]\n    optional: true\n    steps:\n      - run: [true]\n"
+                   "pages:\n  path: public\n  job: site\n"),
+          "the Pages job cannot be optional");
+  require(!rejected("version: 2\njobs:\n" + build +
+                    "  - name: site\n    runs_on: [linux]\n    optional: true\n    steps:\n      - run: [true]\n"
+                    "pages:\n  path: public\n  job: build\n"),
+          "an optional job beside a required Pages job is fine");
+  require(rejected("version: 2\njobs:\n  - name: a\n    runs_on: [linux]\n    optional: true\n    steps:\n      - run: [true]\n"),
+          "a workflow whose every job is optional is rejected");
+}
+
 }  // namespace
 
 void testCiWorkflow() {
@@ -632,4 +691,5 @@ void testCiWorkflow() {
   testReferenceDocMatchesConstants();
   testFeat07TriggersAndSchedule();
   testFeat08MatrixConditionsAndNeedsArtifacts();
+  testOptionalJobs();
 }

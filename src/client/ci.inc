@@ -253,10 +253,24 @@ std::optional<ckgit::CiRunPlacement> fetchCiPlacement(const ckgit::ClientConfig&
 std::optional<ckgit::CiJobsReport> fetchCiJobs(const ckgit::ClientConfig& config,
     const std::string& project, const std::string& run_id) {
   try {
-    auto report = ckgit::parseCiJobsControlResponse(ciControlReply(config, "ci-jobs", {project, run_id}));
-    if (report.parent_run_id != run_id) throw std::runtime_error("CI jobs response describes a different workflow");
+    // `ci-jobs2` also says which jobs are optional; a server older than it
+    // answers `ci-jobs`, whose jobs then all read as required.
+    std::optional<ckgit::CiJobsReport> report;
+    try {
+      report = ckgit::parseCiJobsControlResponse(ciControlReply(config, "ci-jobs2", {project, run_id}), true);
+    } catch (const UnsupportedOperationError&) {
+      report = ckgit::parseCiJobsControlResponse(ciControlReply(config, "ci-jobs", {project, run_id}));
+    }
+    if (report->parent_run_id != run_id) throw std::runtime_error("CI jobs response describes a different workflow");
     return report;
   } catch (const UnsupportedOperationError&) { return std::nullopt; }
+}
+
+// Where a workflow job is, for `ci show`: its runner, or why it has none.
+std::string ciJobPlacementText(const ckgit::CiWorkflowJobSummary& job) {
+  if (!job.placement.runner.empty()) return job.placement.runner;
+  if (ckgit::ciRunStatusIsActive(job.status)) return "waiting for matching labels";
+  return "not started";
 }
 
 // --- text and JSON renderings ------------------------------------------------
@@ -489,7 +503,8 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
     std::cout << ",\"artifacts\":" << ciArtifactsJson(run.artifacts) << ",\"jobs\":[";
     if (jobs) for (std::size_t i = 0; i < jobs->jobs.size(); ++i) {
       const auto& job = jobs->jobs[i];
-      std::cout << (i ? "," : "") << "{\"name\":\"" << job.name << "\",\"run_id\":\"" << job.run_id
+      std::cout << (i ? "," : "") << "{\"name\":\"" << job.name << "\",\"optional\":" << (job.optional ? "true" : "false")
+                << ",\"run_id\":\"" << job.run_id
                 << "\",\"status\":\"" << ckgit::ciRunStatusName(job.status) << "\",\"runner\":"
                 << (job.placement.runner.empty() ? "null" : "\"" + job.placement.runner + "\"")
                 << ",\"attempt\":" << job.placement.attempt << ",\"runs_on\":[";
@@ -535,10 +550,9 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   if (workflow) {
     std::cout << "Jobs:\n";
     for (const auto& job : jobs->jobs)
-      std::cout << "  " << job.name << "  " << ckgit::ciRunStatusName(job.status) << "  ["
-                << ckgit::formatCiLabelList(job.runs_on) << "]  "
-                << (job.placement.runner.empty() ? "waiting for matching labels" : job.placement.runner)
-                << "  attempt " << job.placement.attempt << "  " << job.run_id << "\n";
+      std::cout << "  " << job.name << (job.optional ? " [optional]" : "") << "  "
+                << ckgit::ciRunStatusName(job.status) << "  [" << ckgit::formatCiLabelList(job.runs_on) << "]  "
+                << ciJobPlacementText(job) << "  attempt " << job.placement.attempt << "  " << job.run_id << "\n";
     if (!run.artifacts.empty()) { std::cout << "Artifacts:\n"; printCiArtifacts(run.artifacts); }
     return 0;
   }
@@ -750,7 +764,8 @@ int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) 
       if (workflow) {
         std::string current_jobs;
         for (const auto& job : jobs->jobs) {
-          current_jobs += "  job " + job.name + ": " + std::string(ckgit::ciRunStatusName(job.status));
+          current_jobs += "  job " + job.name + (job.optional ? " [optional]" : "") + ": " +
+                          std::string(ckgit::ciRunStatusName(job.status));
           if (!job.placement.runner.empty()) current_jobs += " on " + job.placement.runner;
           current_jobs += " (attempt " + std::to_string(job.placement.attempt) + ")\n";
         }
@@ -964,7 +979,7 @@ int ciLintCommand(const CiOptions& options) {
   }
   std::cout << "  jobs: " << workflow.jobs.size() << "\n";
   for (const auto& job : workflow.jobs) {
-    std::cout << "    " << terminalText(job.name) << ": " << job.steps.size()
+    std::cout << "    " << terminalText(job.name) << (job.optional ? " [optional]" : "") << ": " << job.steps.size()
               << (job.steps.size() == 1 ? " step" : " steps");
     if (job.artifact.has_value()) {
       const unsigned days = job.artifact->retention_days;

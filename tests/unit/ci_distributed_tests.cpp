@@ -2164,6 +2164,280 @@ void testRunsToShow() {
 
 }  // namespace
 
+
+namespace {
+
+// Optional workflow jobs (`optional: true`): the record round trip, and the
+// parent's status, detail and completion while an optional job fails, runs,
+// waits for a live matching runner, or has no runner at all.
+struct OptionalGraph {
+  ckgit::CiJobRequest parent, build, windows;
+};
+
+OptionalGraph optionalGraph(const Fixture& fixture, bool enqueue = true) {
+  OptionalGraph graph;
+  graph.parent = sampleJob(ckgit::generateCiId());
+  graph.build = graph.parent;
+  graph.build.job_id = idAfter(graph.parent.job_id);
+  graph.build.parent_run_id = graph.parent.job_id;
+  graph.build.workflow_job = "build";
+  graph.build.runs_on = {"linux"};
+  graph.windows = graph.build;
+  graph.windows.job_id = idAfter(graph.build.job_id);
+  graph.windows.workflow_job = "windows-installers";
+  graph.windows.runs_on = {"windows", "x64"};
+  graph.windows.optional = true;
+  if (enqueue) ckgit::enqueueCiWorkflowJobs(fixture.state, graph.parent, {graph.build, graph.windows});
+  return graph;
+}
+
+ckgit::CiClaimOptions remoteRunner(const std::string& name, std::vector<std::string> labels) {
+  ckgit::CiClaimOptions options;
+  options.runner = name;
+  options.labels = std::move(labels);
+  options.protocol_version = 2;
+  return options;
+}
+
+void finishClaim(const Fixture& fixture, const ckgit::CiClaim& claim, ckgit::CiRunStatus status) {
+  auto record = ckgit::loadCiRun(fixture.state, "demo", claim.job.job_id);
+  require(record.has_value(), "child record exists");
+  record->status = status;
+  ckgit::writeCiRunRecord(fixture.state, *record);
+  require(ckgit::releaseCiClaim(fixture.state, claim.job.job_id, claim.lease.token), "release child lease");
+}
+
+void registerRunner(const Fixture& fixture, const std::string& name, std::vector<std::string> labels,
+                    std::uint64_t last_seen, bool enabled = true) {
+  ckgit::CiRunnerRecord record;
+  record.name = name;
+  record.labels = std::move(labels);
+  record.last_seen_epoch_seconds = last_seen;
+  record.enabled = enabled;
+  ckgit::writeCiRunnerRecord(fixture.state, record);
+}
+
+std::uint64_t nowSeconds() {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+void testOptionalJobRecords() {
+  Fixture fixture;
+  const auto graph = optionalGraph(fixture);
+  const auto loaded = ckgit::loadCiWorkflowJobs(fixture.state, "demo", graph.parent.job_id);
+  require(loaded.size() == 2 && !loaded[0].optional && loaded[1].optional, "optional survives the workflow journal");
+  const auto spooled = fixture.state / "ci/spool" / (graph.windows.job_id + ".ini");
+  std::ifstream in(spooled);
+  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  require(bytes.size() > 14 && bytes.substr(bytes.size() - 14) == "optional=true\n", "optional job record ends with its flag");
+  const auto required = fixture.state / "ci/spool" / (graph.build.job_id + ".ini");
+  std::ifstream in2(required);
+  const std::string required_bytes((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+  require(required_bytes.find("optional") == std::string::npos, "a required job's record is unchanged");
+  // A legacy (non-workflow) job can never be optional.
+  auto legacy = sampleJob(idAfter(graph.windows.job_id));
+  legacy.optional = true;
+  bool refused = false;
+  try { ckgit::enqueueCiJob(fixture.state, legacy); } catch (const std::exception&) { refused = true; }
+  require(refused, "a job outside a workflow cannot be optional");
+}
+
+void testOptionalFailureKeepsRunGreen() {
+  Fixture fixture;
+  const auto graph = optionalGraph(fixture);
+  const auto linux = ckgit::claimCiJob(fixture.state, remoteRunner("linux-worker", {"linux"}));
+  const auto windows = ckgit::claimCiJob(fixture.state, remoteRunner("win-worker", {"windows", "x64"}));
+  require(linux && linux->job.job_id == graph.build.job_id && windows && windows->job.job_id == graph.windows.job_id &&
+              windows->job.optional,
+          "both jobs claimed");
+  finishClaim(fixture, *windows, ckgit::CiRunStatus::Failure);
+  auto summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Running, "a finished optional job does not end the run");
+  finishClaim(fixture, *linux, ckgit::CiRunStatus::Success);
+  summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Success,
+          "the run's status comes from its required jobs alone");
+  require(summary->detail == "2/2 jobs completed, optional windows-installers failed",
+          "the detail names the failed optional job: " + summary->detail);
+  // A failed required job still fails the run, whatever the optional did.
+  Fixture second;
+  const auto other = optionalGraph(second);
+  const auto l2 = ckgit::claimCiJob(second.state, remoteRunner("linux-worker", {"linux"}));
+  const auto w2 = ckgit::claimCiJob(second.state, remoteRunner("win-worker", {"windows", "x64"}));
+  finishClaim(second, *w2, ckgit::CiRunStatus::Success);
+  finishClaim(second, *l2, ckgit::CiRunStatus::Failure);
+  const auto failed = ckgit::loadCiRun(second.state, "demo", other.parent.job_id);
+  require(failed && failed->status == ckgit::CiRunStatus::Failure && failed->detail == "2/2 jobs completed",
+          "a required failure still fails the run");
+}
+
+void testUnstartedOptionalSkipped() {
+  Fixture fixture;
+  const auto graph = optionalGraph(fixture);
+  // A registered Windows runner last seen long ago, and a disabled one seen
+  // just now, are no reason to wait.
+  registerRunner(fixture, "win-old", {"windows", "x64"}, nowSeconds() - ckgit::kCiOptionalRunnerLiveSeconds - 60);
+  registerRunner(fixture, "win-drained", {"windows", "x64"}, nowSeconds(), false);
+  registerRunner(fixture, "linux-worker", {"linux"}, nowSeconds());
+  const auto linux = ckgit::claimCiJob(fixture.state, remoteRunner("linux-worker", {"linux"}));
+  require(linux && linux->job.job_id == graph.build.job_id, "required job claimed");
+  auto summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Running, "run is running");
+  finishClaim(fixture, *linux, ckgit::CiRunStatus::Success);
+  const auto skipped = ckgit::loadCiRun(fixture.state, "demo", graph.windows.job_id);
+  require(skipped && skipped->status == ckgit::CiRunStatus::Skipped &&
+              skipped->detail == "optional job not started: no runner took it before the required jobs finished",
+          "the unstarted optional job is skipped once the required jobs finish");
+  summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Success &&
+              summary->detail == "2/2 jobs completed, optional windows-installers skipped" &&
+              summary->finished_epoch_seconds != 0,
+          "the run completes successfully: " + (summary ? summary->detail : std::string()));
+  require(!std::filesystem::exists(fixture.state / "ci/spool" / (graph.windows.job_id + ".ini")),
+          "the skipped job left the queue");
+  require(!std::filesystem::exists(fixture.state / "ci/groups" / (graph.parent.job_id + ".ini")),
+          "the workflow journal is retired");
+  require(!ckgit::claimCiJob(fixture.state, remoteRunner("win-worker", {"windows", "x64"})),
+          "a Windows runner arriving later finds nothing to build");
+}
+
+void testUnstartedOptionalWaitsForLiveRunner() {
+  Fixture fixture;
+  const auto graph = optionalGraph(fixture);
+  registerRunner(fixture, "win-worker", {"windows", "x64"}, nowSeconds());
+  const auto linux = ckgit::claimCiJob(fixture.state, remoteRunner("linux-worker", {"linux"}));
+  finishClaim(fixture, *linux, ckgit::CiRunStatus::Success);
+  auto summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Pending &&
+              summary->detail ==
+                  "1/2 jobs completed, waiting for optional windows-installers (a matching runner is online)",
+          "a live matching runner keeps the optional job queued: " + (summary ? summary->detail : std::string()));
+  require(ckgit::loadCiRun(fixture.state, "demo", graph.windows.job_id)->status == ckgit::CiRunStatus::Pending,
+          "the optional job is still queued");
+  // The runner then goes away for longer than the live window: the next
+  // reconciliation skips the job and completes the run.
+  registerRunner(fixture, "win-worker", {"windows", "x64"}, nowSeconds() - ckgit::kCiOptionalRunnerLiveSeconds - 1);
+  ckgit::refreshCiWorkflowGroups(fixture.state);
+  summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Success &&
+              ckgit::loadCiRun(fixture.state, "demo", graph.windows.job_id)->status == ckgit::CiRunStatus::Skipped,
+          "a runner that stops being seen no longer holds the run open");
+
+  // A busy runner (one holding a live lease, however long ago its record was
+  // touched) also counts, and once it claims the job the run waits for it.
+  Fixture busy;
+  const auto win_parent = sampleJob(ckgit::generateCiId(), "refs/heads/other");
+  auto win_other = win_parent;
+  win_other.job_id = idAfter(win_parent.job_id);
+  win_other.parent_run_id = win_parent.job_id;
+  win_other.workflow_job = "elsewhere";
+  win_other.runs_on = {"windows", "x64"};
+  ckgit::enqueueCiWorkflowJobs(busy.state, win_parent, {win_other});
+  const auto other = optionalGraph(busy);
+  registerRunner(busy, "win-worker", {"windows", "x64"}, nowSeconds() - ckgit::kCiOptionalRunnerLiveSeconds - 60);
+  const auto held = ckgit::claimCiJob(busy.state, remoteRunner("win-worker", {"windows", "x64"}));
+  require(held && held->job.job_id == win_other.job_id, "the Windows runner is busy with another workflow");
+  const auto build = ckgit::claimCiJob(busy.state, remoteRunner("linux-worker", {"linux"}));
+  require(build && build->job.job_id == other.build.job_id, "the required job runs elsewhere");
+  finishClaim(busy, *build, ckgit::CiRunStatus::Success);
+  require(ckgit::loadCiRun(busy.state, "demo", other.windows.job_id)->status == ckgit::CiRunStatus::Pending,
+          "a runner busy with another job keeps the optional job queued");
+  finishClaim(busy, *held, ckgit::CiRunStatus::Success);
+  const auto taken = ckgit::claimCiJob(busy.state, remoteRunner("win-worker", {"windows", "x64"}));
+  require(taken && taken->job.job_id == other.windows.job_id, "the busy runner takes the optional job when free");
+  require(ckgit::loadCiRun(busy.state, "demo", other.parent.job_id)->status == ckgit::CiRunStatus::Running,
+          "a started optional job is waited for");
+  finishClaim(busy, *taken, ckgit::CiRunStatus::Success);
+  const auto done = ckgit::loadCiRun(busy.state, "demo", other.parent.job_id);
+  require(done && done->status == ckgit::CiRunStatus::Success && done->detail == "2/2 jobs completed",
+          "a successful optional job adds no note: " + (done ? done->detail : std::string()));
+}
+
+// The primary runner has no registry record: its own trace (written when it
+// claims, and again when it finishes a job) keeps an optional job it can run
+// from being skipped while it is busy with the required one.
+void testPrimaryRunnerKeepsOptionalJob() {
+  Fixture fixture;
+  auto graph = optionalGraph(fixture, false);
+  graph.windows.runs_on = {"linux"};
+  graph.windows.workflow_job = "extra-checks";
+  ckgit::enqueueCiWorkflowJobs(fixture.state, graph.parent, {graph.build, graph.windows});
+  ckgit::CiClaimOptions primary;
+  primary.protocol_version = 2;
+  primary.labels = {"linux"};
+  const auto first = ckgit::claimCiJob(fixture.state, primary);
+  require(first && first->job.job_id == graph.build.job_id, "primary claims the required job first");
+  require(std::filesystem::exists(fixture.state / "ci/runners/primary.seen"), "primary leaves its trace");
+  require(ckgit::loadCiRunnerRecords(fixture.state).empty(), "the trace is not a registered runner");
+  finishClaim(fixture, *first, ckgit::CiRunStatus::Success);
+  require(ckgit::loadCiRun(fixture.state, "demo", graph.windows.job_id)->status == ckgit::CiRunStatus::Pending,
+          "the primary's optional job waits for it");
+  const auto second = ckgit::claimCiJob(fixture.state, primary);
+  require(second && second->job.job_id == graph.windows.job_id, "primary then runs the optional job");
+  finishClaim(fixture, *second, ckgit::CiRunStatus::Timeout);
+  const auto summary = ckgit::loadCiRun(fixture.state, "demo", graph.parent.job_id);
+  require(summary && summary->status == ckgit::CiRunStatus::Success &&
+              summary->detail == "2/2 jobs completed, optional extra-checks timed out",
+          "optional timeout keeps the run green: " + (summary ? summary->detail : std::string()));
+}
+
+// A tag build publishes its release from the required jobs; a successful
+// optional job's asset joins it, a failed or skipped one does not block it.
+void testOptionalJobDoesNotBlockRelease() {
+  const std::string workflow =
+      "version: 2\non:\n  tags: [v*]\njobs:\n"
+      "  - name: linux\n    runs_on: linux\n    steps:\n      - run: [make]\n"
+      "    artifacts: {name: linux-package, paths: [out]}\n"
+      "  - name: windows\n    runs_on: windows\n    optional: true\n    steps:\n      - run: [cmake]\n"
+      "    artifacts: {name: windows-package, paths: [out]}\n";
+  for (const int scenario : {0, 1, 2, 3}) {  // windows: success, failure, skipped, success but damaged
+    Fixture fixture;
+    ckgit::CiCommitPolicy policy;
+    policy.state_root = fixture.state;
+    auto parent = preparedJob(ckgit::generateCiId(), "refs/tags/v2", false, workflow);
+    auto linux = parent;
+    linux.job.job_id = idAfter(parent.job.job_id);
+    linux.job.parent_run_id = parent.job.job_id;
+    linux.job.workflow_job = "linux";
+    linux.job.runs_on = {"linux"};
+    linux.workflow = ckgit::selectCiWorkflowJob(parent.workflow, "linux");
+    auto windows = linux;
+    windows.job.job_id = idAfter(linux.job.job_id);
+    windows.job.workflow_job = "windows";
+    windows.job.runs_on = {"windows"};
+    windows.job.optional = true;
+    windows.workflow = ckgit::selectCiWorkflowJob(parent.workflow, "windows");
+    ckgit::enqueueCiWorkflowJobs(fixture.state, parent.job, {linux.job, windows.job});
+    const auto finish = [&](const ckgit::CiPreparedJob& child, const std::string& name, const std::string& bytes,
+                            ckgit::CiRunStatus status) {
+      ckgit::appendCiStagedUpload(fixture.state, "demo", child.job.job_id, ckgit::CiUploadKind::kAsset,
+                                  name, bytes.size(), ckgit::sha256Hex(bytes), 0, bytes, 1024);
+      ckgit::commitCiRun(policy, child, finishedRecord(child, status), {{name, true, 0, ""}});
+    };
+    if (scenario != 2) {
+      finish(windows, "windows-package", "windows-bytes",
+             scenario == 1 ? ckgit::CiRunStatus::Failure : ckgit::CiRunStatus::Success);
+      if (scenario == 3)
+        std::ofstream(fixture.state / "ci/runs/demo" / windows.job.job_id / "artifacts/windows-package.tar") << "damaged";
+    }
+    finish(linux, "linux-package", "linux-bytes", ckgit::CiRunStatus::Success);
+    ckgit::refreshCiWorkflowGroups(fixture.state);  // skips the unstarted Windows job in scenario 2
+    const auto result = ckgit::finalizeCiWorkflowResults(policy, parent);
+    require(result && result->status == ckgit::CiRunStatus::Success,
+            "the release run succeeds (scenario " + std::to_string(scenario) + ")");
+    const auto releases = ckgit::loadReleases(fixture.state, "demo");
+    require(releases.size() == 1 && releases[0].tag == "v2", "the release is published");
+    require(ckgit::readCiReleaseAsset(fixture.state, "demo", "v2", "linux-package", 1024) == "linux-bytes",
+            "the required job's asset is in the release");
+    const bool has_windows = ckgit::readCiReleaseAsset(fixture.state, "demo", "v2", "windows-package", 1024).has_value();
+    require(has_windows == (scenario == 0) && releases[0].assets.size() == (scenario == 0 ? 2u : 1u),
+            "only an intact successful optional asset joins the release (scenario " + std::to_string(scenario) + ")");
+  }
+}
+
+}  // namespace
+
 void testCiDistributed() {
   testSupersededPublication();
   testWorkflowRetentionAndRemoval();
@@ -2206,4 +2480,10 @@ void testCiDistributed() {
   testRunnerShownOnRuns();
   testLogTail();
   testRunsToShow();
+  testOptionalJobRecords();
+  testOptionalFailureKeepsRunGreen();
+  testUnstartedOptionalSkipped();
+  testUnstartedOptionalWaitsForLiveRunner();
+  testPrimaryRunnerKeepsOptionalJob();
+  testOptionalJobDoesNotBlockRelease();
 }

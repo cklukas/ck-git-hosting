@@ -311,6 +311,23 @@ void testWorkflowJobsRoundTrip() {
     if (mutation == 4) invalid.jobs[1].runs_on = {"../windows"};
     require(rejects([&] { ckgit::formatCiJobsControlResponse(invalid); }), "reject ambiguous or invalid workflow metadata");
   }
+  // `ci-jobs2` adds each job's role; `ci-jobs` stays exactly as it was, so an
+  // older client never sees the extra field.
+  auto roles = report;
+  roles.jobs[1].optional = true;
+  require(ckgit::formatCiJobsControlResponse(roles) == wire, "ci-jobs replies are unchanged by optional jobs");
+  const auto wire2 = ckgit::formatCiJobsControlResponse(roles, true);
+  require(wire2.find(" windows,x64 optional\n") != std::string::npos &&
+              wire2.find(" arm64,linux required\n") != std::string::npos,
+          "ci-jobs2 names each job's role");
+  const auto parsed2 = ckgit::parseCiJobsControlResponse(wire2, true);
+  require(!parsed2.jobs[0].optional && parsed2.jobs[1].optional, "roles round trip");
+  require(!ckgit::parseCiJobsControlResponse(wire).jobs[1].optional, "a ci-jobs reply reads every job as required");
+  require(rejects([&] { ckgit::parseCiJobsControlResponse(wire2); }), "ci-jobs parser rejects the role field");
+  require(rejects([&] { ckgit::parseCiJobsControlResponse(wire, true); }), "ci-jobs2 parser requires the role field");
+  std::string bad_role = wire2;
+  bad_role.replace(bad_role.find(" optional\n"), 10, " maybe\n");
+  require(rejects([&] { ckgit::parseCiJobsControlResponse(bad_role, true); }), "unknown roles rejected");
 }
 
 void testCiControl() {

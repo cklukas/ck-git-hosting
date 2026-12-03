@@ -61,6 +61,10 @@ jobs:
 - `version: 1` runs the workflow on one runner. Use `version: 2` for
   independently scheduled jobs, per-job `runs_on`, `needs` / `needs_artifacts`
   dependencies, and `dependency_lock` admission.
+- A version-2 job marked `optional: true` never decides the run's status, and
+  a run no longer waits for it when no runner that could take it is online: it
+  is skipped once the required jobs have finished. See
+  [Optional jobs](06-ci-yml-reference.md#optional-jobs-optional).
 - `on: { branches: [...], tags: [...], workflow_dispatch: true, schedule: [...] }`
   chooses what triggers the workflow. `branches` accepts exact names or `*` glob
   patterns (such as `release/*`), while `tags` accepts exact names or a single

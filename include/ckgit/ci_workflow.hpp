@@ -39,8 +39,8 @@ namespace ckgit {
 //             make docs
 //
 // Version 2 requires non-empty per-job runs_on and additionally accepts needs
-// (a list of job names), and a shell on jobs and script steps (sh, powershell,
-// pwsh). Top-level runs_on is version 1 only. Empty needs means independent execution;
+// (a list of job names), optional (a boolean; see CiJob::optional), and a shell
+// on jobs and script steps (sh, powershell, pwsh). Top-level runs_on is version 1 only. Empty needs means independent execution;
 // unknown dependencies, self dependencies and cycles are rejected.
 //
 // Both flow (`{a: b}`, `[a, b]`) and block (`key:` / `- item`) styles are
@@ -140,6 +140,12 @@ struct CiJob {
   std::vector<std::string> needs_artifacts;
   // Optional safe relative path to a committed dependency lock file (permit-v1 admission).
   std::string dependency_lock;
+  // Version 2: `optional: true`. The run's status comes from the required jobs
+  // alone; an optional job's failure does not fail the run, and one no runner
+  // has started is skipped once every required job is finished and no
+  // matching runner is live. Matrix variants inherit it. A required job may
+  // not need an optional one, and the Pages job may not be optional.
+  bool optional = false;
 };
 
 // How much Git history a checkout carries. Every checkout is a shallow Git

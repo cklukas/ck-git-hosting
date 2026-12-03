@@ -365,7 +365,7 @@ CiRunPlacement parseCiPlacementControlResponse(std::string_view response) {
   return placement;
 }
 
-std::string formatCiJobsControlResponse(const CiJobsReport& report) {
+std::string formatCiJobsControlResponse(const CiJobsReport& report, bool with_roles) {
   if (!isValidCiId(report.parent_run_id) || report.jobs.size() > kMaximumCiJobs)
     throw std::invalid_argument("invalid workflow job report");
   std::string response = "ok " + report.parent_run_id + " " + std::to_string(report.jobs.size()) + "\n";
@@ -380,12 +380,13 @@ std::string formatCiJobsControlResponse(const CiJobsReport& report) {
     append(response, "job " + job.name + " " + job.run_id + " " + std::string(ciRunStatusName(job.status)) +
         " " + (job.placement.runner.empty() ? "-" : job.placement.runner) + " " +
         std::to_string(job.placement.attempt) + " " +
-        (job.runs_on.empty() ? "-" : formatCiLabelList(*parseCiLabelList(formatCiLabelList(job.runs_on)))) + "\n", "CI jobs");
+        (job.runs_on.empty() ? "-" : formatCiLabelList(*parseCiLabelList(formatCiLabelList(job.runs_on)))) +
+        (with_roles ? (job.optional ? " optional" : " required") : "") + "\n", "CI jobs");
   }
   return response;
 }
 
-CiJobsReport parseCiJobsControlResponse(std::string_view response) {
+CiJobsReport parseCiJobsControlResponse(std::string_view response, bool with_roles) {
   constexpr std::string_view what = "CI jobs";
   ResponseLines lines(response, what);
   const auto header = lines.fields("ok", 3);
@@ -393,17 +394,19 @@ CiJobsReport parseCiJobsControlResponse(std::string_view response) {
   const auto count = parseNumber(header[2], what);
   if (count > kMaximumCiJobs) invalid(what, "has too many jobs");
   for (std::uint64_t i = 0; i < count; ++i) {
-    const auto fields = lines.fields("job", 7);
+    const auto fields = lines.fields("job", with_roles ? 8 : 7);
+    if (with_roles && fields[7] != "optional" && fields[7] != "required") invalid(what, "has an invalid job role");
     const auto status = ciRunStatusFromName(fields[3]);
     const auto labels = parseCiLabelList(fields[6] == "-" ? "" : fields[6]);
     const auto attempt = parseNumber(fields[5], what);
     if (!status || !labels || (fields[6] != "-" && formatCiLabelList(*labels) != fields[6]) ||
         attempt == 0 || attempt > std::numeric_limits<unsigned>::max()) invalid(what, "has invalid job fields");
     report.jobs.push_back({std::string(fields[1]), std::string(fields[2]), *status,
-        {fields[4] == "-" ? "" : std::string(fields[4]), static_cast<unsigned>(attempt)}, *labels});
+        {fields[4] == "-" ? "" : std::string(fields[4]), static_cast<unsigned>(attempt)}, *labels,
+        with_roles && fields[7] == "optional"});
   }
   if (!lines.done()) invalid(what, "has records beyond its declared count");
-  (void)formatCiJobsControlResponse(report);  // same identity and uniqueness checks in both directions
+  (void)formatCiJobsControlResponse(report, with_roles);  // same identity and uniqueness checks in both directions
   return report;
 }
 

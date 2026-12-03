@@ -1732,6 +1732,7 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
     child.parent_run_id = parent.job_id;
     child.workflow_job = job.name;
     child.runs_on = job.runs_on;
+    child.optional = job.optional;
     child.needs.clear();
     for (const auto& dependency : job.needs) child.needs.push_back(ids.at(dependency));
     if (!job.dependency_lock.empty()) {
@@ -1839,6 +1840,9 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
   child.parent_run_id = parent.job_id;
   child.workflow_job = found->name;
   child.runs_on = found->runs_on;
+  // A rerun of one named job is that job's whole run: it decides the run's
+  // status even when the workflow marks it optional, and is never skipped.
+  child.optional = false;
   child.needs.clear();
   if (!found->dependency_lock.empty()) {
     const auto committed = readCiDependencyCommitLock(repository, parent.commit_id, found->dependency_lock);
