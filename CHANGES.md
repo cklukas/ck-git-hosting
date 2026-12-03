@@ -4,6 +4,10 @@
 
 ### CI/CD
 
+- The documentation screenshots give the browser a short temporary directory
+  of its own. Below a CI runner's build directory, Chromium's singleton socket
+  path exceeded the 108-byte Unix limit, and Chromium aborted ("Socket path too
+  long").
 - Added `optional: true` for version-2 workflow jobs. An optional job's
   failure, timeout, error, or cancellation no longer decides the run's status;
   the run's detail names it instead (`optional windows-installers failed`).

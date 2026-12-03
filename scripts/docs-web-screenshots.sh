@@ -50,13 +50,21 @@ fi
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 started_epoch=$(date +%s)
 fixture=$(mktemp -d "$temporary_parent/ckdocs-web.XXXXXX")
+# Chromium puts its singleton socket into $TMPDIR, and a Unix socket path may
+# not exceed 108 bytes. Below a CI runner's build directory the fixture path is
+# already too long for that (Chromium aborts: "Socket path too long"), so the
+# browser gets a short temporary directory of its own, in /tmp when possible.
+browser_tmp=$(mktemp -d /tmp/ckdw.XXXXXX 2>/dev/null) || {
+  browser_tmp="$fixture/b"
+  mkdir -p "$browser_tmp"
+}
 server_pid=''
 cleanup() {
   if [ -n "$server_pid" ]; then
     kill -TERM "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
-  rm -rf "$fixture"
+  rm -rf "$fixture" "$browser_tmp"
 }
 trap cleanup EXIT HUP INT TERM
 mkdir -p "$fixture/tmp" "$fixture/home" "$fixture/xdg-config" "$fixture/xdg-cache" \
@@ -276,7 +284,7 @@ capture() {
   target="$output/$name.png"
   rm -f "$target"
   echo "docs screenshots: capturing $name with $browser"
-  python3 - "$browser" "$target" "$fixture/chrome-$name" \
+  TMPDIR="$browser_tmp" python3 - "$browser" "$target" "$fixture/chrome-$name" \
     "$base$route" "$height" "$fixture/chrome-$name.log" <<'PY' || {
 import os
 import signal
