@@ -31,7 +31,7 @@ features:
     link: markdown.md
   - icon: ":art:"
     title: Diagrams and code
-    details: 23 Mermaid diagram types drawn at build time, and code highlighted in 73 languages with titles, line marks and copy buttons.
+    details: 23 Mermaid diagram types and a heatmap drawn at build time, and code highlighted in 73 languages with titles, line marks and copy buttons.
     link: code.md
   - icon: ":globe_with_meridians:"
     title: Many languages

@@ -9,8 +9,8 @@
 #include <set>
 #include <string>
 
-TEST_CASE("ckdocs renders all 23 types in both colour schemes") {
-    CHECK_EQ(cdiagram::catalogue().size(), 23u);
+TEST_CASE("ckdocs renders all 24 types in both colour schemes") {
+    CHECK_EQ(cdiagram::catalogue().size(), 24u);
     std::set<cdiagram::DiagramType> types;
     for (const auto& entry : cdiagram::catalogue()) {
         types.insert(entry.type);
@@ -25,7 +25,7 @@ TEST_CASE("ckdocs renders all 23 types in both colour schemes") {
             CHECK_EQ(result.dark_svg, ckgit::renderMermaid(source).dark_svg);
         }
     }
-    CHECK_EQ(types.size(), 23u);
+    CHECK_EQ(types.size(), 24u);
 }
 
 TEST_CASE("ckdocs preserves parser diagnostics and enforces input bounds") {

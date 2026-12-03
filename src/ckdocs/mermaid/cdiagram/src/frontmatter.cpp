@@ -40,8 +40,16 @@ FrontMatter::FrontMatter(std::string_view source, const RenderOptions& options,
 
 const cworks::YamlNode* FrontMatter::entry(std::string_view key) const {
     const cworks::YamlNode* config = root_.find("config");
-    const cworks::YamlNode* section = config ? config->find(section_) : nullptr;
-    return section ? section->find(std::string(key)) : nullptr;
+    const cworks::YamlNode* node = config ? config->find(section_) : nullptr;
+    // A dotted key walks nested blocks: `xAxis.scale` is the `scale` entry
+    // of the `xAxis:` block. Mermaid's own keys never contain a dot.
+    while (node != nullptr) {
+        const std::size_t dot = key.find('.');
+        node = node->find(std::string(key.substr(0, dot)));
+        if (dot == std::string_view::npos) return node;
+        key.remove_prefix(dot + 1);
+    }
+    return nullptr;
 }
 
 std::optional<std::string> FrontMatter::text(std::string_view key) const {

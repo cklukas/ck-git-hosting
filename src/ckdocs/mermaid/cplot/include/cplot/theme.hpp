@@ -90,7 +90,7 @@ public:
     double title_font_size_ = 15.0;
     double subtitle_font_size_ = 13.0;
     double axis_label_font_size_ = 12.0;
-    double tick_font_size_ = 10.5;
+    double tick_font_size_ = 11.5;
     double legend_font_size_ = 11.0;
 
     // -- lines and spacing -------------------------------------------------

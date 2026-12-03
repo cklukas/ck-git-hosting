@@ -183,6 +183,15 @@ Figure& Figure::gauge(GaugeChart chart) {
     return *this;
 }
 
+Figure& Figure::table_heatmap(TableHeatmapChart chart) {
+    if (rows_ != 1 || cols_ != 1 || x_extent_.shared() || y_extent_.shared() ||
+        !cells_.front()->series_list().empty())
+        throw Error(cworks::unsupported(
+            "a table heatmap cannot be combined with axes or subplots"));
+    structured_chart_ = std::move(chart);
+    return *this;
+}
+
 Figure& Figure::subplots(int rows, int cols) {
     if (has_structured_chart())
         throw Error(
@@ -247,6 +256,12 @@ Scene Figure::build_scene() const {
                                   "the gauge chart", diagnostics);
             cworks::Limits::check(figure_points, limits_.figure_points, "marks",
                                   "the gauge chart", diagnostics);
+        } else if (const auto* table = std::get_if<TableHeatmapChart>(&structured_chart_)) {
+            figure_points = table->mark_count();
+            cworks::Limits::check(figure_points, limits_.series_points, "marks",
+                                  "the table heatmap", diagnostics);
+            cworks::Limits::check(figure_points, limits_.figure_points, "marks",
+                                  "the table heatmap", diagnostics);
         } else for (const auto& cell : cells_) {
             for (const auto& series : cell->series_list()) {
                 ++ordinal;

@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "color.hpp"
 
@@ -18,8 +19,16 @@ enum class Colormap {
     Blues,
     Reds,
     Greys,
+    /// ColorBrewer's YlGnBu: light yellow through green to dark blue.
+    /// Sequential, colour-blind safe and legible in grey-scale print.
+    YlGnBu,
     RedBlue,
 };
+
+/// Every colormap, in declaration order — the list a consumer offers, names
+/// with colormap_name() and suggests from, so it never keeps a copy of the
+/// enumeration that could fall behind it.
+const std::vector<Colormap>& colormaps();
 
 Colormap colormap_from_name(const std::string& name);
 std::string colormap_name(Colormap map);

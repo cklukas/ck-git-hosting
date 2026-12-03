@@ -53,6 +53,7 @@ enum class DiagramType {
     Sankey,      ///< `sankey-beta` — weighted flow
     Architecture, ///< `architecture-beta` — cloud/service architecture
     ZenUml,      ///< `zenuml` — method-call sequence DSL
+    Heatmap,     ///< `heatmap-beta` — table of values coloured by value
     Unknown,     ///< the leading keyword matched nothing — always last
 };
 

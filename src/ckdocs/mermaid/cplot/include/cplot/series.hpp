@@ -169,6 +169,64 @@ struct ErrorData {
     }
 };
 
+/// Per-point text labels for the point-based series (line, step, scatter).
+///
+/// The panel places the labels of all its series together after every mark
+/// is drawn: each label takes one of eight positions around its point,
+/// chosen so that labels keep clear of markers, of each other and of the
+/// plot edge. A label that finds no clear position is left out, so a dense
+/// chart stays legible; a required label is drawn regardless, at the best
+/// position found. Placement is deterministic and bounded in work.
+template <class Derived>
+class PointLabelOptions {
+public:
+    /// Label each point with its own value, formatted as tick values are
+    /// (detail::format_tick_value). False removes all point labels.
+    Derived& point_labels(bool value = true) {
+        point_labels_ = value;
+        if (!value) {
+            point_label_names_.clear();
+            required_point_labels_.clear();
+        }
+        return self();
+    }
+    /// Label each point with its own text instead of its value; one entry
+    /// per point, and an empty entry leaves that point unlabelled.
+    Derived& point_labels(std::vector<std::string> names) {
+        check_length(names.size(), "point_labels names");
+        point_label_names_ = std::move(names);
+        point_labels_ = true;
+        return self();
+    }
+    /// Mark the labels that must show even where they cannot be placed
+    /// clear of other labels and markers; one flag per point.
+    Derived& required_point_labels(std::vector<bool> required) {
+        check_length(required.size(), "required_point_labels");
+        required_point_labels_ = std::move(required);
+        return self();
+    }
+
+    bool has_point_labels() const { return point_labels_; }
+    const std::vector<std::string>& point_label_names() const { return point_label_names_; }
+    const std::vector<bool>& required_point_label_flags() const { return required_point_labels_; }
+
+protected:
+    /// The text of point `index`, or its value when no names were given.
+    std::string point_label_text(std::size_t index, double value) const;
+    bool point_label_required(std::size_t index) const {
+        return index < required_point_labels_.size() && required_point_labels_[index];
+    }
+
+    bool point_labels_ = false;
+    std::vector<std::string> point_label_names_;
+    std::vector<bool> required_point_labels_;
+
+private:
+    void check_length(std::size_t count, const char* what) const;
+    Derived& self() { return static_cast<Derived&>(*this); }
+    const Derived& self() const { return static_cast<const Derived&>(*this); }
+};
+
 /// Rule for choosing a histogram's bin count automatically when neither an
 /// explicit bin count nor a bin width is given. Sqrt (ceil(sqrt(n))) is the
 /// default: for a sample size around 100 it lands at 10 bins, matching this
@@ -201,6 +259,14 @@ struct Extent {
 
 namespace detail {
 
+/// One point label a series asks the panel to place beside its data point.
+struct PointLabelRequest {
+    std::string text;
+    Point anchor;          ///< the data point, in pixels
+    double clearance = 0;  ///< marker extent around the anchor the text keeps off
+    bool required = false; ///< drawn even where no clear position exists
+};
+
 /// Everything a series needs to turn data into scene items.
 struct GeomContext {
     const Scale& x;
@@ -218,6 +284,16 @@ struct GeomContext {
     bool pie_callout_labels = false; ///< pie: labels are drawn outside via
                                      ///< leaders (layout owns them); suppress
                                      ///< the inside-slice labels
+    /// Point labels the series asks for. The panel places every series'
+    /// labels together once all marks exist, so a label can keep clear of
+    /// markers and labels drawn by other series too. Null where the panel
+    /// has no point-label pass (polar and part-to-whole panels).
+    std::vector<PointLabelRequest>* point_labels = nullptr;
+    /// Bounds of every data marker drawn, which point labels must not cover.
+    std::vector<RectF>* marker_bounds = nullptr;
+    /// Small boxes along every data line drawn: point labels avoid them
+    /// where they can, but a label is not left out for crossing a line.
+    std::vector<RectF>* stroke_bounds = nullptr;
 };
 
 } // namespace detail
@@ -276,6 +352,9 @@ public:
     virtual std::vector<std::string> y_category_names() const { return category_names(); }
     /// Marker drawn in the legend swatch; Marker::None means a line/box swatch.
     virtual Marker legend_marker() const { return Marker::None; }
+    /// True when the series asks the panel to place point labels, which then
+    /// learns where every data line runs so the labels can keep off them.
+    virtual bool requests_point_labels() const { return false; }
     virtual bool legend_filled() const { return false; }
     /// Coordinate system this series draws in (Cartesian by default).
     virtual CoordinateSystem coordinate_system() const { return CoordinateSystem::Cartesian; }
@@ -360,7 +439,7 @@ private:
 
 // ---------------------------------------------------------------------------
 
-class LineSeries : public SeriesBase<LineSeries> {
+class LineSeries : public SeriesBase<LineSeries>, public PointLabelOptions<LineSeries> {
 public:
     LineSeries() = default;
     LineSeries(std::span<const double> x, std::span<const double> y);
@@ -431,22 +510,12 @@ public:
     /// Explicit override for the trendline legend text; implies
     /// trend_label(true).
     LineSeries& trend_label_text(std::string text);
-    /// Label each point with its own y-value, formatted the same way as
-    /// bar/funnel/waterfall's value_labels() (detail::format_tick_value).
-    /// Placement is a fixed pixel offset above-and-right of the point --
-    /// deterministic by design; this engine never does force-directed or
-    /// iterative label placement, so labels may overlap on dense data.
-    LineSeries& point_labels(bool value = true);
-    /// Label each point from a separate name/annotation column instead of
-    /// its y-value (e.g. per-point identifiers). Must match the series
-    /// length.
-    LineSeries& point_labels(std::vector<std::string> names);
-
     Extent extent() const override;
     void build_geometry(const detail::GeomContext& ctx,
                         std::vector<SceneItem>& out) const override;
     std::size_t point_count() const override { return x_.size(); }
     Marker legend_marker() const override { return marker_; }
+    bool requests_point_labels() const override { return point_labels_; }
     bool wants_category_x() const override { return !categories_.empty() && !horizontal_; }
     bool wants_category_y() const override { return !categories_.empty() && horizontal_; }
     std::vector<std::string> category_names() const override { return categories_; }
@@ -476,11 +545,10 @@ protected:
     int fit_degree_ = 2; ///< meaningful only for FitKind::Polynomial
     std::optional<Color> trend_color_;
     TrendlineLabel trend_label_;
-    bool point_labels_ = false;
-    std::vector<std::string> point_label_names_;
 };
 
-class ScatterSeries : public SeriesBase<ScatterSeries> {
+class ScatterSeries : public SeriesBase<ScatterSeries>,
+                      public PointLabelOptions<ScatterSeries> {
 public:
     ScatterSeries() = default;
     ScatterSeries(std::span<const double> x, std::span<const double> y);
@@ -536,19 +604,12 @@ public:
     ScatterSeries& missing_color(Color color);
     /// Draw a colorbar legend for the color-by scale.
     ScatterSeries& colorbar(bool value = true);
-    /// Label each point with its own y-value (detail::format_tick_value),
-    /// placed at a fixed pixel offset above-and-right of the marker --
-    /// deterministic; no force-directed or iterative collision avoidance.
-    ScatterSeries& point_labels(bool value = true);
-    /// Label each point from a separate name/annotation column instead of
-    /// its y-value. Must match the series length.
-    ScatterSeries& point_labels(std::vector<std::string> names);
-
     Extent extent() const override;
     void build_geometry(const detail::GeomContext& ctx,
                         std::vector<SceneItem>& out) const override;
     std::size_t point_count() const override { return x_.size(); }
     Marker legend_marker() const override { return marker_; }
+    bool requests_point_labels() const override { return point_labels_; }
     bool legend_filled() const override { return true; }
     bool colorbar_enabled() const override { return color_.colorbar && color_.active(); }
     const ColorScale* colorbar_scale() const override {
@@ -573,8 +634,6 @@ private:
     std::optional<Color> trend_color_;
     TrendlineLabel trend_label_;
     ColorEncoding color_;
-    bool point_labels_ = false;
-    std::vector<std::string> point_label_names_;
 };
 
 class BarSeries : public SeriesBase<BarSeries> {
@@ -1176,7 +1235,7 @@ private:
     bool show_median_ = true;
 };
 
-class StepSeries : public SeriesBase<StepSeries> {
+class StepSeries : public SeriesBase<StepSeries>, public PointLabelOptions<StepSeries> {
 public:
     StepSeries() = default;
     StepSeries(std::span<const double> x, std::span<const double> y,
@@ -1184,15 +1243,26 @@ public:
 
     StepSeries& set_data(std::span<const double> x, std::span<const double> y);
     StepSeries& mode(StepMode m);
+    /// Draw a marker at every data point (the corners where a value is
+    /// defined); Marker::None, the default, draws the staircase alone.
+    StepSeries& marker(Marker m, double size = 3.0);
+    /// Asymmetric custom amounts: separate below/above magnitudes.
+    StepSeries& y_error(std::span<const double> lower, std::span<const double> upper);
+    const ErrorData& y_error_data() const { return err_y_; }
 
     Extent extent() const override;
     void build_geometry(const detail::GeomContext& ctx,
                         std::vector<SceneItem>& out) const override;
     std::size_t point_count() const override { return x_.size(); }
+    Marker legend_marker() const override { return marker_; }
+    bool requests_point_labels() const override { return point_labels_; }
 
 private:
     std::vector<double> x_, y_;
+    ErrorData err_y_;
     StepMode mode_ = StepMode::Post;
+    Marker marker_ = Marker::None;
+    double marker_size_ = 3.0;
 };
 
 class HeatmapSeries : public SeriesBase<HeatmapSeries> {

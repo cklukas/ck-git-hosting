@@ -35,6 +35,15 @@ Color sample_stops(const std::array<Stop, N>& stops, double t) {
 
 } // namespace
 
+const std::vector<Colormap>& colormaps() {
+    static const std::vector<Colormap> all = {
+        Colormap::Viridis, Colormap::Cividis, Colormap::Magma, Colormap::Plasma,
+        Colormap::Blues,   Colormap::Reds,    Colormap::Greys, Colormap::YlGnBu,
+        Colormap::RedBlue,
+    };
+    return all;
+}
+
 Colormap colormap_from_name(const std::string& name) {
     if (name == "viridis") return Colormap::Viridis;
     if (name == "cividis") return Colormap::Cividis;
@@ -43,6 +52,7 @@ Colormap colormap_from_name(const std::string& name) {
     if (name == "blues") return Colormap::Blues;
     if (name == "reds") return Colormap::Reds;
     if (name == "greys" || name == "grays") return Colormap::Greys;
+    if (name == "ylgnbu") return Colormap::YlGnBu;
     if (name == "red_blue" || name == "red-blue" || name == "rdbu") return Colormap::RedBlue;
     cworks::AppError e = cworks::object_not_found("colormap", name);
     e.summary = "unknown colormap: " + name;
@@ -58,6 +68,7 @@ std::string colormap_name(Colormap map) {
     case Colormap::Blues: return "blues";
     case Colormap::Reds: return "reds";
     case Colormap::Greys: return "greys";
+    case Colormap::YlGnBu: return "ylgnbu";
     case Colormap::RedBlue: return "red_blue";
     }
     return "viridis";
@@ -110,6 +121,18 @@ Color sample_colormap(Colormap map, double t) {
         {0.70, Color::rgb(0x737373)},
         {1.00, Color::rgb(0x111111)},
     }};
+    // ColorBrewer YlGnBu, nine classes at even steps.
+    static constexpr std::array<Stop, 9> ylgnbu{{
+        {0.000, Color::rgb(0xFFFFD9)},
+        {0.125, Color::rgb(0xEDF8B1)},
+        {0.250, Color::rgb(0xC7E9B4)},
+        {0.375, Color::rgb(0x7FCDBB)},
+        {0.500, Color::rgb(0x41B6C4)},
+        {0.625, Color::rgb(0x1D91C0)},
+        {0.750, Color::rgb(0x225EA8)},
+        {0.875, Color::rgb(0x253494)},
+        {1.000, Color::rgb(0x081D58)},
+    }};
     static constexpr std::array<Stop, 3> red_blue{{
         {0.00, Color::rgb(0xB2182B)},
         {0.50, Color::rgb(0xF7F7F7)},
@@ -124,6 +147,7 @@ Color sample_colormap(Colormap map, double t) {
     case Colormap::Blues: return sample_stops(blues, t);
     case Colormap::Reds: return sample_stops(reds, t);
     case Colormap::Greys: return sample_stops(greys, t);
+    case Colormap::YlGnBu: return sample_stops(ylgnbu, t);
     case Colormap::RedBlue: return sample_stops(red_blue, t);
     }
     return sample_stops(viridis, t);

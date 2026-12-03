@@ -118,6 +118,7 @@ public:
     Figure& quadrant(QuadrantChart chart);
     Figure& calendar(CalendarChart chart);
     Figure& gauge(GaugeChart chart);
+    Figure& table_heatmap(TableHeatmapChart chart);
     bool has_structured_chart() const noexcept {
         return !std::holds_alternative<std::monostate>(structured_chart_);
     }
@@ -189,7 +190,7 @@ private:
     mutable detail::AtomicOnceFlag limit_warnings_printed_;
     std::vector<std::unique_ptr<Axes>> cells_;
     std::variant<std::monostate, SankeyChart, TreemapChart, QuadrantChart, CalendarChart,
-                GaugeChart>
+                GaugeChart, TableHeatmapChart>
         structured_chart_;
 };
 

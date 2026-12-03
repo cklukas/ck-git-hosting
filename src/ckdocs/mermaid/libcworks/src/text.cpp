@@ -121,6 +121,15 @@ std::string closest_match(const std::string& needle,
     return best ? *best : std::string{};
 }
 
+std::string joined(const std::vector<std::string>& names, std::string_view separator) {
+    std::string out;
+    for (const std::string& name : names) {
+        if (!out.empty()) out += separator;
+        out += name;
+    }
+    return out;
+}
+
 std::string trim(const std::string& text) {
     std::size_t a = 0, b = text.size();
     while (a < b && (text[a] == ' ' || text[a] == '\t' || text[a] == '\r')) ++a;

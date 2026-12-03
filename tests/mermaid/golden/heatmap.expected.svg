@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="573" height="228" viewBox="0 0 573 228">
+  <title>Share of the best result per task</title>
+  <metadata>cdiagram</metadata>
+  <rect x="112.93" y="117.75" width="39" height="16" fill="#0A1F5D"/>
+  <text x="132.43" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">99%</text>
+  <rect x="152.93" y="117.75" width="39" height="16" fill="#253695"/>
+  <text x="172.43" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">87%</text>
+  <rect x="192.93" y="117.75" width="39" height="16" fill="#0F2366"/>
+  <text x="212.43" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">97%</text>
+  <rect x="232.93" y="117.75" width="39" height="16" fill="#FFFFFF"/>
+  <line x1="232.93" y1="120.25" x2="235.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="232.93" y1="125.25" x2="240.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="232.93" y1="130.25" x2="245.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="234.43" y1="133.75" x2="250.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="239.43" y1="133.75" x2="255.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="244.43" y1="133.75" x2="260.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="249.43" y1="133.75" x2="265.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="254.43" y1="133.75" x2="270.43" y2="117.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="259.43" y1="133.75" x2="271.93" y2="121.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="264.43" y1="133.75" x2="271.93" y2="126.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="269.43" y1="133.75" x2="271.93" y2="131.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <rect x="282.93" y="117.75" width="39" height="16" fill="#2257A5"/>
+  <text x="302.43" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">77%</text>
+  <rect x="112.93" y="134.75" width="39" height="16" fill="#0A1F5D"/>
+  <text x="132.43" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">99%</text>
+  <rect x="153.43" y="135.25" width="38" height="15" fill="none" stroke="#000000" stroke-opacity="0.32" stroke-width="1"/>
+  <rect x="192.93" y="134.75" width="39" height="16" fill="#1E87BB"/>
+  <text x="212.43" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">65%</text>
+  <rect x="232.93" y="134.75" width="39" height="16" fill="#081D58"/>
+  <text x="252.43" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" text-anchor="middle">100%</text>
+  <rect x="282.93" y="134.75" width="39" height="16" fill="#2262AA"/>
+  <text x="302.43" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">74%</text>
+  <rect x="112.93" y="151.75" width="39" height="16" fill="#EEF8B3"/>
+  <text x="132.43" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" text-anchor="middle">12%</text>
+  <rect x="152.93" y="151.75" width="39" height="16" fill="#F8FCC9"/>
+  <text x="172.43" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" text-anchor="middle">5%</text>
+  <rect x="192.93" y="151.75" width="39" height="16" fill="#6EC7BE"/>
+  <text x="212.43" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" text-anchor="middle">41%</text>
+  <rect x="232.93" y="151.75" width="39" height="16" fill="#99D7B8"/>
+  <text x="252.43" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" text-anchor="middle">33%</text>
+  <rect x="282.93" y="151.75" width="39" height="16" fill="#D3EEB3"/>
+  <text x="302.43" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#262626" text-anchor="middle">21%</text>
+  <rect x="366.8" y="182.25" width="28" height="11" fill="#FFFFFF"/>
+  <line x1="366.8" y1="184.75" x2="369.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="366.8" y1="189.75" x2="374.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="368.3" y1="193.25" x2="379.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="373.3" y1="193.25" x2="384.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="378.3" y1="193.25" x2="389.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="383.3" y1="193.25" x2="394.3" y2="182.25" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="388.3" y1="193.25" x2="394.8" y2="186.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <line x1="393.3" y1="193.25" x2="394.8" y2="191.75" fill="none" stroke="#595959" stroke-width="1"/>
+  <rect x="452.78" y="182.75" width="27" height="10" fill="none" stroke="#000000" stroke-opacity="0.32" stroke-width="1"/>
+  <text x="286.5" y="27.1" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#262626" text-anchor="middle">Share of the best result per task</text>
+  <text x="132.43" y="115.01" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" transform="rotate(-45 132.43 112.25)">parse_numbers</text>
+  <text x="172.43" y="115.01" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" transform="rotate(-45 172.43 112.25)">sort_records</text>
+  <text x="212.43" y="115.01" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" transform="rotate(-45 212.43 112.25)">pack_circles</text>
+  <text x="252.43" y="115.01" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626" transform="rotate(-45 252.43 112.25)">route_tour</text>
+  <text x="302.43" y="115.01" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#262626" transform="rotate(-45 302.43 112.25)">overall</text>
+  <text x="22.39" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="end">1</text>
+  <text x="28.39" y="128.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">model-a (fast)</text>
+  <text x="22.39" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="end">2</text>
+  <text x="28.39" y="145.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">model-b</text>
+  <text x="22.39" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="end">3</text>
+  <text x="28.39" y="162.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">model-c (think)</text>
+  <text x="16" y="190.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">Share of the best result:</text>
+  <rect x="148.1" y="182.25" width="4.25" height="11" fill="#FEFED6"/>
+  <rect x="151.85" y="182.25" width="4.25" height="11" fill="#FBFDCF"/>
+  <rect x="155.6" y="182.25" width="4.25" height="11" fill="#F8FCC8"/>
+  <rect x="159.35" y="182.25" width="4.25" height="11" fill="#F5FBC2"/>
+  <rect x="163.1" y="182.25" width="4.25" height="11" fill="#F2FABB"/>
+  <rect x="166.85" y="182.25" width="4.25" height="11" fill="#EFF9B4"/>
+  <rect x="170.6" y="182.25" width="4.25" height="11" fill="#EAF7B1"/>
+  <rect x="174.35" y="182.25" width="4.25" height="11" fill="#E4F4B2"/>
+  <rect x="178.1" y="182.25" width="4.25" height="11" fill="#DDF2B2"/>
+  <rect x="181.85" y="182.25" width="4.25" height="11" fill="#D7EFB3"/>
+  <rect x="185.6" y="182.25" width="4.25" height="11" fill="#D1EDB3"/>
+  <rect x="189.35" y="182.25" width="4.25" height="11" fill="#CAEAB4"/>
+  <rect x="193.1" y="182.25" width="4.25" height="11" fill="#C1E7B5"/>
+  <rect x="196.85" y="182.25" width="4.25" height="11" fill="#B5E2B6"/>
+  <rect x="200.6" y="182.25" width="4.25" height="11" fill="#A9DDB7"/>
+  <rect x="204.35" y="182.25" width="4.25" height="11" fill="#9DD9B8"/>
+  <rect x="208.1" y="182.25" width="4.25" height="11" fill="#91D4B9"/>
+  <rect x="211.85" y="182.25" width="4.25" height="11" fill="#85CFBA"/>
+  <rect x="215.6" y="182.25" width="4.25" height="11" fill="#7ACBBC"/>
+  <rect x="219.35" y="182.25" width="4.25" height="11" fill="#70C7BD"/>
+  <rect x="223.1" y="182.25" width="4.25" height="11" fill="#65C3BF"/>
+  <rect x="226.85" y="182.25" width="4.25" height="11" fill="#5BC0C0"/>
+  <rect x="230.6" y="182.25" width="4.25" height="11" fill="#51BCC2"/>
+  <rect x="234.35" y="182.25" width="4.25" height="11" fill="#46B8C3"/>
+  <rect x="238.1" y="182.25" width="4.25" height="11" fill="#3EB3C4"/>
+  <rect x="241.85" y="182.25" width="4.25" height="11" fill="#38ADC3"/>
+  <rect x="245.6" y="182.25" width="4.25" height="11" fill="#32A7C2"/>
+  <rect x="249.35" y="182.25" width="4.25" height="11" fill="#2CA0C2"/>
+  <rect x="253.1" y="182.25" width="4.25" height="11" fill="#269AC1"/>
+  <rect x="256.85" y="182.25" width="4.25" height="11" fill="#2094C0"/>
+  <rect x="260.6" y="182.25" width="4.25" height="11" fill="#1D8DBE"/>
+  <rect x="264.35" y="182.25" width="4.25" height="11" fill="#1E84BA"/>
+  <rect x="268.1" y="182.25" width="4.25" height="11" fill="#1F7CB6"/>
+  <rect x="271.85" y="182.25" width="4.25" height="11" fill="#2073B2"/>
+  <rect x="275.6" y="182.25" width="4.25" height="11" fill="#216BAE"/>
+  <rect x="279.35" y="182.25" width="4.25" height="11" fill="#2262AA"/>
+  <rect x="283.1" y="182.25" width="4.25" height="11" fill="#225AA6"/>
+  <rect x="286.85" y="182.25" width="4.25" height="11" fill="#2354A3"/>
+  <rect x="290.6" y="182.25" width="4.25" height="11" fill="#234DA0"/>
+  <rect x="294.35" y="182.25" width="4.25" height="11" fill="#24459C"/>
+  <rect x="298.1" y="182.25" width="4.25" height="11" fill="#243F99"/>
+  <rect x="301.85" y="182.25" width="4.25" height="11" fill="#253896"/>
+  <rect x="305.6" y="182.25" width="4.25" height="11" fill="#23328F"/>
+  <rect x="309.35" y="182.25" width="4.25" height="11" fill="#1E2E85"/>
+  <rect x="313.1" y="182.25" width="4.25" height="11" fill="#192A7B"/>
+  <rect x="316.85" y="182.25" width="4.25" height="11" fill="#142771"/>
+  <rect x="320.6" y="182.25" width="4.25" height="11" fill="#0F2367"/>
+  <rect x="324.35" y="182.25" width="3.75" height="11" fill="#0A1F5D"/>
+  <rect x="148.1" y="182.25" width="180" height="11" fill="none" stroke="#000000" stroke-opacity="0.32" stroke-width="1"/>
+  <line x1="148.1" y1="193.25" x2="148.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="148.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">0%</text>
+  <line x1="184.1" y1="193.25" x2="184.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="184.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">20%</text>
+  <line x1="220.1" y1="193.25" x2="220.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="220.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">40%</text>
+  <line x1="256.1" y1="193.25" x2="256.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="256.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">60%</text>
+  <line x1="292.1" y1="193.25" x2="292.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="292.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">80%</text>
+  <line x1="328.1" y1="193.25" x2="328.1" y2="196.25" fill="none" stroke="#33333A" stroke-width="1"/>
+  <text x="328.1" y="205.76" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#595959" text-anchor="middle">100%</text>
+  <text x="400.8" y="190.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">failed</text>
+  <text x="486.28" y="190.51" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#262626">not measured</text>
+</svg>

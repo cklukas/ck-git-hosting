@@ -16,6 +16,7 @@
 
 #include "color.hpp"
 #include "colormap.hpp"
+#include "theme.hpp"
 
 namespace cplot {
 
@@ -211,5 +212,96 @@ struct GaugeChart {
     std::size_t mark_count() const noexcept { return gauges.size(); }
 };
 
+
+/// What one cell of a table heatmap holds.
+enum class TableHeatmapCellState {
+    Empty,  ///< nothing was measured: an outlined, unfilled cell
+    Value,  ///< a measured value, filled from the colour scale
+    Failed, ///< a measurement was attempted and failed: a hatched cell
+};
+
+struct TableHeatmapCell {
+    TableHeatmapCellState state = TableHeatmapCellState::Empty;
+    double value = 0.0; ///< meaningful only for TableHeatmapCellState::Value
+
+    static TableHeatmapCell empty() { return {}; }
+    static TableHeatmapCell measured(double value) {
+        return {TableHeatmapCellState::Value, value};
+    }
+    static TableHeatmapCell failed() { return {TableHeatmapCellState::Failed, 0.0}; }
+};
+
+/// How a value is written inside its cell and on the legend's ticks.
+enum class TableHeatmapValueStyle {
+    Number,  ///< the value itself
+    Percent, ///< the value as a fraction, times 100 with a '%' sign (0.42 -> 42%)
+};
+
+struct TableHeatmapValueFormat {
+    TableHeatmapValueStyle style = TableHeatmapValueStyle::Number;
+    /// Digits after the decimal point, 0 to 6. Unset: the shortest form for
+    /// Number, whole percent for Percent.
+    std::optional<int> decimals;
+};
+
+/// One row: an optional prefix (a rank, say) in a column of its own, the row
+/// label, one cell per column and, when the chart has a summary column, the
+/// row's summary cell.
+struct TableHeatmapRow {
+    std::string prefix;
+    std::string label;
+    std::vector<TableHeatmapCell> cells;
+    TableHeatmapCell summary; ///< drawn only when the chart has a summary column
+    /// Optional caller-owned native hit identity for the row; zero omits it.
+    std::uint64_t hit_id = 0;
+};
+
+/// A colour scale over ColorBrewer's YlGnBu, the table heatmap's default.
+inline ColorScale ylgnbu_scale() {
+    ColorScale scale;
+    scale.colormap = Colormap::YlGnBu;
+    return scale;
+}
+
+/// A heatmap laid out as a table: labelled rows against labelled columns,
+/// one coloured cell each, with the value written inside. Cells may be
+/// empty (not measured) or failed (hatched), a summary column may stand
+/// apart after a gap, and a legend shows the colour scale with ticks beside
+/// samples of the failed and empty cells that occur.
+///
+/// The chart sizes itself from its content (table_heatmap_size): rows are a
+/// fixed height derived from the tick font, columns share the width of the
+/// widest value, and column headers turn 45 degrees when they are wider than
+/// a cell. A figure larger than that size centres the table.
+struct TableHeatmapChart {
+    std::string title;
+    std::vector<std::string> columns;
+    /// Header of the summary column; empty for none.
+    std::string summary_column;
+    std::vector<TableHeatmapRow> rows;
+    /// Maps values to fills. The default, YlGnBu, is sequential and colour-
+    /// blind safe; minimum and maximum fix the domain, which otherwise spans
+    /// the measured values.
+    ColorScale color_scale = ylgnbu_scale();
+    TableHeatmapValueFormat value_format;
+    bool show_values = true; ///< write each value inside its cell
+    bool legend = true;
+    std::string legend_title;                  ///< text before the gradient; empty for none
+    std::string failed_label = "failed";       ///< legend text of the hatched sample
+    std::string empty_label = "not measured";  ///< legend text of the empty sample
+
+    std::size_t mark_count() const noexcept;
+};
+
+/// The canvas a table heatmap needs in `theme`, in pixels, title and legend
+/// included. Validates the chart as rendering does.
+struct TableHeatmapSize {
+    double width = 0.0;
+    double height = 0.0;
+};
+TableHeatmapSize table_heatmap_size(const TableHeatmapChart& chart, const Theme& theme);
+
+/// The text a value takes in a table heatmap's cells and legend.
+std::string format_table_heatmap_value(double value, const TableHeatmapValueFormat& format);
 
 } // namespace cplot

@@ -184,6 +184,10 @@ cplot::Theme chart_theme_for(const RenderOptions& options) {
     theme.muted_text_color = style.muted;
     theme.axis_color = style.edge;
     theme.grid_color = style.grid;
+    // A legend box sits over the plot or beside it and carries text in the
+    // mode's text colour, so its backdrop and frame follow the mode as well.
+    theme.legend_background = style.label_mask.with_alpha(0.85);
+    theme.legend_border = style.text.with_alpha(0.15);
     theme.palette = style.palette;
     return theme;
 }

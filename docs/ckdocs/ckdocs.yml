@@ -59,6 +59,7 @@ nav:
           - docs/ckdocs/diagrams/quadrant-chart.md
           - docs/ckdocs/diagrams/sankey-diagram.md
           - docs/ckdocs/diagrams/treemap.md
+          - docs/ckdocs/diagrams/heatmap.md
       - title: Planning and history
         pages:
           - docs/ckdocs/diagrams/gantt-chart.md

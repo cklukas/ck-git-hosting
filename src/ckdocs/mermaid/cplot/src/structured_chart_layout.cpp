@@ -24,7 +24,6 @@
 #include "cplot/ticks.hpp"
 
 namespace cplot::detail {
-namespace {
 
 Scene base_scene(const Figure& fig, const std::string& chart_title) {
     Scene scene;
@@ -49,6 +48,8 @@ Scene base_scene(const Figure& fig, const std::string& chart_title) {
     // filled by the caller and become the scene's content there.
     return scene;
 }
+
+namespace {
 
 Color chart_color(const Theme& theme, std::size_t index) {
     return theme.palette.empty() ? colors::black : theme.series_color(index);

@@ -38,4 +38,5 @@ cplot::Scene build_c4(std::string_view source, const RenderOptions& options);
 cplot::Scene build_sankey(std::string_view source, const RenderOptions& options);
 cplot::Scene build_architecture(std::string_view source, const RenderOptions& options);
 cplot::Scene build_zenuml(std::string_view source, const RenderOptions& options);
+cplot::Scene build_heatmap(std::string_view source, const RenderOptions& options);
 } // namespace cdiagram::detail

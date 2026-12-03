@@ -27,6 +27,14 @@ Scene build_scene(const Figure& fig, const TreemapChart& chart);
 Scene build_scene(const Figure& fig, const QuadrantChart& chart);
 Scene build_scene(const Figure& fig, const CalendarChart& chart);
 Scene build_scene(const Figure& fig, const GaugeChart& chart);
+Scene build_scene(const Figure& fig, const TableHeatmapChart& chart);
+/// The empty canvas every structured chart draws on: size, background and
+/// metadata from the figure, titled `chart_title` unless the figure names one.
+Scene base_scene(const Figure& fig, const std::string& chart_title);
+/// Draw a data marker of `size` (its half-extent for a circle or square)
+/// centred on `p`; the shared drawing of series markers and legend swatches.
+void emit_marker(std::vector<SceneItem>& out, Marker marker, Point p, double size, Color color,
+                 double stroke_width);
 
 /// The paint layers a chart panel is assembled from, and the rectangle its
 /// data marks are cut to.

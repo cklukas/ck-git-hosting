@@ -38,7 +38,8 @@ public:
     /// The optional `linkTarget:` for `link` (e.g. `_blank`). Empty when absent.
     const std::string& link_target() const { return link_target_; }
 
-    /// config.<section>.<key> as text / number / boolean. Absent keys
+    /// config.<section>.<key> as text / number / boolean. A dotted key
+    /// names an entry of a nested block (`xAxis.scale`). Absent keys
     /// return nullopt silently (Mermaid ignores unknown keys the same
     /// way); present keys of the wrong shape are diagnosed and skipped.
     std::optional<std::string> text(std::string_view key) const;

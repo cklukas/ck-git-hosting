@@ -101,6 +101,8 @@ cplot::Scene dispatch(std::string_view source, const RenderOptions& options) {
         return detail::build_architecture(source, options);
     case DiagramType::ZenUml:
         return detail::build_zenuml(source, options);
+    case DiagramType::Heatmap:
+        return detail::build_heatmap(source, options);
     case DiagramType::Unknown:
         throw_unknown(source);
     default:

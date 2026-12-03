@@ -202,8 +202,9 @@ const std::vector<CatalogEntry>& entries() {
              {"pie"}),
         make(DiagramType::XyChart, DiagramFamily::Chart, "xychart",
              "xychart-beta", "XY chart",
-             "Bars and/or a line over category and value axes.",
-             "Revenue, counts, and trends over a small set of categories.",
+             "Bars, lines and point series over category or numeric axes.",
+             "Revenue, counts and trends over categories; one measure against "
+             "another as labelled points.",
              R"mmd(xychart-beta
     title "Monthly revenue"
     x-axis [Jan, Feb, Mar, Apr]
@@ -214,7 +215,7 @@ const std::vector<CatalogEntry>& entries() {
     title "Chart"
     x-axis [A, B, C]
     bar [3, 5, 4])mmd",
-             {"bar", "line"}),
+             {"bar", "line", "scatter", "step"}),
         make(DiagramType::Radar, DiagramFamily::Chart, "radar",
              "radar-beta", "Radar chart",
              "One polygon per series over shared radial axes.",
@@ -229,6 +230,22 @@ const std::vector<CatalogEntry>& entries() {
     axis a["A"], b["B"], c["C"]
     curve x["X"]{3, 5, 4})mmd",
              {"radar"}),
+        make(DiagramType::Heatmap, DiagramFamily::Chart, "heatmap",
+             "heatmap-beta", "Heatmap",
+             "A table of values, each cell coloured by its value, with an optional "
+             "summary column.",
+             "Many things measured against many criteria: scores, benchmark shares, "
+             "coverage.",
+             R"mmd(heatmap-beta
+    title "Share of the best result"
+    columns [parse, sort, pack, route]
+    summary "overall"
+    row "1" "model-a" [0.98, 0.91, 0.64, failed] [0.84]
+    row "2" "model-b" [0.80, 0.42, , 0.77] [0.66]
+    row "3" "model-c" [0.31, 0.12, 0.55, 0.20] [0.30])mmd",
+             R"mmd(heatmap-beta
+    columns [a, b]
+    row "x" [1, 2])mmd"),
         make(DiagramType::Quadrant, DiagramFamily::Chart, "quadrant",
              "quadrantChart", "Quadrant chart",
              "Points plotted in a 2x2 matrix with labelled axes and "

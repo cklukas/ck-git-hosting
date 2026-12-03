@@ -251,6 +251,13 @@ target_link_libraries(ckgit_docs PUBLIC ckgit_process ckgit_archive)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(ckdocs_mermaid PRIVATE -O2)
   endif()
+  # Byte-identical SVG on every architecture needs floating point without
+  # contraction (ARM fuses a*b+c into one FMA by default, x86 does not).
+  if(MSVC)
+    target_compile_options(ckdocs_mermaid PRIVATE /fp:strict)
+  else()
+    target_compile_options(ckdocs_mermaid PRIVATE -ffp-contract=off)
+  endif()
   target_link_libraries(ckdocs_mermaid PUBLIC ckgit_options)
   target_include_directories(ckdocs_mermaid PUBLIC src/ckdocs/mermaid/cdiagram/include
     src/ckdocs/mermaid/cplot/include src/ckdocs/mermaid/libcworks/include)

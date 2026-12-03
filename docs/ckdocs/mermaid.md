@@ -21,7 +21,8 @@ flowchart LR
 ```
 ````
 
-ckdocs supports **23 Mermaid diagram types**. Each example below includes
+ckdocs supports **23 Mermaid diagram types** and a heatmap of its own. Each
+example below includes
 complete, copyable source and the rendered diagram.
 Not every Mermaid.js directive is supported. Unsupported
 constructs produce diagnostics instead of disappearing silently. A fatal
@@ -29,9 +30,12 @@ rendering error leaves the escaped source visible. Reports name the page,
 diagram number, and parser line where available. A normal build exits `3`
 with warnings; `check` and `--strict` exit `1`.
 
-One construct goes beyond Mermaid: an XY chart series takes error bars from
-an `error` line below it. Standard Mermaid renderers reject a diagram that
-uses it; see [XY charts in depth](xy-charts.md).
+Some constructs go beyond Mermaid. XY charts take error bars, scatter series
+and point lists with labels, series options, logarithmic axes and a legend
+(see [XY charts in depth](xy-charts.md)), and `heatmap-beta` draws a table of
+values coloured by value (see [Heatmap](diagrams/heatmap.md)). They come from
+the CWorks renderer that ckdocs embeds; standard Mermaid renderers reject a
+diagram that uses them.
 
 Each diagram is limited to 64 KiB of source, 1024 lines, and 4 MiB per SVG.
 A page can contain 128 diagrams; a site can contain 1024 distinct diagrams.
@@ -71,6 +75,7 @@ Choose a diagram to view its source and result.
 - [Quadrant chart](diagrams/quadrant-chart.md)
 - [Sankey diagram](diagrams/sankey-diagram.md)
 - [Treemap](diagrams/treemap.md)
+- [Heatmap](diagrams/heatmap.md)
 
 ### Planning and history
 

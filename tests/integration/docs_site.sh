@@ -191,7 +191,7 @@ for gallery in "$site"/ckdocs/diagrams/*.html; do
   fi
   diagram_count=$((diagram_count + count))
 done
-[ "$diagram_count" -eq 23 ] || { echo "expected all 23 Mermaid example pages, got $diagram_count" >&2; exit 1; }
+[ "$diagram_count" -eq 24 ] || { echo "expected all 24 diagram example pages, got $diagram_count" >&2; exit 1; }
 for svg in "$site"/ckdocs/_ckdocs-mermaid/*.svg; do
   grep -q '<svg ' "$svg" || { echo "invalid generated SVG: $svg" >&2; exit 1; }
 done

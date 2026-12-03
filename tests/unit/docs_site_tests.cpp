@@ -483,7 +483,7 @@ void testThisRepository() {
         ++diagram_pages;
       }
     }
-    require(diagram_pages == 23, "all supported diagram examples appear in navigation");
+    require(diagram_pages == 24, "all supported diagram examples appear in navigation");
   }
 }
 

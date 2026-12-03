@@ -75,6 +75,47 @@ const std::vector<GoldenCase>& cases() {
          "  line [2, 2.2, 3, 2.6]\n"
          "  error [0.5, 0.5, 0.2, 0.3] [0.9, 0.4, 0.2, 0.3]\n"},
         // The same chart on its side: categories down y, first at the top.
+        // The point extensions: a log x axis, labelled scatter points (some
+        // required), a staircase through chosen points, series options and a
+        // legend below the plot.
+        {"xychart-scatter",
+         "---\n"
+         "config:\n"
+         "  xyChart:\n"
+         "    xAxis:\n"
+         "      scale: log\n"
+         "    showLegend: true\n"
+         "    legendPosition: bottom\n"
+         "---\n"
+         "xychart-beta\n"
+         "  title \"Quality against speed\"\n"
+         "  x-axis \"Tokens per second\" 3 --> 300\n"
+         "  y-axis \"Share of the best result (%)\" 0 --> 100\n"
+         "  scatter \"Others\" {color: \"#9aa0b8\"} [(8, 31, alpha), (15, 41, beta), "
+         "(22, 54, gamma), (40, 33, delta), (55, 20, epsilon), (90, 12, zeta), "
+         "(11, 48, eta), (30, 38, theta)]\n"
+         "  line {step: post, marker: none} [(4, 77), (9, 74), (25, 65), (150, 30), (250, 13)]\n"
+         "  scatter \"Pareto front\" {marker: diamond} [(4, 77, !\"model a\"), "
+         "(9, 74, !\"model b\"), (25, 65, !\"model c\"), (150, 30, !\"model d\"), "
+         "(250, 13, !\"model e\")]\n"},
+        // A table heatmap: prefixes, a rotated header row, percent values,
+        // failed and empty cells, a summary column and the legend.
+        {"heatmap",
+         "---\n"
+         "config:\n"
+         "  heatmap:\n"
+         "    valueFormat: percent\n"
+         "    min: 0\n"
+         "    max: 1\n"
+         "    legendTitle: \"Share of the best result:\"\n"
+         "---\n"
+         "heatmap-beta\n"
+         "  title \"Share of the best result per task\"\n"
+         "  columns [parse_numbers, sort_records, pack_circles, route_tour]\n"
+         "  summary \"overall\"\n"
+         "  row \"1\" \"model-a (fast)\" [0.99, 0.87, 0.97, failed] [0.77]\n"
+         "  row \"2\" \"model-b\" [0.99, , 0.65, 1.0] [0.74]\n"
+         "  row \"3\" \"model-c (think)\" [0.12, 0.05, 0.41, 0.33] [0.21]\n"},
         {"xychart-horizontal",
          "xychart-beta horizontal\n"
          "  title \"Quarterly revenue\"\n"
@@ -211,6 +252,21 @@ const std::vector<GoldenCase>& cases() {
 }
 
 } // namespace
+
+TEST_CASE("the chart extensions match their dark-mode goldens") {
+    // Light and dark differ in every text and grid colour, and in the cell
+    // text a heatmap picks for contrast, so each extension pins both.
+    for (const GoldenCase& c : cases()) {
+        const std::string name = c.name;
+        if (name != "xychart-scatter" && name != "heatmap") continue;
+        cdiagram::RenderOptions options;
+        options.mode = cdiagram::ThemeMode::Dark;
+        const std::string actual =
+            cplot::SvgRenderer().render(cdiagram::render(c.source, options));
+        CHECK_EQ(actual, cplot::SvgRenderer().render(cdiagram::render(c.source, options)));
+        CHECK_GOLDEN(name + "-dark", actual);
+    }
+}
 
 TEST_CASE("SVG output is valid and deterministic (byte-exact vs golden on unix)") {
     for (const GoldenCase& c : cases()) {

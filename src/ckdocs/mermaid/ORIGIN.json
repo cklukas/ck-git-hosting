@@ -523,7 +523,8 @@
     },
     "tests/mermaid/golden/pie.expected.svg": {
       "origin": "cdiagram/tests/golden/pie.expected.svg",
-      "sha256": "5d8b833c41f35811081d6bcb269c5d14fcbec44cdef33ba62afec529c18b994f"
+      "revision": "25a1f98ce161324e3555fead528ea1296e57286f",
+      "sha256": "9052dd6c3cc996617103419b8dfd126b5f997eebebc53b9d24b83a6061cf5b22"
     },
     "tests/mermaid/golden/sankey-energy.expected.svg": {
       "origin": "cdiagram/tests/golden/sankey-energy.expected.svg",
@@ -567,8 +568,8 @@
     },
     "tests/mermaid/test_golden_svg.cpp": {
       "origin": "cdiagram/tests/test_golden_svg.cpp",
-      "revision": "f6334767252cfafb7721b9422c97c4b329ce0ea7",
-      "sha256": "093bfc3fad8e6003bbf3aa74cb97e1b679c8a6d897b5cb23d924a56695981676",
+      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
+      "sha256": "19c29d00ea9e7734b249c8f61321b69eb96b153b40a3803530e9677983835ed9",
       "adapted": true
     },
     "tests/mermaid/test_graph_types.cpp": {
@@ -581,8 +582,8 @@
     },
     "tests/mermaid/test_more_types.cpp": {
       "origin": "cdiagram/tests/test_more_types.cpp",
-      "revision": "f6334767252cfafb7721b9422c97c4b329ce0ea7",
-      "sha256": "e6901f838579af4adf6a3b7ca1d0c261a7592bf6c2138317ad1b25779a925f9c",
+      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
+      "sha256": "e77e2755ea32bb613f64d6d551372d261fe1d5b5661f5cfcdc623c685d4efebe",
       "adapted": true
     },
     "tests/mermaid/test_pie.cpp": {
@@ -601,18 +602,38 @@
     },
     "tests/mermaid/golden/xychart.expected.svg": {
       "origin": "cdiagram/tests/golden/xychart.expected.svg",
-      "revision": "c10f3129e00a862ba4522d56171d02344a466131",
-      "sha256": "ddec7d5bf12b5710de75b5533dfc34c009d400cf1647b7b705356745f243ca25"
+      "revision": "4060970acda023459f7f1808c24629b084613992",
+      "sha256": "08686762b94db77c711ba7073fa6a6d708c35a8174279ed1e159103a9c937b5e"
     },
     "tests/mermaid/golden/xychart-horizontal.expected.svg": {
       "origin": "cdiagram/tests/golden/xychart-horizontal.expected.svg",
-      "revision": "c10f3129e00a862ba4522d56171d02344a466131",
-      "sha256": "54ebdf90ed2e45ff0348051a1e2220b101c75033a926cdc13bcb35ace5ad3429"
+      "revision": "4060970acda023459f7f1808c24629b084613992",
+      "sha256": "65f35d9e200eb217515090e849f1820e9c9b5363415304e7cd100e2ad9fed116"
     },
     "tests/mermaid/golden/xychart-error.expected.svg": {
       "origin": "cdiagram/tests/golden/xychart-error.expected.svg",
-      "revision": "f6334767252cfafb7721b9422c97c4b329ce0ea7",
-      "sha256": "2a2ca7b5bb5f078ea185dbc373338d773bd005c9e18e532b5589bc3f380d4d89"
+      "revision": "4060970acda023459f7f1808c24629b084613992",
+      "sha256": "6b23bb570e22f684d9a3af3e0f2b3246be6d02f2b16b7d78c9d6e1ae4aee4e1c"
+    },
+    "tests/mermaid/golden/xychart-scatter.expected.svg": {
+      "origin": "cdiagram/tests/golden/xychart-scatter.expected.svg",
+      "revision": "25a1f98ce161324e3555fead528ea1296e57286f",
+      "sha256": "1c99fd4ef2c8a4e95f8c0591a79cd89f1ad6d61db8b6828dc3d0fe001d40f49d"
+    },
+    "tests/mermaid/golden/xychart-scatter-dark.expected.svg": {
+      "origin": "cdiagram/tests/golden/xychart-scatter-dark.expected.svg",
+      "revision": "25a1f98ce161324e3555fead528ea1296e57286f",
+      "sha256": "575e6e80efaa23a7c7558615ff1190d6ea0342bb84346a7eeca301dc3110c1c2"
+    },
+    "tests/mermaid/golden/heatmap.expected.svg": {
+      "origin": "cdiagram/tests/golden/heatmap.expected.svg",
+      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
+      "sha256": "60425dfd47650097ba535ffd1c98189095dc83f36d194d4823ae573d0592609c"
+    },
+    "tests/mermaid/golden/heatmap-dark.expected.svg": {
+      "origin": "cdiagram/tests/golden/heatmap-dark.expected.svg",
+      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
+      "sha256": "394e6d760376d71165e93724fae58d5a215ee808054f5264a676d14fab1d80d8"
     }
   },
   "backports": [
@@ -723,6 +744,128 @@
         "cdiagram/src/xychart.cpp": {
           "upstream_sha256": "82545f39c9166111c12a7df35c98c7d202651697400a169536766a463ed88f9a",
           "embedded_sha256": "fb5ee17d09c6ff9c32ab1a90be3ec46af3bfaad9dee056f4fdf55b63d7d119fb"
+        }
+      }
+    },
+    {
+      "revision": "11eff156a7af7d8717bda6d6734d627feb9fee9a",
+      "description": "The default tick font of 11.5 pt (was 10.5). Taken alone from a commit that otherwise changes the spreadsheet application, so that the copied XY-chart and pie goldens stay byte-identical to the CWorks ones, which 4060970a refreshed for that size.",
+      "files": {
+        "cplot/include/cplot/theme.hpp": {
+          "upstream_sha256": "0cace98ea025a32d8207f620d0a6ca96a57bf8253fdb8acae9d1a7ba4e1c441e",
+          "embedded_sha256": "44e97806f48fcde48aeb083ba186f09b771f9f4b03db2c4d12c9559fa3b4d67f"
+        }
+      }
+    },
+    {
+      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
+      "description": "xychart point series (scatter, (x, y) point lists with labels, required labels with '!', series options marker/color/step, config.xyChart.xAxis/yAxis.scale log, showLegend and legendPosition, dotted front-matter keys) and the heatmap-beta table heatmap (cplot TableHeatmapChart, the YlGnBu colormap); cplot point labels placed per panel with markers as obstacles and unplaceable optional labels left out; legend swatches draw the series' marker shape. Extensions of Mermaid that its own renderers reject. Not part of this copy: the CWorks editor grammar, codegen and the colormap lists of other CWorks tools. Adapted: this copy has no error-bar mixin, so the point-series classes take only PointLabelOptions and StepSeries gains y_error(lower, upper) over this copy's ErrorData; no overlay pass; cplot::colormaps() is added with the colormap because the heatmap names its palette choices from it; cworks::joined (libcworks text) is added for the refusal messages; the new files carry the MIT identifier.",
+      "files": {
+        "cplot/include/cplot/series.hpp": {
+          "upstream_sha256": "76d35424931614cc503b820c007c83d6b2d6bbc1d7f23a1c1367f11693625367",
+          "embedded_sha256": "c4f061a490038cc8da3d9235f7794caa4b6c726bc7f28b4060ceb280359e7bb0"
+        },
+        "cplot/include/cplot/colormap.hpp": {
+          "upstream_sha256": "e2cf7295c4b14df3aaf963f2d4922a9466297fc03567c7656abca820d26b79ff",
+          "embedded_sha256": "dddf8ba5237f889c8fac72626afb424df9f21c34651309d463c44e1bd054592c"
+        },
+        "cplot/include/cplot/structured_charts.hpp": {
+          "upstream_sha256": "99745d4fa2184c4cf7769f348e7412e584ae1cd706128b5ed0aef0224b14ed78",
+          "embedded_sha256": "247ed1f9497b1ec2f1d55d0e118c21144f83f17b6dffbd99413f6720243f35ff"
+        },
+        "cplot/include/cplot/figure.hpp": {
+          "upstream_sha256": "fdcad462b49bf626e71996e4d22c8098d61857cee0027a29233369921e9e41e3",
+          "embedded_sha256": "8304f0b776b7c7b15d5a03bd9932058544cdf8263f60a79bee8bce2fede950dd"
+        },
+        "cplot/src/series.cpp": {
+          "upstream_sha256": "afc3f63a838fbb59e5522e33ee62c807be92f42895b275a5c843119e258c9c4e",
+          "embedded_sha256": "a2838d3ff6dcfa16aaf49d20f37a7fd79aabf6411f98c65a83d5377f3ccd5dc4"
+        },
+        "cplot/src/layout.cpp": {
+          "upstream_sha256": "5695b4bf630b6bf9b5c16e9728dba99f532f9823df0c88b87c37454a5d9dddd7",
+          "embedded_sha256": "1ee13c53b57839f813fafa0b5a3c8894b4649022f1ebf103b71362027e1237e9"
+        },
+        "cplot/src/label_layout.hpp": {
+          "upstream_sha256": "2f27ca1b6983f5d431a5f0c48a26e7b3e8141f5cf673655ef42f5cf756a2f4ce",
+          "embedded_sha256": "0b739d73595109bdb7ec803e3f84b7b03fea5eab93bf23bed1e4f1a4f9929531"
+        },
+        "cplot/src/label_layout.cpp": {
+          "upstream_sha256": "9320ed10a3d9ff496c221fd404f486b579277c43ac3268add547874c1de61722",
+          "embedded_sha256": "c12a7ae41de6d6488b87b1f0eac211e53dff1aef2e3d539c0f2df3c87bbaff13"
+        },
+        "cplot/src/colormap.cpp": {
+          "upstream_sha256": "66a5aaaa3f3fc05a7f890b7384eceee76c6bb8ec28fc0b8f203fd66ceeaee8ae",
+          "embedded_sha256": "766f1ccb509e2d1392f24fe9be6024191bb05cd13bf08dcef0cb25627f7ca9c3"
+        },
+        "cplot/src/figure.cpp": {
+          "upstream_sha256": "59caa68805d238b769946aa36db034c9d0f8182a0b87ad768dbc17c14d16b6c2",
+          "embedded_sha256": "d7fb2edcc2c2577d987d0dfa681d1902da61ac726a4b8275880c0a506a3316aa"
+        },
+        "cplot/src/internal.hpp": {
+          "upstream_sha256": "61c56ab78801bce89484dcc345f239a7fcac9f8f035ba663c2f7fa51f1e7e284",
+          "embedded_sha256": "3cd8bdb496d4e0eaeab96294666f5fe246d714044d3d57973e69bf2ac1481473"
+        },
+        "cplot/src/structured_chart_layout.cpp": {
+          "upstream_sha256": "61f5957ebe4c184c3b55556b3afc46df4fee573068d5947325bd28865f343dd1",
+          "embedded_sha256": "319a569ff555ae501a9b6763bd3f2351e43dfdcfa510020f9ba2c64fcf50d0d7"
+        },
+        "cplot/src/table_heatmap_layout.cpp": {
+          "upstream_sha256": "6aff78768953c9c0ea99ddf854eec56e027229a50e59cb712dc0d1f067fac6cb",
+          "embedded_sha256": "47d510a722f3b3860e56615bcb58397787d2b4baf896e54126cf074da4a61481"
+        },
+        "cdiagram/include/cdiagram/diagram.hpp": {
+          "upstream_sha256": "76ad0642dbc089ebb1a46d99d5d4efd7fbaebbac0e1a645f4d75f26efccfc775",
+          "embedded_sha256": "6d9f20b6e4b86369786114f3f110905fe878d691eab920fd1d2bd73d97ccb501"
+        },
+        "cdiagram/src/xychart.cpp": {
+          "upstream_sha256": "24c473b576c5e5d2a7257dbc918950c89be99604e37b5c2bfcf9404e43fa8a4c",
+          "embedded_sha256": "c99057e3f481092a060ef3e519a2438115e3fbfe273bb416681d6616f77c183c"
+        },
+        "cdiagram/src/heatmap.cpp": {
+          "upstream_sha256": "1d8d2566696095c0e1713eb71062b069298b05e4ea2234bc10e6f48bf68dcaca",
+          "embedded_sha256": "b7fe50eddb01dee3155ca98351b04bd9f065866b0a771e11cc330658c8b7165c"
+        },
+        "cdiagram/src/frontmatter.cpp": {
+          "upstream_sha256": "2939dfd2dfe3a41d93dc8753ab0563c01115deddafd8a47893f6a123c540ed4a",
+          "embedded_sha256": "f1f8b23b5efca046f55367f176152460aa730255de131ac856f269d4786f632f"
+        },
+        "cdiagram/src/frontmatter.hpp": {
+          "upstream_sha256": "a623ff49d277d8de930e755b44a916332ef003d9abc1730ec46e9fed362f20d2",
+          "embedded_sha256": "25d4dbf932a64f0844e470113a605ad0292b90f793117da41db45a5059fe382b"
+        },
+        "cdiagram/src/detect.cpp": {
+          "upstream_sha256": "d8c8a160af54120d354585d8298a4b8a161af4abd32c92c662679a4950f487b2",
+          "embedded_sha256": "7ed5bd2876f738ab701cd129a60895ab3f81b552a116592f27b71a7e4f863697"
+        },
+        "cdiagram/src/render.cpp": {
+          "upstream_sha256": "aecda7975918de2d9d4119b46676808cac277257db10ac738111b74678c329e6",
+          "embedded_sha256": "4add28c8bebde3e0e7ef4d525ed4374960ad45c1458510465064996523107338"
+        },
+        "cdiagram/src/builders.hpp": {
+          "upstream_sha256": "e6fc9ffb4c1781791390cf6d4148ac110d54bb2db3af9aa6fa2cae19ef4de39c",
+          "embedded_sha256": "a3ace139c3171cca3c070d81c76f439caddc54026ac5e3e1134034c4065c25f0"
+        },
+        "cdiagram/src/catalogue.cpp": {
+          "upstream_sha256": "c8619c1af89752932d48ab2ebb635d0e1ddea1f573bca00760019fbe4214ad11",
+          "embedded_sha256": "5a9b799665b6f7ff2dc85702e6fd7739e9961c60f68b698184cfb87c798f6975"
+        },
+        "libcworks/include/cworks/text.hpp": {
+          "upstream_sha256": "aac0f8a862204bded0a79cd3544b08d61bfcadc9bce1bd89b994d84c46cf5911",
+          "embedded_sha256": "278b7f2437d4b47c005e2cc1e3bfcb76afc2a7daf91be4180e1e8d0681397349"
+        },
+        "libcworks/src/text.cpp": {
+          "upstream_sha256": "754399575528187eefba7da92045de4df13c021261ab7bbea24d7e47d8fc2be9",
+          "embedded_sha256": "6fd90495cb8bea81a4aa553682ac4946d4c93f5a8541b03b89b808ab6194d6d4"
+        }
+      }
+    },
+    {
+      "revision": "25a1f98ce161324e3555fead528ea1296e57286f",
+      "description": "Chart legends take the diagram mode's label backdrop (85 %) and text colour (15 %) for their box, so a dark-mode legend is a dark box; light mode changes only the frame colour.",
+      "files": {
+        "cdiagram/src/style.cpp": {
+          "upstream_sha256": "8e72d3f0277d32aac1f54d72ff6cf710d2460a99f4628722329dc4a7531fcb9e",
+          "embedded_sha256": "64b35bd9203b5e5c73841bcaad2b44cf50527c9c5ecd918da0b0c4f13b98a767"
         }
       }
     }

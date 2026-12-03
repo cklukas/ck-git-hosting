@@ -104,4 +104,100 @@ void place_labels(std::vector<LabelPlacement>& labels,
         labels[i].text.pos = candidates[i][chosen[i]].position;
 }
 
+std::vector<TextItem> place_point_labels(const std::vector<PointLabelRequest>& requests,
+                                         const std::vector<RectF>& markers,
+                                         const std::vector<RectF>& strokes, RectF plot,
+                                         const Font& font, Color color,
+                                         const TextMeasurer& measurer) {
+    if (requests.empty()) return {};
+    std::vector<LabelPlacement> labels;
+    labels.reserve(requests.size());
+    for (const PointLabelRequest& request : requests) {
+        TextItem text{request.anchor, request.text, font, color, HAlign::Left, VAlign::Middle};
+        labels.push_back(point_label(std::move(text), request.anchor, request.clearance, plot,
+                                     measurer));
+    }
+    std::vector<LabelObstacle> obstacles;
+    obstacles.reserve(markers.size() + strokes.size());
+    for (const RectF& marker : markers) obstacles.push_back({marker, 1.0, true});
+    for (const RectF& stroke : strokes) obstacles.push_back({stroke, 1.0, false});
+    place_labels(labels, obstacles, measurer);
+
+    // The box a label covers at each of its positions, the position
+    // place_labels chose first and the others in their preference order.
+    const auto box_at = [&](const LabelPlacement& label, const RectF& relative, Point p) {
+        return RectF{relative.x + p.x - label.text.pos.x, relative.y + p.y - label.text.pos.y,
+                     relative.w, relative.h};
+    };
+    const auto inside = [&](const RectF& box) {
+        constexpr double kSlack = 1e-7;
+        return box.x >= plot.x - kSlack && box.y >= plot.y - kSlack &&
+               box.x + box.w <= plot.x + plot.w + kSlack &&
+               box.y + box.h <= plot.y + plot.h + kSlack;
+    };
+    const auto overlaps = [](const RectF& a, const RectF& b) {
+        return overlap(a, b) > 1e-7;
+    };
+
+    std::vector<std::size_t> order;
+    order.reserve(labels.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+        if (requests[i].required) order.push_back(i);
+    for (std::size_t i = 0; i < requests.size(); ++i)
+        if (!requests[i].required) order.push_back(i);
+
+    std::vector<RectF> kept_boxes;
+    std::vector<std::size_t> kept;
+    std::vector<Point> kept_positions;
+    std::size_t remaining = 4000000;
+    for (const std::size_t i : order) {
+        LabelPlacement& label = labels[i];
+        const RectF relative = text_bounds(label.text, measurer, 2.0);
+        if (requests[i].required) {
+            kept_boxes.push_back(box_at(label, relative, label.text.pos));
+            kept.push_back(i);
+            kept_positions.push_back(label.text.pos);
+            continue;
+        }
+        std::vector<Point> tries{label.text.pos};
+        for (const Point p : label.positions)
+            if (p.x != label.text.pos.x || p.y != label.text.pos.y) tries.push_back(p);
+        for (const Point p : tries) {
+            const RectF box = box_at(label, relative, p);
+            if (!inside(box)) continue;
+            const std::size_t cost = markers.size() + kept_boxes.size();
+            if (cost > remaining) {
+                remaining = 0;
+                break;
+            }
+            remaining -= cost;
+            const bool clear =
+                std::none_of(markers.begin(), markers.end(),
+                             [&](const RectF& m) { return overlaps(box, m); }) &&
+                std::none_of(kept_boxes.begin(), kept_boxes.end(),
+                             [&](const RectF& k) { return overlaps(box, k); });
+            if (!clear) continue;
+            kept_boxes.push_back(box);
+            kept.push_back(i);
+            kept_positions.push_back(p);
+            break;
+        }
+    }
+
+    // Drawn in request order, so the scene does not depend on the order in
+    // which labels were considered.
+    std::vector<std::size_t> by_request(kept.size());
+    for (std::size_t k = 0; k < kept.size(); ++k) by_request[k] = k;
+    std::sort(by_request.begin(), by_request.end(),
+              [&](std::size_t a, std::size_t b) { return kept[a] < kept[b]; });
+    std::vector<TextItem> out;
+    out.reserve(kept.size());
+    for (const std::size_t k : by_request) {
+        TextItem text = labels[kept[k]].text;
+        text.pos = kept_positions[k];
+        out.push_back(std::move(text));
+    }
+    return out;
+}
+
 } // namespace cplot::detail

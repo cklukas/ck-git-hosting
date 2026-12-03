@@ -19,6 +19,7 @@
 #include "cplot/text.hpp"
 #include "decade.hpp"
 #include "internal.hpp"
+#include "label_layout.hpp"
 
 namespace cplot::detail {
 
@@ -986,9 +987,7 @@ void append_legend(std::vector<SceneItem>& over, const std::vector<SceneItem>& d
     const auto draw_entry = [&](const LegendItemInfo& e, double sx, double cy) {
         if (e.filled) {
             if (!e.square && e.marker != Marker::None) {
-                ShapeStyle fs;
-                fs.fill = e.color;
-                over.push_back(CircleItem{{sx + swatch_w / 2.0, cy}, 3.5, fs});
+                detail::emit_marker(over, e.marker, {sx + swatch_w / 2.0, cy}, 3.5, e.color, 1.2);
             } else {
                 ShapeStyle fs;
                 fs.fill = e.color;
@@ -996,13 +995,9 @@ void append_legend(std::vector<SceneItem>& over, const std::vector<SceneItem>& d
                     RectItem{{sx + swatch_w / 2.0 - 6.0, cy - 6.0, 12.0, 12.0}, fs});
             }
         } else {
-            over.push_back(
-                LineItem{{sx, cy}, {sx + swatch_w, cy}, stroke_style(e.color, 2.0, LineCap::Round, LineJoin::Round)});
-            if (e.marker != Marker::None) {
-                ShapeStyle fs;
-                fs.fill = e.color;
-                over.push_back(CircleItem{{sx + swatch_w / 2.0, cy}, 3.0, fs});
-            }
+            over.push_back(LineItem{{sx, cy}, {sx + swatch_w, cy}, stroke_style(e.color, 2.0, LineCap::Round, LineJoin::Round)});
+            if (e.marker != Marker::None)
+                detail::emit_marker(over, e.marker, {sx + swatch_w / 2.0, cy}, 3.0, e.color, 1.2);
         }
         TextItem label;
         label.pos = {sx + swatch_w + gap, cy};
@@ -1589,6 +1584,13 @@ Group build_panel(const Axes& axes, const RectF& cell, const Theme& theme,
     std::vector<std::vector<double>> area_stack_keep; // bases and tops, kept alive
     area_stack_keep.reserve(stacked_areas.size() * 2); // stable pointers
 
+    std::vector<detail::PointLabelRequest> point_labels;
+    std::vector<RectF> marker_bounds;
+    std::vector<RectF> stroke_bounds;
+    const bool labels_points =
+        std::any_of(axes.series_list().begin(), axes.series_list().end(), [](const auto& s) {
+            return s->is_visible() && s->requests_point_labels();
+        });
     std::size_t color_index = 0;
     std::size_t bar_index = 0;
     for (const auto& s : axes.series_list()) {
@@ -1610,6 +1612,9 @@ Group build_panel(const Axes& axes, const RectF& cell, const Theme& theme,
                                 stacked ? nonstacked_bars : bar_index,
                                 std::max<std::size_t>(bar_columns, 1),
                                 nullptr};
+        ctx.point_labels = &point_labels;
+        ctx.marker_bounds = &marker_bounds;
+        if (labels_points) ctx.stroke_bounds = &stroke_bounds;
         if (s->is_bar_like() && !stacked) ++bar_index;
 
         if (stacked) {
@@ -1672,6 +1677,13 @@ Group build_panel(const Axes& axes, const RectF& cell, const Theme& theme,
         add_series_hits(panel, *s, first_mark);
         ++color_index;
     }
+    // Point labels last among the data marks: placed once every series has
+    // drawn, so each keeps clear of all markers and of the other labels.
+    for (TextItem& label :
+         detail::place_point_labels(point_labels, marker_bounds, stroke_bounds, plot,
+                                    theme.tick_font(),
+                                    theme.muted_text_color, default_text_measurer()))
+        panel.marks.push_back(std::move(label));
 
     // Line annotations sit above data marks but below axes and labels.
     for (const auto& a : axes.annotations()) {

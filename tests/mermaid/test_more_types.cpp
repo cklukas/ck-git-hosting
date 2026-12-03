@@ -339,6 +339,341 @@ TEST_CASE("xychart error lines are refused with a caret on what is wrong") {
     }
 }
 
+// -- xychart point series (scatter, point lines, labels, log axes) --------
+
+namespace {
+
+/// The point labels a chart drew: the text items among its data marks.
+std::vector<std::string> label_texts(const cplot::Scene& scene) {
+    std::vector<std::string> out;
+    for (const cplot::TextItem* text : marks<cplot::TextItem>(scene)) out.push_back(text->text);
+    return out;
+}
+
+bool contains(const std::vector<std::string>& texts, const std::string& text) {
+    for (const std::string& t : texts)
+        if (t == text) return true;
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("xychart scatter draws markers without a line, each at its own x") {
+    const std::string src =
+        "xychart-beta\n  x-axis \"Speed\" 0 --> 100\n  y-axis 0 --> 10\n"
+        "  scatter \"Models\" [(10, 2), (50, 8), (90, 5)]\n";
+    const cplot::Scene scene = render(src);
+    const auto dots = marks<cplot::CircleItem>(scene);
+    REQUIRE(dots.size() == 3u);
+    CHECK(marks<cplot::PolylineItem>(scene).empty());
+    // Equal steps in x are equal steps in pixels on a linear axis.
+    const double first = dots[1]->center.x - dots[0]->center.x;
+    const double second = dots[2]->center.x - dots[1]->center.x;
+    CHECK_APPROX_EPS(first, second, 1e-6);
+    CHECK(dots[1]->center.y < dots[2]->center.y); // 8 stands above 5
+    check_deterministic(src);
+}
+
+TEST_CASE("xychart point labels are placed beside their points, and required ones always") {
+    const std::string src =
+        "xychart-beta\n  x-axis 0 --> 10\n  y-axis 0 --> 10\n"
+        "  scatter [(2, 2, alpha), (5, 5, \"beta, gamma\"), (8, 8, !delta)]\n";
+    const std::vector<std::string> texts = label_texts(render(src));
+    CHECK_EQ(texts.size(), 3u);
+    CHECK(contains(texts, "alpha"));
+    CHECK(contains(texts, "beta, gamma"));
+    CHECK(contains(texts, "delta"));
+
+    // Twelve labels on one spot: only a few fit around it. Pinned with `!`,
+    // every one of them is drawn.
+    std::string crowded = "xychart-beta\n  x-axis 0 --> 10\n  y-axis 0 --> 10\n  scatter [";
+    std::string pinned = crowded;
+    for (int i = 0; i < 12; ++i) {
+        const std::string sep = i == 0 ? "" : ", ";
+        crowded += sep + "(5, 5, \"label " + std::to_string(i) + "\")";
+        pinned += sep + "(5, 5, !\"label " + std::to_string(i) + "\")";
+    }
+    crowded += "]\n";
+    pinned += "]\n";
+    const std::size_t optional = label_texts(render(crowded)).size();
+    CHECK(optional >= 1u);
+    CHECK(optional < 12u);
+    CHECK_EQ(label_texts(render(pinned)).size(), 12u);
+    check_deterministic(crowded);
+}
+
+TEST_CASE("xychart lines take points and draw a staircase with step") {
+    const cplot::Scene plain = render(
+        "xychart-beta\n  x-axis 0 --> 10\n  line [(1, 8), (4, 6), (9, 2)]\n");
+    const cplot::Scene stepped = render(
+        "xychart-beta\n  x-axis 0 --> 10\n  line {step: post} [(1, 8), (4, 6), (9, 2)]\n");
+    const auto plain_lines = marks<cplot::PolylineItem>(plain);
+    const auto stepped_lines = marks<cplot::PolylineItem>(stepped);
+    REQUIRE(plain_lines.size() == 1u);
+    REQUIRE(stepped_lines.size() == 1u);
+    CHECK_EQ(plain_lines[0]->points.size(), 3u);
+    // A post staircase holds each value until the next x: a corner between
+    // every pair of points.
+    CHECK_EQ(stepped_lines[0]->points.size(), 5u);
+    CHECK_APPROX(stepped_lines[0]->points[1].y, stepped_lines[0]->points[0].y);
+    CHECK_APPROX(stepped_lines[0]->points[1].x, stepped_lines[0]->points[2].x);
+    // Markers stand at the data points, not at the corners.
+    CHECK_EQ(marks<cplot::CircleItem>(stepped).size(), 3u);
+}
+
+TEST_CASE("xychart series options set the marker shape and colour") {
+    const cplot::Scene scene = render(
+        "xychart-beta\n  x-axis 0 --> 10\n"
+        "  scatter \"Front\" {marker: diamond, color: \"#d62728\"} [(1, 1), (2, 2)]\n"
+        "  line {marker: none} [(1, 3), (2, 4)]\n");
+    const auto diamonds = marks<cplot::PolygonItem>(scene);
+    REQUIRE(diamonds.size() == 2u);
+    CHECK_EQ(diamonds[0]->points.size(), 4u);
+    CHECK(diamonds[0]->style.fill == cplot::Color::rgb(0xD62728));
+    CHECK(marks<cplot::CircleItem>(scene).empty()); // the line draws no markers
+}
+
+TEST_CASE("xychart log axes space decades evenly and refuse non-positive data") {
+    const std::string log_x = "---\nconfig:\n  xyChart:\n    xAxis:\n      scale: log\n---\n";
+    const cplot::Scene scene =
+        render(log_x + "xychart-beta\n  scatter [(1, 1), (10, 1), (100, 1), (1000, 1)]\n");
+    const auto dots = marks<cplot::CircleItem>(scene);
+    REQUIRE(dots.size() == 4u);
+    const double decade = dots[1]->center.x - dots[0]->center.x;
+    CHECK(decade > 1.0);
+    CHECK_APPROX_EPS(dots[2]->center.x - dots[1]->center.x, decade, 1e-6);
+    CHECK_APPROX_EPS(dots[3]->center.x - dots[2]->center.x, decade, 1e-6);
+
+    const std::string log_y = "---\nconfig:\n  xyChart:\n    yAxis:\n      scale: log\n---\n";
+    const cplot::Scene values = render(log_y + "xychart-beta\n  x-axis [a, b, c]\n  line [1, 10, 100]\n");
+    const auto points = marks<cplot::CircleItem>(values);
+    REQUIRE(points.size() == 3u);
+    CHECK_APPROX_EPS(points[0]->center.y - points[1]->center.y,
+                     points[1]->center.y - points[2]->center.y, 1e-6);
+}
+
+TEST_CASE("xychart showLegend draws a legend of the titled series only when asked") {
+    const std::string chart =
+        "xychart-beta\n  x-axis 0 --> 10\n"
+        "  scatter \"Models\" [(1, 1), (2, 2)]\n  line \"Front\" [(1, 3), (2, 4)]\n";
+    const std::string with = cplot::SvgRenderer().render(
+        render("---\nconfig:\n  xyChart:\n    showLegend: true\n---\n" + chart));
+    const std::string without = cplot::SvgRenderer().render(render(chart));
+    CHECK(with.find(">Models<") != std::string::npos);
+    CHECK(with.find(">Front<") != std::string::npos);
+    CHECK(without.find(">Models<") == std::string::npos);
+}
+
+TEST_CASE("xychart point series and options are refused with a caret on what is wrong") {
+    struct Case {
+        const char* source;
+        const char* message;
+        const char* caret;
+    };
+    const std::string log_x = "---\nconfig:\n  xyChart:\n    xAxis:\n      scale: log\n---\n";
+    const std::string log_y = "---\nconfig:\n  xyChart:\n    yAxis:\n      scale: log\n---\n";
+    const std::string with_log_x = log_x + "xychart-beta\n  scatter [(10, 1), (0, 2)]\n";
+    const std::string with_log_y = log_y + "xychart-beta\n  x-axis [a, b]\n  bar [1, 2]\n";
+    const Case cases[] = {
+        {"xychart-beta\n  x-axis [a, b]\n  scatter [(1, 2), (2, 3)]\n",
+         "points need a numeric x axis, but line 2 declares categories", "["},
+        {"xychart-beta\n  bar [(1, 2)]\n", "bars take one value per category, not points", "["},
+        {"xychart-beta\n  scatter [1, 2]\n", "a scatter series is a list of points", "["},
+        {"xychart-beta\n  scatter [(1, 2), (1)]\n",
+         "a point is (x, y) or (x, y, label), this one has 1 entry", "(1)"},
+        {"xychart-beta\n  scatter [(1, 2), (a, 3)]\n", "'a' is not a finite number", "a"},
+        {"xychart-beta\n  scatter [(1, 2) (2, 3)]\n", "expected ',' or ']' after a point", "("},
+        {"xychart-beta\n  scatter [(1, 2), 4]\n",
+         "expected a point (x, y): a list holds either values or points", "4"},
+        {"xychart-beta\n  scatter [(1, 2, !\"\")]\n", "the point's label is empty", "!\"\""},
+        {"xychart-beta\n  scatter {shape: diamond} [(1, 2)]\n",
+         "'shape' is not a series option", "shape"},
+        {"xychart-beta\n  scatter {marker: diamon} [(1, 2)]\n",
+         "(did you mean 'diamond'?)", "diamon"},
+        {"xychart-beta\n  scatter {marker: none} [(1, 2)]\n",
+         "a scatter series draws only its markers", "none"},
+        {"xychart-beta\n  scatter {step: post} [(1, 2)]\n",
+         "only a line can be drawn as steps, not a scatter", "step"},
+        {"xychart-beta\n  x-axis [a]\n  bar {marker: circle} [1]\n", "a bar has no marker",
+         "marker"},
+        {"xychart-beta\n  line {color: blurple} [(1, 2)]\n", "'blurple' is not a colour",
+         "blurple"},
+        {"xychart-beta\n  line {color: red, color: blue} [(1, 2)]\n",
+         "the option 'color' is given twice", "color"},
+        {"xychart-beta\n  line {step: sideways} [(1, 2)]\n", "'sideways' is not a step mode",
+         "sideways"},
+        {"xychart-beta horizontal\n  line [(1, 2)]\n", "points are drawn on a vertical chart",
+         "xychart-beta horizontal"},
+        {"xychart-beta\n  x-axis [a, b]\n  line {step: post} [1, 2]\n",
+         "a staircase needs a numeric x axis, but line 2 declares categories", "step"},
+        {"xychart-beta horizontal\n  line {step: pre} [1, 2]\n",
+         "a staircase is drawn on a vertical chart", "step"},
+        {"xychart-beta\n  scatter [(1, 2), (2, 3)]\n  error [1]\n",
+         "the error list has 1 amounts but the scatter series above has 2 points", "[1]"},
+    };
+    for (const Case& c : cases) {
+        const std::string source = c.source;
+        const cworks::AppError error = refusal(source);
+        if (error.summary.find(c.message) == std::string::npos)
+            microtest::report_failure(__FILE__, __LINE__, c.message, error.summary.c_str());
+        CHECK_EQ(caret_text(source, error), std::string(c.caret));
+    }
+
+    const cworks::AppError zero = refusal(with_log_x);
+    CHECK(zero.summary.find("0 cannot be drawn on the logarithmic x axis") != std::string::npos);
+    CHECK_EQ(caret_text(with_log_x, zero), "0");
+    const cworks::AppError bars = refusal(with_log_y);
+    CHECK(bars.summary.find("bars grow from zero") != std::string::npos);
+    CHECK_EQ(caret_text(with_log_y, bars), "bar [1, 2]");
+}
+
+TEST_CASE("xychart front matter keys of the wrong shape are diagnosed, not fatal") {
+    const cworks::Diagnostics d = cdiagram::check(
+        "---\nconfig:\n  xyChart:\n    xAxis:\n      scale: logarithmic\n"
+        "    legendPosition: middle\n---\n"
+        "xychart-beta\n  scatter [(1, 2)]\n");
+    bool scale = false, legend = false;
+    for (const cworks::Diagnostic& diag : d) {
+        scale = scale || diag.message.find("xAxis.scale") != std::string::npos;
+        legend = legend || diag.message.find("legendPosition") != std::string::npos;
+    }
+    CHECK(scale);
+    CHECK(legend);
+}
+
+// -- heatmap-beta ---------------------------------------------------------
+
+namespace {
+
+const char* const kHeatmap =
+    "heatmap-beta\n"
+    "  title \"Share\"\n"
+    "  columns [parse, sort, \"pack, tight\"]\n"
+    "  summary \"overall\"\n"
+    "  row \"1\" \"model-a\" [0.98, 0.42, failed] [0.7]\n"
+    "  row \"2\" \"model-b\" [0.10, , 0.55] [0.3]\n";
+
+} // namespace
+
+TEST_CASE("heatmap draws one cell per entry with its value, hatching and outlines") {
+    const std::string percent =
+        std::string("---\nconfig:\n  heatmap:\n    valueFormat: percent\n    min: 0\n"
+                    "    max: 1\n---\n") + kHeatmap;
+    const cplot::Scene scene = render(percent);
+    const std::string svg = cplot::SvgRenderer().render(scene);
+    for (const char* text : {">98%<", ">42%<", ">10%<", ">55%<", ">70%<", ">30%<", ">model-a<",
+                             ">model-b<", ">overall<", ">pack, tight<", ">Share<"})
+        if (svg.find(text) == std::string::npos)
+            microtest::report_failure(__FILE__, __LINE__, text, "missing from the heatmap");
+    // The failed cell is hatched with diagonal lines.
+    std::size_t diagonals = 0;
+    for (const cplot::PlacedItem& placed : cplot::collect_items(scene.root))
+        if (const auto* line = std::get_if<cplot::LineItem>(placed.item))
+            if (std::abs(std::abs(line->a.x - line->b.x) - std::abs(line->a.y - line->b.y)) < 1e-6 &&
+                std::abs(line->a.x - line->b.x) > 0.1)
+                ++diagonals;
+    CHECK(diagonals >= 4u);
+    check_deterministic(percent);
+}
+
+TEST_CASE("heatmap sizes itself from its rows and columns") {
+    const cplot::Scene two = render(kHeatmap);
+    const cplot::Scene three =
+        render(std::string(kHeatmap) + "  row \"3\" \"model-c\" [0.5, 0.5, 0.5] [0.5]\n");
+    CHECK_APPROX(two.width, three.width);
+    const double row = three.height - two.height;
+    CHECK(row >= 16.0);
+    CHECK(row <= 18.0);
+}
+
+TEST_CASE("heatmap writes each value in the colour that contrasts better with its cell") {
+    const cplot::Scene scene = render(
+        "---\nconfig:\n  heatmap:\n    showLegend: false\n---\n"
+        "heatmap-beta\n  columns [low, high]\n  row \"r\" [0, 1]\n");
+    std::vector<const cplot::TextItem*> values;
+    for (const cplot::PlacedItem& placed : cplot::collect_items(scene.root))
+        if (const auto* text = std::get_if<cplot::TextItem>(placed.item))
+            if (text->text == "0" || text->text == "1") values.push_back(text);
+    REQUIRE(values.size() == 2u);
+    // The lightest YlGnBu cell takes dark text, the darkest light text.
+    CHECK(values[0]->color != values[1]->color);
+    CHECK(values[0]->color.r < 128);
+    CHECK(values[1]->color.r > 128);
+}
+
+TEST_CASE("heatmap rows resolve to their statements") {
+    std::vector<cdiagram::DrawnRegion> regions;
+    cdiagram::RenderOptions options;
+    options.regions = &regions;
+    (void)render(kHeatmap, options);
+    REQUIRE(regions.size() == 2u);
+    CHECK_EQ(regions[0].key, "#0");
+    CHECK_EQ(regions[1].key, "#1");
+    CHECK(regions[1].bounds.y > regions[0].bounds.y);
+}
+
+TEST_CASE("heatmap is refused with a caret on what is wrong") {
+    struct Case {
+        const char* source;
+        const char* message;
+        const char* caret;
+    };
+    const Case cases[] = {
+        {"heatmap-beta\n  row \"a\" [1]\n  columns [x]\n",
+         "the rows come after the columns", "row"},
+        {"heatmap-beta\n  columns [x, y]\n  row \"a\" [1]\n",
+         "the row has 1 cells but line 2 declares 2 columns", "[1]"},
+        {"heatmap-beta\n  columns [x, y]\n  row \"a\" [1, fialed]\n",
+         "(did you mean 'failed'?)", "fialed"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1] [2]\n",
+         "a summary entry needs a summary column", "[2]"},
+        {"heatmap-beta\n  columns [x]\n  summary \"all\"\n  row \"a\" [1] [2, 3]\n",
+         "the summary list holds one entry, this one has 2", "[2, 3]"},
+        {"heatmap-beta\n  columns [x]\n  row 1 \"a\" [1]\n",
+         "a row with a prefix quotes both", "\"a\" "},
+        {"heatmap-beta\n  columns [x]\n  row [1]\n", "the row has no label", "row"},
+        {"heatmap-beta\n  columns [x]\n  columns [y]\n",
+         "the columns were declared on line 2 already", "columns"},
+        {"heatmap-beta\n  columns [x, ]\n", "a column needs a name", "]"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1] extra\n",
+         "unexpected text after the cells", "extra"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1\n", "the list is never closed", "[1"},
+    };
+    for (const Case& c : cases) {
+        const std::string source = c.source;
+        const cworks::AppError error = refusal(source);
+        if (error.summary.find(c.message) == std::string::npos)
+            microtest::report_failure(__FILE__, __LINE__, c.message, error.summary.c_str());
+        CHECK_EQ(caret_text(source, error), std::string(c.caret));
+    }
+    CHECK(refusal("heatmap-beta\n  title T\n").summary.find("no columns") != std::string::npos);
+    CHECK(refusal("heatmap-beta\n  columns [x]\n").summary.find("no row statements") !=
+          std::string::npos);
+}
+
+TEST_CASE("heatmap configuration sets format, palette and domain") {
+    const auto svg_of = [](const std::string& config) {
+        return cplot::SvgRenderer().render(
+            render("---\nconfig:\n  heatmap:\n" + config + "---\n" + std::string(kHeatmap)));
+    };
+    CHECK(svg_of("    valueFormat: percent\n    decimals: 1\n").find(">42.0%<") !=
+          std::string::npos);
+    CHECK(svg_of("    decimals: 2\n").find(">0.42<") != std::string::npos);
+    CHECK(svg_of("    showValues: false\n").find(">0.42<") == std::string::npos);
+    // Another palette, another fill for the same values.
+    CHECK(svg_of("    palette: viridis\n") != svg_of("    palette: ylgnbu\n"));
+    CHECK(svg_of("    min: 0\n    max: 10\n") != svg_of(""));
+
+    const cworks::Diagnostics d = cdiagram::check(
+        "---\nconfig:\n  heatmap:\n    palette: viridiss\n    valueFormat: permille\n"
+        "    decimals: 9\n---\n" + std::string(kHeatmap));
+    std::string all;
+    for (const cworks::Diagnostic& diag : d) all += diag.message + "\n";
+    CHECK(all.find("did you mean 'viridis'") != std::string::npos);
+    CHECK(all.find("valueFormat") != std::string::npos);
+    CHECK(all.find("decimals") != std::string::npos);
+}
+
 TEST_CASE("kanban lays out columns and cards") {
     const std::string src =
         "kanban\n  a[To Do]\n    c1[Task 1]\n    c2[Task 2]\n  b[Done]\n    c3[Task 3]\n";

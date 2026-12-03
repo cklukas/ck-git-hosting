@@ -24,6 +24,10 @@ bool valid_utf8(std::string_view text) noexcept;
 std::string closest_match(const std::string& needle,
                           const std::vector<std::string>& candidates);
 
+/// `names` joined with `separator` ("a, b, c" by default) — how a refusal
+/// lists the legal spellings.
+std::string joined(const std::vector<std::string>& names, std::string_view separator = ", ");
+
 /// Trim ASCII whitespace (space, tab, CR) from both ends.
 std::string trim(const std::string& text);
 

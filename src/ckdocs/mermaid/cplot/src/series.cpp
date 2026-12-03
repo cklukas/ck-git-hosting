@@ -155,48 +155,6 @@ std::vector<Point> expand_steps(const std::vector<Point>& pts, StepMode mode) {
     return out;
 }
 
-void emit_marker(std::vector<SceneItem>& out, Marker marker, Point p, double size, Color color,
-                 double stroke_width) {
-    ShapeStyle fill_style;
-    fill_style.fill = color;
-    ShapeStyle line_style;
-    line_style.stroke = color;
-    line_style.stroke_width = stroke_width;
-    line_style.cap = LineCap::Round;
-    line_style.join = LineJoin::Round;
-
-    switch (marker) {
-    case Marker::None:
-        break;
-    case Marker::Circle:
-        out.push_back(CircleItem{p, size, fill_style});
-        break;
-    case Marker::Square:
-        out.push_back(RectItem{{p.x - size, p.y - size, 2 * size, 2 * size}, fill_style});
-        break;
-    case Marker::Diamond:
-        out.push_back(PolygonItem{{{p.x, p.y - size * 1.3},
-                                   {p.x + size * 1.3, p.y},
-                                   {p.x, p.y + size * 1.3},
-                                   {p.x - size * 1.3, p.y}},
-                                  fill_style});
-        break;
-    case Marker::TriangleUp:
-        out.push_back(PolygonItem{{{p.x, p.y - size * 1.3},
-                                   {p.x + size * 1.2, p.y + size},
-                                   {p.x - size * 1.2, p.y + size}},
-                                  fill_style});
-        break;
-    case Marker::Cross:
-        out.push_back(LineItem{{p.x - size, p.y - size}, {p.x + size, p.y + size}, line_style});
-        out.push_back(LineItem{{p.x - size, p.y + size}, {p.x + size, p.y - size}, line_style});
-        break;
-    case Marker::Plus:
-        out.push_back(LineItem{{p.x - size * 1.2, p.y}, {p.x + size * 1.2, p.y}, line_style});
-        out.push_back(LineItem{{p.x, p.y - size * 1.2}, {p.x, p.y + size * 1.2}, line_style});
-        break;
-    }
-}
 
 /// Resolve the whisker stroke from the series' error style and context.
 ShapeStyle resolve_error_style(const ErrorBarStyle& es, const detail::GeomContext& ctx) {
@@ -678,25 +636,60 @@ Color contrast_text_color(Color fill, const Theme& theme) {
     return luminance < 120 ? theme.background : theme.text_color;
 }
 
-/// Fixed pixel offset for line/scatter point labels: above and to the
-/// right of the point. Deterministic by design -- this engine never does
-/// force-directed or iterative collision avoidance, so labels may overlap
-/// on dense data (the caller's problem, same as every other static
-/// labelling feature here).
-constexpr double kPointLabelDx = 6.0;
-constexpr double kPointLabelDy = -6.0;
+/// Extent of a marker drawn by emit_marker around its centre, in pixels:
+/// the half-size of its widest shape plus half its stroke.
+double marker_extent(Marker marker, double size, double stroke_width) {
+    switch (marker) {
+    case Marker::None: return 0.0;
+    case Marker::Diamond:
+    case Marker::TriangleUp: return size * 1.3;
+    case Marker::Plus: return size * 1.2 + stroke_width / 2.0;
+    case Marker::Cross: return size + stroke_width / 2.0;
+    case Marker::Circle:
+    case Marker::Square: return size;
+    }
+    return size;
+}
 
-void emit_point_label(std::vector<SceneItem>& out, Point p, std::string text,
-                      const Theme& theme) {
-    if (text.empty()) return;
-    TextItem label;
-    label.pos = {p.x + kPointLabelDx, p.y + kPointLabelDy};
-    label.text = std::move(text);
-    label.font = theme.tick_font();
-    label.color = theme.muted_text_color;
-    label.halign = HAlign::Left;
-    label.valign = VAlign::Bottom;
-    out.push_back(std::move(label));
+/// Draw a marker and tell the panel where it is, so point labels keep off it.
+void emit_data_marker(std::vector<SceneItem>& out, const detail::GeomContext& ctx, Marker marker,
+                      Point p, double size, Color color, double stroke_width) {
+    if (marker == Marker::None) return;
+    detail::emit_marker(out, marker, p, size, color, stroke_width);
+    if (ctx.marker_bounds != nullptr) {
+        const double r = marker_extent(marker, size, stroke_width);
+        ctx.marker_bounds->push_back(RectF{p.x - r, p.y - r, 2.0 * r, 2.0 * r});
+    }
+}
+
+/// Tell the panel where a data line runs, as boxes every few pixels along
+/// it, so point labels can keep off the line where they have the choice.
+void note_stroke(const detail::GeomContext& ctx, const std::vector<Point>& run, double width) {
+    if (ctx.stroke_bounds == nullptr) return;
+    constexpr double kSpacing = 6.0;
+    const double half = width / 2.0 + 1.0;
+    for (std::size_t i = 1; i < run.size(); ++i) {
+        const Point a = run[i - 1];
+        const Point b = run[i];
+        const double length = std::hypot(b.x - a.x, b.y - a.y);
+        const int steps = std::max(1, static_cast<int>(std::ceil(length / kSpacing)));
+        for (int k = 0; k <= steps; ++k) {
+            if (k == 0 && i > 1) continue; // shared with the previous segment
+            const double t = static_cast<double>(k) / steps;
+            const double x = a.x + (b.x - a.x) * t;
+            const double y = a.y + (b.y - a.y) * t;
+            ctx.stroke_bounds->push_back(RectF{x - half, y - half, 2.0 * half, 2.0 * half});
+        }
+    }
+}
+
+/// Hand one point label to the panel's label placement. `clearance` is the
+/// extent of the point's marker, which the label keeps off.
+void request_point_label(const detail::GeomContext& ctx, Point anchor, std::string text,
+                         double clearance, bool required) {
+    if (text.empty() || ctx.point_labels == nullptr) return;
+    ctx.point_labels->push_back(
+        detail::PointLabelRequest{std::move(text), anchor, clearance, required});
 }
 
 /// Bubble point label: centered on the bubble (its "on-bubble identifier"
@@ -938,22 +931,6 @@ LineSeries& LineSeries::smooth(bool value) {
     return *this;
 }
 
-LineSeries& LineSeries::point_labels(bool value) {
-    point_labels_ = value;
-    if (!value) point_label_names_.clear();
-    return *this;
-}
-
-LineSeries& LineSeries::point_labels(std::vector<std::string> names) {
-    if (!x_.empty() && names.size() != x_.size()) {
-        throw Error(cworks::validation_failed("line series: point_labels names must match the series length (" +
-                                              std::to_string(names.size()) + " vs " + std::to_string(x_.size()) + ")"));
-    }
-    point_label_names_ = std::move(names);
-    point_labels_ = true;
-    return *this;
-}
-
 Extent LineSeries::extent() const {
     Extent e = xy_extent_err(x_, y_, err_y_, err_x_);
     if (!band_lo_.empty()) {
@@ -1151,27 +1128,28 @@ void LineSeries::build_geometry(const detail::GeomContext& ctx,
         if (run.size() == 1) {
             out.push_back(CircleItem{run[0], ctx.stroke_width * 0.9, dot_style});
         } else if (smooth_) {
-            out.push_back(PolylineItem{monotone_spline(run), style});
+            std::vector<Point> curve = monotone_spline(run);
+            note_stroke(ctx, curve, style.stroke_width);
+            out.emplace_back(std::in_place_type<PolylineItem>, PolylineItem{std::move(curve), style});
         } else {
-            out.push_back(PolylineItem{std::move(run), style});
+            note_stroke(ctx, run, style.stroke_width);
+            out.emplace_back(std::in_place_type<PolylineItem>, PolylineItem{std::move(run), style});
         }
     }
     if (marker_ != Marker::None) {
         for (std::size_t i = 0; i < x_.size() && i < y_.size(); ++i) {
             if (is_missing(x_[i]) || is_missing(y_[i])) continue;
-            emit_marker(out, marker_, {ctx.x.map(x_[i]), ctx.y.map(y_[i])}, marker_size_,
-                        ctx.color, ctx.stroke_width);
+            emit_data_marker(out, ctx, marker_, {ctx.x.map(x_[i]), ctx.y.map(y_[i])},
+                             marker_size_, ctx.color, ctx.stroke_width);
         }
     }
     if (point_labels_) {
+        const double clearance = marker_extent(marker_, marker_size_, ctx.stroke_width);
         for (std::size_t i = 0; i < x_.size() && i < y_.size(); ++i) {
             if (is_missing(x_[i]) || is_missing(y_[i])) continue;
-            std::string text = point_label_names_.empty()
-                                   ? detail::format_tick_value(horizontal_ ? x_[i] : y_[i], 0.0)
-                                   : (i < point_label_names_.size() ? point_label_names_[i]
-                                                                    : std::string{});
-            emit_point_label(out, {ctx.x.map(x_[i]), ctx.y.map(y_[i])}, std::move(text),
-                             ctx.theme);
+            request_point_label(ctx, {ctx.x.map(x_[i]), ctx.y.map(y_[i])},
+                                point_label_text(i, horizontal_ ? x_[i] : y_[i]),
+                                std::max(clearance, ctx.stroke_width), point_label_required(i));
         }
     }
     if (fit_ != FitKind::None) emit_trendline(out, x_, y_, ctx, fit_, fit_degree_, trend_color_);
@@ -1309,22 +1287,6 @@ ScatterSeries& ScatterSeries::colorbar(bool value) {
     return *this;
 }
 
-ScatterSeries& ScatterSeries::point_labels(bool value) {
-    point_labels_ = value;
-    if (!value) point_label_names_.clear();
-    return *this;
-}
-
-ScatterSeries& ScatterSeries::point_labels(std::vector<std::string> names) {
-    if (!x_.empty() && names.size() != x_.size()) {
-        throw Error(cworks::validation_failed("scatter series: point_labels names must match the series length (" +
-                                              std::to_string(names.size()) + " vs " + std::to_string(x_.size()) + ")"));
-    }
-    point_label_names_ = std::move(names);
-    point_labels_ = true;
-    return *this;
-}
-
 Extent ScatterSeries::extent() const {
     return xy_extent_err(x_, y_, err_y_, err_x_);
 }
@@ -1358,15 +1320,11 @@ void ScatterSeries::build_geometry(const detail::GeomContext& ctx,
             continue;
         }
         const Color c = by_value ? color_.scale.color(color_.values[i], vmin, vmax) : ctx.color;
-        emit_marker(out, marker_, {ctx.x.map(x_[i]), ctx.y.map(y_[i])}, marker_size_, c, 1.2);
-        if (point_labels_) {
-            std::string text = point_label_names_.empty()
-                                   ? detail::format_tick_value(y_[i], 0.0)
-                                   : (i < point_label_names_.size() ? point_label_names_[i]
-                                                                    : std::string{});
-            emit_point_label(out, {ctx.x.map(x_[i]), ctx.y.map(y_[i])}, std::move(text),
-                             ctx.theme);
-        }
+        const Point p{ctx.x.map(x_[i]), ctx.y.map(y_[i])};
+        emit_data_marker(out, ctx, marker_, p, marker_size_, c, 1.2);
+        if (point_labels_)
+            request_point_label(ctx, p, point_label_text(i, y_[i]),
+                                marker_extent(marker_, marker_size_, 1.2), point_label_required(i));
     }
 }
 
@@ -3348,12 +3306,23 @@ StepSeries& StepSeries::set_data(std::span<const double> x, std::span<const doub
     return *this;
 }
 
+StepSeries& StepSeries::marker(Marker m, double size) {
+    marker_ = m;
+    marker_size_ = size;
+    return *this;
+}
+
+StepSeries& StepSeries::y_error(std::span<const double> lower, std::span<const double> upper) {
+    err_y_.set_asymmetric(lower, upper);
+    return *this;
+}
+
 StepSeries& StepSeries::mode(StepMode m) {
     mode_ = m;
     return *this;
 }
 
-Extent StepSeries::extent() const { return xy_extent(x_, y_); }
+Extent StepSeries::extent() const { return xy_extent_err(x_, y_, err_y_, ErrorData{}); }
 
 void StepSeries::build_geometry(const detail::GeomContext& ctx,
                                 std::vector<SceneItem>& out) const {
@@ -3363,7 +3332,21 @@ void StepSeries::build_geometry(const detail::GeomContext& ctx,
 
     for (auto& run : resolve_runs(x_, y_, missing_, ctx)) {
         if (run.size() < 2) continue;
-        out.push_back(PolylineItem{expand_steps(run, mode_), style});
+        std::vector<Point> steps = expand_steps(run, mode_);
+        note_stroke(ctx, steps, style.stroke_width);
+        out.emplace_back(std::in_place_type<PolylineItem>, std::move(steps), style);
+    }
+    // Whiskers at the data points themselves, where each value is defined.
+    if (!err_y_.empty()) emit_xy_error(out, x_, y_, err_y_, ErrorData{}, ErrorBarStyle{}, ctx);
+    const double clearance =
+        std::max(marker_extent(marker_, marker_size_, ctx.stroke_width), ctx.stroke_width);
+    for (std::size_t i = 0; i < x_.size() && i < y_.size(); ++i) {
+        if (is_missing(x_[i]) || is_missing(y_[i])) continue;
+        const Point p{ctx.x.map(x_[i]), ctx.y.map(y_[i])};
+        emit_data_marker(out, ctx, marker_, p, marker_size_, ctx.color, ctx.stroke_width);
+        if (point_labels_)
+            request_point_label(ctx, p, point_label_text(i, y_[i]), clearance,
+                                point_label_required(i));
     }
 }
 
@@ -3633,7 +3616,7 @@ void StripSeries::build_geometry(const detail::GeomContext& ctx,
         const double unit = static_cast<double>(h % 10000u) / 9999.0;
         const double offset = (unit - 0.5) * 2.0 * jitter_ * band;
         const Point p{ctx.x.map_category(indices_[i]) + offset, ctx.y.map(values_[i])};
-        emit_marker(out, Marker::Circle, p, marker_size_, c, 1.0);
+        detail::emit_marker(out, Marker::Circle, p, marker_size_, c, 1.0);
     }
 }
 
@@ -5062,10 +5045,85 @@ void PolarSeries::build_geometry(const detail::GeomContext& ctx,
     if (marker_ != Marker::None) {
         for (const auto& run : runs) {
             for (const auto& p : run) {
-                emit_marker(out, marker_, p, marker_size_, ctx.color, 1.0);
+                detail::emit_marker(out, marker_, p, marker_size_, ctx.color, 1.0);
             }
         }
     }
 }
+
+namespace detail {
+
+void emit_marker(std::vector<SceneItem>& out, Marker marker, Point p, double size, Color color,
+                 double stroke_width) {
+    ShapeStyle fill_style;
+    fill_style.fill = color;
+    ShapeStyle line_style;
+    line_style.stroke = color;
+    line_style.stroke_width = stroke_width;
+    line_style.cap = LineCap::Round;
+    line_style.join = LineJoin::Round;
+
+    switch (marker) {
+    case Marker::None:
+        break;
+    case Marker::Circle:
+        out.emplace_back(std::in_place_type<CircleItem>, CircleItem{p, size, fill_style});
+        break;
+    case Marker::Square:
+        out.emplace_back(std::in_place_type<RectItem>, RectItem{{p.x - size, p.y - size, 2 * size, 2 * size}, fill_style});
+        break;
+    case Marker::Diamond:
+        out.emplace_back(std::in_place_type<PolygonItem>, PolygonItem{{{p.x, p.y - size * 1.3},
+                                   {p.x + size * 1.3, p.y},
+                                   {p.x, p.y + size * 1.3},
+                                   {p.x - size * 1.3, p.y}},
+                                  fill_style});
+        break;
+    case Marker::TriangleUp:
+        out.emplace_back(std::in_place_type<PolygonItem>, PolygonItem{{{p.x, p.y - size * 1.3},
+                                   {p.x + size * 1.2, p.y + size},
+                                   {p.x - size * 1.2, p.y + size}},
+                                  fill_style});
+        break;
+    case Marker::Cross:
+        out.emplace_back(std::in_place_type<LineItem>, LineItem{{p.x - size, p.y - size}, {p.x + size, p.y + size}, line_style});
+        out.emplace_back(std::in_place_type<LineItem>, LineItem{{p.x - size, p.y + size}, {p.x + size, p.y - size}, line_style});
+        break;
+    case Marker::Plus:
+        out.emplace_back(std::in_place_type<LineItem>, LineItem{{p.x - size * 1.2, p.y}, {p.x + size * 1.2, p.y}, line_style});
+        out.emplace_back(std::in_place_type<LineItem>, LineItem{{p.x, p.y - size * 1.2}, {p.x, p.y + size * 1.2}, line_style});
+        break;
+    }
+}
+
+} // namespace detail
+
+// -- PointLabelOptions -----------------------------------------------------------
+
+namespace {
+constexpr const char* point_series_name(const LineSeries*) { return "line"; }
+constexpr const char* point_series_name(const ScatterSeries*) { return "scatter"; }
+constexpr const char* point_series_name(const StepSeries*) { return "step"; }
+} // namespace
+
+template <class Derived>
+std::string PointLabelOptions<Derived>::point_label_text(std::size_t index, double value) const {
+    if (point_label_names_.empty()) return detail::format_tick_value(value, 0.0);
+    return index < point_label_names_.size() ? point_label_names_[index] : std::string{};
+}
+
+template <class Derived>
+void PointLabelOptions<Derived>::check_length(std::size_t count, const char* what) const {
+    const std::size_t points = self().point_count();
+    if (points == 0 || count == points) return;
+    throw Error(cworks::validation_failed(std::string(point_series_name(static_cast<const Derived*>(nullptr))) + " series: " +
+                                          what + " must match the series length (" +
+                                          std::to_string(count) + " vs " +
+                                          std::to_string(points) + ")"));
+}
+
+template class PointLabelOptions<LineSeries>;
+template class PointLabelOptions<ScatterSeries>;
+template class PointLabelOptions<StepSeries>;
 
 } // namespace cplot

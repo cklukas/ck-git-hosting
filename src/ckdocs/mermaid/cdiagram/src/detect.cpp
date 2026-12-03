@@ -53,6 +53,8 @@ constexpr Entry kTable[] = {
     {"radar", DiagramType::Radar},
     {"treemap-beta", DiagramType::Treemap},
     {"treemap", DiagramType::Treemap},
+    {"heatmap-beta", DiagramType::Heatmap},
+    {"heatmap", DiagramType::Heatmap},
     {"block-beta", DiagramType::Block},
     {"block", DiagramType::Block},
     {"C4Context", DiagramType::C4},

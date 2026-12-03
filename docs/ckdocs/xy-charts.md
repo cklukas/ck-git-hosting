@@ -1,12 +1,13 @@
 ---
-description: "XY charts in ckdocs: several bar and line series, the horizontal form, and error bars with the error line, a CWorks extension that standard Mermaid does not render."
+description: "XY charts in ckdocs: several series, the horizontal form, and the CWorks extensions that standard Mermaid does not render: error bars, scatter series with point labels, series options, logarithmic axes and a legend."
 ---
 # XY charts in depth
 
 The [XY chart example](diagrams/xy-chart.md) shows the basic form. This page
-covers several series, the horizontal form and error bars. The first two are
-standard Mermaid; the `error` line is an extension of the CWorks renderer that
-ckdocs embeds.
+covers several series and the horizontal form, which are standard Mermaid, and
+the extensions of the CWorks renderer that ckdocs embeds: error bars, scatter
+series and point lists with labels, series options, logarithmic axes and the
+legend.
 
 ## Several series
 
@@ -14,7 +15,8 @@ Every `bar` and every `line` statement is a series of its own, drawn in the
 order it is written. Bar series stand side by side within each category,
 lines are drawn over them, and each series takes the next theme colour. A
 series may carry a title before its values (`bar "Plan" [...]`); like
-Mermaid, ckdocs draws no legend, so say what the colours mean in the text.
+Mermaid, ckdocs draws no legend unless the front matter asks for one (see
+[The legend](#the-legend)).
 
 Each series needs exactly one value per category. A list that is shorter or
 longer is reported with its line number instead of being drawn against the
@@ -139,4 +141,103 @@ xychart-beta
     error [0.2, 0.6, 0.4, 0.5] [0.6, 0.9, 0.4, 1.1]
     line [2, 2.2, 3, 2.6]
     error [0.5, 0.5, 0.2, 0.3] [0.9, 0.4, 0.2, 0.3]
+```
+
+## Scatter series and point labels (an extension of Mermaid)
+
+A `scatter` statement draws a series of markers with no line between them.
+Its list holds `(x, y)` points, each at its own x on a numeric axis, which
+suits one measure against another: the quality of each model against its
+speed. A `line` may be written with points too, `line [(1, 8), (4, 6)]`, and
+is then drawn through exactly those points. Points need a numeric x axis
+(`x-axis "title" 0 --> 120`, or no `x-axis` line at all); a chart with
+categories or a horizontal chart refuses them, and bars always take one value
+per category.
+
+A point may carry a label as its third entry, `(12, 80, model-a)`, quoted when
+it contains a comma or a parenthesis. ckdocs places each label beside its
+point, in one of eight positions, so that it covers no marker of any series,
+no other label and no part of the plot edge, and stays off the lines where it
+can. A label that finds no room is left out, so a crowded chart stays legible.
+Write `!` before a label that must show regardless, `(4, 77, !"best model")`;
+it is drawn at the best position found.
+
+## Series options (an extension of Mermaid)
+
+Braces after a series title set how it is drawn:
+
+| Option | Values | Applies to |
+|---|---|---|
+| `marker` | `circle` (default), `square`, `diamond`, `triangle`, `cross`, `plus`, `none` | lines and scatter series; a scatter series needs a marker |
+| `color` | `#rgb`, `#rrggbb` or a CSS colour name | every series |
+| `step` | `post`, `pre`, `mid` | lines on a numeric x axis of a vertical chart: a staircase through the points |
+
+A step line through the points that no other point beats in both measures
+draws a Pareto front. ckdocs reports an unknown option, a value that is not
+one of its choices (suggesting a near miss), an option given twice, and an
+option that does not apply to the series, with the line number.
+
+## Logarithmic axes and the legend (extensions of Mermaid)
+
+Front matter sets an axis to a logarithmic scale: `xAxis: scale: log` or
+`yAxis: scale: log` under `config: xyChart:`, `linear` being the default. The
+axis is labelled at the powers of ten. It holds positive numbers only: a
+point, value or range of zero or less is reported with its line number. A
+category axis cannot be logarithmic, and bars cannot stand on a logarithmic
+value axis because they grow from zero.
+
+### The legend
+
+`showLegend: true` draws a legend of the series that carry a title; untitled
+series stay out of it. It stands inside the plot, in the corner the data
+leaves free, unless `legendPosition` places it `top`, `bottom`, `left` or
+`right` of the plot.
+
+> [!NOTE]
+> Standard Mermaid draws `xychart-beta` bars and lines from value lists only.
+> `scatter`, point lists, labels, series options, `scale` and the legend keys
+> come from the CWorks renderer that ckdocs embeds; Mermaid's own renderers,
+> including the ones forges use to preview Markdown, reject a diagram that
+> uses them.
+
+**Source**
+
+````markdown
+```mermaid
+---
+config:
+  xyChart:
+    xAxis:
+      scale: log
+    showLegend: true
+    legendPosition: bottom
+---
+xychart-beta
+    title "Quality against speed"
+    x-axis "Tokens per second" 3 --> 300
+    y-axis "Share of the best result (%)" 0 --> 100
+    scatter "Other models" {color: "#9aa0b8"} [(8, 31, alpha), (15, 41, beta), (22, 54, gamma), (40, 33, delta), (55, 20, epsilon), (90, 12, zeta), (11, 48, eta), (30, 38, theta)]
+    line {step: post, marker: none} [(4, 77), (9, 74), (25, 65), (150, 30), (250, 13)]
+    scatter "Pareto front" {marker: diamond} [(4, 77, !"model a"), (9, 74, !"model b"), (25, 65, !"model c"), (150, 30, !"model d"), (250, 13, !"model e")]
+```
+````
+
+**Diagram**
+
+```mermaid
+---
+config:
+  xyChart:
+    xAxis:
+      scale: log
+    showLegend: true
+    legendPosition: bottom
+---
+xychart-beta
+    title "Quality against speed"
+    x-axis "Tokens per second" 3 --> 300
+    y-axis "Share of the best result (%)" 0 --> 100
+    scatter "Other models" {color: "#9aa0b8"} [(8, 31, alpha), (15, 41, beta), (22, 54, gamma), (40, 33, delta), (55, 20, epsilon), (90, 12, zeta), (11, 48, eta), (30, 38, theta)]
+    line {step: post, marker: none} [(4, 77), (9, 74), (25, 65), (150, 30), (250, 13)]
+    scatter "Pareto front" {marker: diamond} [(4, 77, !"model a"), (9, 74, !"model b"), (25, 65, !"model c"), (150, 30, !"model d"), (250, 13, !"model e")]
 ```

@@ -8,9 +8,10 @@ and origins of the retained tests and SVG fixtures.
 
 ## Boundary
 
-- `cdiagram`: all 23 diagram parsers and their static layout implementations.
+- `cdiagram`: all 24 diagram parsers and their static layout implementations.
 - `cplot`: scenes, deterministic text measurement, SVG output, and the chart
-  geometry used by pie, XY, radar, quadrant, Sankey, and treemap diagrams.
+  geometry used by pie, XY, radar, quadrant, Sankey, treemap, and heatmap
+  diagrams.
 - `libcworks`: text, YAML, diagnostics, bounds, formatting, base64, and
   deterministic mathematics used by that code.
 
@@ -46,7 +47,7 @@ fail with source diagnostics through the same site warning path.
 Run `make BUILD_DIR=<approved-build-directory> test-mermaid` from the project
 root. The suite checks all catalogue examples and minimal forms in light and
 dark modes, geometry/diagnostics, and byte parity with the original SVG
-fixtures. `tests/integration/docs_site.sh` checks the CLI, the actual 23-type
+fixtures. `tests/integration/docs_site.sh` checks the CLI, the actual 24-type
 examples in `docs/ckdocs/diagrams/`, relative SVG references, and
 HTTP image responses. Common unit tests cover caching, fallback, escaping,
 atomic output, and asset collisions.
@@ -71,3 +72,21 @@ revision and hashes intact. Its `backports` entry records the source commit and
 both source and embedded hashes for the changed files. Quadrant point labels
 and headings share bounded placement with priority for visible markers; XY
 axes reserve measured label overhang. No font embedding dependency was added.
+
+Three later backports follow CWorks in order. The first takes the 11.5 pt
+default tick font, so that the copied goldens stay byte-identical to the
+CWorks ones, which were refreshed for that size. The second adds the point
+extensions of the XY chart (`scatter`, `(x, y)` point lists with labels,
+series options, logarithmic axes from `config.xyChart.xAxis.scale` and
+`yAxis.scale`, and `showLegend`/`legendPosition`) and the `heatmap-beta`
+table heatmap. Point labels are placed for the whole panel by the copied
+label layout, which now also leaves out labels that find no clear position
+unless they are required. This copy has no error-bar mixin, so step series
+take their error amounts through the custom error data it already has; the
+`colormaps()` list and the YlGnBu colormap are added because the heatmap's
+palette key names its choices from them. The goldens `xychart-scatter`,
+`heatmap` and their `-dark` variants are byte-identical copies of the CWorks
+ones. The heatmap and the point extensions are CWorks extensions that
+standard Mermaid renderers reject; `docs/ckdocs/xy-charts.md` and
+`docs/ckdocs/diagrams/heatmap.md` say so. The third gives chart legends the
+diagram mode's backdrop and frame, so that a dark-mode legend is a dark box.
