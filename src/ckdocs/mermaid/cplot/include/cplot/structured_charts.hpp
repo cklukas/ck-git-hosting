@@ -252,6 +252,9 @@ struct TableHeatmapRow {
     std::string label;
     std::vector<TableHeatmapCell> cells;
     TableHeatmapCell summary; ///< drawn only when the chart has a summary column
+    /// A gap with a dashed rule above this row: it starts a new group of rows
+    /// (ranked rows above, unranked below, say). Never on the first row.
+    bool separated = false;
     /// Optional caller-owned native hit identity for the row; zero omits it.
     std::uint64_t hit_id = 0;
 };
@@ -275,6 +278,8 @@ inline ColorScale ylgnbu_scale() {
 /// a cell. A figure larger than that size centres the table.
 struct TableHeatmapChart {
     std::string title;
+    /// A line under the title in the theme's smaller, muted subtitle text.
+    std::string subtitle;
     std::vector<std::string> columns;
     /// Header of the summary column; empty for none.
     std::string summary_column;

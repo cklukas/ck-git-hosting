@@ -58,6 +58,7 @@ constexpr double kPrefixGap = 6.0;    // between the prefix and the row label
 constexpr double kHeaderGap = 5.0;    // between the headers and the cells
 constexpr double kHeaderAngle = -45.0;
 constexpr double kLegendGap = 14.0;   // between the table and the legend
+constexpr double kGroupGap = 8.0;     // between row groups, holding the dashed rule
 constexpr double kHatchSpacing = 5.0;
 constexpr double kGradientWidth = 180.0;
 constexpr double kGradientHeight = 11.0;
@@ -79,6 +80,10 @@ void validate(const TableHeatmapChart& chart) {
             throw Error(cworks::validation_failed("table heatmap: " + where +
                                                   " holds a value that is not finite"));
     };
+    if (chart.rows.front().separated)
+        throw Error(cworks::validation_failed(
+            "table heatmap: the first row cannot start a new group; a separator stands "
+            "between two rows"));
     for (std::size_t r = 0; r < chart.rows.size(); ++r) {
         const TableHeatmapRow& row = chart.rows[r];
         const std::string name = "row " + std::to_string(r + 1) +
@@ -131,8 +136,11 @@ struct Layout {
     Font font;
     Font bold;
     Font title_font;
+    Font subtitle_font;
     double padding = 0.0;
     double title_height = 0.0;
+    double subtitle_height = 0.0;
+    std::vector<double> row_tops; // top of each row, row-group gaps included
     double row_height = 0.0;
     double cell_width = 0.0;
     double prefix_width = 0.0;
@@ -184,7 +192,9 @@ Layout lay_out(const TableHeatmapChart& chart, const Theme& theme) {
     layout.bold.weight = FontWeight::Bold;
     layout.title_font = theme.title_font();
     layout.padding = std::max(16.0, theme.padding);
+    layout.subtitle_font = theme.subtitle_font();
     layout.title_height = chart.title.empty() ? 0.0 : layout.title_font.size * 2.0;
+    layout.subtitle_height = chart.subtitle.empty() ? 0.0 : layout.subtitle_font.size * 1.7;
     layout.row_height = std::max(16.0, std::round(layout.font.size * 1.5));
 
     // The colour domain: the configured bounds, else the measured values.
@@ -244,7 +254,14 @@ Layout lay_out(const TableHeatmapChart& chart, const Theme& theme) {
     layout.grid_left = layout.padding + layout.prefix_width +
                        (layout.prefix_width > 0.0 ? kPrefixGap : 0.0) + layout.label_width +
                        kLabelGap;
-    layout.grid_top = layout.padding + layout.title_height + layout.header_band + kHeaderGap;
+    layout.grid_top = layout.padding + layout.title_height + layout.subtitle_height +
+                      layout.header_band + kHeaderGap;
+    double row_top = layout.grid_top;
+    for (const TableHeatmapRow& row : chart.rows) {
+        if (row.separated) row_top += kGroupGap;
+        layout.row_tops.push_back(row_top);
+        row_top += layout.row_height;
+    }
     const double columns_right =
         layout.grid_left + layout.cell_width * static_cast<double>(chart.columns.size());
     layout.summary_left = columns_right + kSummaryGap;
@@ -262,8 +279,7 @@ Layout lay_out(const TableHeatmapChart& chart, const Theme& theme) {
         }
     }
 
-    const double table_bottom =
-        layout.grid_top + layout.row_height * static_cast<double>(chart.rows.size());
+    const double table_bottom = layout.row_tops.back() + layout.row_height;
     if (chart.legend) {
         layout.legend_ticks = linear_ticks(layout.domain_min, layout.domain_max, 5, {}, false);
         for (Tick& tick : layout.legend_ticks.ticks)
@@ -277,6 +293,10 @@ Layout lay_out(const TableHeatmapChart& chart, const Theme& theme) {
     if (!chart.title.empty())
         layout.width = std::max(layout.width,
                                 std::ceil(text_width(tm, chart.title, layout.title_font) +
+                                          2.0 * layout.padding));
+    if (!chart.subtitle.empty())
+        layout.width = std::max(layout.width,
+                                std::ceil(text_width(tm, chart.subtitle, layout.subtitle_font) +
                                           2.0 * layout.padding));
     layout.height = std::ceil((chart.legend ? layout.legend_top + layout.legend_height
                                             : table_bottom) +
@@ -423,6 +443,11 @@ Scene build_scene(const Figure& fig, const TableHeatmapChart& chart) {
                                 TextItem{{fig.width() / 2.0, dy + layout.padding}, chart.title,
                                          layout.title_font, theme.text_color, HAlign::Center,
                                          VAlign::Top});
+    if (!chart.subtitle.empty())
+        panel.over.emplace_back(std::in_place_type<TextItem>,
+                                TextItem{{fig.width() / 2.0, dy + layout.padding + layout.title_height},
+                                         chart.subtitle, layout.subtitle_font,
+                                         theme.muted_text_color, HAlign::Center, VAlign::Top});
 
     const double grid_left = dx + layout.grid_left;
     const double grid_top = dy + layout.grid_top;
@@ -450,8 +475,22 @@ Scene build_scene(const Figure& fig, const TableHeatmapChart& chart) {
 
     for (std::size_t r = 0; r < chart.rows.size(); ++r) {
         const TableHeatmapRow& row = chart.rows[r];
-        const double top = grid_top + layout.row_height * static_cast<double>(r);
+        const double top = dy + layout.row_tops[r];
         const double middle = top + layout.row_height / 2.0;
+        if (row.separated) {
+            // A dashed rule across the labels and the cells, centred in the gap.
+            ShapeStyle rule;
+            rule.stroke = theme.muted_text_color;
+            rule.stroke_width = 1.0;
+            rule.dash = DashPattern{{4.0, 3.0}};
+            const double y = top - kGroupGap / 2.0;
+            const double right = chart.summary_column.empty()
+                                     ? grid_left + layout.cell_width *
+                                                       static_cast<double>(chart.columns.size())
+                                     : dx + layout.summary_left + layout.cell_width;
+            panel.over.emplace_back(std::in_place_type<LineItem>,
+                                    LineItem{{dx + layout.padding, y}, {right, y}, rule});
+        }
         if (!row.prefix.empty())
             panel.over.emplace_back(std::in_place_type<TextItem>,
                                     TextItem{{dx + layout.padding + layout.prefix_width, middle},

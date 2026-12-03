@@ -651,6 +651,77 @@ TEST_CASE("heatmap is refused with a caret on what is wrong") {
           std::string::npos);
 }
 
+TEST_CASE("heatmap subtitle and separator draw a muted line and a dashed group rule") {
+    const std::string plain = kHeatmap;
+    const std::string grouped =
+        std::string(kHeatmap) + "  separator\n  row \"model-c\" [0.5, 0.5, 0.5] [0.5]\n";
+    const std::string ungrouped =
+        std::string(kHeatmap) + "  row \"model-c\" [0.5, 0.5, 0.5] [0.5]\n";
+    const cplot::Scene with = render(grouped);
+    const cplot::Scene without = render(ungrouped);
+    // The group gap adds 8 px and one dashed rule.
+    CHECK_APPROX(with.height - without.height, 8.0);
+    std::size_t dashed = 0;
+    for (const cplot::PlacedItem& placed : cplot::collect_items(with.root))
+        if (const auto* line = std::get_if<cplot::LineItem>(placed.item))
+            if (!line->style.dash.empty()) ++dashed;
+    CHECK_EQ(dashed, 1u);
+
+    const std::string subtitled = "heatmap-beta\n  title \"T\"\n  subtitle \"Rows in order\"\n"
+                                  "  columns [a]\n  row \"r\" [1]\n";
+    const cplot::Scene sub = render(subtitled);
+    const cplot::Scene bare = render("heatmap-beta\n  title \"T\"\n  columns [a]\n  row \"r\" [1]\n");
+    CHECK(sub.height > bare.height);
+    const cplot::TextItem* subtitle = nullptr;
+    const cplot::TextItem* title = nullptr;
+    for (const cplot::PlacedItem& placed : cplot::collect_items(sub.root))
+        if (const auto* text = std::get_if<cplot::TextItem>(placed.item)) {
+            if (text->text == "Rows in order") subtitle = text;
+            if (text->text == "T") title = text;
+        }
+    REQUIRE(subtitle != nullptr);
+    REQUIRE(title != nullptr);
+    CHECK(subtitle->pos.y > title->pos.y);
+    CHECK(subtitle->font.size < title->font.size);
+    CHECK(subtitle->color != title->color);
+    (void)plain;
+    check_deterministic(grouped);
+}
+
+TEST_CASE("heatmap separators stand between two rows") {
+    struct Case {
+        const char* source;
+        const char* message;
+        const char* caret;
+    };
+    const Case cases[] = {
+        {"heatmap-beta\n  columns [x]\n  separator\n  row \"a\" [1]\n",
+         "there is no row above it yet", "separator"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1]\n  separator\n",
+         "no row follows it", "separator"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1]\n  separator\n  separator\n"
+         "  row \"b\" [2]\n",
+         "line 4 already separates these rows", "separator"},
+        {"heatmap-beta\n  columns [x]\n  row \"a\" [1]\n  separator \"group\"\n  row \"b\" [2]\n",
+         "a separator takes nothing after it", " \"group\""},
+    };
+    for (const Case& c : cases) {
+        const std::string source = c.source;
+        const cworks::AppError error = refusal(source);
+        if (error.summary.find(c.message) == std::string::npos)
+            microtest::report_failure(__FILE__, __LINE__, c.message, error.summary.c_str());
+        CHECK_EQ(caret_text(source, error), std::string(c.caret));
+    }
+}
+
+TEST_CASE("xychart subtitle stands under the title") {
+    const std::string svg = cplot::SvgRenderer().render(render(
+        "xychart-beta\n  title \"Main\"\n  subtitle \"Smaller line\"\n  x-axis [a, b]\n"
+        "  bar [1, 2]\n"));
+    CHECK(svg.find(">Smaller line<") != std::string::npos);
+    CHECK(svg.find(">Main<") < svg.find(">Smaller line<"));
+}
+
 TEST_CASE("heatmap configuration sets format, palette and domain") {
     const auto svg_of = [](const std::string& config) {
         return cplot::SvgRenderer().render(

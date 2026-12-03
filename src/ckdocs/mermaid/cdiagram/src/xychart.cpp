@@ -750,6 +750,7 @@ cplot::Scene build_xychart(std::string_view source,
     const bool horizontal =
         !lines.empty() && horizontal_orientation(lines.front(), matter, options);
     std::string title;
+    std::string subtitle;
     AxisSpec x_axis;
     AxisSpec y_axis;
     std::optional<SourceLine> x_axis_line;
@@ -761,7 +762,7 @@ cplot::Scene build_xychart(std::string_view source,
     // above it, and only while that series has no error line yet.
     bool series_above = false;
     static const std::vector<std::string> known = {
-        "title", "x-axis", "y-axis", "bar", "line", "scatter", "error"};
+        "title", "subtitle", "x-axis", "y-axis", "bar", "line", "scatter", "error"};
 
     for (std::size_t index = 1; index < lines.size(); ++index) {
         const SourceLine& source_line = lines[index];
@@ -790,6 +791,8 @@ cplot::Scene build_xychart(std::string_view source,
         series_above = keyword == "bar" || keyword == "line" || keyword == "scatter";
         if (keyword == "title") {
             title = unquote(cworks::trim(line.substr(5)));
+        } else if (keyword == "subtitle") {
+            subtitle = unquote(cworks::trim(line.substr(8)));
         } else if (keyword == "x-axis") {
             x_axis_line = source_line;
             const std::string rest = cworks::trim(line.substr(6));
@@ -934,11 +937,13 @@ cplot::Scene build_xychart(std::string_view source,
     cplot::Scene scene = render_chart(
         options, "xychart-beta", width, height,
         [horizontal, log_x, log_y, show_legend, legend_at, title = std::move(title),
+         subtitle = std::move(subtitle),
          x_axis = std::move(x_axis), y_axis = std::move(y_axis),
          categories = std::move(categories),
          series = std::move(series)](cplot::Figure& figure) mutable {
             cplot::Axes& panel = figure.axes();
             panel.title(std::move(title));
+            panel.subtitle(std::move(subtitle));
             cplot::Axis& category_axis = horizontal ? panel.y_axis() : panel.x_axis();
             cplot::Axis& value_axis = horizontal ? panel.x_axis() : panel.y_axis();
             category_axis.label(x_axis.label);

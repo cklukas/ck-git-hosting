@@ -73,7 +73,7 @@ both source and embedded hashes for the changed files. Quadrant point labels
 and headings share bounded placement with priority for visible markers; XY
 axes reserve measured label overhang. No font embedding dependency was added.
 
-Three later backports follow CWorks in order. The first takes the 11.5 pt
+Four later backports follow CWorks in order. The first takes the 11.5 pt
 default tick font, so that the copied goldens stay byte-identical to the
 CWorks ones, which were refreshed for that size. The second adds the point
 extensions of the XY chart (`scatter`, `(x, y)` point lists with labels,
@@ -90,3 +90,5 @@ ones. The heatmap and the point extensions are CWorks extensions that
 standard Mermaid renderers reject; `docs/ckdocs/xy-charts.md` and
 `docs/ckdocs/diagrams/heatmap.md` say so. The third gives chart legends the
 diagram mode's backdrop and frame, so that a dark-mode legend is a dark box.
+A fourth adds the heatmap's `subtitle` and its `separator` between row groups,
+and the same `subtitle` for XY charts.

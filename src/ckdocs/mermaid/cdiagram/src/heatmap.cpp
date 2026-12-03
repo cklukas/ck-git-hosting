@@ -10,15 +10,20 @@
 //
 //     heatmap-beta
 //         title "Share of the best gain"
+//         subtitle "Rows in ranking order"
 //         columns [bin_packing, max_cut, "tsp heuristic"]
 //         summary "overall"
 //         row "1" "model-a" [0.99, 0.87, failed] [0.77]
 //         row "2" "model-b" [0.99, , 0.65] [0.74]
+//         separator
+//         row "" "model-c" [0.10, 0.20, 0.30] [0.20]
 //
 // A row names its label (quoted when it stands after a quoted prefix such as
 // a rank), then one entry per column: a number, `failed` for a hatched cell,
 // or nothing for a cell that was not measured. A second list holds the row's
-// entry in the summary column, which stands apart after a gap. Parsing and
+// entry in the summary column, which stands apart after a gap. A `separator`
+// line between two rows starts a new group of rows: a gap with a dashed rule.
+// A `subtitle` stands under the title in smaller, muted text. Parsing and
 // diagnostics live here; cplot's TableHeatmapChart owns layout and drawing.
 
 #include <algorithm>
@@ -284,18 +289,35 @@ cplot::Scene build_heatmap(std::string_view source, const RenderOptions& options
     const std::vector<SourceLine> lines = significant_lines(source);
     const LineStarts starts(source);
     const FrontMatter matter(source, options, "heatmap");
-    static const std::vector<std::string> known = {"title", "columns", "summary", "row"};
+    static const std::vector<std::string> known = {"title",   "subtitle", "columns",
+                                                   "summary", "row",      "separator"};
 
     cplot::TableHeatmapChart chart;
     chart.title = matter.title();
     std::optional<SourceLine> columns_line;
     std::optional<SourceLine> summary_line;
+    // A separator waiting for the row it stands above.
+    std::optional<SourceLine> separator_line;
     for (std::size_t index = 1; index < lines.size(); ++index) {
         const SourceLine& line = lines[index];
         const std::string& text = line.text;
         const std::string keyword = text.substr(0, text.find_first_of(" \t[\""));
         if (keyword == "title") {
             chart.title = unquote(cworks::trim(text.substr(5)));
+        } else if (keyword == "subtitle") {
+            chart.subtitle = unquote(cworks::trim(text.substr(8)));
+        } else if (keyword == "separator") {
+            if (skip_blanks(text, keyword.size()) < text.size())
+                refuse(starts, line, keyword.size(), text.size() - keyword.size(),
+                       "a separator takes nothing after it: write separator on its own line");
+            if (chart.rows.empty())
+                refuse(starts, line, 0, keyword.size(),
+                       "a separator stands between two rows, and there is no row above it yet");
+            if (separator_line)
+                refuse(starts, line, 0, keyword.size(),
+                       "line " + std::to_string(separator_line->number) +
+                           " already separates these rows");
+            separator_line = line;
         } else if (keyword == "columns") {
             if (columns_line)
                 refuse(starts, line, 0, keyword.size(),
@@ -337,10 +359,15 @@ cplot::Scene build_heatmap(std::string_view source, const RenderOptions& options
             chart.rows.push_back(read_row(starts, line, chart.columns.size(), columns_line,
                                           summary_line.has_value()));
             chart.rows.back().hit_id = chart.rows.size();
+            chart.rows.back().separated = separator_line.has_value();
+            separator_line.reset();
         } else {
             diagnose_unrecognized(options, kType, line.number, keyword, known);
         }
     }
+    if (separator_line)
+        refuse(starts, *separator_line, 0, 9,
+               "a separator stands between two rows, and no row follows it");
     if (!columns_line)
         throw Error(cworks::validation_failed("heatmap-beta: no columns [a, b, ...] statement"));
     if (chart.rows.empty())

@@ -568,8 +568,8 @@
     },
     "tests/mermaid/test_golden_svg.cpp": {
       "origin": "cdiagram/tests/test_golden_svg.cpp",
-      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
-      "sha256": "19c29d00ea9e7734b249c8f61321b69eb96b153b40a3803530e9677983835ed9",
+      "revision": "5a95baccdf2fb45ab2cf921a1599a69feef8bffe",
+      "sha256": "4c4b96dae624259ddf566d56855d287484d08346a960bf748d93c869355966ba",
       "adapted": true
     },
     "tests/mermaid/test_graph_types.cpp": {
@@ -582,8 +582,8 @@
     },
     "tests/mermaid/test_more_types.cpp": {
       "origin": "cdiagram/tests/test_more_types.cpp",
-      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
-      "sha256": "e77e2755ea32bb613f64d6d551372d261fe1d5b5661f5cfcdc623c685d4efebe",
+      "revision": "5a95baccdf2fb45ab2cf921a1599a69feef8bffe",
+      "sha256": "22dcd3301816f8cb8919055e29a4031f0f9cbc8d5f7ed4141e72b7b1ac043b0a",
       "adapted": true
     },
     "tests/mermaid/test_pie.cpp": {
@@ -627,13 +627,13 @@
     },
     "tests/mermaid/golden/heatmap.expected.svg": {
       "origin": "cdiagram/tests/golden/heatmap.expected.svg",
-      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
-      "sha256": "60425dfd47650097ba535ffd1c98189095dc83f36d194d4823ae573d0592609c"
+      "revision": "5a95baccdf2fb45ab2cf921a1599a69feef8bffe",
+      "sha256": "6a08a365a8c081adbdb71732bf4fda5d5df0d7d757c5c7ca1f01740cefe038f9"
     },
     "tests/mermaid/golden/heatmap-dark.expected.svg": {
       "origin": "cdiagram/tests/golden/heatmap-dark.expected.svg",
-      "revision": "c60cf050dc8807a0796a240c9a2c241594ea2d1d",
-      "sha256": "394e6d760376d71165e93724fae58d5a215ee808054f5264a676d14fab1d80d8"
+      "revision": "5a95baccdf2fb45ab2cf921a1599a69feef8bffe",
+      "sha256": "ab4994efbb99c62130cb3601ab9235928cbe1d39397e1449242a3c693b9e9c67"
     }
   },
   "backports": [
@@ -866,6 +866,28 @@
         "cdiagram/src/style.cpp": {
           "upstream_sha256": "8e72d3f0277d32aac1f54d72ff6cf710d2460a99f4628722329dc4a7531fcb9e",
           "embedded_sha256": "64b35bd9203b5e5c73841bcaad2b44cf50527c9c5ecd918da0b0c4f13b98a767"
+        }
+      }
+    },
+    {
+      "revision": "5a95baccdf2fb45ab2cf921a1599a69feef8bffe",
+      "description": "heatmap-beta: a subtitle under the title in the muted subtitle font, and a separator statement between two rows that starts a new row group (an 8 px gap with a dashed rule across labels, cells and summary column); xychart-beta takes the same subtitle. The editor model of the same commit is not part of this copy.",
+      "files": {
+        "cplot/include/cplot/structured_charts.hpp": {
+          "upstream_sha256": "4aea544d676e3e2fc4c6eefc41a6060e44fb480fa1332104d9a40245f9391483",
+          "embedded_sha256": "1e5eb1072b08360cd3928760c53fffb2648b3cfaaed63e503909414af0d24972"
+        },
+        "cplot/src/table_heatmap_layout.cpp": {
+          "upstream_sha256": "44e03c5a43715ab66cea22c5988e107974678cccf7bea76fdd6a397ee6cc2e58",
+          "embedded_sha256": "6f3ef5bdc6cbfca87b4b791ce615e2330f2ed54b38922e9fd330cc67365206a2"
+        },
+        "cdiagram/src/heatmap.cpp": {
+          "upstream_sha256": "d233cdbd7ac6874a8c8b5c9aba7b344a05b4935d9a370e73a5199a23f72eb600",
+          "embedded_sha256": "78e0181ec181101da0da15dd05970f9a4946b42295c0455b6dc4b80b5813b6d2"
+        },
+        "cdiagram/src/xychart.cpp": {
+          "upstream_sha256": "36b1d0c35bba7f11cd15aa1de3f7b8897eae161976f69c3648bc1de6719a032e",
+          "embedded_sha256": "11e5bf7d5f742a6c2400e6b42dfea39828c781f5e3cb0ddd0cc2083e3c132bf1"
         }
       }
     }

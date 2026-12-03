@@ -98,8 +98,9 @@ const std::vector<GoldenCase>& cases() {
          "  scatter \"Pareto front\" {marker: diamond} [(4, 77, !\"model a\"), "
          "(9, 74, !\"model b\"), (25, 65, !\"model c\"), (150, 30, !\"model d\"), "
          "(250, 13, !\"model e\")]\n"},
-        // A table heatmap: prefixes, a rotated header row, percent values,
-        // failed and empty cells, a summary column and the legend.
+        // A table heatmap: a subtitle, prefixes, a rotated header row, percent
+        // values, failed and empty cells, a summary column, a row-group
+        // separator and the legend.
         {"heatmap",
          "---\n"
          "config:\n"
@@ -111,11 +112,13 @@ const std::vector<GoldenCase>& cases() {
          "---\n"
          "heatmap-beta\n"
          "  title \"Share of the best result per task\"\n"
+         "  subtitle \"Rows in ranking order; the last column is the overall share.\"\n"
          "  columns [parse_numbers, sort_records, pack_circles, route_tour]\n"
          "  summary \"overall\"\n"
          "  row \"1\" \"model-a (fast)\" [0.99, 0.87, 0.97, failed] [0.77]\n"
          "  row \"2\" \"model-b\" [0.99, , 0.65, 1.0] [0.74]\n"
-         "  row \"3\" \"model-c (think)\" [0.12, 0.05, 0.41, 0.33] [0.21]\n"},
+         "  separator\n"
+         "  row \"model-c (think)\" [0.12, 0.05, 0.41, 0.33] [0.21]\n"},
         {"xychart-horizontal",
          "xychart-beta horizontal\n"
          "  title \"Quarterly revenue\"\n"

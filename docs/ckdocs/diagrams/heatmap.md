@@ -15,6 +15,13 @@ nothing for one that was not made (drawn as an empty outlined cell).
 its entry there as a second, one-entry list. Values are written inside the
 cells in whichever text colour contrasts better with the fill.
 
+`subtitle "text"` after the title adds a smaller line in the muted text
+colour. A `separator` line between two rows starts a new group of rows: an
+8-pixel gap with a dashed rule across the labels and the cells, such as
+between ranked rows and the unranked ones after them. A separator before the
+first row, after the last, or twice in one place is reported with its line
+number, as is any text after the keyword.
+
 The heatmap sizes itself: rows are 17 pixels high, every column is as wide as
 the widest value, and column names wider than a cell turn 45 degrees. The
 colour scale defaults to ColorBrewer's YlGnBu, which is sequential and safe for
@@ -39,7 +46,8 @@ The front matter sets the rest under `config: heatmap:`:
 ckdocs reports, with the line number, a row before the columns, a row with
 more or fewer cells than columns, a cell that is neither a number, `failed` nor
 empty, a summary entry without a summary column, an unquoted prefix before a
-quoted label, and columns declared twice.
+quoted label, columns declared twice, and a separator that does not stand
+between two rows.
 
 > [!NOTE]
 > Mermaid has no heatmap. `heatmap-beta` comes from the CWorks renderer that
@@ -60,11 +68,13 @@ config:
 ---
 heatmap-beta
     title "Share of the best result per task"
+    subtitle "Rows in ranking order; the last column is the overall share."
     columns [parse_numbers, sort_records, pack_circles, route_tour]
     summary "overall"
     row "1" "model-a (fast)" [0.99, 0.87, 0.97, failed] [0.77]
     row "2" "model-b" [0.99, , 0.65, 1.0] [0.74]
-    row "3" "model-c (think)" [0.12, 0.05, 0.41, 0.33] [0.21]
+    separator
+    row "model-c (think)" [0.12, 0.05, 0.41, 0.33] [0.21]
 ```
 ````
 
@@ -81,9 +91,11 @@ config:
 ---
 heatmap-beta
     title "Share of the best result per task"
+    subtitle "Rows in ranking order; the last column is the overall share."
     columns [parse_numbers, sort_records, pack_circles, route_tour]
     summary "overall"
     row "1" "model-a (fast)" [0.99, 0.87, 0.97, failed] [0.77]
     row "2" "model-b" [0.99, , 0.65, 1.0] [0.74]
-    row "3" "model-c (think)" [0.12, 0.05, 0.41, 0.33] [0.21]
+    separator
+    row "model-c (think)" [0.12, 0.05, 0.41, 0.33] [0.21]
 ```

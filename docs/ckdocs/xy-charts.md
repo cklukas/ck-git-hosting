@@ -50,6 +50,9 @@ xychart-beta
     line [30, 45, 50, 70]
 ```
 
+A `subtitle "text"` line after the title adds a smaller line in the muted
+text colour, an extension of the CWorks renderer like the ones further down.
+
 ## Horizontal charts
 
 `xychart-beta horizontal` turns the chart on its side: the categories run
@@ -195,7 +198,7 @@ leaves free, unless `legendPosition` places it `top`, `bottom`, `left` or
 
 > [!NOTE]
 > Standard Mermaid draws `xychart-beta` bars and lines from value lists only.
-> `scatter`, point lists, labels, series options, `scale` and the legend keys
+> `subtitle`, `scatter`, point lists, labels, series options, `scale` and the legend keys
 > come from the CWorks renderer that ckdocs embeds; Mermaid's own renderers,
 > including the ones forges use to preview Markdown, reject a diagram that
 > uses them.
