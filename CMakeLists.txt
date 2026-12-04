@@ -259,13 +259,6 @@ else()
   set(CKPLOTS_WARNINGS_AS_ERRORS ON)
 endif()
 add_subdirectory("${CKGIT_CKPLOTS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/ckplots-build")
-# The pinned ckplots parses decimals with POSIX newlocale/strtod_l unless
-# CWORKS_HAS_FP_FROM_CHARS is set; the Microsoft C runtime has neither, but
-# its std::from_chars parses doubles correctly rounded, which is the same
-# result. See "Known gaps" in third_party/ckplots/README.md.
-if(MSVC)
-  target_compile_definitions(ckplots_base PRIVATE CWORKS_HAS_FP_FROM_CHARS=1)
-endif()
 # GCC 14 at -O3 reports maybe-uninitialized diagnostics inside std::variant
 # moves. Match the Make build's -O2 for this library while retaining all
 # warning-as-error checks.

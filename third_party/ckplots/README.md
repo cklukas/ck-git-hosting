@@ -7,8 +7,8 @@ verbatim; it is identical to this project's `LICENSE`). ckplots is a build
 dependency at one pinned commit, not a copy in this repository.
 
 - Repository: https://github.com/cklukas/ckplots.git
-- Commit: `cc13f6dbdeec6c18741f6edc53927e6406709bfe` (ckplots 0.1.0 plus the
-  Windows catch-handler fix)
+- Commit: `1ad31230b5458122222051bfbfa6faff624aa2e4` (ckplots 0.1.0 with the
+  Windows catch-handler fix, the input bounds and MSVC support)
 - Pin, fetch and checks: `ckplots.cmake`, used by both the Make and the CMake
   build.
 
@@ -85,26 +85,8 @@ carries.
   source, its byte-exact SVG goldens included, built with this project's
   compiler. It replaces the copies of those tests this project used to carry.
 
-## Known gaps of the pinned commit
+## Differences from the earlier embedded copy
 
-- **Range bounds.** The parsers of the diagram engine copy this project
-  embedded before refused packet bit positions above 65535, more than 1024
-  packet rows or `bitsPerRow` outside 1–1024, block column counts and spans
-  above 1024, Gantt dates outside the years 1–9999 and timespans above 3650
-  days, and graphs above 1024 nodes, 4096 edges, 128 clusters or 16384 routing
-  points. The pinned ckplots has none of these bounds; some of those inputs do
-  not finish with it (`packet-beta` with `0-2147483647`, a Gantt task of
-  `100000000000d`). The test case "ckdocs refuses numeric ranges the diagram
-  parsers must bound" is skipped until the pin moves to a commit that has
-  them; then set `kPinnedCkplotsBoundsRanges` in `tests/mermaid/test_ckdocs.cpp`.
-- **MSVC.** `base/src/format.cpp` parses decimals with `newlocale` and
-  `strtod_l`, which the Microsoft C runtime does not have (the copy this
-  project embedded used `_create_locale` and `_strtod_l` on Windows). Unless
-  `CWORKS_HAS_FP_FROM_CHARS` is defined, which ckplots' own build never does,
-  that path is the only one. The CMake build therefore defines it for
-  `ckplots_base` under MSVC, whose `std::from_chars` parses doubles correctly
-  rounded, as `strtod_l` does elsewhere. Drop that definition once ckplots
-  handles MSVC itself.
 - **Empty flowcharts.** `flowchart TD` with no nodes renders an empty picture;
   the earlier copy refused it ("flowchart: no nodes"). This is a deliberate
   ckplots change and covered by its own tests.

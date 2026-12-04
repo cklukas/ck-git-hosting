@@ -24,7 +24,7 @@
 # named by 1 or 3 is checked too: a different commit or local changes give a
 # warning, or an error when CKPLOTS_REQUIRE_PIN is on (CI sets it).
 
-set(CKGIT_CKPLOTS_COMMIT "cc13f6dbdeec6c18741f6edc53927e6406709bfe")
+set(CKGIT_CKPLOTS_COMMIT "1ad31230b5458122222051bfbfa6faff624aa2e4")
 set(CKGIT_CKPLOTS_DEFAULT_URL "https://github.com/cklukas/ckplots.git")
 get_filename_component(_ckgit_ckplots_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 

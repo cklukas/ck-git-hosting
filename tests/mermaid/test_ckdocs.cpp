@@ -6,7 +6,6 @@
 #include <cplot/svg.hpp>
 #include "mermaid.hpp"
 
-#include <cstdio>
 #include <set>
 #include <string>
 
@@ -46,18 +45,10 @@ TEST_CASE("ckdocs refuses numeric ranges that would expand tiny inputs excessive
     CHECK_THROWS_AS(ckgit::renderMermaid(chain + "\n"), std::exception);
 }
 
-// The parsers' own bounds on numeric ranges and graph size, which the copy
-// of the diagram engine ckdocs embedded before ckplots had. The pinned ckplots
-// does not have them yet: it accepts these inputs, and the first packet and
-// Gantt inputs below do not finish at all. Set this to true when the pin in
-// third_party/ckplots/ckplots.cmake moves to a ckplots commit that has them.
-constexpr bool kPinnedCkplotsBoundsRanges = false;
-
+// The parsers' own bounds on numeric ranges and graph size (ckplots 1ad3123
+// and later). Without them the first packet and Gantt inputs below never
+// finish, so a pin to an older ckplots fails here instead of hanging ckdocs.
 TEST_CASE("ckdocs refuses numeric ranges the diagram parsers must bound") {
-    if (!kPinnedCkplotsBoundsRanges) {
-        std::fprintf(stderr, "SKIPPED: the pinned ckplots does not bound packet, block and Gantt ranges yet\n");
-        return;
-    }
     CHECK_THROWS_AS(ckgit::renderMermaid("packet-beta\n0-2147483647: \"A\"\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("packet-beta\n0-40000: \"A\"\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("block-beta\ncolumns 2147483648\nA\n"), std::exception);

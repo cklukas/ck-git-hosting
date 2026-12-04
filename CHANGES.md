@@ -20,11 +20,8 @@
   from the pinned source in place of this project's copies of those tests;
   `tests/mermaid` keeps the ckdocs adapter tests.
 - Behaviour changes that come with ckplots: a flowchart with no nodes renders
-  an empty picture instead of failing. The pinned ckplots does not yet bound
-  packet, block and Gantt ranges or graph sizes the way the embedded copy did;
-  ckdocs' own limits (64 KiB and 1024 lines of source, 100000-pixel canvases,
-  4 MiB of SVG) still apply, and the test for the parser bounds is skipped
-  until the pin moves to a ckplots commit that has them.
+  an empty picture instead of failing. The parsers' bounds on packet, block
+  and Gantt ranges and on graph size are unchanged; ckplots has them too.
 
 ### CI/CD
 

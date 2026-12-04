@@ -51,7 +51,7 @@ env:
   CKPLOTS_REQUIRE_PIN: "ON"
 sisters:
   - name: ckplots
-    ref: cc13f6dbdeec6c18741f6edc53927e6406709bfe
+    ref: 1ad31230b5458122222051bfbfa6faff624aa2e4
 jobs:
   - name: build-test-package
     runs_on: [linux]
