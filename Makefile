@@ -174,17 +174,37 @@ CKGIT_MACOS_NATIVE := $(BUILD_DIR_ABS)/bin/ckgit-macos-native
 endif
 PAGES_SERVER_SOURCES := src/pages-server/main.cpp
 CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
-MERMAID_ROOT := src/ckdocs/mermaid
-MERMAID_CPPFLAGS := -I$(MERMAID_ROOT)/cdiagram/include -I$(MERMAID_ROOT)/cplot/include -I$(MERMAID_ROOT)/libcworks/include
-MERMAID_SOURCES := $(wildcard $(MERMAID_ROOT)/cdiagram/src/*.cpp $(MERMAID_ROOT)/cplot/src/*.cpp $(MERMAID_ROOT)/libcworks/src/*.cpp)
-MERMAID_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(MERMAID_SOURCES))
+
+# ckdocs renders Mermaid diagrams with ckplots at the commit pinned in
+# third_party/ckplots/ckplots.cmake, which also finds its source:
+# CKPLOTS_DIR (a make or environment variable), a source archive's bundled
+# snapshot, a sibling ../ckplots checkout, or a fetch of the pinned commit
+# from CKPLOTS_URL into this build directory, verified by its hash. CI sets
+# CKPLOTS_REQUIRE_PIN=ON so that only the pinned commit builds. See
+# third_party/ckplots/README.md.
+CKPLOTS_ROOT := $(shell mkdir -p $(BUILD_DIR_ABS)/test-tmp && TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(CMAKE) \
+	-DCKPLOTS_DIR="$(CKPLOTS_DIR)" -DCKPLOTS_URL="$(CKPLOTS_URL)" -DCKPLOTS_REQUIRE_PIN="$(CKPLOTS_REQUIRE_PIN)" \
+	-DCKPLOTS_FETCH_DIR=$(BUILD_DIR_ABS)/_deps/ckplots-src -P third_party/ckplots/ckplots.cmake)
+ifeq ($(strip $(CKPLOTS_ROOT)),)
+$(error ckplots is unavailable (see the message above and third_party/ckplots/README.md))
+endif
+CKPLOTS_CPPFLAGS := -I$(CKPLOTS_ROOT)/base/include -I$(CKPLOTS_ROOT)/cplot/include -I$(CKPLOTS_ROOT)/cdiagram/include
+CKPLOTS_SOURCES := $(sort $(wildcard $(CKPLOTS_ROOT)/base/src/*.cpp $(CKPLOTS_ROOT)/base/src/math/*.cpp \
+	$(CKPLOTS_ROOT)/cplot/src/*.cpp $(CKPLOTS_ROOT)/cdiagram/src/*.cpp))
+CKPLOTS_OBJ_DIR := $(BUILD_DIR_ABS)/obj/ckplots
+CKPLOTS_OBJECTS := $(patsubst $(CKPLOTS_ROOT)/%.cpp,$(CKPLOTS_OBJ_DIR)/%.o,$(CKPLOTS_SOURCES))
+CKPLOTS_TEST_SOURCES := $(sort $(wildcard $(CKPLOTS_ROOT)/tests/*.cpp))
+CKPLOTS_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckplots-tests
+# Objects of one source tree must not pass for another's: a different
+# CKPLOTS_ROOT (an override instead of the fetch, say) rebuilds them all.
+CKPLOTS_ROOT_STAMP := $(CKPLOTS_OBJ_DIR)/source-root.txt
+$(shell mkdir -p $(CKPLOTS_OBJ_DIR) && { printf '%s\n' '$(CKPLOTS_ROOT)' | cmp -s - $(CKPLOTS_ROOT_STAMP) || printf '%s\n' '$(CKPLOTS_ROOT)' > $(CKPLOTS_ROOT_STAMP); })
 MERMAID_TEST_SOURCES := $(wildcard tests/mermaid/*.cpp)
 MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
-$(MERMAID_OBJECTS): CPPFLAGS += $(MERMAID_CPPFLAGS)
-# The embedded renderer promises byte-identical SVG on every architecture, which
-# needs floating point without contraction: ARM fuses a*b+c into one rounded
-# FMA by default and x86 does not. `override` keeps it under a caller's CXXFLAGS.
-$(MERMAID_OBJECTS): override CXXFLAGS += -ffp-contract=off
+# ckplots promises byte-identical SVG on every architecture, which needs
+# floating point without contraction: ARM fuses a*b+c into one rounded FMA by
+# default and x86 does not. ckplots' own CMake build sets the same flag.
+CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
 TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
 
 CKGIT := $(BUILD_DIR_ABS)/bin/ckgit
@@ -236,20 +256,30 @@ $(CK_CI_RUNNER): $(COMMON_LINK_INPUTS) $(CI_RUNNER_SOURCES) $(COMMON_HEADERS) | 
 $(CK_PAGES): $(COMMON_LINK_INPUTS) $(PAGES_SERVER_SOURCES) $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(PAGES_SERVER_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
 
-$(CKDOCS): $(COMMON_LINK_INPUTS) $(MERMAID_OBJECTS) $(CKDOCS_SOURCES) src/ckdocs/mermaid.hpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
-	$(CXX) $(CPPFLAGS) $(MERMAID_CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(MERMAID_OBJECTS) $(CKDOCS_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+$(CKDOCS): $(COMMON_LINK_INPUTS) $(CKPLOTS_OBJECTS) $(CKDOCS_SOURCES) src/ckdocs/mermaid.hpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(CKPLOTS_OBJECTS) $(CKDOCS_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
 
 ifeq ($(UNAME_S),Darwin)
 $(CKGIT_MACOS_NATIVE): $(COMMON_LINK_INPUTS) src/ci-native-macos/main.cpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) src/ci-native-macos/main.cpp $(ARCHIVE_LIB) $(LDFLAGS) -o $@
 endif
 
-$(MERMAID_TEST_BIN): $(MERMAID_OBJECTS) $(MERMAID_TEST_SOURCES) src/ckdocs/mermaid.cpp src/ckdocs/mermaid.hpp tests/mermaid/cworks/microtest.hpp $(wildcard tests/mermaid/*.hpp) | $(BUILD_DIR_ABS)/bin
-	$(CXX) $(CPPFLAGS) $(MERMAID_CPPFLAGS) -Itests/mermaid -Isrc/ckdocs -I$(MERMAID_ROOT)/cdiagram/src $(CXXFLAGS) $(MERMAID_OBJECTS) src/ckdocs/mermaid.cpp $(MERMAID_TEST_SOURCES) $(LDFLAGS) -o $@
+$(CKPLOTS_OBJ_DIR)/%.o: $(CKPLOTS_ROOT)/%.cpp $(CKPLOTS_ROOT_STAMP)
+	mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) $(CKPLOTS_CXXFLAGS) -MMD -MP -c $< -o $@
+
+# ckdocs' own diagram tests, and ckplots' suite (parsers, layout and the
+# byte-exact SVG goldens) built with this project's compiler and flags.
+$(MERMAID_TEST_BIN): $(CKPLOTS_OBJECTS) $(MERMAID_TEST_SOURCES) src/ckdocs/mermaid.cpp src/ckdocs/mermaid.hpp | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) -Isrc/ckdocs -I$(CKPLOTS_ROOT)/tests $(CXXFLAGS) $(CKPLOTS_OBJECTS) src/ckdocs/mermaid.cpp $(MERMAID_TEST_SOURCES) $(LDFLAGS) -o $@
+
+$(CKPLOTS_TEST_BIN): $(CKPLOTS_OBJECTS) $(CKPLOTS_TEST_SOURCES) $(wildcard $(CKPLOTS_ROOT)/tests/*.hpp $(CKPLOTS_ROOT)/tests/*/*.hpp) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) -I$(CKPLOTS_ROOT)/tests -I$(CKPLOTS_ROOT)/cdiagram/src $(CKPLOTS_CXXFLAGS) $(CKPLOTS_OBJECTS) $(CKPLOTS_TEST_SOURCES) $(LDFLAGS) -o $@
 
 .PHONY: test-mermaid
-test-mermaid: $(MERMAID_TEST_BIN)
+test-mermaid: $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN)
 	$(MERMAID_TEST_BIN)
+	CDIAGRAM_GOLDEN_DIR=$(CKPLOTS_ROOT)/tests/golden $(CKPLOTS_TEST_BIN)
 
 $(TEST_BIN): $(COMMON_LINK_INPUTS) $(TEST_SOURCES) $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(TEST_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
@@ -259,7 +289,7 @@ $(BUILD_DIR_ABS)/obj/%.o: %.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 -include $(COMMON_OBJECTS:.o=.d)
--include $(MERMAID_OBJECTS:.o=.d)
+-include $(CKPLOTS_OBJECTS:.o=.d)
 
 $(BUILD_DIR_ABS)/bin:
 	mkdir -p $@

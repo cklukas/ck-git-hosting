@@ -242,30 +242,47 @@ endif()
 
 add_library(ckgit_docs STATIC src/common/docs_site.cpp)
 target_link_libraries(ckgit_docs PUBLIC ckgit_process ckgit_archive)
-  file(GLOB MERMAID_SOURCES CONFIGURE_DEPENDS src/ckdocs/mermaid/cdiagram/src/*.cpp
-    src/ckdocs/mermaid/cplot/src/*.cpp src/ckdocs/mermaid/libcworks/src/*.cpp)
-  add_library(ckdocs_mermaid STATIC ${MERMAID_SOURCES} src/ckdocs/mermaid.cpp)
-  # GCC 14 at -O3 reports maybe-uninitialized diagnostics inside std::variant
-  # moves. Match the Make build's -O2 for this library while retaining all
-  # warning-as-error checks.
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(ckdocs_mermaid PRIVATE -O2)
-  endif()
-  # Byte-identical SVG on every architecture needs floating point without
-  # contraction (ARM fuses a*b+c into one FMA by default, x86 does not).
-  if(MSVC)
-    target_compile_options(ckdocs_mermaid PRIVATE /fp:strict)
-  else()
-    target_compile_options(ckdocs_mermaid PRIVATE -ffp-contract=off)
-  endif()
-  target_link_libraries(ckdocs_mermaid PUBLIC ckgit_options)
-  target_include_directories(ckdocs_mermaid PUBLIC src/ckdocs/mermaid/cdiagram/include
-    src/ckdocs/mermaid/cplot/include src/ckdocs/mermaid/libcworks/include)
-  add_executable(ckdocs src/ckdocs/main.cpp)
-  target_link_libraries(ckdocs PRIVATE ckgit_docs ckdocs_mermaid)
-  if(NOT WIN32)
-    install(TARGETS ckdocs RUNTIME DESTINATION bin)
-  endif()
+# ckdocs renders Mermaid diagrams with ckplots, pinned in
+# third_party/ckplots/ckplots.cmake: CKPLOTS_DIR, a source archive's bundled
+# snapshot, a sibling ../ckplots checkout, or a verified fetch of the pinned
+# commit (see third_party/ckplots/README.md).
+include(third_party/ckplots/ckplots.cmake)
+set(CKPLOTS_DIR "" CACHE PATH
+  "ckplots source tree (empty: environment, bundled snapshot, ../ckplots, then the pinned fetch)")
+ckgit_ckplots_resolve(CKGIT_CKPLOTS_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/ckplots-src")
+set(CKPLOTS_BUILD_TESTS ${BUILD_TESTING})
+set(CKPLOTS_INSTALL OFF)
+# Warnings fail the build wherever ckgit_options makes them fail ours.
+if(MSVC)
+  set(CKPLOTS_WARNINGS_AS_ERRORS OFF)
+else()
+  set(CKPLOTS_WARNINGS_AS_ERRORS ON)
+endif()
+add_subdirectory("${CKGIT_CKPLOTS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/ckplots-build")
+# The pinned ckplots parses decimals with POSIX newlocale/strtod_l unless
+# CWORKS_HAS_FP_FROM_CHARS is set; the Microsoft C runtime has neither, but
+# its std::from_chars parses doubles correctly rounded, which is the same
+# result. See "Known gaps" in third_party/ckplots/README.md.
+if(MSVC)
+  target_compile_definitions(ckplots_base PRIVATE CWORKS_HAS_FP_FROM_CHARS=1)
+endif()
+# GCC 14 at -O3 reports maybe-uninitialized diagnostics inside std::variant
+# moves. Match the Make build's -O2 for this library while retaining all
+# warning-as-error checks.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  foreach(target ckplots_base ckplots_cplot ckplots_cdiagram ckplots_tests)
+    if(TARGET ${target})
+      target_compile_options(${target} PRIVATE -O2)
+    endif()
+  endforeach()
+endif()
+add_library(ckdocs_mermaid STATIC src/ckdocs/mermaid.cpp)
+target_link_libraries(ckdocs_mermaid PUBLIC ckgit_options ckplots::ckplots)
+add_executable(ckdocs src/ckdocs/main.cpp)
+target_link_libraries(ckdocs PRIVATE ckgit_docs ckdocs_mermaid)
+if(NOT WIN32)
+  install(TARGETS ckdocs RUNTIME DESTINATION bin)
+endif()
 
 if(BUILD_TESTING)
   if(WIN32)
@@ -299,9 +316,10 @@ if(BUILD_TESTING)
   add_test(NAME process COMMAND ckgit-process-tests)
   set_tests_properties(process PROPERTIES TIMEOUT 30)
   set_tests_properties(process PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+  # ckdocs' own diagram tests; ckplots' suite runs as the "ckplots" test.
   file(GLOB MERMAID_TEST_SOURCES CONFIGURE_DEPENDS tests/mermaid/*.cpp)
   add_executable(ckdocs-mermaid-tests ${MERMAID_TEST_SOURCES})
-  target_include_directories(ckdocs-mermaid-tests PRIVATE tests/mermaid src/ckdocs src/ckdocs/mermaid/cdiagram/src)
+  target_include_directories(ckdocs-mermaid-tests PRIVATE src/ckdocs "${CKGIT_CKPLOTS_SOURCE_DIR}/tests")
   target_link_libraries(ckdocs-mermaid-tests PRIVATE ckdocs_mermaid)
   add_test(NAME mermaid COMMAND ckdocs-mermaid-tests)
   # MICROTEST_TRACE names each case before it runs, so a crash (which skips
