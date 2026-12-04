@@ -25,6 +25,15 @@
 
 ### CI/CD
 
+- `ckgit release download` (and the CI artifact download) owned its staging
+  file through a copyable object: a copy made when the staging file was
+  returned closed the descriptor and deleted the file while the download still
+  wrote to it, so on some compilers (GCC on Linux) the download failed with
+  "could not flush". The object is move-only now, and that error names the
+  system error.
+- The `control_socket` integration test no longer counts unreaped zombies as
+  survivors of an interrupted client; in a container without an init process
+  nothing reaps the orphaned stub.
 - The documentation screenshots give the browser a short temporary directory
   of its own. Below a CI runner's build directory, Chromium's singleton socket
   path exceeded the 108-byte Unix limit, and Chromium aborted ("Socket path too

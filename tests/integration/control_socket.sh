@@ -581,7 +581,16 @@ set -e
 # bounded deadline instead of one fixed second, for slow hosts.
 slow_ssh_group=$(cat "$test_root/slow-ssh.pid")
 attempt=0
-while kill -0 -"$slow_ssh_group" 2>/dev/null; do
+# A member that has exited but was never reaped stays in the process table as a
+# zombie: in a container without an init process nothing reaps the orphaned
+# stub, so only members that are not zombies count as survivors.
+slow_group_running() {
+  kill -0 -"$1" 2>/dev/null || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -A -o pgid= -o stat= 2>/dev/null |
+    awk -v group="$1" '$1 == group && $2 !~ /^Z/ { found = 1 } END { exit !found }'
+}
+while slow_group_running "$slow_ssh_group"; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 50 ]; then
     echo "child tree survived the client's interruption (process group $slow_ssh_group):" >&2

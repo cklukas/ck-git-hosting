@@ -2916,6 +2916,27 @@ struct UniqueStagingFile {
   std::filesystem::path path;
   bool keep{false};
 
+  // The object owns the descriptor and the file: a copy would close and remove
+  // them a second time. Returning it from createUniqueStagingFile moves it
+  // (without these, a compiler that does not elide that return copied it, and
+  // the copy left behind closed the descriptor and deleted the staging file).
+  UniqueStagingFile() = default;
+  UniqueStagingFile(const UniqueStagingFile&) = delete;
+  UniqueStagingFile& operator=(const UniqueStagingFile&) = delete;
+  UniqueStagingFile(UniqueStagingFile&& other) noexcept
+      :
+#ifdef _WIN32
+        handle(std::exchange(other.handle, INVALID_HANDLE_VALUE)),
+#else
+        fd(std::exchange(other.fd, -1)),
+#endif
+        path(std::move(other.path)),
+        keep(other.keep) {
+    other.path.clear();
+    other.keep = true;
+  }
+  UniqueStagingFile& operator=(UniqueStagingFile&&) = delete;
+
   ~UniqueStagingFile() {
     closeHandle();
     if (!keep && !path.empty()) {
@@ -2974,7 +2995,7 @@ struct UniqueStagingFile {
 #else
     if (fd >= 0) {
       if (::fsync(fd) != 0) {
-        throw std::runtime_error("could not flush " + ckgit::pathToUtf8(path));
+        throw std::runtime_error("could not flush " + ckgit::pathToUtf8(path) + ": " + std::strerror(errno));
       }
       const int closing = fd;
       fd = -1;
