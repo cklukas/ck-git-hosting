@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Build: ckdocs diagrams from ckplots
+
+- ckdocs renders Mermaid diagrams, XY charts and heatmaps with
+  [ckplots](https://github.com/cklukas/ckplots) (MIT, same author) at a
+  pinned commit, instead of the copy of the diagram engine in
+  `src/ckdocs/mermaid/`, which is gone. Make and CMake take ckplots from
+  `CKPLOTS_DIR`, a source archive's bundled snapshot, a sibling `../ckplots`
+  checkout, or a fetch of the pinned commit that checks its hash
+  (`CKPLOTS_URL` names another copy of the repository); building from a Git
+  checkout now needs Git. `CKPLOTS_REQUIRE_PIN=ON` refuses any other commit.
+  The self-hosted CI takes ckplots as a pinned sister project, and both source
+  archives (`ck-git-hosting-src.tar.gz`, the GitHub release's
+  `-source.tar.gz`) carry the pinned sources in `third_party/ckplots/source`,
+  so they still build offline. See `third_party/ckplots/README.md`.
+- `make check` and CTest run ckplots' own test suite, SVG goldens included,
+  from the pinned source in place of this project's copies of those tests;
+  `tests/mermaid` keeps the ckdocs adapter tests.
+- Behaviour changes that come with ckplots: a flowchart with no nodes renders
+  an empty picture instead of failing. The pinned ckplots does not yet bound
+  packet, block and Gantt ranges or graph sizes the way the embedded copy did;
+  ckdocs' own limits (64 KiB and 1024 lines of source, 100000-pixel canvases,
+  4 MiB of SVG) still apply, and the test for the parser bounds is skipped
+  until the pin moves to a ckplots commit that has them.
+
 ### CI/CD
 
 - The documentation screenshots give the browser a short temporary directory

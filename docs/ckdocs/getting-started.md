@@ -12,7 +12,7 @@ ckdocs ships with ck-git-hosting and as a package of its own:
 | Debian, Ubuntu, Raspberry Pi OS | `sudo apt install ./ckdocs_<version>_<arch>.deb` from a [release](https://github.com/cklukas/ck-git-hosting/releases) |
 | macOS (Homebrew) | `brew tap cklukas/ck-git-hosting https://github.com/cklukas/ck-git-hosting`, then `brew install ckgit`: it installs `ckdocs` with the client |
 | Windows | Download `ckdocs-<version>-windows-x64.zip` from a [release](https://github.com/cklukas/ck-git-hosting/releases) (bundles `ckdocs.exe`) |
-| From source | `make BUILD_DIR=… all` (requires a C++20 compiler, `make`, and CMake 3.24+ for vendored `libarchive`), or build with CMake directly on Windows/Unix |
+| From source | `make BUILD_DIR=… all` (requires a C++20 compiler, `make`, Git, and CMake 3.24+ for the bundled `libarchive` and the pinned `ckplots`), or build with CMake directly on Windows/Unix |
 
 `ckdocs --version` prints the version it was built from.
 

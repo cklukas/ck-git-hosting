@@ -143,8 +143,10 @@ sudo sh packaging/install.sh --build-dir . --yes
 ```
 
 The archive is built against Debian 13's glibc. Older distributions build
-from source with Make, a C++20 compiler, and CMake 3.24+ (for the vendored
-`libarchive` build):
+from source with Make, a C++20 compiler, and CMake 3.24+ (for the bundled
+`libarchive` build and the pinned `ckplots` library; a release's source
+archive carries both, a Git checkout fetches `ckplots`, see
+[Build from source](../reference/build-and-test.md)):
 
 ```text
 make BUILD_ROOT=/tmp/ck BUILD_DIR=/tmp/ck/build all check

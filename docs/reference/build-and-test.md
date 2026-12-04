@@ -10,7 +10,19 @@ Make, and CMake 3.24 or newer. It builds the bundled `libarchive` source
 offline beneath `BUILD_DIR/libarchive`; no system `libarchive` development
 package is needed. `CMAKE`, `CC`, and `ARCHIVE_BUILD_JOBS` select that
 dependency's CMake command, C compiler, and parallelism (two jobs by default).
-`make check` runs the Mermaid tests, unit tests, archive tests, and every
+
+ckdocs renders diagrams with [ckplots](https://github.com/cklukas/ckplots) at
+the commit pinned in `third_party/ckplots/ckplots.cmake`. A release's source
+archive carries those sources in `third_party/ckplots/source`. A Git checkout
+uses `CKPLOTS_DIR` when set (a make, CMake or environment variable naming a
+ckplots checkout), else a sibling `../ckplots` checkout, else Git fetches the
+pinned commit into `BUILD_DIR/_deps/ckplots-src` and checks its hash;
+`CKPLOTS_URL` names another copy of the repository to fetch from. A checkout
+at another commit builds with a warning, or fails with `CKPLOTS_REQUIRE_PIN=ON`.
+[`third_party/ckplots/README.md`](https://github.com/cklukas/ck-git-hosting/blob/master/third_party/ckplots/README.md)
+has the details.
+
+`make check` runs the Mermaid tests (ckdocs' own and ckplots' suite), unit tests, archive tests, and every
 `tests/integration/*.sh` script. Debian packages and the Homebrew installation
 carry the upstream copyright/license notices alongside the project license.
 
@@ -68,8 +80,9 @@ Use Visual Studio 2022 Build Tools with the C++ workload, a Windows SDK, CMake
 3.24 or later, and Ninja. Run from an x64 Visual Studio Developer PowerShell so
 MSVC and the Windows SDK environment are initialized. Install Git for Windows
 and make `git.exe` available on `PATH` for repository inspection and
-integration tests. All Windows executables link the C++ runtime and the bundled
-`libarchive` 3.8.10 statically.
+integration tests; the configure step also uses it to fetch the pinned
+`ckplots`, unless `-DCKPLOTS_DIR=` names a checkout. All Windows executables
+link the C++ runtime, the bundled `libarchive` 3.8.10 and `ckplots` statically.
 
 Keep sources in a permanent directory and choose a unique temporary directory
 before running development tools:

@@ -34,8 +34,8 @@ Some constructs go beyond Mermaid. XY charts take error bars, scatter series
 and point lists with labels, series options, logarithmic axes and a legend
 (see [XY charts in depth](xy-charts.md)), and `heatmap-beta` draws a table of
 values coloured by value (see [Heatmap](diagrams/heatmap.md)). They come from
-the CWorks renderer that ckdocs embeds; standard Mermaid renderers reject a
-diagram that uses them.
+[ckplots](https://github.com/cklukas/ckplots), the diagram library ckdocs is
+built with; standard Mermaid renderers reject a diagram that uses them.
 
 Each diagram is limited to 64 KiB of source, 1024 lines, and 4 MiB per SVG.
 A page can contain 128 diagrams; a site can contain 1024 distinct diagrams.
