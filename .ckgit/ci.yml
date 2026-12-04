@@ -35,10 +35,23 @@
 # Pages; the same documentation source is published to GitHub Pages by the separate
 # .github/workflows/pages.yml, which compiles its own ckdocs rather than
 # depending on anything built here.
+#
+# ckdocs builds on ckplots at the commit pinned in
+# third_party/ckplots/ckplots.cmake. The sandbox has no network, so the
+# same commit comes in as a sister project from this server, at ../ckplots
+# where the build finds it; CKPLOTS_REQUIRE_PIN makes the build refuse any
+# other commit, so this ref and the pin must move together. The package step
+# copies the pinned sources into the source tarball, which then builds
+# offline (see third_party/ckplots/README.md).
 version: 2
 on:
   branches: [master]
   tags: [v*]
+env:
+  CKPLOTS_REQUIRE_PIN: "ON"
+sisters:
+  - name: ckplots
+    ref: cc13f6dbdeec6c18741f6edc53927e6406709bfe
 jobs:
   - name: build-test-package
     runs_on: [linux]
@@ -119,7 +132,10 @@ jobs:
           # A source tarball too, so the macOS client (which cannot run the Pi's
           # Linux binary) can build ckgit from the same release. LICENSE and
           # README.md ride along so a from-source build is self-explanatory,
-          # not just buildable.
+          # not just buildable. The pinned ckplots sources go into
+          # third_party/ckplots/source, so the tarball builds offline.
+          cmake -DCKPLOTS_DIR="$CKGIT_SISTER_CKPLOTS" -DCKPLOTS_EXPORT_TO="$PWD/third_party/ckplots/source" \
+            -DCKPLOTS_FETCH_DIR="$TMPDIR/ckplots-export" -P third_party/ckplots/ckplots.cmake
           tar -czf "$PWD/dist/ck-git-hosting-src.tar.gz" LICENSE README.md Makefile CMakeLists.txt CMakePresets.json VERSION src include packaging third_party
           # The exact baked version, so a client built from the source tarball
           # (which carries no .git) reports the same version as this release.

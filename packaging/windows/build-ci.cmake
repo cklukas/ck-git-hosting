@@ -56,8 +56,15 @@ file(REMOVE_RECURSE "${build}" "${output}")
 file(MAKE_DIRECTORY "${output}")
 fingerprint(inputs_before)
 string(TIMESTAMP start "%s" UTC)
+# ckplots comes from the workflow's pinned sister project (no network in the
+# job); CKPLOTS_REQUIRE_PIN, set by the workflow, refuses any other commit.
+set(ckplots "")
+if(NOT "$ENV{CKGIT_SISTER_CKPLOTS}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{CKGIT_SISTER_CKPLOTS}" ckplots_dir)
+  set(ckplots "-DCKPLOTS_DIR=${ckplots_dir}")
+endif()
 run("${CMAKE_COMMAND}" --preset windows-release -S "${source}" -B "${build}"
-    -DBUILD_TESTING=OFF "-DCKGIT_BUILD_VERSION=${stamp}")
+    -DBUILD_TESTING=OFF "-DCKGIT_BUILD_VERSION=${stamp}" ${ckplots})
 run("${CMAKE_COMMAND}" --build "${build}" --config Release --parallel 2)
 fingerprint(inputs_after)
 if(NOT inputs_before STREQUAL inputs_after)

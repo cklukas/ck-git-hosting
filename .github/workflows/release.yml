@@ -121,10 +121,15 @@ jobs:
       - uses: actions/checkout@v5
       - name: Archive the tagged tree
         run: |
+          # The tagged tree plus the ckplots sources it pins, in
+          # third_party/ckplots/source, so the archive builds offline
+          # (Homebrew, distribution packagers); the export verifies the commit.
           version=${{ needs.verify-version.outputs.version }}
-          mkdir -p "$RUNNER_TEMP/dist"
-          git archive --format=tar.gz --prefix="ck-git-hosting-$version/" \
-            -o "$RUNNER_TEMP/dist/ck-git-hosting-$version-source.tar.gz" "$GITHUB_REF_NAME"
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/stage"
+          git archive --format=tar --prefix="ck-git-hosting-$version/" "$GITHUB_REF_NAME" | tar -xf - -C "$RUNNER_TEMP/stage"
+          cmake -DCKPLOTS_EXPORT_TO="$RUNNER_TEMP/stage/ck-git-hosting-$version/third_party/ckplots/source" \
+            -DCKPLOTS_FETCH_DIR="$RUNNER_TEMP/ckplots-src" -P third_party/ckplots/ckplots.cmake
+          tar -czf "$RUNNER_TEMP/dist/ck-git-hosting-$version-source.tar.gz" -C "$RUNNER_TEMP/stage" "ck-git-hosting-$version"
       - name: Verify the archive builds and stamps a real version with no .git
         run: |
           # WP12/D9: a git-archive export has no .git for `git describe`, so
@@ -139,7 +144,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/dist/ck-git-hosting-$version-source.tar.gz" -C "$work"
           cd "$work/ck-git-hosting-$version"
           test ! -e .git
-          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/verify-build" client
+          # The bundled ckplots snapshot is used; an unreachable URL proves
+          # the build fetches nothing.
+          test -f third_party/ckplots/source/.ckplots-commit
+          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/verify-build" CKPLOTS_URL=file:///nonexistent client
           reported=$("$RUNNER_TEMP/verify-build/bin/ckgit" --version)
           echo "reported: $reported"
           case "$reported" in
