@@ -86,6 +86,12 @@ struct CiRunnerOptions {
   std::function<bool()> keep_alive;
   unsigned keep_alive_seconds = 15;
 
+  // Extends the lease once, before the finished run is committed, to cover
+  // the commit (kCiCommitLeaseSeconds): publishing a large Pages site outlasts
+  // an ordinary lease, and no heartbeat runs meanwhile. False means the lease
+  // was already lost. Empty when there is no lease to keep.
+  std::function<bool()> hold_for_commit;
+
   // True once the runner itself is shutting down (the serving daemon's
   // SIGTERM). Polled with the cancel check, it stops the run the same way: the
   // step's process group is killed. Unless an operator also asked to cancel

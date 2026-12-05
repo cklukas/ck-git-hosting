@@ -268,6 +268,13 @@ void releaseCiJob(const std::filesystem::path& state_root, std::string_view job_
 // renewals, and the reaper all hold the spool lock, so they never interleave.
 
 inline constexpr unsigned kCiDefaultLeaseSeconds = 90;
+// How long a lease is held while a finished run is committed: the server
+// verifies and unpacks a remote runner's Pages site and copies it into the
+// Pages store, which for a site near its 8 GiB limit takes many minutes on a
+// small host. Nothing renews the lease during that work, so it is extended
+// once, up front, to cover it; the reaper must never requeue a job whose
+// result is being committed.
+inline constexpr unsigned kCiCommitLeaseSeconds = 3600;
 // How recently a runner must have been seen (asked for work, renewed a lease,
 // or finished a job) to count as live for an optional workflow job that has
 // not started when its run's required jobs are done. It covers a remote

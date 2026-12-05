@@ -1752,6 +1752,20 @@ CiRunRecord LocalCiSink::finish(CiRunRecord record) {
                                : "this runner lost its lease on the job; it was requeued";
     return record;
   }
+  if (options_.hold_for_commit) {
+    bool held = true;
+    try {
+      held = options_.hold_for_commit();
+    } catch (const std::exception&) {
+      // A failed renewal leaves the ordinary lease in place; commit anyway.
+    }
+    if (!held) {
+      lease_lost_ = true;
+      record.status = CiRunStatus::Error;
+      record.detail = "this runner lost its lease on the job; it was requeued";
+      return record;
+    }
+  }
   CiCommitPolicy policy;
   policy.state_root = options_.state_root;
   policy.repository = options_.repository;

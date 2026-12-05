@@ -25,6 +25,21 @@
 
 ### CI/CD
 
+- A remote runner's large Pages site could fail to publish and run its job a
+  second time. While the main host committed a finished run, it unpacked and
+  copied the site with nothing renewing the runner's 90-second lease; for a
+  site of about a gigabyte on a Raspberry Pi the lease lapsed mid-commit, the
+  reaper requeued the job and deleted the staged site under the copy, the
+  publication failed, and the job started again from scratch. The main host
+  now extends the lease to one hour (`kCiCommitLeaseSeconds`) when it accepts
+  a finish, and the primary runner does the same before it commits its own
+  run; a lease already lost by then refuses the commit.
+- A failed Pages publication no longer leaves a half-copied site version in
+  the Pages store; the live site is untouched either way.
+- `ck-ci-runnerd` and the Windows runner log the reason with a run's result
+  (`... error: steps passed but the Pages site failed to publish: ...`), not
+  the bare status.
+
 - `ckgit release download` (and the CI artifact download) owned its staging
   file through a copyable object: a copy made when the staging file was
   returned closed the descriptor and deleted the file while the download still

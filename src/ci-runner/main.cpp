@@ -331,6 +331,10 @@ int serve(const std::filesystem::path& config_path, bool once) {
         return ckgit::renewCiLease(state_root, job_id, lease_token, lease_seconds);
       };
       options.keep_alive_seconds = std::max(1u, lease_seconds / 6);
+      options.hold_for_commit = [state_root, job_id, lease_token, lease_seconds]() {
+        return ckgit::renewCiLease(state_root, job_id, lease_token,
+                                   std::max(lease_seconds, ckgit::kCiCommitLeaseSeconds));
+      };
       // A stop (a restart or package upgrade) hands the job back to the queue,
       // the same as a remote runner does, rather than failing the run.
       options.stop_requested = []() { return g_stop != 0; };
@@ -589,11 +593,13 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
       } else
 #endif
       record = ckgit::executeCiJob(job->prepared, execution, source, sink, &sandbox);
+      // Name the reason too: "error" alone leaves the journal no way to tell
+      // a step's failure from a lost upload or a refused publication.
       std::cout << "ck-ci-runnerd: " << job->prepared.job.project_name << " " << run_id << " "
                 << (sink.abandoned() ? std::string("handed back")
                     : sink.leaseLost() ? std::string("lease lost")
                                        : std::string(ckgit::ciRunStatusName(record.status)))
-                << "\n";
+                << (record.detail.empty() ? std::string() : ": " + record.detail) << "\n";
     } catch (const std::exception& run_error) {
       std::cerr << "ck-ci-runnerd: run failed for " << run_id << ": " << run_error.what() << "\n";
       if (vm_active) return 1;  // VM state must be checked before claiming anything else.

@@ -323,6 +323,13 @@ int finish(const ServerConfig& config, const std::string& runner, const CiRunner
   const std::optional<CiClaim> claim = heldClaim(config, runner, command);
   if (!claim.has_value()) return refuse(out, "lease-lost");
   const std::filesystem::path state = stateRoot(config);
+  // Hold the job for the whole commit. Publishing a large Pages site takes
+  // longer than an ordinary lease, and the runner sends nothing while it
+  // waits for this reply; a lapsed lease would let the reaper requeue the job
+  // mid-commit and delete the staged site the commit is copying from.
+  if (!renewCiLease(state, command.job_id, command.token, std::max(leaseSeconds(config), kCiCommitLeaseSeconds))) {
+    return refuse(out, "lease-lost");
+  }
   const CiJobRequest& job = claim->job;
   try {
     const CiFinishReport report = parseCiFinishReport(readBounded(in, kMaximumCiFinishPayloadBytes));

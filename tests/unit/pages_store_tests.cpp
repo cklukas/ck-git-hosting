@@ -117,6 +117,33 @@ void testSymlinkSkipped() {
           "a symlink in the source is not published or served");
 }
 
+void testFailedPublishLeavesNoVersion() {
+  // An unreadable subdirectory makes the copy fail part-way, after some files
+  // are already in the new version. Nothing of that version may remain, and
+  // the live site stays where it was.
+  if (::geteuid() == 0) return;  // root reads the directory regardless of its mode
+  PagesFixture fixture;
+  const std::filesystem::path good = fixture.root / "good";
+  writeFile(good / "index.html", "live");
+  ckgit::publishPagesSite(fixture.pages_root, "demo", "00000000000000000001-aaaaaaaa", good, 3);
+  const std::filesystem::path bad = fixture.root / "bad";
+  writeFile(bad / "a.html", "first");
+  writeFile(bad / "locked" / "b.html", "unreadable");
+  std::filesystem::permissions(bad / "locked", std::filesystem::perms::none);
+  bool refused = false;
+  try {
+    ckgit::publishPagesSite(fixture.pages_root, "demo", "00000000000000000002-bbbbbbbb", bad, 3);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  std::filesystem::permissions(bad / "locked", std::filesystem::perms::owner_all);
+  require(refused, "a site whose source cannot be read is refused");
+  require(!std::filesystem::exists(fixture.pages_root / "demo" / "versions" / "00000000000000000002-bbbbbbbb"),
+          "a failed publication leaves no partial version directory");
+  require(ckgit::currentPagesVersion(fixture.pages_root, "demo") == "00000000000000000001-aaaaaaaa",
+          "a failed publication keeps the live site");
+}
+
 void testRemoveProjectPages() {
   PagesFixture fixture;
   const std::filesystem::path src = fixture.root / "site";
@@ -183,6 +210,7 @@ void testPagesStore() {
   testPublishAndServe();
   testRepublishAndPrune();
   testSymlinkSkipped();
+  testFailedPublishLeavesNoVersion();
   testRemoveProjectPages();
   testContentType();
   testReadSiteFile();

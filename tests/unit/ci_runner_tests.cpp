@@ -4,6 +4,7 @@
 #include "ckgit/ci_runner.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -861,6 +862,62 @@ void testStopHandsJobBack() {
           "the job is claimable again on its next attempt");
 }
 
+// A finished run is committed under a lease long enough for the commit:
+// publishing a large Pages site outlasts an ordinary lease, and a lease that
+// lapsed mid-commit let the reaper requeue the job and delete the staged site
+// under the commit. The lease is extended once, before the commit; if it is
+// already gone, nothing is committed.
+void testCommitHoldsTheLease() {
+  for (const bool held : {true, false}) {
+    RunnerFixture fixture;
+    const std::string id = fixture.commit(
+        "version: 1\n"
+        "jobs:\n"
+        "  - name: build\n"
+        "    steps:\n"
+        "      - run: [true]\n");
+    ckgit::CiJobRequest job;
+    job.job_id = ckgit::generateCiId();
+    job.project_name = "demo";
+    job.ref = "refs/heads/main";
+    job.commit_id = id;
+    job.client_id = "test";
+    ckgit::enqueueCiJob(fixture.state, job);
+    const std::optional<ckgit::CiClaim> claim = ckgit::claimCiJob(fixture.state, ckgit::CiClaimOptions{});
+    require(claim.has_value(), "the queued job is claimed");
+    const std::string token = claim->lease.token;
+
+    ckgit::CiRunnerOptions opts = fixture.options(id);
+    opts.run_id = job.job_id;
+    int calls = 0;
+    std::uint64_t expires = 0;
+    opts.hold_for_commit = [&]() {
+      ++calls;
+      if (!held) return false;
+      const bool renewed = ckgit::renewCiLease(fixture.state, job.job_id, token, ckgit::kCiCommitLeaseSeconds);
+      if (const auto now_held = ckgit::loadCiClaim(fixture.state, job.job_id)) {
+        expires = now_held->lease.expires_epoch_seconds;
+      }
+      return renewed;
+    };
+    const auto before = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const ckgit::CiRunRecord record = ckgit::runCiWorkflow(opts);
+    require(calls == 1, "the commit lease is taken exactly once");
+    if (held) {
+      require(expires >= before + ckgit::kCiCommitLeaseSeconds - 5,
+              "the lease covers the commit window before the commit starts");
+      require(record.status == ckgit::CiRunStatus::Success, "the held run commits (detail=" + record.detail + ")");
+    } else {
+      require(record.status == ckgit::CiRunStatus::Error && record.detail.find("lost its lease") != std::string::npos,
+              "a run whose lease is gone is not committed (detail=" + record.detail + ")");
+      const auto stored = ckgit::loadCiRun(fixture.state, "demo", job.job_id);
+      require(!stored.has_value() || stored->status != ckgit::CiRunStatus::Success,
+              "no success is recorded for a job this runner no longer holds");
+    }
+  }
+}
+
 // The service manager may signal the step before the runner notices the stop
 // (a control-group kill): the step then dies with 143 on its own. That is the
 // shutdown's doing, not the build's, so the job is still handed back.
@@ -1368,6 +1425,7 @@ void testCiRunner() {
   testCancelledBeforeStart();
   testStopHandsJobBack();
   testStepKilledByShutdownHandsJobBack();
+  testCommitHoldsTheLease();
   testCancelDuringShutdownStaysCancelled();
   testBranchTrigger();
   testDefaultBranchTrigger();

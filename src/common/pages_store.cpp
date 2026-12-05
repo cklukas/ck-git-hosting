@@ -55,6 +55,17 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
   fs::remove_all(dest, error);
   fs::create_directories(dest, error);
   if (error) fail("could not create the site version directory");
+  // Until `current` points at it, a failed publication must leave no partial
+  // version behind: whatever fails below, the half-copied tree goes.
+  struct PartialVersion {
+    const fs::path& dest;
+    bool keep = false;
+    ~PartialVersion() {
+      if (keep) return;
+      std::error_code ignored;
+      fs::remove_all(dest, ignored);
+    }
+  } partial{dest};
 
   // Copy regular files and directories only; skip symlinks and special files so
   // a site can never carry a link that escapes it. Bound the total size/count.
@@ -113,9 +124,9 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
   fs::rename(staging, base / "current", error);
   if (error) {
     fs::remove(staging, error);
-    fs::remove_all(dest, error);
     fail("could not update the current pointer");
   }
+  partial.keep = true;
 
   // Prune old versions (newest run ids sort last), never removing current.
   if (keep_versions > 0) {
