@@ -56,7 +56,10 @@ RestrictRealtime=yes
 LockPersonality=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# AF_NETLINK: sandbox tools in a step (bwrap --unshare-net) bring up loopback in
+# their own network namespace over rtnetlink; without capabilities a step cannot
+# change the host's interfaces through it.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
 ReadWritePaths=/var/lib/ck-git-runner
 

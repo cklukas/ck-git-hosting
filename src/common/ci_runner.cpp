@@ -315,13 +315,15 @@ bool bringUpLoopback() {
 // namespace and so fails the uid_map write with EPERM -- is reported as having
 // no usable sandbox (the service then requires ci_allow_degraded=true) rather
 // than claiming isolation and failing every step at setup.
-int enterStepNamespaces(bool allow_network, bool& pid_namespace) {
+int enterStepNamespaces(bool allow_network, bool& pid_namespace, bool want_pid = true) {
   const uid_t uid = ::getuid();
   const gid_t gid = ::getgid();
   int base_flags = CLONE_NEWUSER | CLONE_NEWNS;
   if (!allow_network) base_flags |= CLONE_NEWNET;
   pid_namespace = false;
-  if (::unshare(base_flags | CLONE_NEWPID) == 0) {
+  if (!want_pid) {
+    if (::unshare(base_flags) != 0) return kSandboxStageUnshare;
+  } else if (::unshare(base_flags | CLONE_NEWPID) == 0) {
     pid_namespace = true;
   } else if ((errno != EPERM && errno != EINVAL) || ::unshare(base_flags) != 0) {
     return kSandboxStageUnshare;
@@ -335,9 +337,9 @@ int enterStepNamespaces(bool allow_network, bool& pid_namespace) {
 }
 
 SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_source,
-                          const SandboxMounts& mounts) {
+                          const SandboxMounts& mounts, bool want_pid) {
   bool pid_namespace = false;
-  const int namespace_stage = enterStepNamespaces(allow_network, pid_namespace);
+  const int namespace_stage = enterStepNamespaces(allow_network, pid_namespace, want_pid);
   if (namespace_stage == kSandboxStageUnshare) return {};  // no namespaces at all: host mode
   if (namespace_stage != kSandboxStageNone) {
     return {true, false, pid_namespace, true, namespace_stage, errno};
@@ -394,6 +396,44 @@ SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_
   return {true, loopback, pid_namespace, false, kSandboxStageNone, 0};
 }
 
+// Whether a step's PID namespace can have a /proc of its own. A runner service
+// under systemd hardening (ck-ci-runner.service, ck-git-runner.service) may not
+// mount one: the step then sees the service's /proc, whose PIDs mean nothing
+// inside its PID namespace, and tools that read /proc/<pid> for their own
+// children fail -- bubblewrap ("open /proc/N/ns/ns failed"), ps, pgrep. Such a
+// host runs steps without a PID namespace, as before 2026-11-24, where /proc and
+// the step agree. Probed once per process, in the parent, before any step forks.
+bool stepPidNamespaceUsable() {
+  static const bool usable = [] {
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+      bool pid_namespace = false;
+      if (enterStepNamespaces(false, pid_namespace) != kSandboxStageNone || !pid_namespace) _exit(1);
+      const pid_t inner = ::fork();  // the PID namespace's first process
+      if (inner < 0) _exit(1);
+      if (inner == 0) {
+        _exit(::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == 0 &&
+              ::getpid() == 1 && ::access("/proc/1/ns/pid", F_OK) == 0 ? 0 : 1);
+      }
+      int status = 0;
+      while (::waitpid(inner, &status, 0) < 0 && errno == EINTR) {
+      }
+      _exit(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!ok) {
+      std::cerr << "ck-ci-runnerd: warning: a step's PID namespace cannot mount its own /proc here; "
+                   "steps run without a PID namespace\n";
+    }
+    return ok;
+  }();
+  return usable;
+}
+
 bool probeUserNamespaces(bool allow_network) {
   const pid_t pid = ::fork();
   if (pid < 0) return false;
@@ -415,13 +455,18 @@ bool probeUserNamespaces(bool allow_network) {
 // short-circuits this when it is not (allow_network, or namespaces_available
 // is already false).
 bool probeLoopback() {
+  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
+  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
+  // that fails with EPERM, so the probe would always report failure.
+  const uid_t uid = ::getuid();
+  const gid_t gid = ::getgid();
   const pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) _exit(1);
     if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
       _exit(1);
     }
     _exit(bringUpLoopback() ? 0 : 1);
@@ -441,6 +486,11 @@ bool probeLoopback() {
 // mount in enterSandbox a harmless no-op, and a step would see the real,
 // unmasked service tree with nothing to say so.
 bool probeFilesystemMask() {
+  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
+  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
+  // that fails with EPERM, so the probe would always report failure.
+  const uid_t uid = ::getuid();
+  const gid_t gid = ::getgid();
   char pattern[] = "/tmp/ckgit-mask-probe-XXXXXX";
   if (::mkdtemp(pattern) == nullptr) return false;
   const std::string probe_dir = pattern;
@@ -460,8 +510,8 @@ bool probeFilesystemMask() {
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
     if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
       _exit(1);
     }
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
@@ -491,13 +541,18 @@ bool probeFilesystemMask() {
 // at chdir(/mnt/src) with exit 126.  The namespace and service-tree masks stay
 // active in that fallback; only the cosmetic fixed workspace path is absent.
 bool probeSandboxWorkspace(const std::filesystem::path& source) {
+  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
+  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
+  // that fails with EPERM, so the probe would always report failure.
+  const uid_t uid = ::getuid();
+  const gid_t gid = ::getgid();
   const pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
     if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(::getuid()) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(::getgid()) + " 1\n")) {
+        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
       _exit(1);
     }
     if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
@@ -511,7 +566,8 @@ bool probeSandboxWorkspace(const std::filesystem::path& source) {
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 #else
-SandboxEntry enterSandbox(bool, const std::filesystem::path&, const SandboxMounts&) { return {}; }
+SandboxEntry enterSandbox(bool, const std::filesystem::path&, const SandboxMounts&, bool) { return {}; }
+bool stepPidNamespaceUsable() { return false; }
 bool probeUserNamespaces(bool) { return false; }
 bool probeLoopback() { return false; }
 bool probeFilesystemMask() { return false; }
@@ -621,6 +677,7 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     ::close(pipe_fd[0]); ::close(pipe_fd[1]);
     return spawnFailed("protecting the setup pipe", error);
   }
+  const bool want_pid = use_namespaces && stepPidNamespaceUsable();  // probed before the fork
   const pid_t pid = ::fork();
   if (pid < 0) {
     const int error = errno;
@@ -635,7 +692,8 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     ::setpgid(0, 0);
     // Host mode when the run's probe found no usable namespaces: entering them
     // would only fail part-way (see enterStepNamespaces).
-    const auto applied = use_namespaces ? enterSandbox(options.allow_network, bind_source, mounts) : SandboxEntry{};
+    const auto applied = use_namespaces ? enterSandbox(options.allow_network, bind_source, mounts, want_pid)
+                                        : SandboxEntry{};
     if (applied.setup_failed) {
       const SandboxAck failed{'F', 0, applied.failed_stage, applied.error};
       static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));

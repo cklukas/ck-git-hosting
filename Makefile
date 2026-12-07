@@ -106,6 +106,7 @@ COMMON_SOURCES := \
 	src/common/markdown.cpp \
 	src/common/math.cpp \
 	src/common/macos_native.cpp \
+	src/common/macos_sdk_guard.cpp \
 	src/common/macos_vm_process.cpp \
 	src/common/macos_vm_storage.cpp \
 	src/common/macos_vm_workspace.cpp \
@@ -166,6 +167,8 @@ CI_RUNNER_SOURCES := src/ci-runner/main.cpp
 UNAME_S := $(shell uname -s)
 CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM ?= 0
 ifeq ($(UNAME_S),Darwin)
+# The SDK image guard (macos_sdk_guard.cpp) reads disk images through CoreFoundation.
+LDFLAGS += -framework CoreFoundation
 CI_RUNNER_SOURCES += src/ci-vm-host-macos/run_job.cpp src/ci-vm-host-macos/result_relay.cpp
 ifeq ($(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM),1)
 CPPFLAGS += -DCKGIT_ENABLE_EXPERIMENTAL_MACOS_VM=1
