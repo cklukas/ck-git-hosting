@@ -10,8 +10,8 @@
 class Ckgit < Formula
   desc "Client for a private, local-first ck-git-hosting Git server"
   homepage "https://github.com/cklukas/ck-git-hosting"
-  url "https://github.com/cklukas/ck-git-hosting/releases/download/v0.11.0/ck-git-hosting-0.11.0-source.tar.gz"
-  sha256 "3ef46ec4e152d48df337e85910f6eea7d08b9b69583c6e85a3b125de38feb465"
+  url "https://github.com/cklukas/ck-git-hosting/releases/download/v1.1.0/ck-git-hosting-1.1.0-source.tar.gz"
+  sha256 "15848c053b3d94a922d881fc11b614f7f82310a75b3ec714789978c248b19401"
   license "MIT"
   head "https://github.com/cklukas/ck-git-hosting.git", branch: "master"
 
