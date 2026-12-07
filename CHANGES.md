@@ -1,5 +1,35 @@
 # Changes
 
+## 1.1.1 — 2026-12-07
+
+### CI/CD: Linux step sandbox under the systemd units
+
+- Steps run by `ck-ci-runner.service` and `ck-git-runner.service` could not
+  use bubblewrap (`bwrap: open /proc/N/ns/ns failed`). Since 1.0 each step got
+  its own PID namespace, but the units' `ProtectProc=invisible` and
+  `ProtectKernelTunables` keep a step from mounting its own `/proc`, so tools
+  saw the service's `/proc` with the wrong PIDs. The runner now checks once
+  whether a step's PID namespace can mount its own `/proc` and, where it
+  cannot, runs steps without a PID namespace (user, mount and network
+  namespaces stay), with one warning in the journal.
+- Both runner units allow `AF_NETLINK`, so `bwrap --unshare-net` in a step can
+  bring up loopback in its own network namespace. The units keep no
+  capabilities, so a step cannot change the host's interfaces through it.
+- The loopback, service-tree-mask and `/mnt/src` workspace probes read the
+  user id after entering the new user namespace, where it is always 65534, so
+  they always failed: false "could not mask the service tree" and "could not
+  bring up loopback" warnings, and steps worked in the physical scratch path
+  instead of `/mnt/src`. The steps themselves were isolated as documented.
+
+### Native macOS runner
+
+- The runner checks the SDK disk image before it claims a job and refuses
+  volumes that ignore ownership; the supervisor stays up after a client
+  disconnects and its diagnostics are root-only; a safe health check reports
+  why a native runner is not taking jobs.
+- The Makefile build links `macos_sdk_guard.cpp` and CoreFoundation, as the
+  CMake build already did.
+
 ## 1.1.0 — 2026-12-07
 
 ### Build: ckdocs diagrams from ckplots
