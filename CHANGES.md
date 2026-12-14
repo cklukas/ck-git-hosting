@@ -1,5 +1,15 @@
 # Changes
 
+## 1.1.2 — 2026-12-14
+
+### ckdocs / ckplots
+
+- Update pinned `ckplots` to `v0.1.0` (`54eb4343`): scatter and line point labels
+  that cannot fit in any of the eight adjacent slots now automatically move onto
+  concentric outer rings connected by thin, theme-aware grey leader lines that
+  never cross other leader lines, data lines, labels, or markers (configurable
+  or disableable via `config.xyChart.pointLabels`).
+
 ## 1.1.1 — 2026-12-07
 
 ### CI/CD: Linux step sandbox under the systemd units
