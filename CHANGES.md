@@ -1,5 +1,12 @@
 # Changes
 
+## 1.1.3 — 2026-12-14
+
+### Build
+
+- Pass `-DCKPLOTS_SOURCE_ROOT` when compiling `ckplots-tests` via `Makefile`,
+  so the `ckplots` `v0.1.0` architecture guard test builds on Linux and macOS.
+
 ## 1.1.2 — 2026-12-14
 
 ### ckdocs / ckplots
