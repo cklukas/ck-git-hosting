@@ -1,5 +1,15 @@
 # Changes
 
+## 1.1.4 — 2026-12-14
+
+### ckdocs / ckplots
+
+- Update pinned `ckplots` to `v0.1.1` (`8130535c`): hard data-line avoidance
+  for point labels (no label on top of a data/Pareto line; no line separating a
+  dot from its label), short non-crossing grey connectors for diagonal and
+  above/below placements, and `bold: true` series option for bold point labels
+  and legend entries.
+
 ## 1.1.3 — 2026-12-14
 
 ### Build
