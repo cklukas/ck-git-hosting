@@ -249,9 +249,26 @@ while [ -z "$port" ]; do
 done
 base="http://127.0.0.1:$port"
 
+# Saves a page of the demo server. A busy machine can make it answer 503 for a
+# moment, so that answer is tried again; any other one stops here. (curl's own
+# --retry is no help: some versions then report success for a permanent error.)
+fetch() {
+  tries=0
+  while :; do
+    status=$(curl --max-time 4 --silent --show-error --output "$2" --write-out '%{http_code}' "$base$1") || true
+    [ "$status" != 200 ] || return 0
+    tries=$((tries + 1))
+    if [ "$status" != 503 ] || [ "$tries" -ge 10 ]; then
+      echo "The demo server answered $status for $1." >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 attempt=0
 while :; do
-  curl --max-time 4 --silent --show-error --fail "$base/" >"$fixture/index.html"
+  fetch / "$fixture/index.html"
   if grep -q 'class="project-name"' "$fixture/index.html" &&
      grep -q 'ci-success' "$fixture/index.html" &&
      grep -q 'ci-failure' "$fixture/index.html"; then
@@ -272,7 +289,7 @@ if sorted(names) != ["garden-notes", "weather-widget"]:
 PY
 for url in "/project/garden-notes" "/project/garden-notes/tree/heads/main:" \
   "/project/garden-notes/ci/$garden_run"; do
-  curl --max-time 4 --silent --show-error --fail "$base$url" >"$fixture/page.html"
+  fetch "$url" "$fixture/page.html"
   grep -q 'Garden Notes\|garden-notes' "$fixture/page.html"
 done
 

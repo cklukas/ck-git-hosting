@@ -12,6 +12,11 @@
 - Opening a group inside a header menu no longer closes that menu, which had
   made the group's pages unreachable from it.
 
+### Build
+
+- The documentation screenshots retry a temporary 503 answer of their demo
+  server instead of failing the build.
+
 ## 1.1.5 — 2026-12-22
 
 ### ckdocs / ckplots
