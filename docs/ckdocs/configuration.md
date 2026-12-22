@@ -55,7 +55,16 @@ nav:
       - title: Continuous delivery   # a nested group
         pages:
           - docs/operations/04-ci-cd.md
+  - page: docs/reference/index.md    # a group with a page of its own
+    title: Reference                 # optional here: the page names the group
+    pages:
+      - docs/reference/cli.md
 ```
+
+In a menu, the name of a group with a page of its own opens that page, and the
+arrow beside the name opens the group's list. Do not list the page again under
+`pages`. In automatic navigation, a directory's `index.md` or `README.md` is
+its group's page.
 
 Every path is repository-root-relative and must name an existing page.
 Nesting depth counts a tab as level 1: a group may nest to level 3, so its

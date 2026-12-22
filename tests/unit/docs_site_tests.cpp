@@ -229,9 +229,12 @@ void testConfig() {
   require(contains(rejection(minimal + "exclude: ['*']\n"), "exclude pattern '*' must be"), "an exclude that matches everything");
   require(contains(rejection(minimal + "exclude: ['../x']\n"), "exclude pattern '../x' must be"), "an exclude outside the tree");
   require(contains(rejection(minimal + "home: docs/x.txt\n"), "home must be a Markdown page"), "home must be Markdown");
-  require(contains(rejection(minimal + "nav:\n  - title: A\n    page: a.md\n    pages: [b.md]\n"), "exactly one of 'page' or 'pages'"),
-          "a nav entry is a page or a group");
-  require(contains(rejection(minimal + "nav:\n  - pages: [a.md]\n"), "a nav group needs a 'title'"), "groups are titled");
+  require(contains(rejection(minimal + "nav:\n  - title: A\n"), "a nav entry needs a 'page', 'pages' or both"),
+          "a nav entry is a page, a group or a group with a page");
+  const auto own_page = ckgit::parseDocsConfig(minimal + "nav:\n  - page: a.md\n    pages: [b.md]\n");
+  require(own_page.nav.size() == 1 && own_page.nav[0].page == "a.md" && own_page.nav[0].pages.size() == 1 && own_page.nav[0].title.empty(),
+          "a group may have a page of its own, which can title it");
+  require(contains(rejection(minimal + "nav:\n  - pages: [a.md]\n"), "a nav group needs a 'title' or a 'page'"), "groups are titled");
   require(contains(rejection(minimal + "nav:\n  - page: a.txt\n"), "is not a Markdown file"), "nav pages are Markdown");
   require(contains(rejection(minimal + "nav:\n  - title: A\n    pages: []\n"), "a nav list is empty"), "groups are not empty");
   require(contains(rejection(minimal + "nav:\n  - 7\n"), "is not a Markdown file"), "a bare nav entry must be a page path");
@@ -586,9 +589,10 @@ void testBuild() {
   const auto tabs = between(x, "<nav class=\"tabs\"", "</nav>");
   require(contains(tabs, "<a class=\"tab-link\" href=\"../index.html\">Home</a>") &&
               contains(tabs, "<details class=\"tab-menu is-active\"><summary><span>A</span>") &&
-              contains(tabs, "<summary><span>Bee</span>") && contains(tabs, "href=\"../b/index.html\">Overview</a>") &&
+              contains(tabs, "<a class=\"tab-link\" href=\"../b/index.html\">Bee</a><details class=\"tab-menu\"><summary aria-label=\"Bee\"><svg") &&
+              !contains(tabs, ">Overview</a>") &&
               contains(tabs, "<a class=\"tab-link\" href=\"../z.html\">Zed page</a>"),
-          "page tabs stay links, category tabs disclose their pages and retain directory overviews");
+          "page tabs stay links, category tabs disclose their pages, and one with an index links to it beside its menu");
   const auto aside = between(x, "<aside class=\"sidebar\">", "</aside>");
   require(contains(aside, "<p class=\"side-title\">A</p>") && contains(aside, "<a href=\"02-y.html\">Why</a>") &&
               contains(aside, "<a href=\"01-x.html\" aria-current=\"page\">X page</a>") && occurrences(aside, "aria-current") == 1,
@@ -1441,6 +1445,59 @@ void testPortalBuild() {
           "a colliding redirect fails the build and leaves the output alone");
 }
 
+void testNavigationGroupsWithTheirOwnPage() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  for (const auto* name : {"index", "models", "bench", "by-lab", "sorting", "more"})
+    write(root / "docs" / (std::string(name) + ".md"), "# Page " + std::string(name) + "\n");
+  const std::string head = "version: 1\nsite: {title: Fixture}\nnav:\n  - docs/index.md\n";
+  const auto build = [&](const std::string& nav, const std::string& page, std::vector<std::string>* warnings = nullptr) {
+    const auto config = ckgit::parseDocsConfig(head + nav);
+    const auto model = ckgit::loadDocsSite(root, config, warnings);
+    const auto out = scratch.root / "out";
+    fs::remove_all(out);
+    ckgit::buildDocsSite(model, out, {}, nullptr);
+    return slurp(out / page);
+  };
+  const std::string nested =
+      "  - title: Models\n    pages:\n      - docs/models.md\n      - title: Benchmarks\n        page: docs/bench.md\n"
+      "        pages: [docs/by-lab.md, docs/sorting.md]\n      - docs/more.md\n";
+
+  const auto lab = build(nested, "by-lab.html");
+  const auto tabs = between(lab, "<nav class=\"tabs\"", "</nav>");
+  require(contains(tabs, "<div class=\"nav-split\"><a href=\"bench.html\">Benchmarks</a><details class=\"nav-group\" open>"
+                         "<summary aria-label=\"Benchmarks\"><svg") &&
+              occurrences(tabs, "href=\"bench.html\"") == 1 && !contains(tabs, ">Overview</a>"),
+          "a nested group's name opens its page and the chevron beside it opens its list");
+  require(contains(tabs, "<summary><span>Models</span>"), "a group without a page keeps its whole name as the control");
+  const auto aside = between(lab, "<aside class=\"sidebar\">", "</aside>");
+  require(contains(aside, "<div class=\"nav-split\"><a href=\"bench.html\">Benchmarks</a><details class=\"nav-group\" open>") &&
+              contains(aside, "<a href=\"by-lab.html\" aria-current=\"page\">"),
+          "the sidebar splits the same way and shows the open group");
+  require(contains(lab, "<li><a href=\"bench.html\">Benchmarks</a></li><li aria-current=\"page\">Page by-lab</li>"),
+          "breadcrumbs lead to the group's own page");
+  require(contains(lab, "rel=\"prev\" href=\"bench.html\"") && contains(lab, "rel=\"next\" href=\"sorting.html\""),
+          "the reading order puts the group's page before its list");
+  require(contains(between(build(nested, "bench.html"), "<aside class=\"sidebar\">", "</aside>"),
+                   "<a href=\"bench.html\" aria-current=\"page\">Benchmarks</a><details class=\"nav-group\" open>"),
+          "on the group's page its name is current and its list is open");
+
+  // As a tab, untitled: the page names it.
+  const auto tab_page = build("  - page: docs/bench.md\n    pages: [docs/by-lab.md, docs/sorting.md, docs/models.md, docs/more.md]\n", "by-lab.html");
+  require(contains(between(tab_page, "<nav class=\"tabs\"", "</nav>"),
+                   "<a class=\"tab-link is-active\" href=\"bench.html\">Page bench</a><details class=\"tab-menu is-active\">"
+                   "<summary aria-label=\"Page bench\">"),
+          "a tab with a page of its own is a link beside its menu");
+
+  // A page named twice stays where it came first; the group keeps its list.
+  std::vector<std::string> warnings;
+  const auto twice = build("  - docs/bench.md\n" + nested, "by-lab.html", &warnings);
+  require(contains(between(twice, "<aside class=\"sidebar\">", "</aside>"), "<summary><span>Benchmarks</span>") &&
+              std::any_of(warnings.begin(), warnings.end(),
+                          [](const std::string& text) { return contains(text, "docs/bench.md: named more than once in nav"); }),
+          "a group whose page is already listed is still a group");
+}
+
 void testNavigationDisclosures() {
   Scratch scratch;
   const auto root = scratch.root / "repo";
@@ -1548,6 +1605,7 @@ void testHomeLayout() {
 }  // namespace
 
 void testDocsSite() {
+  testNavigationGroupsWithTheirOwnPage();
   testNavigationDisclosures();
   testHomeLayout();
   testConfig();

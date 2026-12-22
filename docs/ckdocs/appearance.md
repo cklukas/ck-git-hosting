@@ -22,9 +22,12 @@ with a hero and feature cards. `sidebar: false`, `toc: false` and
 ## Navigation
 
 Category tabs open a dropdown when you click anywhere on their label or
-chevron; individual page tabs remain links. The category's overview page is
-inside the dropdown. Escape closes the menu and returns focus to its label;
-clicking outside also closes it. Native disclosure controls work without JavaScript.
+chevron; individual page tabs remain links. A category with
+[a page of its own](configuration.md) is both: its name links to
+that page, and the chevron beside it opens the dropdown. Categories inside a
+dropdown or the sidebar work the same way. Escape closes the menu and returns
+focus to its control; clicking outside also closes it. Native disclosure
+controls work without JavaScript.
 
 Sidebar categories use borderless disclosure rows. The category containing
 the current page starts expanded; other categories start collapsed. If an

@@ -1,5 +1,17 @@
 # Changes
 
+## 1.1.6 — 2026-12-22
+
+### ckdocs
+
+- A `nav:` group may have a page of its own: give it `page` as well as `pages`.
+  In the menus and the sidebar its name opens that page, and the arrow beside
+  the name opens its list. Directories with an `index.md` or `README.md` in
+  automatic navigation work the same way; their menus had an **Overview** entry
+  instead.
+- Opening a group inside a header menu no longer closes that menu, which had
+  made the group's pages unreachable from it.
+
 ## 1.1.5 — 2026-12-22
 
 ### ckdocs / ckplots

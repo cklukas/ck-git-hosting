@@ -61,7 +61,8 @@ struct DocsSelectorConfig {
 };
 
 // One `nav:` entry as configured: a page (`page` set; `title` optional and
-// otherwise the page's own) or a group (`title` and `pages`). The file form:
+// otherwise the page's own), a group (`title` and `pages`), or a group with a
+// page of its own (`page` and `pages`; `title` optional). The file form:
 //
 //   nav:
 //     - page: README.md                       # a tab showing one page
@@ -259,7 +260,7 @@ struct DocsPage {
 
 struct DocsNavItem {
   std::string title;
-  std::optional<std::size_t> page;  // index into DocsSiteModel::pages; a group may have one (its README)
+  std::optional<std::size_t> page;  // index into DocsSiteModel::pages; a group may have one (configured, or its README)
   std::vector<DocsNavItem> children;
 };
 

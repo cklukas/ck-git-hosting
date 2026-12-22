@@ -148,11 +148,11 @@ void parseNavEntries(const Node& sequence, std::vector<DocsNavEntry>& out, std::
       if (const Node* title = findEntry(item, "title")) entry.title = titleOf(*title, "a nav title");
       const Node* page = findEntry(item, "page");
       const Node* pages = findEntry(item, "pages");
-      if ((page != nullptr) == (pages != nullptr)) malformed("a nav entry needs exactly one of 'page' or 'pages'", item.line);
-      if (page != nullptr) {
-        entry.page = pathOf(*page, "a nav page");
-      } else {
-        if (entry.title.empty()) malformed("a nav group needs a 'title'", item.line);
+      if (page == nullptr && pages == nullptr) malformed("a nav entry needs a 'page', 'pages' or both", item.line);
+      if (page != nullptr) entry.page = pathOf(*page, "a nav page");
+      if (pages != nullptr) {
+        // A group with a page of its own takes that page's title by default.
+        if (entry.title.empty() && page == nullptr) malformed("a nav group needs a 'title' or a 'page'", item.line);
         if (depth >= kMaximumDocsNavDepth) malformed("nav is nested more than 4 levels deep", item.line);
         parseNavEntries(*pages, entry.pages, depth + 1, count);
       }
@@ -809,22 +809,22 @@ void resolveNav(const std::vector<DocsNavEntry>& entries, std::vector<DocsNavIte
                 const std::function<void(std::string)>& warn) {
   for (const auto& entry : entries) {
     DocsNavItem item;
-    if (!entry.page.empty()) {
-      if (skipped.count(entry.page) != 0) continue;  // already reported as left out
+    item.title = entry.title;
+    // A page left out of the site was already reported as such.
+    if (!entry.page.empty() && skipped.count(entry.page) == 0) {
       const auto found = by_source.find(entry.page);
       if (found == by_source.end()) siteError("nav names '" + entry.page + "', which is not a page of the site");
+      if (item.title.empty()) item.title = navTitle(pages[found->second]);
       if (mentioned[found->second]) {
         if (warn) warn(entry.page + ": named more than once in nav; ignoring duplicate entry");
-        continue;
+      } else {
+        item.page = found->second;
+        mentioned[found->second] = true;
       }
-      item.page = found->second;
-      item.title = entry.title.empty() ? navTitle(pages[found->second]) : entry.title;
-      mentioned[found->second] = true;
-    } else {
-      item.title = entry.title;
-      resolveNav(entry.pages, item.children, by_source, pages, skipped, mentioned, warn);
-      if (item.children.empty() && !entry.pages.empty()) continue;  // every page in it was left out
     }
+    if (item.title.empty()) item.title = docsTitleFromFilename(entry.page);
+    resolveNav(entry.pages, item.children, by_source, pages, skipped, mentioned, warn);
+    if (!item.page && item.children.empty()) continue;  // nothing of it is left
     out.push_back(std::move(item));
   }
 }
@@ -1519,7 +1519,15 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, std::vect
           if (is_home) entry.page = model.pages[model.home].source;
           else if (by_source.count(translation) != 0) entry.page = model.pages[by_source[translation]].source;
           else if (by_source.count(entry.page) != 0) {}
-          else if (prune_untranslated) entry.page.clear();
+          else if (prune_untranslated) {
+            // A group outlives its own page: keep the name that page gave it.
+            if (entry.title.empty() && !entry.pages.empty()) {
+              for (const auto& page : original->pages) {
+                if (page.source == entry.page) entry.title = navTitle(page);
+              }
+            }
+            entry.page.clear();
+          }
           else entry.page = translation;  // reported below as missing
         }
         self(self, entry.pages);
@@ -2127,6 +2135,14 @@ std::string renderHeaderLinks(const std::vector<DocsLink>& links, const DocsUiTe
 constexpr std::string_view kNavChevron =
     "<svg class=\"nav-chevron\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"m9 6 6 6-6 6\"/></svg>";
 
+// The control that opens a category's list. With a page of its own the
+// category's name is a link beside it, so the control is the chevron alone;
+// otherwise the whole name is the control.
+std::string navSummary(std::string_view title, bool has_page) {
+  return has_page ? "<summary aria-label=\"" + escapeHtml(title) + "\">" + std::string(kNavChevron) + "</summary>"
+                  : "<summary><span>" + escapeHtml(title) + "</span>" + std::string(kNavChevron) + "</summary>";
+}
+
 // Keep the category's landing page reachable without repeating its name as
 // both a disclosure heading and its first link. This only changes navigation
 // labels; the page title, breadcrumbs and reading order remain intact.
@@ -2160,10 +2176,11 @@ void renderSidebarItems(std::string& out, const std::vector<DocsNavItem>& items,
     } else {
       std::vector<const DocsNavItem*> trail;
       const bool active = item.page == current || findTrail(item.children, current, trail);
-      out += std::string("<details class=\"nav-group\"") + (active ? " open" : "") + "><summary><span>" +
-             escapeHtml(item.title) + "</span>" + std::string(kNavChevron) + "</summary>";
-      renderSidebarItems(out, menuChildren(item, model), model, current, from_dir);
-      out += "</details>";
+      if (item.page) out += "<div class=\"nav-split\">" + link(item.title, item.page);
+      out += std::string("<details class=\"nav-group\"") + (active ? " open" : "") + ">" +
+             navSummary(item.title, item.page.has_value());
+      renderSidebarItems(out, item.page ? item.children : menuChildren(item, model), model, current, from_dir);
+      out += item.page ? "</details></div>" : "</details>";
     }
     out += "</li>";
   }
@@ -2498,9 +2515,14 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     if (!first) continue;
     out += "<div class=\"tab-group\">";
     if (!item.children.empty()) {
-      out += std::string("<details class=\"tab-menu") + (tab == &item ? " is-active" : "") +
-             "\"><summary><span>" + escapeHtml(item.title) + "</span>" + std::string(kNavChevron) + "</summary>";
-      renderSidebarItems(out, menuChildren(item, model), model, in.page.value_or(model.pages.size()), from_dir);
+      const std::string active = tab == &item ? " is-active" : "";
+      if (item.page) {
+        out += "<a class=\"tab-link" + active + "\" href=\"" + url(model.pages[*item.page].output) + "\"" +
+               (in.page == item.page ? " aria-current=\"page\"" : "") + ">" + escapeHtml(item.title) + "</a>";
+      }
+      out += "<details class=\"tab-menu" + active + "\">" + navSummary(item.title, item.page.has_value());
+      renderSidebarItems(out, item.page ? item.children : menuChildren(item, model), model,
+                         in.page.value_or(model.pages.size()), from_dir);
       out += "</details>";
     } else {
       out += "<a class=\"tab-link\" href=\"" + url(model.pages[*first].output) + "\"" +
