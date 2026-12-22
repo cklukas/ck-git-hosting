@@ -582,6 +582,8 @@ void testDocsP2Regressions() {
   // CKD-12 & CKD-13: theme CSS/JS invariants.
   require(contains(ckgit::kDocsUiScript, "document.querySelectorAll('header.site details')"),
           "CKD-12: header popups all participate in Escape and outside-click dismissal");
+  require(contains(ckgit::kDocsUiScript, "return !menu.parentElement.closest('details')"),
+          "a group inside a header menu is not a menu of its own: opening it must not close the menu around it");
   require(contains(ckgit::kDocsStyles, "[dir=rtl] .diagram-tools") &&
               contains(ckgit::kDocsStyles, "[dir=rtl] .page.has-outline>.outline"),
           "CKD-12: RTL rules cover 0.11.0 outline and diagram tools");
