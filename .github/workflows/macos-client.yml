@@ -1,0 +1,43 @@
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Builds, tests and packages the macOS client for one architecture.
+name: macOS client
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      arch:
+        description: Name of the uploaded artifact, macos-ARCH.
+        type: string
+        required: true
+      archive_arch:
+        description: The architecture as the archive name spells it.
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and test
+        run: |
+          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" all check
+      - name: Package
+        run: |
+          # Archive platform names deliberately use only lowercase letters,
+          # digits, and hyphens; the Intel runner's x86_64 architecture label
+          # is not itself a valid archive suffix.
+          sh packaging/build-tarball.sh --build-dir "$RUNNER_TEMP/build" --output "$RUNNER_TEMP/dist" --platform macos-${{ inputs.archive_arch }} --client-only --version ${{ inputs.version }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ inputs.arch }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error

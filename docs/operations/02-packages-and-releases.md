@@ -78,7 +78,7 @@ different one — see `local.mk.example`), and the Makefile only accepts build
 directories beneath the selected root either way. The arm64 jobs use the
 `ubuntu-24.04-arm` runner label and the Intel macOS job uses `macos-15-intel`;
 both are hosted labels that GitHub may rename in future, in which case only
-the matrix entries change.
+those labels change.
 
 ## Debian and Raspberry Pi
 
@@ -177,6 +177,13 @@ archive and copy `bin/ckgit` to a directory on `PATH`.
 2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
 3. The release workflow builds and tests every artifact, publishes the
    release with `SHA256SUMS`, and updates the Homebrew formula.
+
+The release does not wait for the macOS Apple silicon client, because GitHub
+can be out of those machines for hours. Its tarball is added to the release,
+and to `SHA256SUMS`, when that job finishes. If the job fails or GitHub cancels
+it, the release is complete except for that file and the workflow run shows as
+failed; **Re-run failed jobs** builds the file and adds it. Homebrew builds from
+the source archive and does not need it.
 
 Release notes are generated from a fixed template; edit the release on GitHub
 afterwards for anything version-specific.
