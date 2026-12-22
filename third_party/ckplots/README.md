@@ -7,8 +7,7 @@ verbatim; it is identical to this project's `LICENSE`). ckplots is a build
 dependency at one pinned commit, not a copy in this repository.
 
 - Repository: https://github.com/cklukas/ckplots.git
-- Commit: `1ad31230b5458122222051bfbfa6faff624aa2e4` (ckplots 0.1.0 with the
-  Windows catch-handler fix, the input bounds and MSVC support)
+- Commit: `cc4ef47bf79b2cbf8c956159d500367afb277ba2` (ckplots 0.1.2)
 - Pin, fetch and checks: `ckplots.cmake`, used by both the Make and the CMake
   build.
 

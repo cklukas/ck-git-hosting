@@ -1,5 +1,21 @@
 # Changes
 
+## 1.1.5 — 2026-12-22
+
+### ckdocs / ckplots
+
+- Update pinned `ckplots` to `v0.1.2` (`cc4ef47b`). Point labels of an XY chart
+  are placed together, with more positions and longer connector lines, so
+  crowded scatter charts keep labels they used to leave out.
+- Mermaid `line` series take `width: 7` (pixels), and `yAxis: gridStyle: dotted`
+  or `dashed` (also for `xAxis`) under `config: xyChart:` styles the gridlines
+  of one axis. The XY chart page describes both, `bold` and `pointLabels`.
+
+### CI
+
+- The self-hosted workflow takes `ckplots` from the pinned commit again; its
+  sister reference had stayed at the pin of 1.1.1.
+
 ## 1.1.4 — 2026-12-14
 
 ### ckdocs / ckplots

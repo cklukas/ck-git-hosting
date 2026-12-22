@@ -158,12 +158,17 @@ categories or a horizontal chart refuses them, and bars always take one value
 per category.
 
 A point may carry a label as its third entry, `(12, 80, model-a)`, quoted when
-it contains a comma or a parenthesis. ckdocs places each label beside its
-point, in one of eight positions, so that it covers no marker of any series,
-no other label and no part of the plot edge, and stays off the lines where it
-can. A label that finds no room is left out, so a crowded chart stays legible.
-Write `!` before a label that must show regardless, `(4, 77, !"best model")`;
-it is drawn at the best position found.
+it contains a comma or a parenthesis. ckdocs places all labels of a chart
+together, each beside its point where there is room, so that none covers a
+marker of any series, another label, a line or the plot edge. Where the points
+crowd, a label moves farther out and a thin grey connector line leads back to
+its point. A label that still finds no room is left out, so a crowded chart
+stays legible. Write `!` before a label that must show regardless,
+`(4, 77, !"best model")`; it is drawn at the best position found.
+
+`pointLabels` under `config: xyChart:` adjusts the connectors:
+`leaderLines: false` keeps every label next to its point, and `maxDistance`
+(160 by default) is the farthest a label may move out, in pixels.
 
 ## Series options (an extension of Mermaid)
 
@@ -174,6 +179,8 @@ Braces after a series title set how it is drawn:
 | `marker` | `circle` (default), `square`, `diamond`, `triangle`, `cross`, `plus`, `none` | lines and scatter series; a scatter series needs a marker |
 | `color` | `#rgb`, `#rrggbb` or a CSS colour name | every series |
 | `step` | `post`, `pre`, `mid` | lines on a numeric x axis of a vertical chart: a staircase through the points |
+| `width` | pixels above 0, at most 20 (default 1.6) | lines and staircases |
+| `bold` | `true`, `false` (default) | every series: its point labels and legend entry in bold |
 
 A step line through the points that no other point beats in both measures
 draws a Pareto front. ckdocs reports an unknown option, a value that is not
@@ -189,6 +196,13 @@ point, value or range of zero or less is reported with its line number. A
 category axis cannot be logarithmic, and bars cannot stand on a logarithmic
 value axis because they grow from zero.
 
+### Dotted and dashed gridlines
+
+`yAxis: gridStyle: dotted` draws the gridlines at the ticks of the y axis
+dotted, `dashed` dashed; `solid` is the default. `xAxis: gridStyle:` does the
+same for the x axis. As with `scale`, `yAxis` is the value axis whichever way
+the chart faces.
+
 ### The legend
 
 `showLegend: true` draws a legend of the series that carry a title; untitled
@@ -198,7 +212,8 @@ leaves free, unless `legendPosition` places it `top`, `bottom`, `left` or
 
 > [!NOTE]
 > Standard Mermaid draws `xychart-beta` bars and lines from value lists only.
-> `subtitle`, `scatter`, point lists, labels, series options, `scale` and the legend keys
+> `subtitle`, `scatter`, point lists, labels, series options, `scale`, `gridStyle`,
+> `pointLabels` and the legend keys
 > come from the CWorks renderer that ckdocs embeds; Mermaid's own renderers,
 > including the ones forges use to preview Markdown, reject a diagram that
 > uses them.
@@ -212,6 +227,8 @@ config:
   xyChart:
     xAxis:
       scale: log
+    yAxis:
+      gridStyle: dotted
     showLegend: true
     legendPosition: bottom
 ---
@@ -233,6 +250,8 @@ config:
   xyChart:
     xAxis:
       scale: log
+    yAxis:
+      gridStyle: dotted
     showLegend: true
     legendPosition: bottom
 ---
