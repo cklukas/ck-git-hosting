@@ -16,6 +16,8 @@
 
 - The documentation screenshots retry a temporary 503 answer of their demo
   server instead of failing the build.
+- `ckdocs` builds with GCC 12 (Debian 12) again: its preview server set off a
+  false uninitialized-value warning, which the build treats as an error.
 
 ## 1.1.5 — 2026-12-22
 

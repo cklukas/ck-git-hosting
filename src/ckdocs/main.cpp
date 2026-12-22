@@ -687,7 +687,10 @@ int runServe(const fs::path& site, unsigned short port, const std::function<std:
     return value;
   };
   std::uint64_t built = rebuild ? scan() : 0;
-  std::optional<std::uint64_t> pending;  // a changed fingerprint waiting to settle
+  // A changed fingerprint waiting to settle. Not a std::optional: GCC 12 takes
+  // comparing one here for a read of an uninitialized value (-Wmaybe-uninitialized).
+  bool settling = false;
+  std::uint64_t pending = 0;
   auto next_scan = Clock::now() + scan_interval;
   auto next_heartbeat = Clock::now() + kHeartbeat;
   while (g_serve_stop == 0) {
@@ -741,11 +744,12 @@ int runServe(const fs::path& site, unsigned short port, const std::function<std:
     const std::uint64_t value = scan();
     next_scan = Clock::now() + scan_interval;
     if (value == built) {
-      pending.reset();
-    } else if (pending != value) {
-      pending = value;  // wait one more scan: an editor may still be writing
+      settling = false;
+    } else if (!settling || pending != value) {
+      settling = true;  // wait one more scan: an editor may still be writing
+      pending = value;
     } else {
-      pending.reset();
+      settling = false;
       built = value;
       const std::string failure = rebuild();
       if (!failure.empty()) {
