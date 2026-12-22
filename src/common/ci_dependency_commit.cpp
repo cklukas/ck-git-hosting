@@ -26,7 +26,8 @@ CiDependencyCommitLock readCiDependencyCommitLock(const std::filesystem::path& r
   options.timeout = std::chrono::seconds(20);
   options.output_limit = 4 * 1024 * 1024;
   options.inherit_stderr = true;
-  options.environment["GIT_NO_REPLACE_OBJECTS"] = "1";
+  // A std::string, since GCC 12 reports a false -Wrestrict for the literal.
+  options.environment["GIT_NO_REPLACE_OBJECTS"] = std::string("1");
   for (const auto* name : {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
                            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"})
     options.environment[name] = std::nullopt;

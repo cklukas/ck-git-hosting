@@ -15,6 +15,8 @@
 
 - The self-hosted workflow takes `ckplots` from the pinned commit again; its
   sister reference had stayed at the pin of 1.1.1.
+- Builds with GCC 12 again, which reported a false `-Wrestrict` error in
+  `ci_dependency_commit.cpp`.
 
 ## 1.1.4 — 2026-12-14
 
