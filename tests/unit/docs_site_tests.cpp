@@ -1532,14 +1532,16 @@ void testNavigationDisclosures() {
           "a repeated category index becomes Overview and the current page stays highlighted");
 
   // Automatic directories carry their index on the category itself rather
-  // than as a child. Its link must survive the new disclosure-only heading.
+  // than as a child. In the top menu the category's name links to it, beside
+  // the arrow that opens the list; the sidebar lists it as Overview.
   config.nav.clear();
   model = ckgit::loadDocsSite(root, config, nullptr);
   ckgit::DocsBuildOptions clean;
   clean.clean = true;
   ckgit::buildDocsSite(model, out, clean, nullptr);
   const auto automatic = slurp(out / "concepts/agent.html");
-  require(contains(between(automatic, "<nav class=\"tabs\"", "</nav>"), "href=\"index.html\">Overview</a>") &&
+  require(contains(between(automatic, "<nav class=\"tabs\"", "</nav>"),
+                   "<a class=\"tab-link is-active\" href=\"index.html\">Concepts</a><details class=\"tab-menu is-active\">") &&
               contains(between(automatic, "<aside class=\"sidebar\">", "</aside>"), "href=\"index.html\">Overview</a>"),
           "automatic category indexes remain reachable from both menus");
 }
