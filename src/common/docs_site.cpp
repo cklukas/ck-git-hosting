@@ -694,41 +694,15 @@ bool hasPartialComponent(std::string_view path) {
 
 // ---- page metadata ---------------------------------------------------------
 
-// The text of the body's first `# ` heading (outside fenced code), rendered
-// to plain text the same way an outline entry is.
+// The text of the body's first level-1 heading, as an outline entry would
+// have it. A body past the renderer's bounds has none here; rendering the page
+// says what is wrong with it.
 std::string firstHeading(std::string_view body) {
-  bool fenced = false;
-  std::string_view fence;
-  for (std::size_t start = 0; start < body.size();) {
-    const auto newline = body.find('\n', start);
-    const auto end = newline == std::string_view::npos ? body.size() : newline;
-    auto line = body.substr(start, end - start);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    start = end + 1;
-    std::size_t indent = 0;
-    while (indent < line.size() && line[indent] == ' ') ++indent;
-    if (indent > 3) continue;
-    const auto content = line.substr(indent);
-    if (content.starts_with("```") || content.starts_with("~~~")) {
-      if (!fenced) {
-        fenced = true;
-        fence = content.substr(0, 3);
-      } else if (content.starts_with(fence)) {
-        fenced = false;
-      }
-      continue;
-    }
-    if (fenced || !content.starts_with("# ")) continue;
-    LinkContext context;
-    context.resolver = [](std::string_view target, bool, std::size_t) -> std::optional<std::string> {
-      return std::string(target);
-    };
-    std::vector<MarkdownHeading> outline;
-    static_cast<void>(renderMarkdown(line, context, &outline));
-    if (!outline.empty() && !outline.front().text.empty()) return outline.front().text;
+  try {
+    return markdownTitle(body);
+  } catch (const std::length_error&) {
     return {};
   }
-  return {};
 }
 
 struct OrderKey {
@@ -1763,10 +1737,10 @@ std::string markdownAttribute(std::string_view opening, std::string_view key) {
   return end == std::string_view::npos ? std::string() : unescapeHtml(opening.substr(begin, end - begin));
 }
 
-std::string markdownText(std::string_view text) {
+std::string markdownText(std::string_view text, bool in_cell = false) {
   std::string out;
   for (const char byte : text) {
-    if (std::string_view("\\`*_[]<>|#!&~").find(byte) != std::string_view::npos) out += '\\';
+    if (std::string_view("\\`*_[]<>|#!&~").find(byte) != std::string_view::npos && !(in_cell && byte == '|')) out += '\\';
     out += byte;
   }
   return out;
@@ -1816,9 +1790,9 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
   }
   if (stack.size() != 1) siteError("unclosed article fragment for Markdown output");
   const auto link = [&](const std::string& href) {
-    const auto hash = href.find('#');
-    const auto found = page_links.find(href.substr(0, hash));
-    return found == page_links.end() ? href : found->second + (hash == std::string::npos ? "" : href.substr(hash));
+    const auto rest = href.find_first_of("?#");  // a query or a fragment stays behind the other path
+    const auto found = page_links.find(href.substr(0, rest));
+    return found == page_links.end() ? href : found->second + (rest == std::string::npos ? "" : href.substr(rest));
   };
   const auto hasClass = [](const MarkdownElement& element, std::string_view name) {
     const auto classes = markdownAttribute(element.opening, "class");
@@ -1863,6 +1837,7 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
     for (const char byte : text) { run = byte == '`' ? run + 1 : 0; longest = std::max(longest, run); }
     return std::string(std::max(minimum, longest + 1), '`');
   };
+  bool in_cell = false;  // of a table, which escapes the pipes of all it holds
   const std::function<std::string(const MarkdownElement&)> render = [&](const MarkdownElement& element) -> std::string {
     if (element.tag.empty() && !element.text.empty()) {
       std::string text = unescapeHtml(element.text), collapsed;
@@ -1871,7 +1846,7 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
           if (collapsed.empty() || collapsed.back() != ' ') collapsed += ' ';
         } else collapsed += static_cast<char>(byte);
       }
-      return markdownText(collapsed);
+      return markdownText(collapsed, in_cell);
     }
     const auto& tag = element.tag;
     if (tag == "math") {
@@ -1945,7 +1920,7 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
       return fence + (pad ? " " : "") + text + (pad ? " " : "") + fence;
     }
     if (tag == "img") {
-      return "![" + markdownText(markdownAttribute(element.opening, "alt")) + "](<" +
+      return "![" + markdownText(markdownAttribute(element.opening, "alt"), in_cell) + "](<" +
              markdownDestination(markdownAttribute(element.opening, "src")) + ">)";
     }
     if (tag == "input") return element.opening.find(" checked") != std::string_view::npos ? "[x] " : "[ ] ";
@@ -1977,10 +1952,14 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
         out += '|';
         for (const auto& cell : rows[row]->children) {
           if (cell.tag != "th" && cell.tag != "td") continue;
+          in_cell = true;
           std::string text = trimText(render(cell));
+          in_cell = false;
           std::replace(text.begin(), text.end(), '\n', ' ');
-          // Pipes inside code spans still need escaping in a GFM table.
-          for (std::size_t at = 0; at < text.size(); ++at) if (text[at] == '|' && (at == 0 || text[at - 1] != '\\')) text.insert(at++, "\\");
+          // A row is split at every pipe without a backslash right before it,
+          // in code too, and that backslash is taken away; so each pipe gets
+          // one, whatever already is before it.
+          for (std::size_t at = 0; at < text.size(); ++at) if (text[at] == '|') text.insert(at++, "\\");
           out += " " + text + " |";
           ++cells;
         }
@@ -2015,7 +1994,7 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
     const auto block = [](std::string_view name) {
       return name == "p" || name == "pre" || name == "blockquote" || name == "ul" || name == "ol" ||
              name == "table" || name == "div" || name == "section" || name == "details" || name == "picture" ||
-             name == "hr" || (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6');
+             name == "figure" || name == "figcaption" || name == "hr" || (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6');
     };
     std::string inner;
     for (std::size_t index = 0; index < element.children.size(); ++index) {
@@ -2045,7 +2024,7 @@ std::string markdownPage(std::string_view html, const std::map<std::string, std:
         inner.insert(digits, "\\");
       return "\n\n" + inner + "\n\n";
     }
-    if (tag == "div" || tag == "section" || tag == "details" || tag == "picture") return "\n\n" + trimText(inner) + "\n\n";
+    if (tag == "div" || tag == "section" || tag == "details" || tag == "picture" || tag == "figure" || tag == "figcaption") return "\n\n" + trimText(inner) + "\n\n";
     return inner;
   };
   std::string out = trimText(render(root));
@@ -2759,7 +2738,7 @@ void scanArticle(std::string_view html, std::set<std::string>& ids, std::vector<
     if (lowered.starts_with("http://") || lowered.starts_with("https://") || lowered.starts_with("mailto:")) continue;
     const auto hash = href.find('#');
     if (hash == std::string::npos || hash + 1 == href.size()) continue;
-    links.emplace_back(href.substr(0, hash), href.substr(hash + 1));
+    links.emplace_back(href.substr(0, href.find_first_of("?#")), href.substr(hash + 1));
   }
 }
 
