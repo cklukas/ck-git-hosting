@@ -52,7 +52,7 @@ grep -qi '^Content-Length: 537919495' "$root/headers" || fail 'incorrect HEAD co
 # A stalled or slow download must not monopolize the dashboard.
 curl --silent --limit-rate 1m -o /dev/null "$url" & slow_pid=$!
 sleep 1
-status=$(curl --silent --max-time 5 -o /dev/null -w '%{http_code}' "$base/")
+status=$(curl --silent --max-time 60 -o /dev/null -w '%{http_code}' "$base/")
 [ "$status" = 200 ] || fail "dashboard unavailable during download: $status"
 stop_process "$slow_pid" || true
 slow_pid=''

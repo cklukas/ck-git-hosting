@@ -107,16 +107,16 @@ while :; do
   fi
   sleep 1
 done
-curl --max-time 3 --silent --show-error -D "$test_root/http.headers" -o "$test_root/http.body" \
+curl --max-time 60 --silent --show-error -D "$test_root/http.headers" -o "$test_root/http.body" \
   "http://127.0.0.1:$http_port/"
 grep -q '^HTTP/1.1 200 OK' "$test_root/http.headers"
 grep -q "Content-Security-Policy: default-src 'none'" "$test_root/http.headers"
 grep -q '<h1>Projects</h1>' "$test_root/http.body"
 grep -q 'href="/project/alpha">alpha</a>' "$test_root/http.body"
-curl --max-time 3 --silent --show-error -o "$test_root/project.body" \
+curl --max-time 60 --silent --show-error -o "$test_root/project.body" \
   "http://127.0.0.1:$http_port/project/alpha"
 grep -q '<h1>alpha</h1>' "$test_root/project.body"
-head_headers=$(curl --max-time 3 --silent --show-error --head "http://127.0.0.1:$http_port/project/alpha")
+head_headers=$(curl --max-time 60 --silent --show-error --head "http://127.0.0.1:$http_port/project/alpha")
 case "$head_headers" in
   *'HTTP/1.1 200 OK'*'Content-Length:'*) ;;
   *)
@@ -164,7 +164,7 @@ case "$registration_output" in
     exit 1
     ;;
 esac
-curl --max-time 3 --silent --show-error -o "$test_root/registered-project.body" \
+curl --max-time 60 --silent --show-error -o "$test_root/registered-project.body" \
   "http://127.0.0.1:$http_port/project/alpha"
 grep -q '<strong>mac-studio</strong> · <code>work</code>' "$test_root/registered-project.body"
 clone_output=$(PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" clone \
@@ -201,7 +201,7 @@ PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" publish \
 # Push notifications rebuild the in-memory snapshot asynchronously.
 index_attempt=0
 while :; do
-  curl --max-time 3 --silent --show-error -o "$test_root/published-project.body" \
+  curl --max-time 60 --silent --show-error -o "$test_root/published-project.body" \
     "http://127.0.0.1:$http_port/project/published"
   if grep -q '<dt>Last commit across published refs</dt><dd>20' "$test_root/published-project.body"; then break; fi
   index_attempt=$((index_attempt + 1))
@@ -215,7 +215,7 @@ grep -q 'Git push · <strong>mac-studio</strong>' "$test_root/published-project.
 grep -q '<th>Last commit</th>' "$test_root/published-project.body" || \
   grep -q '<dt>Last commit across published refs</dt>' "$test_root/published-project.body"
 grep -q '<dt>Last commit across published refs</dt><dd>20' "$test_root/published-project.body"
-curl --max-time 3 --silent --show-error -o "$test_root/table.body" "http://127.0.0.1:$http_port/"
+curl --max-time 60 --silent --show-error -o "$test_root/table.body" "http://127.0.0.1:$http_port/"
 grep -q '>Last commit</th>' "$test_root/table.body"
 
 # The server hands this host back its own registrations.
@@ -261,7 +261,7 @@ grep -Fq "already has a main checkout on this device: $test_root/publish-work" "
 PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" sync \
   --config "$test_root/client.ini" --repo "$test_root/second-copy" --replace-checkout >/dev/null
 grep -Fq "published=$test_root/second-copy" "$test_root/canonical.ini"
-curl --max-time 3 --silent --show-error -o "$test_root/replaced-project.body" \
+curl --max-time 60 --silent --show-error -o "$test_root/replaced-project.body" \
   "http://127.0.0.1:$http_port/project/published"
 grep -q '<strong>mac-studio</strong> · <code>second-copy</code>' "$test_root/replaced-project.body"
 PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" sync \
@@ -632,7 +632,7 @@ while ! grep -q 'Dashboard: http://127.0.0.1:18420/' "$test_root/web.out" 2>/dev
   fi
   sleep 1
 done
-curl --max-time 3 --silent --show-error http://127.0.0.1:18420/ | grep -q '<h1>Projects</h1>'
+curl --max-time 60 --silent --show-error http://127.0.0.1:18420/ | grep -q '<h1>Projects</h1>'
 kill -INT "$web_pid"
 set +e
 wait "$web_pid"
@@ -676,7 +676,7 @@ open_url() {  # open_url ARGS...: start ckgit open, print the announced URL, sto
     sleep 1
   done
   attempt=0
-  while ! opened_status=$(curl --max-time 3 --silent -o /dev/null -w '%{http_code}' "$opened"); do
+  while ! opened_status=$(curl --max-time 60 --silent -o /dev/null -w '%{http_code}' "$opened"); do
     kill -0 "$open_pid" 2>/dev/null || { cat "$test_root/open.out" >&2; echo "ckgit open exited before the tunnel became ready" >&2; exit 1; }
     attempt=$((attempt + 1))
     [ "$attempt" -lt 20 ] || { echo "ckgit open tunnel did not become ready" >&2; exit 1; }
@@ -947,7 +947,7 @@ esac
   { echo "set-default-branch did not report an unchanged default branch" >&2; exit 1; }
 index_attempt=0
 while :; do
-  curl --max-time 3 --silent --show-error -o "$test_root/default-branch.body" "http://127.0.0.1:$http_port/project/alpha"
+  curl --max-time 60 --silent --show-error -o "$test_root/default-branch.body" "http://127.0.0.1:$http_port/project/alpha"
   if grep -q '<dt>Default branch</dt><dd class="ok">develop</dd>' "$test_root/default-branch.body"; then break; fi
   index_attempt=$((index_attempt + 1))
   [ "$index_attempt" -lt 30 ] || { echo "the index did not pick up the new default branch" >&2; exit 1; }

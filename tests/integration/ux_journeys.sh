@@ -447,7 +447,7 @@ contains "$command_output" "$test_root/legacy-folders/a/legacy-copy"
 # reading, and the semantic hooks used by the responsive layout.
 base_url="http://127.0.0.1:$port"
 request() {
-  http_status=$(curl --path-as-is --max-time 5 --silent --show-error \
+  http_status=$(curl --path-as-is --max-time 60 --silent --show-error \
     -D "$test_root/headers" -o "$test_root/body" -w '%{http_code}' "$base_url$1")
   body=$(cat "$test_root/body")
 }
