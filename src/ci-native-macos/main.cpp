@@ -108,16 +108,18 @@ Config readConfiguration(const fs::path& state) {
 }
 BuildAccountState accountState(const Config& c) {
   const auto* user = ::getpwnam(c.account.c_str());
-  check(user != nullptr, "native build account "+c.account+" is missing");
+  if (user == nullptr) throw std::runtime_error("native build account "+c.account+" is missing");
   const BuildAccount found{user->pw_name, user->pw_uid, user->pw_gid, user->pw_shell, user->pw_dir, user->pw_gecos};
   const auto* group = ::getgrnam(c.account.c_str());
   return buildAccountState(found, c.account, c.job, c.job_group, group ? group->gr_gid : 0);
 }
 void checkAccount(const Config& c) {
   const auto state = accountState(c);
-  check(state != BuildAccountState::kGroupMoved, "native build account "+c.account+" is no longer in its own group "+
-        std::to_string(c.job_group)+"; the supervisor restores it when it starts");
-  check(state == BuildAccountState::kIntact, "native build account "+c.account+" changed; refusing UID reuse");
+  if (state == BuildAccountState::kGroupMoved)
+    throw std::runtime_error("native build account "+c.account+" is no longer in its own group "+
+                             std::to_string(c.job_group)+"; the supervisor restores it when it starts");
+  if (state != BuildAccountState::kIntact)
+    throw std::runtime_error("native build account "+c.account+" changed; refusing UID reuse");
 }
 Config configuration(const fs::path& state) { const auto c = readConfiguration(state); checkAccount(c); return c; }
 void command(const std::vector<std::string>& args);
