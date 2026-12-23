@@ -331,8 +331,100 @@ void testBlockScalars() {
   require(value("a: '>'\n") == ">" && value("a: '|-'\n") == "|-", "a quoted indicator is an ordinary value");
 }
 
+// Everything behind a block scalar's indentation is its text. The expected
+// values are those of YAML 1.2 (the examples of chapter 8.1 among them), and
+// PyYAML reads each of these documents the same way.
+void testBlockScalarText() {
+  const auto value = [](const std::string& text) { return parse(text).entries.at(0).value.scalar; };
+  const auto same = [&](const std::string& text, const std::string& expected) {
+    const auto found = value(text);
+    require(found == expected, "block scalar text of:\n" + text + "\nis:\n" + found);
+  };
+  // A line that starts with `#` is a comment between entries, not in a text.
+  same("a: |\n  cat > a.c <<'EOF'\n  #include <stdio.h>\n  EOF\n", "cat > a.c <<'EOF'\n#include <stdio.h>\nEOF\n");
+  same("a: |\n  #!/bin/sh\n  make\n", "#!/bin/sh\nmake\n");
+  same("a: |\n  x # y\n    # z\n  #\n", "x # y\n  # z\n#\n");
+  same("a: |\n  # only\n", "# only\n");
+  same("a: >\n  one\n  # two\n  three\n", "one # two three\n");
+  same("a: |\n  x\n# a comment\n\n # another\nb: 1\n", "x\n");
+  same("a: |\n    x\n  # less indented than the text\nb: 1\n", "x\n");
+  // White space: a tab is text, and so is what a line of spaces has beyond the
+  // indentation; a shorter one is an empty line.
+  same("a: |\n  all:\n  \tcc a.c\n", "all:\n\tcc a.c\n");
+  same("a: |\n  \tx\n", "\tx\n");
+  same("a: |\n  x\n    \n  \n \n  y  \n", "x\n  \n\n\ny  \n");
+  same("a: |-\n  x\n     \n", "x\n   ");
+  // Empty lines before the first text are part of it.
+  same("a: |\n\n \n  x\n", "\n\nx\n");
+  same("a: >\n\n  x\n  y\n", "\nx y\n");
+  // The indentation as a number, on either side of the chomping indicator,
+  // counts from the entry that owns the text.
+  same("a: |1\n  x\n y\n", " x\ny\n");
+  same("a: |2-\n    x\n  y\n", "  x\ny");
+  same("a: >+1  # folded\n x\n y\n\n", "x y\n\n");
+  same("a: |2\n\n   \n  x\n", "\n \nx\n");
+  const YamlNode nested = parse("s:\n  - |1\n    x\n  - k: |2\n       y\n    l: |\n      # z\n");
+  const YamlNode& items = entry(nested, "s");
+  require(items.items.at(0).scalar == " x\n", "in a list, the dash is what the number counts from");
+  require(entry(items.items.at(1), "k").scalar == " y\n" && entry(items.items.at(1), "l").scalar == "# z\n",
+          "in a mapping behind a dash, its keys are");
+  // Folding: a break between two lines of text is a space, one before or after
+  // a line that starts with white space stays, and so does each empty line.
+  same("a: >\n  one\n\n    more\n\n  two\n", "one\n\n  more\n\ntwo\n");
+  same("a: >\n  one\n  \tmore\n  two\n", "one\n\tmore\ntwo\n");
+  same("a: >\n\n  folded\n  line\n\n  next\n  line\n    * bullet\n\n    * list\n    * lines\n\n  last\n  line\n\n# Comment\n",
+       "\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line\n");
+  // The end: `+` keeps the empty lines there, whatever follows them, and only
+  // a break that is in the file is one.
+  same("a: >+\n  x\n\nb: 1\n", "x\n\n");
+  same("a: |+\n  x\n\n", "x\n\n");
+  same("a: |+\n  x\n\n# c\n\nb: 1\n", "x\n\n");
+  same("a: |\n  x", "x");
+  same("a: |\r\n  x\r\n\r\n  #y\r\n", "x\n\n#y\n");
+}
+
+// What a block scalar cannot be, and where the message says it is.
+void testBlockScalarRejections() {
+  const auto rejected = [](const std::string& text, const std::string& message, std::size_t line) {
+    const auto found = rejection(text);
+    require(found == "ci workflow: " + message + " (line " + std::to_string(line) + ")",
+            "the rejection of:\n" + text + "\nis: " + found);
+  };
+  for (const char* header : {"|0", "|10", "|x", "|--", "|1-2", "| text", "|#c"}) {
+    rejected("z: 1\na: " + std::string(header) + "\n  x\n",
+             "after the block scalar indicator '|' only '-' or '+' and an indentation of 1 to 9 may follow"
+             " (quote a value that starts with it)",
+             2);
+  }
+  require(contains(rejection("a: >= 1.2\n"), "after the block scalar indicator '>'"), "a value that starts with >");
+  rejected("a: |\n  \n\nb: 1\n", "block scalar '|' has no content", 1);
+  rejected("a: |\n    x\n  y\n", "block scalar line is under-indented", 3);
+  rejected("a: |4\n\n  # x\n  y\n",
+           "the block scalar ended at the comment in line 3, which is indented less than its text; indent it like the"
+           " text to make it part of it",
+           4);
+  rejected("a: |\n  x\n#  y\n\n  z\n",
+           "the block scalar ended at the comment in line 3, which is indented less than its text; indent it like the"
+           " text to make it part of it",
+           5);
+  rejected("a: |\n    \n  x\n",
+           "an empty line before the text of a block scalar has more spaces than its first line", 2);
+  rejected("a: { b: |, c: 1 }\n  x\n", "a block scalar may not stand in a flow mapping", 1);
+  // Comments and tabs in a text do not move the numbers of the lines after it,
+  // and a tab is an error again as soon as the text is over.
+  rejected("a: |\n  # x\n  \ty\n\n# c\nb: 1\nb: 2\n", "duplicate key 'b'", 7);
+  rejected("a: |\n  \tx\n\tb: 1\n", "tabs may not be used for indentation", 3);
+  rejected("a: |\n  x\n\t\nb: 1\n", "tabs may not be used for indentation", 3);
+  rejected("a: 1\n\t# c\n", "tabs may not be used for indentation", 2);
+  const YamlNode root = parse("a: |\n  # x\n  y\nb: |\n  z\nc:\n  - 1\n");
+  require(entry(root, "a").line == 1 && entry(root, "b").line == 4 && entry(root, "c").items.at(0).line == 7,
+          "a block scalar's line is the one of its indicator");
+}
+
 void testYamlSubset() {
   testBlockScalars();
+  testBlockScalarText();
+  testBlockScalarRejections();
   testStructures();
   testScalars();
   testRejections();

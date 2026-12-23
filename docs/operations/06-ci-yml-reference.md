@@ -78,25 +78,34 @@ exact same subset — one syntax, two schemas.
 - Exactly four backslash escapes inside a double-quoted scalar: `\\`, `\"`,
   `\n`, `\t`. Any other escape (`\r`, `\u...`, `\/`, ...) is rejected.
 - Block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`) for multi-line values such as
-  `script:` bodies. `|` preserves line breaks literally; `>` folds lines at the
-  base indentation with a space while keeping blank lines and more-indented
-  lines verbatim. Chomping defaults to clip (one trailing newline), `-` strips
-  trailing newlines, and `+` keeps all trailing newlines. The body is every
-  following line indented deeper than the key; the first non-blank such line
-  sets the base indent, and a later line indented less than that is rejected.
-- `#` comments: a `#` starts a comment only outside quotes and outside flow
-  brackets, and only at the start of a line or immediately after a space —
+  `script:` bodies, as YAML 1.2 defines them. `|` preserves line breaks
+  literally; `>` folds lines at the base indentation with a space while keeping
+  blank lines and more-indented lines verbatim. Chomping defaults to clip (one
+  trailing newline), `-` strips trailing newlines, and `+` keeps all trailing
+  newlines. The body is every following line indented at least as far as its
+  first non-blank line; that indentation is removed, and **everything behind it
+  is text**: a line that starts with `#` (a shebang, an `#include` in a
+  here-document, a comment for the shell) and a tab reach the script as they
+  are written. A body whose first line starts with spaces of its own needs the
+  indentation as a number, counted from the key: `script: |2`, or `|2-`.
+- `#` comments: a `#` starts a comment only outside quotes, flow brackets and
+  block scalars, and only at the start of a line or immediately after a space —
   `value#not-a-comment` keeps the `#`, `value # comment` strips it.
 - Spaces-only indentation, LF or CRLF line endings, UTF-8-only content.
 
 **Rejected, with the exact reason:**
 
-- **Tabs for indentation** — `"tabs may not be used for indentation"`.
+- **Tabs for indentation** — `"tabs may not be used for indentation"`. (A tab
+  behind the indentation of a block scalar is part of its text.)
 - **Bare carriage returns** — a CR must be followed by LF. Regular Windows
   CRLF line endings are accepted and normalize to LF in script blocks.
-- **Explicit block indentation indicators** (`|2`, `>2`, `|-2`) — only the bare
-  style and chomping tokens (`|`, `|-`, `|+`, `>`, `>-`, `>+`) trigger block
-  scalar parsing; indentation numbers are not recognized.
+- **A line of a block scalar that is indented less than its first line**, but
+  deeper than the key — `"block scalar line is under-indented"`. A `#` line
+  indented like that is a comment and ends the block scalar, so text after it
+  is rejected too, with the number of the comment's line: indent a comment
+  inside a script like the script.
+- **A block scalar without text**, and an unquoted value that starts with `|`
+  or `>` but is not one, such as `>= 1.2`: quote it.
 - **Duplicate keys** in the same mapping, and **unknown keys** anywhere the
   schema defines a fixed set (see the schema table below) — both rejected
   outright, never silently overwritten or ignored.
