@@ -78,7 +78,9 @@ while [ ! -S "$test_root/s" ]; do
   [ "$attempt" -lt 100 ] || fail 'the fixture server did not become ready'
   sleep .1
 done
-# Marker files make the connection fail, stall, or behave like an old server.
+# Marker files make the connection fail (at once, from the first transfer on, or
+# from the first question about one project on), stall, or behave like an old
+# server.
 cat >"$test_root/bin/ssh" <<'SH_FIXTURE'
 #!/bin/sh
 for argument do request=$argument; done
@@ -99,6 +101,14 @@ if [ -f "$TEST_ROOT/multiplex" ]; then
     *' ControlMaster=no '*) echo shared >>"$TEST_ROOT/connections" ;;
     *) echo direct >>"$TEST_ROOT/connections" ;;
   esac
+fi
+if [ -f "$TEST_ROOT/lose-server" ]; then
+  case "$request" in
+    git-upload-pack*|git-receive-pack*) : >"$TEST_ROOT/offline" ;;
+  esac
+fi
+if [ -f "$TEST_ROOT/lose-refs" ]; then
+  case "$request" in 'ckgit-rpc 1 refs '*) : >"$TEST_ROOT/offline" ;; esac
 fi
 if [ -f "$TEST_ROOT/offline" ]; then
   echo 'ssh: connect to host fixture port 22: Connection refused' >&2
@@ -413,6 +423,37 @@ for command in status sync fetch update; do
 done
 rm "$test_root/offline"
 
+# A server that goes away in the middle is not tried again for every project
+# after that, whichever way the transfers go.
+advance() { # HOSTED-PROJECT
+  advanced=$(git -C "$1" -c user.name=Admin -c user.email=admin@example.test commit-tree 'main^{tree}' -p main -m 'newer')
+  git -C "$1" update-ref refs/heads/main "$advanced"
+}
+lost() { # COMMAND... that starts its first transfer when the server goes away
+  : >"$test_root/lose-server"
+  : >"$test_root/ssh-calls"
+  expect 3 "$@"
+  rm "$test_root/lose-server" "$test_root/offline"
+  [ "$(calls '^git-')" -eq 1 ] || fail "'$*' started $(calls '^git-') transfers with a lost server"
+  [ "$(sed '1,/^git-/d' "$test_root/ssh-calls" | grep -c .)" -eq 1 ] ||
+    fail "'$*' went on asking a lost server: $(cat "$test_root/ssh-calls")"
+}
+for name in alpha beta gamma; do advance "$test_root/repos/$name.git"; done
+lost two update
+[ "$(printf '%s\n' "$command_output" | grep -c 'fetch failed.*Connection refused')" -eq 3 ] ||
+  fail "update did not say what became of each project: $command_output"
+expect 0 two update
+for name in alpha beta gamma; do commit "$test_root/two/w/$name" lost.txt "$name again"; done
+lost two sync --dry-run
+lost two sync
+expect 0 two sync
+contains "$command_output" 'Synced 3 of 3'
+lost one clone --yes --project beta --project gamma --into "$test_root/one"
+contains "$command_output" '0 cloned, 0 skipped, 2 failed'
+expect 0 one fetch
+git -C "$a" branch -q --force quiet refs/remotes/ckgit/quiet
+expect 0 one update
+
 # A server without the combined request keeps working through the older ones.
 : >"$test_root/old-server"
 expect 0 two status
@@ -456,10 +497,7 @@ expect 0 two link alpha "$b" --replace-checkout
 
 # A name that stands for a local branch is not written, neither under the
 # remote nor where the server's branches are kept for the comparison.
-advanced=$(git -C "$hosted" -c user.name=Admin -c user.email=admin@example.test commit-tree 'main^{tree}' -p main -m newer)
-git -C "$hosted" update-ref refs/heads/main "$advanced"
-expect 0 one fetch
-git -C "$a" branch -q --force quiet refs/remotes/ckgit/quiet
+advance "$hosted"
 pointed="$test_root/two/w/pointed"
 git init -q "$pointed"  # with the first commit only, so that nothing the server names is here
 git -C "$pointed" fetch -q --no-tags "$a" refs/tags/v1
@@ -554,6 +592,74 @@ expect 0 two sync --repo "$library"
 commit "$test_root/two/w/super" note.txt 'nothing missing now'
 expect 0 two sync --repo "$test_root/two/w/super"
 lacks "$command_output" 'submodule lib at'
+
+# Whatever is wrong with a submodule is a hint, and stops neither its project
+# nor the ones after it.
+super="$test_root/two/w/super"
+commit "$super/lib" broken.txt 'recorded, then unreadable'
+git -C "$super" commit -q -a -m 'point at a commit that cannot be looked up'
+git -C "$super" tag -a -m 'comes last' v-super
+commit "$library" file.txt 'a later project'
+git -C "$super" config submodule.lib.ignore all  # Git itself then never looks into the folder
+cp "$super/lib/.git" "$test_root/gitfile"
+printf 'gitdir: %s\n' "$test_root/removed" >"$super/lib/.git"
+expect 0 two sync --dry-run
+contains "$command_output" 'has this commit could not be checked'
+expect 0 two publish --dry-run "$super"
+contains "$command_output" 'has this commit could not be checked'
+expect 0 two sync
+contains "$command_output" 'has this commit could not be checked'
+[ "$(ref "$test_root/repos/super.git" main)" = "$(ref "$super" main)" ] || fail 'the project with a broken submodule was not uploaded'
+cp "$test_root/gitfile" "$super/lib/.git"
+git -C "$super" config --unset submodule.lib.ignore
+commit "$super" note.txt 'the server goes away after the upload'
+: >"$test_root/lose-refs"
+expect 0 two sync --repo "$super"
+contains "$command_output" 'has this commit could not be checked: could not reach ckgit@fixture'
+rm "$test_root/lose-refs" "$test_root/offline"
+[ "$(ref "$test_root/repos/super.git" main)" = "$(ref "$super" main)" ] || fail 'an upload was lost with the hint about its submodule'
+commit "$super" note.txt 'this project only'
+
+# An upload sends this project only, whatever Git is told about submodules.
+git init -q --bare "$test_root/elsewhere/lib.git"
+git -C "$super/lib" remote add ckgit "$test_root/elsewhere/lib.git"
+git -C "$super" config submodule.recurse true
+expect 0 two sync --repo "$super"
+contains "$command_output" 'not known to be on ckgit@fixture'
+[ -z "$(all_refs "$test_root/elsewhere/lib.git")" ] || fail 'the upload of a project pushed its submodule'
+git -C "$super" config --unset submodule.recurse
+git -C "$super/lib" remote remove ckgit
+
+# An update moves what is recorded, and the submodule follows by a command of
+# its own. Committing the old commit again would undo that.
+git -C "$super/lib" push -q "$library" HEAD:refs/heads/more
+expect 0 two sync --repo "$library"
+other="$test_root/one/w/super"
+expect 0 one clone super "$other"
+git -C "$other" submodule --quiet update --init
+commit "$super/lib" next.txt 'the next one'
+git -C "$super/lib" push -q "$library" HEAD:refs/heads/more
+git -C "$super" commit -q -a -m 'point at the next one'
+expect 0 two sync
+expect 0 one update --repo "$other"
+contains "$command_output" 'submodule lib is at an older commit'
+commit "$super" note.txt 'one more'
+expect 0 two sync --repo "$super"
+expect 3 one update --repo "$other"
+contains "$command_output" 'submodule lib is still at an older commit'
+contains "$command_output" 'run git submodule update'
+lacks "$command_output" 'commit or stash'
+git -C "$other" submodule --quiet update
+expect 0 one update --repo "$other"
+lacks "$command_output" 'submodule'
+commit "$other/lib" own.txt 'made here'
+commit "$super" note.txt 'and another'
+expect 0 two sync --repo "$super"
+expect 3 one update --repo "$other"
+contains "$command_output" 'submodule lib is at a commit that is not recorded here'
+printf 'edited\n' >"$other/lib/own.txt"
+expect 3 one update --repo "$other"
+contains "$command_output" 'commit or stash'
 
 # --- more refs than a command line should carry -------------------------------
 

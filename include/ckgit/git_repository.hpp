@@ -53,6 +53,9 @@ struct RepositoryAudit {
   // True when the worktree status was larger than the bounded capture; the
   // count is then a lower bound rather than exact.
   bool changed_entries_truncated{false};
+  // How many changed entries are nothing but a submodule whose checked-out
+  // commit is not the recorded one: no file differs, and nothing is staged.
+  std::size_t moved_submodules{0};
   CheckoutWork work;
   std::vector<RefTip> branches;
   std::vector<RefTip> tags;

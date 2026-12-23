@@ -68,6 +68,11 @@ one of your branches (`git symbolic-ref`) is never moved by itself. It follows
 the branch it stands for; if the server has something else under that name, the
 message gives the commands that make it a branch of its own.
 
+An update does not touch submodules. When it moved the commit recorded for one,
+`update` says so, and `git submodule update` brings its files along. Do this
+before the next change or update: until then Git shows the submodule as changed,
+and committing that would record the old commit again.
+
 An update interrupted with Ctrl+C or by a lost connection leaves branches and
 files as they were; run it again.
 

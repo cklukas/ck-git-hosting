@@ -174,6 +174,34 @@ void testRemoteAddresses(const Git& git, const std::filesystem::path& repo) {
   require(!ckgit::inspectRepository(repo, "ckgit").tracking_mapped_elsewhere, "the ordinary fetch mapping again");
 }
 
+// A submodule at another commit than the recorded one is not an edited file.
+// Leaves the repository as it was.
+template <typename Git>
+void testMovedSubmodule(const Git& git, const std::filesystem::path& repo) {
+  const auto before = ckgit::inspectRepository(repo).head_commit;
+  git({"commit", "--allow-empty", "-m", "Second"});
+  // Any repository will do as a submodule, even another copy of this one.
+  git({"-c", "protocol.file.allow=always", "submodule", "add", ckgit::pathToUtf8(repo), "lib"});
+  git({"commit", "-m", "With a library"});
+  require(ckgit::inspectRepository(repo).changed_entries == 0, "a submodule at the recorded commit");
+  const auto moved = ckgit::runProcess({"git", "-C", ckgit::pathToUtf8(repo / "lib"), "checkout", "--detach", "HEAD~1"});
+  if (moved.exit_code || moved.timed_out) throw std::runtime_error("Git fixture failed: " + moved.output);
+  auto audit = ckgit::inspectRepository(repo);
+  require(audit.changed_entries == 1 && audit.moved_submodules == 1, "a submodule at another commit");
+  std::ofstream(repo / "lib" / "new.txt", std::ios::binary) << "new\n";
+  audit = ckgit::inspectRepository(repo);
+  require(audit.changed_entries == 1 && audit.moved_submodules == 0, "a submodule with files of its own");
+  git({"submodule", "deinit", "--force", "lib"});
+  git({"reset", "--hard", before});
+  std::error_code error;
+  std::filesystem::remove_all(repo / "lib", error);
+  std::ofstream(repo / "file.txt", std::ios::app) << "staged\n";
+  git({"add", "file.txt"});
+  audit = ckgit::inspectRepository(repo);
+  require(audit.changed_entries == 1 && audit.moved_submodules == 0, "a staged file");
+  git({"reset", "--hard", before});
+}
+
 int run(const std::vector<std::string>& args) {
   if (args.size() > 1 && args[1] == "ssh-shim") {
     std::filesystem::path config;
@@ -222,6 +250,7 @@ int run(const std::vector<std::string>& args) {
   testLocalWork(git, repo, root);
   testBranchNames(git, repo, root);
   testRemoteAddresses(git, repo);
+  testMovedSubmodule(git, repo);
   audit = ckgit::inspectRepository(repo);
   require(audit.remotes.size() == 1 && !audit.branches.empty(), "remote and ref inspection");
   std::ofstream(repo / "file.txt", std::ios::app) << "changed\n";

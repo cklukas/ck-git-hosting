@@ -71,7 +71,8 @@ or force-push cannot erase server history or releases.
 `ckgit status`, `sync`, `fetch`, and `update` try to connect once, not once per
 project, and then stop with the reason SSH gave. `status` still shows
 uncommitted work on this device. Nothing is changed. Run `ckgit doctor`; when it
-succeeds, run the command again.
+succeeds, run the command again. When the server disappears during a run, the
+remaining projects are reported as not transferred without waiting for each.
 
 ## An upload would go to another address
 

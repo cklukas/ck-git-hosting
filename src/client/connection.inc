@@ -93,6 +93,7 @@ class ServerAttempt {
   static const ckgit::ProcessResult* knownFailure() {
     return current_ != nullptr && current_->failure_.has_value() ? &*current_->failure_ : nullptr;
   }
+  static bool active() { return current_ != nullptr; }
   static void record(const ckgit::ProcessResult& result) {
     if (current_ != nullptr && !current_->failure_.has_value()) current_->failure_ = result;
   }
@@ -310,11 +311,27 @@ ckgit::ProcessResult controlRpc(const ckgit::ClientConfig& config, std::string_v
   return result;
 }
 
-// A failed Git transfer may mean this project's problem or a server that went
-// away. One control request tells them apart, so that the projects after this
-// one are not each tried in vain.
-void noteFailedTransfer(const ckgit::ClientConfig& config) {
-  if (ServerAttempt::knownFailure() == nullptr) static_cast<void>(controlRpc(config, "ping"));
+// Runs a Git command that transfers something to or from the server, unless
+// the server is already known to be out of reach. A failed transfer may mean
+// this project's problem or a server that went away. One control request tells
+// them apart, so that the projects after this one are not each tried in vain.
+ckgit::ProcessResult runTransfer(const ckgit::ClientConfig& config, const std::vector<std::string>& command,
+                                 const ckgit::ProcessOptions& options) {
+  if (const auto* failure = ServerAttempt::knownFailure()) {
+    auto result = *failure;
+    if (result.timed_out) {
+      // How long that request waited is not how long this one did.
+      result.timed_out = false;
+      result.exit_code = 255;
+      result.output = "ssh: the server stopped answering";
+    }
+    return result;
+  }
+  auto result = ckgit::runProcess(command, options);
+  if ((result.exit_code != 0 || result.timed_out) && ServerAttempt::active()) {
+    static_cast<void>(controlRpc(config, "ping"));
+  }
+  return result;
 }
 
 // A failure the server reported as `error <code> <message>`.

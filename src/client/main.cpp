@@ -344,8 +344,10 @@ class PushCommand {
       const auto file = refs_->path().generic_u8string();
       arguments_.insert(arguments_.end(), {"-c", "include.path=" + std::string(file.begin(), file.end())});
     }
-    // push.followTags would add tags that the plan left out.
-    arguments_.insert(arguments_.end(), {"push", "--porcelain", "--atomic", "--no-follow-tags"});
+    // push.followTags would add tags that the plan left out, and
+    // submodule.recurse would push other repositories to other places.
+    arguments_.insert(arguments_.end(),
+                      {"push", "--porcelain", "--atomic", "--no-follow-tags", "--recurse-submodules=no"});
     if (dry_run) {
       arguments_.push_back("--dry-run");
     } else if (isatty(STDERR_FILENO) != 0) {
@@ -1037,8 +1039,8 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
   // Only the user's own configuration can choose an SSH command here: there is
   // no repository yet.
   const auto configured_ssh = ckgit::runProcess({"git", "config", "--get", "core.sshCommand"});
-  const auto result = ckgit::runProcess(
-      clone_command, transferOptions(configured_ssh.exit_code == 0 && !configured_ssh.output.empty()));
+  const auto result = runTransfer(config, clone_command,
+                                  transferOptions(configured_ssh.exit_code == 0 && !configured_ssh.output.empty()));
   if (result.exit_code != 0 || result.timed_out) {
     std::cerr << "ckgit: Git clone of " << positional.front() << " failed ("
               << describeProcessFailure(result, kTransferTimeout) << ")\n";
@@ -1221,7 +1223,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
             << " from " << ckgit::pathToUtf8(audit.path) << "\n";
   printTransferPlan(config, audit, project, plan, !remote_exists, default_branch, options.replace_checkout,
                     options.verbose, server.registered);
-  for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  submodule " << warning << "\n";
+  for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  " << warning << "\n";
   // One main checkout per project and host: refuse a second folder unless
   // the user explicitly makes it the main one.
   if (!ensureMainCheckout(config, project, audit, options.replace_checkout, server.registered)) {
@@ -1233,7 +1235,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
   } else if (plan.nothingToPush()) {
     std::cout << "  Git preflight: not needed; there is nothing to upload.\n";
   } else {
-    const auto preflight = ckgit::runProcess(PushCommand(config, audit, project, true, plan).arguments(),
+    const auto preflight = runTransfer(config, PushCommand(config, audit, project, true, plan).arguments(),
                                        serverGitOptions(audit.ssh_command_configured));
     if (preflight.exit_code != 0 || preflight.timed_out || preflight.output_truncated) {
       std::cerr << "ckgit: Git preflight rejected this plan; no refs changed ("
@@ -1288,7 +1290,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     std::cout << "Everything in scope is already published; refreshing the registration only.\n";
   } else {
     std::cout << "Pushing " << describeUpload(plan, options.verbose) << " to " << remote_url << " ...\n" << std::flush;
-    const auto push_result = ckgit::runProcess(PushCommand(config, audit, project, false, plan).arguments(),
+    const auto push_result = runTransfer(config, PushCommand(config, audit, project, false, plan).arguments(),
                                          transferOptions(audit.ssh_command_configured));
     if (push_result.exit_code != 0 || push_result.timed_out) {
       std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": non-destructive publish push failed ("

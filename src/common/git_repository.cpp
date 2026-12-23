@@ -448,6 +448,9 @@ void readWorkingTreeStatus(RepositoryAudit* audit) {
       static_cast<void>(std::from_chars(count.data(), count.data() + count.size(), audit->work.stashes));
     } else if (line.rfind("1 ", 0) == 0 || line.rfind("2 ", 0) == 0) {
       ++audit->work.changed;
+      // "1 XY SCMU ...": changed in the working tree only, and there only in
+      // the commit a submodule has checked out.
+      if (line.rfind("1 .M SC.. ", 0) == 0) ++audit->moved_submodules;
     } else if (line.rfind("u ", 0) == 0) {
       ++audit->work.changed;
       ++audit->work.conflicted;

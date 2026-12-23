@@ -132,7 +132,7 @@ SyncItem planSync(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig
 // upload would be accepted.
 void checkUpload(SyncItem* item, const ckgit::ClientConfig& config) {
   if (!item->problem.empty() || item->plan.nothingToPush()) return;
-  const auto result = ckgit::runProcess(PushCommand(config, *item->audit, item->name, true, item->plan).arguments(),
+  const auto result = runTransfer(config, PushCommand(config, *item->audit, item->name, true, item->plan).arguments(),
                                   serverGitOptions(item->audit->ssh_command_configured));
   if (result.exit_code == 0 && !result.timed_out && !result.output_truncated) {
     item->preflight = Preflight::kOk;
@@ -141,7 +141,6 @@ void checkUpload(SyncItem* item, const ckgit::ClientConfig& config) {
   item->preflight = Preflight::kRejected;
   item->problem = "Git preflight rejected the upload (" + describeProcessFailure(result, kTransferTimeout) + ")";
   item->exit_code = kPartial;
-  noteFailedTransfer(config);
 }
 
 void printHeldBack(const SyncItem& item, const std::string& remote_name) {
@@ -162,7 +161,7 @@ void previewSync(const SyncItem& item, const ckgit::ClientConfig& config, const 
     return;
   }
   if (!item.plan.nothingToPush()) {
-    for (const auto& warning : submoduleWarnings(config, *item.audit)) std::cout << "  submodule " << warning << "\n";
+    for (const auto& warning : submoduleWarnings(config, *item.audit)) std::cout << "  " << warning << "\n";
   }
   std::cout << (item.preflight == Preflight::kOk
                     ? "  Git preflight: ref updates permitted without force; server hooks run on upload.\n"
@@ -220,18 +219,17 @@ void uploadSync(SyncItem* item, const ckgit::ClientConfig& config, const ServerS
     fail("checkout registration failed; no refs were pushed: " + reason);
     return;
   }
-  const auto result = ckgit::runProcess(PushCommand(config, audit, item->name, false, item->plan).arguments(),
+  const auto result = runTransfer(config, PushCommand(config, audit, item->name, false, item->plan).arguments(),
                                   transferOptions(audit.ssh_command_configured));
   if (result.exit_code != 0 || result.timed_out) {
     fail("upload failed (" + describeProcessFailure(result, kTransferTimeout) + "); no force push was attempted");
-    noteFailedTransfer(config);
     return;
   }
   // Should this fail, the next sync sees the difference and tries again.
   if (server.accepts_reports) static_cast<void>(recordCheckout(audit, config, item->name, server, false, after, &reason));
   std::cout << "Synced " << ckgit::pathToUtf8(item->path) << ": uploaded " << describeUpload(item->plan, options.verbose)
             << "\n";
-  for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  submodule " << warning << "\n";
+  for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  " << warning << "\n";
   printHeldBack(*item, config.remote_name);
 }
 
@@ -413,11 +411,18 @@ int syncCommand(const std::vector<std::string>& arguments) {
       }
       continue;
     }
-    if (options.dry_run) {
-      checkUpload(&item, config);
-      if (!options.json) previewSync(item, config, server, options);
-    } else {
-      uploadSync(&item, config, server, options);
+    try {
+      if (options.dry_run) {
+        checkUpload(&item, config);
+        if (!options.json) previewSync(item, config, server, options);
+      } else {
+        uploadSync(&item, config, server, options);
+      }
+    } catch (const std::exception& error) {
+      // One project's failure is its own; the others still get their turn.
+      item.problem = error.what();
+      item.exit_code = kPartial;
+      if (!options.json) std::cerr << "ckgit: " << ckgit::pathToUtf8(item.path) << ": " << item.problem << "\n";
     }
     if (item.problem.empty()) ++succeeded;
   }

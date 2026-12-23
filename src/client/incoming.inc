@@ -87,6 +87,90 @@ std::optional<std::string> alteredHistory(const ckgit::RepositoryAudit& audit) {
   return std::nullopt;
 }
 
+// The submodules whose checked-out commit is not the recorded one while
+// nothing else about them changed.
+struct MovedSubmodule {
+  std::string path;
+  // The recorded commit is the newer one, so only the submodule's own checkout
+  // stayed behind. False when it holds commits that nothing here records.
+  bool behind{false};
+};
+
+std::vector<MovedSubmodule> movedSubmodules(const ckgit::RepositoryAudit& audit) {
+  const auto output = inspectionOutput(
+      inspectGit(audit.path, {"status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=no"}),
+      "could not list the changed submodules");
+  std::vector<MovedSubmodule> submodules;
+  for (std::size_t start = 0; start < output.size();) {
+    const auto end = std::min(output.find('\0', start), output.size());
+    // 1 .M SC.. <mode HEAD> <mode index> <mode here> <commit HEAD> <commit index> <path>
+    std::istringstream fields(output.substr(start, end - start));
+    start = end + 1;
+    std::string kind, change, state, mode, recorded, path;
+    fields >> kind >> change >> state >> mode >> mode >> mode >> recorded >> recorded;
+    if (kind != "1" || change != ".M" || state != "SC.." || !std::getline(fields.ignore(), path)) continue;
+    const auto folder = audit.path / ckgit::pathFromUtf8(path);
+    const auto older = inspectGit(folder, {"merge-base", "--is-ancestor", "HEAD", recorded});
+    bool behind = older.exit_code == 0 && !older.timed_out;
+    if (!behind && older.exit_code != 1) {
+      // The recorded commit is not here yet. A commit that came from a remote
+      // is then the one recorded before; any other one is the user's own.
+      const auto known = inspectGit(folder, {"for-each-ref", "--count=1", "--format=%(refname)", "--contains", "HEAD",
+                                             "refs/remotes", "refs/tags"});
+      behind = known.exit_code == 0 && !known.timed_out && known.output.rfind("refs/", 0) == 0;
+    }
+    submodules.push_back({std::move(path), behind});
+  }
+  return submodules;
+}
+
+// "submodule lib is" or "submodules lib, tools are"; empty for none.
+std::string describeSubmodules(const std::vector<MovedSubmodule>& submodules, bool behind) {
+  constexpr std::size_t kNamed = 5;
+  std::string text;
+  std::size_t count = 0;
+  for (const auto& submodule : submodules) {
+    if (submodule.behind == behind && ++count <= kNamed) text += (count == 1 ? "" : ", ") + submodule.path;
+  }
+  if (count > kNamed) text += ", and " + std::to_string(count - kNamed) + " more";
+  for (auto& character : text) {
+    if (static_cast<unsigned char>(character) < 0x20 || character == 0x7f) character = '?';
+  }
+  return text.empty() ? text : count == 1 ? "submodule " + text + " is" : "submodules " + text + " are";
+}
+
+// What to do when nothing but submodules keeps the working tree from being
+// clean. Committing one that stayed behind would record its old commit again.
+std::string submoduleAdvice(const ckgit::RepositoryAudit& audit) {
+  const auto submodules = movedSubmodules(audit);
+  const auto behind = describeSubmodules(submodules, true);
+  const auto own = describeSubmodules(submodules, false);
+  std::string text;
+  if (!behind.empty()) {
+    text = behind + " still at an older commit than the one recorded here; run git submodule update, then retry";
+  }
+  if (!own.empty()) {
+    text += (text.empty() ? "" : ". ") + own + " at a commit that is not recorded here; commit that change if it is "
+            "intended, or return to the recorded commit with git submodule update";
+  }
+  return text;
+}
+
+// Said right after an update that moved what is recorded for a submodule. The
+// update is done by then, so a submodule that cannot be read changes nothing.
+void printSubmodulesLeftBehind(const ckgit::RepositoryAudit& audit) {
+  std::error_code error;
+  if (!std::filesystem::exists(audit.path / ".gitmodules", error)) return;
+  try {
+    const auto behind = describeSubmodules(movedSubmodules(audit), true);
+    if (behind.empty()) return;
+    std::cout << "  Now " << behind << " at an older commit than the one recorded here; git submodule update brings the "
+              << "files along.\n";
+  } catch (const std::exception& failure) {
+    std::cout << "  The submodules could not be checked: " << failure.what() << "\n";
+  }
+}
+
 // Why the checked-out branch cannot be moved right now, if so. Moving it
 // changes working files, so it needs a branch and a clean tree, and no other
 // working tree that would be left with files of the old commit.
@@ -97,6 +181,9 @@ std::optional<std::string> currentBranchBlocker(const ckgit::RepositoryAudit& au
   }
   if (audit.detached_head || audit.current_branch.empty()) {
     return "detached HEAD; switch to the local branch you want to update, then retry";
+  }
+  if (audit.changed_entries != 0 && audit.changed_entries == audit.moved_submodules && !audit.changed_entries_truncated) {
+    if (const auto advice = submoduleAdvice(audit); !advice.empty()) return advice;
   }
   if (audit.changed_entries != 0 || audit.changed_entries_truncated) {
     return "working tree is not clean: " + describeDirtyFiles(audit) +
@@ -278,9 +365,8 @@ void fetchRefs(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& c
   const TransferInput input(config, refspecs);
   auto options = transferOptions(audit.ssh_command_configured);
   options.input_file = input.path();
-  const auto result = ckgit::runProcess(command, options);
+  const auto result = runTransfer(config, command, options);
   if (result.exit_code != 0 || result.timed_out) {
-    noteFailedTransfer(config);
     throw std::runtime_error("fetch failed; working files and local branches were not updated (" +
                              describeProcessFailure(result, kTransferTimeout) + ")");
   }
@@ -488,6 +574,7 @@ int runIncoming(const IncomingPlan& plan, const ckgit::ClientConfig& config, con
             ++updated;
             std::cout << "  Updated " << branch << " by fast-forward: " << ref.local_object_id.substr(0, 12) << " → "
                       << ref.server_object_id.substr(0, 12) << " (" << counted(ref.behind, "commit") << ").\n";
+            if (branch == fresh.current_branch) printSubmodulesLeftBehind(fresh);
           }
         } catch (const std::exception& error) {
           attention.push_back(error.what());

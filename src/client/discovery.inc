@@ -160,6 +160,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
   if (dry_run || !confirmManagementPlan(yes, "Clone these " + std::to_string(pending.size()) + " projects?"))
     return attention ? kPartial : 0;
   std::size_t cloned = 0, failed = 0;
+  const ServerAttempt attempt;
   for (const auto& name : pending) {
     try {
       // Each clone locks and rechecks management independently. A concurrent

@@ -65,56 +65,69 @@ std::optional<std::string> submoduleProject(const ckgit::ClientConfig& config, c
   return ckgit::projectForConfiguredServerRemote(ckgit::parseRemoteUrl(config.remote_name, url), config);
 }
 
-// One line per submodule commit the server is not known to have.
+// Branches and tags of the projects that submodules come from; nothing for a
+// project the server does not have.
+using HostedSubmodules = std::map<std::string, std::optional<std::vector<ckgit::RefTip>>>;
+
+// What is wrong with one submodule for those who will clone the project; empty
+// if its commit is on the server.
+std::string submoduleProblem(const ckgit::ClientConfig& config, const ckgit::RepositoryAudit& audit,
+                             const SubmoduleLink& link, HostedSubmodules* hosted) {
+  const auto project = submoduleProject(config, link.url);
+  if (!project.has_value()) {
+    return "comes from " + ckgit::parseRemoteUrl("submodule", link.url).display_url + ", not from " + config.server +
+           "; whoever clones this project needs access to that address";
+  }
+  if (!hosted->contains(*project)) {
+    try {
+      hosted->emplace(*project, fetchServerRefs(config, *project));
+    } catch (const ControlReplyError&) {
+      hosted->emplace(*project, std::nullopt);
+    }
+  }
+  const auto& refs = hosted->at(*project);
+  if (!refs.has_value()) return "project " + *project + " is not hosted on " + config.server + "; publish it as well";
+  std::set<std::string> tips;
+  for (const auto& ref : *refs) tips.insert(ref.object_id);
+  if (tips.contains(link.commit)) return {};
+  const auto folder = audit.path / ckgit::pathFromUtf8(link.path);
+  std::error_code error;
+  if (!std::filesystem::exists(folder / ".git", error)) {
+    return "whether " + *project + " on " + config.server +
+           " has this commit cannot be checked, because the submodule is not checked out here";
+  }
+  // Reachable from what the server has, as far as this device knows it.
+  auto wanted = tips;
+  wanted.insert(link.commit);
+  auto present = presentCommits(folder, wanted);
+  if (present.erase(link.commit) != 0 && !present.empty()) {
+    std::vector<std::string> arguments{"rev-list", "--max-count=1", link.commit, "--not"};
+    for (const auto& tip : present) {
+      if (arguments.size() < 204) arguments.push_back(tip);
+    }
+    if (inspectionOutput(inspectGit(folder, arguments), "could not compare it with the server").empty()) return {};
+  }
+  return "this commit is not known to be on " + config.server + " (" + *project + "); sync the submodule as well";
+}
+
+// One line per submodule commit the server is not known to have, or that could
+// not be checked. They are hints about other repositories: whatever is wrong
+// with one of those must not stop this project's upload or hide its result.
 std::vector<std::string> submoduleWarnings(const ckgit::ClientConfig& config, const ckgit::RepositoryAudit& audit) {
   std::vector<std::string> warnings;
-  std::map<std::string, std::optional<std::vector<ckgit::RefTip>>> hosted;
-  for (const auto& link : committedSubmodules(audit)) {
-    const auto named = link.path + " at " + link.commit.substr(0, 12) + ": ";
-    const auto project = submoduleProject(config, link.url);
-    if (!project.has_value()) {
-      warnings.push_back(named + "comes from " + ckgit::parseRemoteUrl("submodule", link.url).display_url +
-                         ", not from " + config.server + "; whoever clones this project needs access to that address");
-      continue;
-    }
-    if (!hosted.contains(*project)) {
+  try {
+    HostedSubmodules hosted;
+    for (const auto& link : committedSubmodules(audit)) {
+      std::string problem;
       try {
-        hosted[*project] = fetchServerRefs(config, *project);
-      } catch (const ControlReplyError&) {
-        hosted[*project] = std::nullopt;
+        problem = submoduleProblem(config, audit, link, &hosted);
+      } catch (const std::exception& error) {
+        problem = std::string("whether ") + config.server + " has this commit could not be checked: " + error.what();
       }
+      if (!problem.empty()) warnings.push_back("submodule " + link.path + " at " + link.commit.substr(0, 12) + ": " + problem);
     }
-    const auto& refs = hosted[*project];
-    if (!refs.has_value()) {
-      warnings.push_back(named + "project " + *project + " is not hosted on " + config.server + "; publish it as well");
-      continue;
-    }
-    std::set<std::string> tips;
-    for (const auto& ref : *refs) tips.insert(ref.object_id);
-    if (tips.contains(link.commit)) continue;
-    const auto folder = audit.path / ckgit::pathFromUtf8(link.path);
-    std::error_code error;
-    if (!std::filesystem::exists(folder / ".git", error)) {
-      warnings.push_back(named + "whether " + *project + " on " + config.server +
-                         " has this commit cannot be checked, because the submodule is not checked out here");
-      continue;
-    }
-    // Reachable from what the server has, as far as this device knows it.
-    auto wanted = tips;
-    wanted.insert(link.commit);
-    auto present = presentCommits(folder, wanted);
-    bool reachable = false;
-    if (present.erase(link.commit) != 0 && !present.empty()) {
-      std::vector<std::string> arguments{"rev-list", "--max-count=1", link.commit, "--not"};
-      for (const auto& tip : present) {
-        if (arguments.size() < 204) arguments.push_back(tip);
-      }
-      reachable = inspectionOutput(inspectGit(folder, arguments), "could not compare a submodule with the server").empty();
-    }
-    if (!reachable) {
-      warnings.push_back(named + "this commit is not known to be on " + config.server + " (" + *project +
-                         "); sync the submodule as well");
-    }
+  } catch (const std::exception& error) {
+    warnings.push_back(std::string("the submodules could not be checked: ") + error.what());
   }
   return warnings;
 }

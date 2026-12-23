@@ -36,7 +36,8 @@ A shallow clone cannot be published, because its older commits are missing;
 `git fetch --unshallow` completes it. Submodules are separate projects:
 `publish` and `sync` warn when a submodule's project is not hosted or when the
 recorded commit is not known to be on the server, since a clone made elsewhere
-could not check it out.
+could not check it out. This is only a hint: an upload never pushes a submodule,
+whatever `submodule.recurse` says, and never fails because of one.
 
 The preview of `publish` and `sync` shows the project and server, the source
 folder, the default branch for creation, which refs are new, updated, unchanged,
