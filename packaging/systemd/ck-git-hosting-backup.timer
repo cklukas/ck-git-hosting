@@ -1,0 +1,17 @@
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Enable this after backup_root is set and a first backup was made by hand:
+#   sudo systemctl enable --now ck-git-hosting-backup.timer
+
+[Unit]
+Description=Daily ck-git-hosting backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15min
+# A server that was off at night makes up for it when it starts.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -112,13 +112,22 @@ steps() {
     [ "$had_runner_unit" -eq 1 ] && act 'systemctl disable --now ck-ci-runner.service' systemctl disable --now ck-ci-runner.service
     [ "$had_unit" -eq 1 ] && act 'systemctl disable --now ck-git-hosting.service' systemctl disable --now ck-git-hosting.service
   fi
+  had_maintenance_unit=0
+  for unit in ck-git-hosting-backup.timer ck-git-hosting-check.timer ck-git-hosting-backup.service ck-git-hosting-check.service; do
+    unit_file="$staging/etc/systemd/system/$unit"
+    [ -e "$unit_file" ] || continue
+    had_maintenance_unit=1
+    # The services are never enabled, but one may be running.
+    [ -z "$staging" ] && act "systemctl disable --now $unit" systemctl disable --now "$unit"
+    act "remove $unit_file" remove_path "$unit_file"
+  done
   [ "$had_deploy_timer" -eq 1 ] && act "remove $deploy_timer_path" remove_path "$deploy_timer_path"
   [ "$had_deploy_unit" -eq 1 ] && act "remove $deploy_unit_path" remove_path "$deploy_unit_path"
   [ "$had_pages_unit" -eq 1 ] && act "remove $pages_unit_path" remove_path "$pages_unit_path"
   [ "$had_runner_unit" -eq 1 ] && act "remove $runner_unit_path" remove_path "$runner_unit_path"
   [ "$had_unit" -eq 1 ] && act "remove $unit_path" remove_path "$unit_path"
   if [ -z "$staging" ] && { [ "$had_unit" -eq 1 ] || [ "$had_runner_unit" -eq 1 ] || [ "$had_pages_unit" -eq 1 ] ||
-        [ "$had_deploy_unit" -eq 1 ] || [ "$had_deploy_timer" -eq 1 ]; }; then
+        [ "$had_deploy_unit" -eq 1 ] || [ "$had_deploy_timer" -eq 1 ] || [ "$had_maintenance_unit" -eq 1 ]; }; then
     act 'systemctl daemon-reload' systemctl daemon-reload
   fi
   for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-git-hosting-deploy; do

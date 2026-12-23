@@ -111,6 +111,10 @@ deploy_unit_source="$script_dir/systemd/ck-git-hosting-deploy.service"
 deploy_timer_path="$unit_dir/ck-git-hosting-deploy.timer"
 deploy_timer_source="$script_dir/systemd/ck-git-hosting-deploy.timer"
 [ -f "$deploy_timer_source" ] || fail "missing unit template: $deploy_timer_source"
+maintenance_units='ck-git-hosting-backup.service ck-git-hosting-backup.timer ck-git-hosting-check.service ck-git-hosting-check.timer'
+for unit in $maintenance_units; do
+  [ -f "$script_dir/systemd/$unit" ] || fail "missing unit template: $script_dir/systemd/$unit"
+done
 deploy_config_dir="$etc_dir/deploy.d"
 deploy_example_path="$deploy_config_dir/ck-git-hosting.conf.example"
 deploy_example_source="$script_dir/deploy.d/ck-git-hosting.conf.example"
@@ -171,6 +175,9 @@ write_server_ini() {
     printf '%s\n' '# Uncomment and restart ck-pages.service to serve project sites on the LAN' \
       '# (the service is already enabled; it stays inactive until this is set):' \
       '#pages_http_port=8421'
+    printf '%s\n' '# Nothing is backed up until this names a directory, best on another disk; see' \
+      '# docs/operations/03-backup-and-recovery.md for that and for a second copy:' \
+      '#backup_root=/mnt/backup/ck-git-hosting'
   } >"$server_ini.new"
   mv "$server_ini.new" "$server_ini"
   chmod 0640 "$server_ini"
@@ -271,6 +278,11 @@ steps() {
   # separate, explicit step an administrator takes deliberately.
   act "install $deploy_unit_path (root:root 0644)" install_file 0644 root root "$deploy_unit_source" "$deploy_unit_path"
   act "install $deploy_timer_path (root:root 0644)" install_file 0644 root root "$deploy_timer_source" "$deploy_timer_path"
+  # The backup needs a place first (backup_root in server.ini), so only the
+  # check of the repositories, which changes nothing, is enabled below.
+  for unit in $maintenance_units; do
+    act "install $unit_dir/$unit (root:root 0644)" install_file 0644 root root "$script_dir/systemd/$unit" "$unit_dir/$unit"
+  done
   # 0700, root:root: ck-git-hosting-deploy --all refuses to read this
   # directory, or anything in it, unless it is exactly this private -- see
   # its own --deploy-config-dir help text.
@@ -285,6 +297,7 @@ steps() {
     # it unconditionally, the same as the other two, so it starts on its own
     # the moment that key is uncommented and the service is restarted.
     act 'systemctl enable --now ck-pages.service' systemctl enable --now ck-pages.service
+    act 'systemctl enable --now ck-git-hosting-check.timer' systemctl enable --now ck-git-hosting-check.timer
   fi
   if [ "$configure_sshd" -eq 1 ]; then
     if [ -n "$staging" ]; then

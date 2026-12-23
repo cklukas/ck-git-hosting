@@ -87,6 +87,9 @@ if [ "$client_only" -eq 0 ]; then
   install -m 0644 "$script_dir/systemd/ck-pages.service" "$stage/packaging/systemd/ck-pages.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.service" "$stage/packaging/systemd/ck-git-hosting-deploy.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.timer" "$stage/packaging/systemd/ck-git-hosting-deploy.timer"
+  for unit in ck-git-hosting-backup.service ck-git-hosting-backup.timer ck-git-hosting-check.service ck-git-hosting-check.timer; do
+    install -m 0644 "$script_dir/systemd/$unit" "$stage/packaging/systemd/$unit"
+  done
   install -m 0644 "$script_dir/deploy.d/ck-git-hosting.conf.example" "$stage/packaging/deploy.d/ck-git-hosting.conf.example"
 fi
 install -m 0644 "$source_root/README.md" "$stage/README.md"

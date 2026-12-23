@@ -20,6 +20,7 @@
 [Unit]
 Description=ck-git-hosting Pages server
 After=network.target
+RequiresMountsFor=/var/lib/ck-git-hosting
 ConditionPathExists=/etc/ck-git-hosting/server.ini
 
 [Service]

@@ -151,6 +151,9 @@ mv "$server_root/etc/systemd/system/ck-ci-runner.service" "$server_root/usr/lib/
 mv "$server_root/etc/systemd/system/ck-pages.service" "$server_root/usr/lib/systemd/system/ck-pages.service"
 mv "$server_root/etc/systemd/system/ck-git-hosting-deploy.service" "$server_root/usr/lib/systemd/system/ck-git-hosting-deploy.service"
 mv "$server_root/etc/systemd/system/ck-git-hosting-deploy.timer" "$server_root/usr/lib/systemd/system/ck-git-hosting-deploy.timer"
+for unit in ck-git-hosting-backup.service ck-git-hosting-backup.timer ck-git-hosting-check.service ck-git-hosting-check.timer; do
+  mv "$server_root/etc/systemd/system/$unit" "$server_root/usr/lib/systemd/system/$unit"
+done
 rmdir "$server_root/etc/systemd/system" "$server_root/etc/systemd"
 write_copyright "$server_root" ck-git-hosting
 install -d -m 0755 "$server_root/DEBIAN"
@@ -199,6 +202,7 @@ case "$1" in
     fi
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
+      systemctl enable --now ck-git-hosting-check.timer >/dev/null 2>&1 || true
       for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service; do
         systemctl enable "$unit" >/dev/null 2>&1 || true
         if systemctl is-active --quiet "$unit"; then
@@ -236,6 +240,8 @@ case "$1" in
       # only masks a real failure from set -e -- disable-then-remove the
       # timer alone, whether or not an administrator ever enabled it.
       systemctl disable --now ck-git-hosting-deploy.timer >/dev/null 2>&1 || true
+      systemctl disable --now ck-git-hosting-backup.timer ck-git-hosting-check.timer >/dev/null 2>&1 || true
+      systemctl stop ck-git-hosting-backup.service ck-git-hosting-check.service >/dev/null 2>&1 || true
       systemctl disable --now ck-pages.service >/dev/null 2>&1 || true
       systemctl disable --now ck-ci-runner.service >/dev/null 2>&1 || true
       systemctl disable --now ck-git-hosting.service >/dev/null 2>&1 || true
