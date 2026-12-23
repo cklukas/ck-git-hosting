@@ -128,6 +128,15 @@ void lockExclusive(int descriptor) {
   }
 }
 
+// False when somebody else holds the lock.
+bool tryLockExclusive(int descriptor) {
+  while (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) return false;
+    if (errno != EINTR) fail("could not lock the CI spool");
+  }
+  return true;
+}
+
 void lockShared(int descriptor) {
   while (::flock(descriptor, LOCK_SH) != 0) {
     if (errno != EINTR) fail("could not share-lock CI state");
@@ -1652,12 +1661,13 @@ void completeCiPublication(const std::filesystem::path& state_root, const CiRunR
 }
 
 bool abandonCiPublication(const std::filesystem::path& state_root, std::string_view project_name,
-                          std::string_view run_id, CiRunStatus status, const std::string& reason) {
+                          std::string_view run_id, CiRunStatus status, const std::string& reason, bool wait) {
   if (!isValidProjectName(project_name) || !isValidCiId(run_id)) fail("invalid run to give up publishing");
   bool missing = false;
   Descriptor run_fd(openRunDir(state_root, project_name, run_id, &missing));
   if (missing) return false;
-  lockExclusive(run_fd);
+  if (wait) lockExclusive(run_fd);
+  else if (!tryLockExclusive(run_fd)) return false;
   if (outputsCommitted(run_fd)) return false;
   auto record = loadCiRun(state_root, project_name, run_id);
   if (!record || !record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) return false;
@@ -2038,17 +2048,18 @@ bool requestCiCancel(const std::filesystem::path& state_root, std::string_view p
   bool missing = false;
   Descriptor run_fd(openRunDir(state_root, project_name, run_id, &missing));
   if (missing) return false;
-  // Parent publication holds this same lock, so a cancel either precedes the
-  // publication decision or observes its durable completion as a no-op.
-  lockExclusive(run_fd);
-  bool committed_missing = false;
-  (void)readCappedAt(run_fd, "outputs-committed", 128, &committed_missing);
-  if (!committed_missing) return true;
+  // Without the run's own lock: a publication holds that one for as long as it
+  // takes to store a release or to unpack a site, and most callers hold the
+  // queue, which must not wait for it. The publication writes its marker and
+  // then removes this one; here it is the other way round. So whichever comes
+  // second sees the other, and nothing is left of a request that came too late.
+  if (outputsCommitted(run_fd)) return true;
   // The marker says all it can say once it exists. A superseded workflow is
   // asked to stop on every pass over the queue until it has.
   struct stat status {};
   if (::fstatat(run_fd, kCancelMarkerName, &status, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(status.st_mode)) return true;
   atomicWriteAt(run_fd, kCancelMarkerName, "cancel\n");
+  if (outputsCommitted(run_fd)) ::unlinkat(run_fd, kCancelMarkerName, 0);
   return true;
 }
 
@@ -2067,10 +2078,12 @@ bool cancelCiRun(const std::filesystem::path& state_root, std::string_view proje
     cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
   reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
   // A workflow that is over but not published has nothing left that would see
-  // the request; what remains is not to publish it.
+  // the request; what remains is not to publish it. One that is being published
+  // at this moment decides for itself.
   for (const auto& parent : listCiUnpublishedWorkflows(root)) {
     if (parent.job_id == run_id && parent.project_name == project_name)
-      abandonCiPublication(root, project_name, run_id, CiRunStatus::Cancelled, "cancelled before publishing results");
+      abandonCiPublication(root, project_name, run_id, CiRunStatus::Cancelled, "cancelled before publishing results",
+                           /*wait=*/false);
   }
   return true;
 }
@@ -2288,7 +2301,7 @@ void failDamagedWorkflow(const GroupDirs& dirs, const std::string& id) {
     parent->detail = reason;
     completeCiPublication(dirs.root, *parent);
   } else {
-    abandonCiPublication(dirs.root, *project, id, CiRunStatus::Error, reason);
+    abandonCiPublication(dirs.root, *project, id, CiRunStatus::Error, reason, /*wait=*/false);
   }
 }
 

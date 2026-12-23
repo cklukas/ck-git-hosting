@@ -6,7 +6,11 @@
 // waiting.
 #include <algorithm>
 #include <chrono>
+#include <fcntl.h>
+#include <future>
 #include <iostream>
+#include <sys/file.h>
+#include <thread>
 
 #include "ci_lab.hpp"
 #include "ckgit/ci_schedule.hpp"
@@ -238,6 +242,49 @@ void testUnpublishedRunCanBeCancelled() {
             !fs::exists(lab.runDirectory(id) / "cancel"),
         "it ends at once, whatever kept it from being published");
   check(!ckgit::cancelCiRun(lab.state, "demo", ckgit::generateCiId()), "an unknown run is reported");
+}
+
+// Publishing a large site takes minutes. Everything that needs the queue goes on
+// meanwhile, above all what asks the run being published to stop: a push to its
+// branch, or a person.
+void testPublicationDoesNotHoldTheQueue() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  const auto id = lab.push(commit);
+  lab.finish(*lab.claim(), CiRunStatus::Success, "one", false);
+  lab.finish(*lab.claim(), CiRunStatus::Success, "two", false);
+  lab.commit(kOneJob, "other");
+  lab.push(Lab::git(lab.repository("other"), {"rev-parse", "main"}), "refs/heads/main", "other");
+  const auto held = lab.claim();
+  check(held && held->job.project_name == "other", "another project's job runs");
+  // What a publication holds for as long as it takes.
+  int publication = ::open(lab.runDirectory(id).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  check(publication >= 0 && ::flock(publication, LOCK_EX) == 0, "could not hold the publication lock");
+  auto others = std::async(std::launch::async, [&] {
+    const auto pushed = lab.push(commit, "refs/heads/main", "demo", true);
+    const bool renewed = ckgit::renewCiLease(lab.state, held->job.job_id, held->lease.token, 90);
+    const bool cancelled = ckgit::cancelCiRun(lab.state, "demo", id);
+    ckgit::reapCiLeases(lab.state, {});
+    return renewed && cancelled ? pushed : std::string();
+  });
+  const bool went_on = others.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
+  ::close(publication);
+  const auto pushed = others.get();
+  check(went_on, "a push, a lease and a cancellation do not wait for a publication");
+  check(!pushed.empty(), "and all of them succeed");
+  check(lab.run(id).status == CiRunStatus::Success && ckgit::isCiCancelRequested(lab.state, "demo", id),
+        "the publication is asked to stop, and left to decide");
+  lab.recover();
+  check(lab.run(id).status == CiRunStatus::Cancelled && !fs::exists(lab.runDirectory(id) / "cancel"),
+        "it had not decided yet, so nothing is published");
+  const auto next = lab.claim();
+  check(next && next->job.parent_run_id == pushed, "the newer run goes on");
+  // After the decision a request comes too late and leaves nothing behind.
+  lab.finish(*next, CiRunStatus::Success, "one");
+  lab.finishAll();
+  check(ckgit::requestCiCancel(lab.state, "demo", pushed) && lab.run(pushed).status == CiRunStatus::Success &&
+            !fs::exists(lab.runDirectory(pushed) / "cancel"),
+        "a published run is not cancelled any more");
 }
 
 void testCancelEndsWhatNobodyRuns() {
@@ -565,6 +612,7 @@ void testCiLifecycle() {
       {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
       {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
       {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
+      {"testPublicationDoesNotHoldTheQueue", testPublicationDoesNotHoldTheQueue},
       {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
       {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
       {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},
