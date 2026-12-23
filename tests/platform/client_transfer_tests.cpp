@@ -268,7 +268,6 @@ class Console {
   std::string text_;
   std::thread reader_;
 };
-#endif
 
 void waitFor(const std::string& what, const std::function<bool()>& reached) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -277,6 +276,7 @@ void waitFor(const std::string& what, const std::function<bool()>& reached) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
 }
+#endif
 
 // --- the journeys ---------------------------------------------------------------
 
