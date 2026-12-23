@@ -87,45 +87,6 @@ CiOptions parseCiOptions(const std::vector<std::string>& arguments) {
   return options;
 }
 
-// A failure the server reported as `error <code> <message>`.
-class ControlReplyError : public std::runtime_error {
- public:
-  ControlReplyError(std::string code, const std::string& message) : std::runtime_error(message), code_(std::move(code)) {}
-  const std::string& code() const { return code_; }
-
- private:
-  std::string code_;
-};
-
-// An older server that does not know the operation at all.
-class UnsupportedOperationError : public std::runtime_error {
- public:
-  using std::runtime_error::runtime_error;
-};
-
-// Runs one control operation and returns its `ok` reply. A daemon error is
-// raised as ControlReplyError; a refusal by an older server's SSH dispatcher,
-// which does not know the operation, is raised as UnsupportedOperationError
-// and says so instead of an opaque denial. `action` completes "could not ..."
-// for any other failure.
-std::string checkedControlReply(const ckgit::ClientConfig& config, std::string_view operation,
-                                const std::vector<std::string>& arguments, std::string_view action) {
-  const auto result = controlRpc(config, operation, arguments);
-  if (result.exit_code == 0 && !result.timed_out && !result.output_truncated) return result.output;
-  if (!result.timed_out && !result.output_truncated && result.output.rfind("error ", 0) == 0) {
-    const std::string line = result.output.substr(0, result.output.find('\n'));
-    const std::size_t space = line.find(' ', 6);
-    throw ControlReplyError(line.substr(6, space == std::string::npos ? std::string::npos : space - 6),
-                       space == std::string::npos ? line : line.substr(space + 1));
-  }
-  if (result.output.find("denied: command is not an allowed") != std::string::npos) {
-    throw UnsupportedOperationError("the server at " + config.server + " does not offer " + std::string(operation) +
-                                    "; upgrade ck-git-hosting on the server to this client's version");
-  }
-  throw std::runtime_error("could not " + std::string(action) + " on " + config.server + " (" +
-                           describeProcessFailure(result, kControlTimeout) + ")");
-}
-
 std::string ciControlReply(const ckgit::ClientConfig& config, std::string_view operation,
                            const std::vector<std::string>& arguments) {
   return checkedControlReply(config, operation, arguments, "query CI");

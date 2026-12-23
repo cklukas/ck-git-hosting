@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -13,11 +14,14 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -133,118 +137,17 @@ std::vector<ckgit::RefTip> fetchServerRefs(const ckgit::ClientConfig& config, co
 std::vector<ckgit::RefTip> localRefTips(const ckgit::RepositoryAudit& audit);
 std::string reportedPathForRegistration(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config);
 std::filesystem::path canonicalSelectionPath(const ckgit::ClientConfig& config);
-// Git's transport ssh gets the same non-interactive, keepalive settings as
-// the control channel unless the user already configured a command; a dead
-// connection then fails within minutes instead of holding the lock for hours.
-// Resolving the absolute ssh executable ensures Git (including Git for Windows
-// with MSYS2) invokes the same OpenSSH binary and agent as controlRpc/doctor.
-constexpr const char* kTransferSshOptions =
-    " -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6";
-
-std::string buildTransferSshCommand() {
-  std::string executable = "ssh";
-  try {
-    executable = ckgit::resolveProcessExecutable("ssh");
-  } catch (const std::exception&) {
-    executable = "ssh";
-  }
-#ifdef _WIN32
-  std::replace(executable.begin(), executable.end(), '\\', '/');
-#endif
-  const std::string program = executable == "ssh" ? executable : posixShellQuote(executable);
-  return program + kTransferSshOptions;
-}
-
-class TransferSshGuard {
- public:
-  explicit TransferSshGuard(const std::filesystem::path& repository) {
-    if (getEnvUtf8("GIT_SSH_COMMAND").has_value() || getEnvUtf8("GIT_SSH").has_value()) {
-      return;
-    }
-    const auto configured = ckgit::runProcess({"git", "-C", ckgit::pathToUtf8(repository), "config", "--get", "core.sshCommand"});
-    if (configured.exit_code == 0 && !configured.output.empty()) {
-      return;
-    }
-    const std::string command = buildTransferSshCommand();
-    if (setenv("GIT_SSH_COMMAND", command.c_str(), 1) == 0) {
-      applied_ = true;
-    }
-  }
-  ~TransferSshGuard() {
-    if (applied_) {
-      unsetenv("GIT_SSH_COMMAND");
-    }
-  }
-  TransferSshGuard(const TransferSshGuard&) = delete;
-  TransferSshGuard& operator=(const TransferSshGuard&) = delete;
-
- private:
-  bool applied_{false};
-};
-
-// Interactive runs show Git's own transfer progress on the terminal; scheduled
-// runs keep everything captured.
-ckgit::ProcessOptions transferOptions() {
-  ckgit::ProcessOptions options;
-  options.timeout = kTransferTimeout;
-  options.output_limit = kTransferOutputLimit;
-  options.inherit_stderr = isatty(STDERR_FILENO) != 0;
-  return options;
-}
+#include "connection.inc"
+#include "compare.inc"
 
 struct PushScope {
   std::vector<std::string> branches;  // empty: every local branch
   bool include_tags{true};
 };
 
-// Positive refspecs only: no force marker, no deletion, no mirror.  Branches
-// and tags are all pushed unless the caller limited the scope explicitly.
-std::vector<std::string> pushCommand(const std::filesystem::path& repository, const std::string& remote_name,
-                                     bool dry_run, const PushScope& scope = PushScope{}) {
-  std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(repository), "push", "--porcelain", "--atomic"};
-  if (dry_run) {
-    command.push_back("--dry-run");
-  } else if (isatty(STDERR_FILENO) != 0) {
-    command.push_back("--progress");
-  }
-  command.push_back(remote_name);
-  if (scope.branches.empty()) {
-    command.push_back("refs/heads/*:refs/heads/*");
-  } else {
-    for (const auto& branch : scope.branches) {
-      command.push_back("refs/heads/" + branch + ":refs/heads/" + branch);
-    }
-  }
-  if (scope.include_tags) {
-    command.push_back("refs/tags/*:refs/tags/*");
-  }
-  return command;
-}
-
-// Runs one control operation over SSH and returns its bounded reply. The
-// request is checked against the same operation table the server applies, so
-// a malformed request fails here instead of as an opaque remote denial.
-ckgit::ProcessResult controlRpc(const ckgit::ClientConfig& config, std::string_view operation,
-                                const std::vector<std::string>& arguments = {}) {
-  if (!ckgit::isValidControlOperation(operation, arguments)) {
-    throw std::invalid_argument("invalid control request for " + std::string(operation));
-  }
-  std::string request = "ckgit-rpc 1 " + std::string(operation);
-  for (const auto& argument : arguments) request += " " + argument;
-  return ckgit::runProcess(
-      {"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "RequestTTY=no",
-       "-o", "ClearAllForwardings=yes", config.server, request},
-      kControlTimeout, ckgit::kMaximumControlResponseBytes + 4096);
-}
-
 // The checkouts this host registered on the server, keyed by project.
 std::map<std::string, std::filesystem::path> fetchRegisteredCheckouts(const ckgit::ClientConfig& config) {
-  const auto result = controlRpc(config, "checkouts");
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-    throw std::runtime_error("could not query registered checkouts (" +
-                             describeProcessFailure(result, kControlTimeout) + ")");
-  }
-  const std::string& reply = result.output;
+  const std::string reply = checkedControlReply(config, "checkouts", {}, "query registered checkouts");
   const auto header_end = reply.find('\n');
   if (reply.rfind("ok ", 0) != 0 || header_end == std::string::npos || reply.back() != '\n') {
     throw std::runtime_error("registered checkout reply has invalid framing");
@@ -280,48 +183,145 @@ std::map<std::string, std::filesystem::path> fetchRegisteredCheckouts(const ckgi
   return checkouts;
 }
 
-struct PublishPlan {
-  std::vector<std::string> new_refs;       // in scope, absent on the server
-  std::vector<std::string> updated_refs;   // in scope, server holds another commit
-  std::vector<std::string> equal_refs;     // in scope, already identical
-  std::vector<std::string> server_only;    // retained; never deleted
-  std::vector<std::string> left_out;       // local refs excluded by the scope flags
+// What the server knows about this device's checkouts, read once per command.
+struct ServerState {
+  std::map<std::string, std::filesystem::path> registered;
+  // Per registered project its refs and last report. Empty when an older
+  // server only lists the registrations.
+  std::map<std::string, ckgit::HostedCheckout> hosted;
+  std::uint64_t epoch_seconds{0};
+  bool accepts_reports{false};
 };
 
-bool inScope(const std::string& ref, const PushScope& scope) {
-  if (ref.rfind("refs/tags/", 0) == 0) {
-    return scope.include_tags;
+ServerState fetchServerState(const ckgit::ClientConfig& config) {
+  ServerState state;
+  try {
+    auto report = ckgit::parseCheckoutRefsControlResponse(
+        checkedControlReply(config, "checkout-refs", {}, "query this device's projects"));
+    state.epoch_seconds = report.server_epoch_seconds;
+    state.accepts_reports = true;
+    seen_server_version = report.server_version;
+    for (auto& checkout : report.checkouts) {
+      state.registered.emplace(checkout.project_name, ckgit::pathFromUtf8(checkout.reported_path));
+      const auto name = checkout.project_name;
+      state.hosted.emplace(name, std::move(checkout));
+    }
+  } catch (const UnsupportedOperationError&) {
+    state.registered = fetchRegisteredCheckouts(config);
   }
-  if (scope.branches.empty()) {
-    return true;
-  }
-  return std::find(scope.branches.begin(), scope.branches.end(), ref.substr(std::string("refs/heads/").size())) !=
-         scope.branches.end();
+  return state;
 }
 
-// Compares local tips with the server's for an existing project.  A differing
-// tip is listed as an update; whether it is a fast-forward is decided by the
-// atomic push itself, which the server rejects otherwise.
-PublishPlan planPublish(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
-                        const std::string& project, const PushScope& scope, bool creating = false) {
-  PublishPlan plan;
-  const auto server_refs = creating ? std::vector<ckgit::RefTip>{} : fetchServerRefs(config, project);
-  for (const auto& status : ckgit::compareRefTips(localRefTips(audit), server_refs)) {
-    if (status.relation == ckgit::RefRelation::kServerOnly) {
-      plan.server_only.push_back(status.name);
-      continue;  // Never deleted by publish.
+// A project's branches and tags on the server: from the state read at the
+// start when it has them, else asked for by name.
+std::vector<ckgit::RefTip> projectRefs(const ckgit::ClientConfig& config, const std::string& project,
+                                       const ServerState* server) {
+  if (server != nullptr) {
+    const auto known = server->hosted.find(project);
+    if (known != server->hosted.end()) {
+      if (!known->second.hosted) {
+        throw std::runtime_error(project + " is no longer hosted on " + config.server +
+                                 "; publish it again under a new name, or stop managing it with ckgit checkout forget");
+      }
+      if (known->second.refs.has_value()) return *known->second.refs;
     }
-    if (!inScope(status.name, scope)) {
-      plan.left_out.push_back(status.name);
-    } else if (status.relation == ckgit::RefRelation::kLocalOnly) {
-      plan.new_refs.push_back(status.name);
-    } else if (status.relation == ckgit::RefRelation::kMismatched) {
-      plan.updated_refs.push_back(status.name);
+  }
+  return fetchServerRefs(config, project);
+}
+
+// What an upload does with each branch and tag. Only refs whose server side is
+// missing or an ancestor are pushed; everything else is named, so one branch
+// that needs a decision never holds back the others.
+struct UploadPlan {
+  std::vector<std::string> new_refs;     // in scope, absent on the server
+  std::vector<std::string> updated_refs; // in scope, the server has an ancestor
+  std::vector<std::string> equal_refs;   // in scope, already identical
+  std::vector<std::string> behind;       // in scope, nothing to upload: the server is newer
+  std::vector<ComparedRef> held;         // in scope, needs a decision
+  std::vector<std::string> server_only;  // retained; never deleted
+  std::vector<std::string> left_out;     // local refs excluded by the scope flags
+
+  bool nothingToPush() const { return new_refs.empty() && updated_refs.empty(); }
+};
+
+bool inScope(const ComparedRef& ref, const PushScope& scope) {
+  if (!ref.isBranch()) return scope.include_tags;
+  return scope.branches.empty() ||
+         std::find(scope.branches.begin(), scope.branches.end(), ref.shortName()) != scope.branches.end();
+}
+
+UploadPlan planUpload(const RefComparison& comparison, const PushScope& scope = {}) {
+  UploadPlan plan;
+  for (const auto& ref : comparison.refs) {
+    if (ref.state == RefState::kServerOnly) {
+      plan.server_only.push_back(ref.name);  // Never deleted by an upload.
+    } else if (!inScope(ref, scope)) {
+      plan.left_out.push_back(ref.name);
+    } else if (ref.needsDecision()) {
+      plan.held.push_back(ref);
     } else {
-      plan.equal_refs.push_back(status.name);
+      switch (ref.state) {
+        case RefState::kLocalOnly: plan.new_refs.push_back(ref.name); break;
+        case RefState::kAhead: plan.updated_refs.push_back(ref.name); break;
+        case RefState::kEqual: plan.equal_refs.push_back(ref.name); break;
+        default: plan.behind.push_back(ref.name); break;
+      }
     }
   }
   return plan;
+}
+
+// The Git push for a plan: the planned refs and no others, no force marker, no
+// deletion, no mirror. It is atomic, so a tag and the branch it belongs to
+// arrive together or not at all.
+std::vector<std::string> pushCommand(const std::filesystem::path& repository, const std::string& remote_name,
+                                     bool dry_run, const UploadPlan& plan) {
+  std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(repository), "push", "--porcelain", "--atomic"};
+  if (dry_run) {
+    command.push_back("--dry-run");
+  } else if (isatty(STDERR_FILENO) != 0) {
+    command.push_back("--progress");
+  }
+  command.push_back(remote_name);
+  // A long command line is refused by the system (Windows allows 32767
+  // characters), and Git reads no refspecs for a push from elsewhere. Many
+  // refs of one kind are therefore named by a pattern minus the exceptions,
+  // which are the few that are behind, held back, or left out.
+  constexpr std::size_t kNamedRefs = 100;
+  for (const char* prefix : {"refs/heads/", "refs/tags/"}) {
+    std::vector<std::string> selected;
+    std::vector<std::string> excluded;
+    const auto collect = [&](const std::vector<std::string>& names, std::vector<std::string>* into) {
+      for (const auto& name : names) {
+        if (name.rfind(prefix, 0) == 0) into->push_back(name);
+      }
+    };
+    collect(plan.new_refs, &selected);
+    collect(plan.updated_refs, &selected);
+    collect(plan.behind, &excluded);
+    collect(plan.left_out, &excluded);
+    for (const auto& ref : plan.held) collect({ref.name}, &excluded);
+    if (selected.size() <= kNamedRefs || excluded.size() > 2 * selected.size()) {
+      for (const auto& name : selected) command.push_back(name + ":" + name);
+      continue;
+    }
+    command.push_back(std::string(prefix) + "*:" + prefix + "*");
+    for (const auto& name : excluded) command.push_back("^" + name);
+  }
+  return command;
+}
+
+// What to do about a branch or tag no command settles by itself.
+std::string adviceFor(const ComparedRef& ref, const std::string& remote_name) {
+  const auto name = ref.shortName();
+  if (ref.state == RefState::kTagDiffers) {
+    return "published tags are never replaced; keep yours under a new name (git tag NEW " + name +
+           "), or take the server's: git tag -d " + name + ", then ckgit fetch";
+  }
+  if (ref.state == RefState::kServerNewer) {
+    return "run ckgit fetch, then merge or rebase " + name + " onto " + remote_name + "/" + name;
+  }
+  return "merge or rebase " + name + " onto " + remote_name + "/" + name + " yourself";
 }
 
 std::string describeRefList(const std::vector<std::string>& refs, bool verbose) {
@@ -336,7 +336,7 @@ std::string describeRefList(const std::vector<std::string>& refs, bool verbose) 
   return text;
 }
 
-std::string describePlan(const PublishPlan& plan, bool verbose) {
+std::string describePlan(const UploadPlan& plan, const std::string& remote_name, bool verbose) {
   std::string text;
   const auto append = [&](std::string_view label, const std::vector<std::string>& refs) {
     text += "  " + std::string(label) + ": " + std::to_string(refs.size());
@@ -346,10 +346,14 @@ std::string describePlan(const PublishPlan& plan, bool verbose) {
     text += '\n';
   };
   append("new on server", plan.new_refs);
-  append("to update (differing tips; permission checked by Git preflight)", plan.updated_refs);
+  append("to update", plan.updated_refs);
   append("already up to date", plan.equal_refs);
+  if (!plan.behind.empty()) append("newer on the server (ckgit update downloads them)", plan.behind);
   append("left out by --branch/--no-tags", plan.left_out);
   append("server-only refs retained", plan.server_only);
+  for (const auto& ref : plan.held) {
+    text += "  not uploaded: " + ref.name + ": " + describeRef(ref) + "; " + adviceFor(ref, remote_name) + "\n";
+  }
   return text;
 }
 
@@ -391,13 +395,13 @@ std::string registrationPlan(const ckgit::ClientConfig& config, const ckgit::Rep
 }
 
 void printTransferPlan(const ckgit::ClientConfig& config, const ckgit::RepositoryAudit& audit,
-                       const std::string& project, const PublishPlan& plan, bool creating,
+                       const std::string& project, const UploadPlan& plan, bool creating,
                        const std::string& default_branch, bool replace, bool verbose,
                        const std::map<std::string, std::filesystem::path>& registered) {
   std::cout << "Project " << project << " → " << config.server << "\n"
             << "  source folder: " << ckgit::pathToUtf8(audit.path) << "\n"
             << "  default branch: " << (creating ? default_branch + " (new project)" : "unchanged on server") << "\n"
-            << describePlan(plan, verbose)
+            << describePlan(plan, config.remote_name, verbose)
             << "  uncommitted content excluded: " << (audit.changed_entries_truncated ? "at least " : "")
             << audit.changed_entries << " worktree entries\n"
             << registrationPlan(config, audit, project, replace, registered)
@@ -406,9 +410,9 @@ void printTransferPlan(const ckgit::ClientConfig& config, const ckgit::Repositor
 
 // Legacy servers may not supply registrations. The private main selection
 // still applies, and the server checks any registration attempted later.
-std::map<std::string, std::filesystem::path> registeredCheckoutsOrWarn(const ckgit::ClientConfig& config) {
+ServerState serverStateOrWarn(const ckgit::ClientConfig& config) {
   try {
-    return fetchRegisteredCheckouts(config);
+    return fetchServerState(config);
   } catch (const std::exception& error) {
     std::cerr << "ckgit: warning: could not check registered checkouts (" << error.what()
               << "); the private main checkout selection still applies\n";
@@ -416,103 +420,38 @@ std::map<std::string, std::filesystem::path> registeredCheckoutsOrWarn(const ckg
   }
 }
 
-// Refuses to silently move a project's main checkout on this host.  Returns
-// false (with a message) when another path is registered and no override.
-bool ensureMainCheckout(const ckgit::ClientConfig& config, const std::string& project,
-                        const ckgit::RepositoryAudit& audit, bool replace,
-                        const std::map<std::string, std::filesystem::path>& registered) {
-  if (replace) {
-    return true;
-  }
+// Refuses to silently move a project's main checkout on this host: the reason
+// when another path is registered and no override was given.
+std::optional<std::string> mainCheckoutConflict(const ckgit::ClientConfig& config, const std::string& project,
+                                                const ckgit::RepositoryAudit& audit, bool replace,
+                                                const std::map<std::string, std::filesystem::path>& registered) {
+  if (replace) return std::nullopt;
+  const auto path = ckgit::pathToUtf8(audit.path);
   const auto local = ckgit::loadCanonicalCheckouts(canonicalSelectionPath(config));
   const auto selected = local.find(project);
   if (selected != local.end() && !samePath(selected->second, audit.path)) {
-    std::cerr << "ckgit: " << project << " already has a main checkout on this device: " << ckgit::pathToUtf8(selected->second)
-              << "; " << ckgit::pathToUtf8(audit.path) << " was not used.\n"
-              << "       Use --replace-checkout to make this folder the main checkout.\n";
-    return false;
+    return project + " already has a main checkout on this device: " + ckgit::pathToUtf8(selected->second) + "; " +
+           path + " was not used.\n       Use --replace-checkout to make this folder the main checkout.";
   }
   const auto existing = registered.find(project);
-  if (existing == registered.end()) {
-    return true;
-  }
+  if (existing == registered.end()) return std::nullopt;
   // The client knows its full path even in basename privacy mode, so a stored
   // full path is compared exactly; only two bare names compare by name.
   const bool same = existing->second.is_absolute()
                         ? samePath(existing->second, audit.path)
                         : ckgit::sameReportedCheckout(ckgit::pathToUtf8(existing->second), reportedPathForRegistration(audit, config));
-  if (same) {
-    return true;
-  }
-  std::cerr << "ckgit: " << project << " is already published from " << ckgit::pathToUtf8(existing->second)
-            << " on this host; " << ckgit::pathToUtf8(audit.path) << " was not used.\n"
-            << "       Sync the main checkout instead, or run again with --replace-checkout to make "
-            << ckgit::pathToUtf8(audit.path) << " the main checkout for " << project << ".\n";
-  return false;
+  if (same) return std::nullopt;
+  return project + " is already published from " + ckgit::pathToUtf8(existing->second) + " on this host; " + path +
+         " was not used.\n       Sync the main checkout instead, or run again with --replace-checkout to make " + path +
+         " the main checkout for " + project + ".";
 }
 
-// One safe line that says why a child failed: the timeout, or the exit code
-// with the most specific line Git printed.  A porcelain rejection ("! ref
-// [rejected] (reason)") or a "remote:" / "fatal:" line beats the generic
-// "failed to push some refs" summary that always comes last.
-std::string describeProcessFailure(const ckgit::ProcessResult& result, std::chrono::milliseconds timeout) {
-  if (result.timed_out) {
-    return "timed out after " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(timeout).count()) +
-           " s";
-  }
-  std::vector<std::string> lines;
-  std::size_t start = 0;
-  while (start <= result.output.size()) {
-    const std::size_t newline = result.output.find('\n', start);
-    const std::size_t end = newline == std::string::npos ? result.output.size() : newline;
-    std::string line = result.output.substr(start, end - start);
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-      line.pop_back();
-    }
-    if (!line.empty()) {
-      lines.push_back(std::move(line));
-    }
-    if (newline == std::string::npos) {
-      break;
-    }
-    start = newline + 1;
-  }
-  std::string chosen;
-  const auto prefer = [&](auto predicate) {
-    if (chosen.empty()) {
-      for (const auto& line : lines) {
-        if (predicate(line)) {
-          chosen = line;
-          return;
-        }
-      }
-    }
-  };
-  prefer([](const std::string& line) { return line.rfind("!", 0) == 0; });
-  prefer([](const std::string& line) { return line.rfind("remote: ", 0) == 0 && line.size() > 8; });
-  prefer([](const std::string& line) { return line.rfind("fatal: ", 0) == 0; });
-  if (chosen.empty()) {
-    // Git ends a refused push with a generic summary; the line before it, for
-    // example a local pre-push hook's own message, is the useful one.
-    for (auto line = lines.rbegin(); line != lines.rend(); ++line) {
-      if (line->rfind("error: failed to push some refs", 0) != 0) {
-        chosen = *line;
-        break;
-      }
-    }
-  }
-  if (chosen.empty() && !lines.empty()) {
-    chosen = lines.back();
-  }
-  for (auto& character : chosen) {
-    if (static_cast<unsigned char>(character) < 0x20 || character == 0x7f) {
-      character = ' ';
-    }
-  }
-  if (chosen.size() > 200) {
-    chosen.resize(200);
-  }
-  return "exit code " + std::to_string(result.exit_code) + (chosen.empty() ? "" : ": " + chosen);
+bool ensureMainCheckout(const ckgit::ClientConfig& config, const std::string& project,
+                        const ckgit::RepositoryAudit& audit, bool replace,
+                        const std::map<std::string, std::filesystem::path>& registered) {
+  const auto conflict = mainCheckoutConflict(config, project, audit, replace, registered);
+  if (conflict.has_value()) std::cerr << "ckgit: " << *conflict << "\n";
+  return !conflict.has_value();
 }
 
 // Without --config, every command uses the standard per-user location.
@@ -547,7 +486,10 @@ std::filesystem::path resolveConfigPath(const std::optional<std::filesystem::pat
 }
 
 bool registerRemoteCheckout(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
-                            std::string_view project, std::string* failure_reason, bool replace = false);
+                            const std::string& project, std::string* failure_reason, bool replace = false);
+void rememberMainCheckout(const ckgit::ClientConfig& config, const std::string& project, const std::filesystem::path& path);
+std::string registrationConflictText(const std::string& project);
+bool confirmManagementPlan(bool yes, const std::string& question);
 std::optional<std::string> pairedProjectForAudit(const ckgit::RepositoryAudit& audit,
                                                  const ckgit::ClientConfig& config, bool* invalid);
 bool samePath(const std::filesystem::path& left, const std::filesystem::path& right);
@@ -664,22 +606,28 @@ struct ManagedCheckout {
 
 struct ManagedInventory {
   std::map<std::string, ManagedCheckout> projects;
-  std::map<std::string, std::filesystem::path> reported;
+  ServerState server;
   bool server_available{true};
   bool attention{false};
 };
 
+struct InventoryScope {
+  bool with_refs{false};              // also read every project's branches and tags
+  std::optional<std::string> only{};  // inspect just this project's checkout
+};
+
 // The private selection is authoritative. Server records supplement older
 // installations but can never replace a locally chosen absolute path.
-ManagedInventory managedInventory(const ckgit::ClientConfig& config) {
+ManagedInventory managedInventory(const ckgit::ClientConfig& config, const InventoryScope& scope = {}) {
   ManagedInventory result;
   const auto local = ckgit::loadCanonicalCheckouts(canonicalSelectionPath(config));
   for (const auto& [project, path] : local) {
     result.projects.emplace(project, ManagedCheckout{path, std::nullopt, {}, false});
   }
   try {
-    result.reported = fetchRegisteredCheckouts(config);
-    for (const auto& [project, path] : result.reported) {
+    if (scope.with_refs) result.server = fetchServerState(config);
+    else result.server.registered = fetchRegisteredCheckouts(config);
+    for (const auto& [project, path] : result.server.registered) {
       result.projects.try_emplace(project, ManagedCheckout{path, std::nullopt, {}, true});
     }
   } catch (const std::exception& error) {
@@ -688,6 +636,7 @@ ManagedInventory managedInventory(const ckgit::ClientConfig& config) {
     result.attention = true;
   }
   for (auto& [project, checkout] : result.projects) {
+    if (scope.only.has_value() && *scope.only != project) continue;
     if (!checkout.path.is_absolute()) {
       checkout.problem = "legacy registration " + ckgit::pathToUtf8(checkout.path) +
           " needs a local path; run ckgit checkout migrate to find it under configured scan roots, "
@@ -700,7 +649,7 @@ ManagedInventory managedInventory(const ckgit::ClientConfig& config) {
           throw std::runtime_error("folder is missing or unavailable; reconnect its volume or use checkout set-canonical " +
                                    project + " PATH to select its new location");
         }
-        auto audit = ckgit::inspectDiscoveredRepository(checkout.path);
+        auto audit = ckgit::inspectDiscoveredRepository(checkout.path, config.remote_name);
         bool invalid = false;
         const auto paired = pairedProjectForAudit(audit, config, &invalid);
         if (!paired.has_value() || *paired != project) {
@@ -946,432 +895,18 @@ std::vector<ckgit::RefTip> localRefTips(const ckgit::RepositoryAudit& audit) {
 
 std::vector<ckgit::RefTip> fetchServerRefs(const ckgit::ClientConfig& config,
                                            const std::string& project) {
-  const ckgit::ProcessResult result = controlRpc(config, "refs", {project});
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-    throw std::runtime_error("could not query paired server refs (" +
-                             describeProcessFailure(result, kControlTimeout) + ")");
-  }
-  return ckgit::parseRefsControlResponse(result.output);
+  return ckgit::parseRefsControlResponse(checkedControlReply(config, "refs", {project}, "read the branches of " + project));
 }
 
 std::vector<ckgit::CiReleaseRecord> fetchReleases(const ckgit::ClientConfig& config,
                                                   const std::string& project) {
-  const ckgit::ProcessResult result = controlRpc(config, "releases", {project});
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-    throw std::runtime_error("could not query paired server releases (" +
-                             describeProcessFailure(result, kControlTimeout) + ")");
-  }
-  return ckgit::parseReleasesControlResponse(result.output);
+  return ckgit::parseReleasesControlResponse(
+      checkedControlReply(config, "releases", {project}, "read the releases of " + project));
 }
 
-// One checkout's place in `ckgit status`: how its committed refs compare with
-// the paired server, or why they could not be compared.
-struct PairedStatus {
-  enum class State { kInSync, kUnpublished, kDiffers, kUnpaired, kProblem };
-  std::filesystem::path path;
-  std::string project;  // empty when the checkout is not paired with one project
-  std::string remote_url;
-  State state{State::kProblem};
-  std::size_t equal{0};
-  std::size_t local_only{0};
-  std::size_t server_only{0};
-  std::size_t mismatched{0};
-  std::string problem;  // why the refs could not be compared
-  bool attention{false};
-};
-
-PairedStatus collectPairedStatus(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config) {
-  PairedStatus status;
-  status.path = audit.path;
-  std::map<std::string, std::string> projects;
-  bool configured_remote_seen = false;
-  for (const auto& remote : audit.remotes) {
-    if (remote.remote_name != config.remote_name) {
-      continue;
-    }
-    configured_remote_seen = true;
-    const auto project = ckgit::projectForConfiguredServerRemote(remote, config);
-    if (project.has_value()) {
-      projects.emplace(*project, remote.display_url);
-    }
-  }
-  if (projects.empty()) {
-    status.state = PairedStatus::State::kUnpaired;
-    status.problem = configured_remote_seen ? "configured remote does not match paired server" : "not configured";
-    status.attention = configured_remote_seen;
-    return status;
-  }
-  if (projects.size() != 1) {
-    status.state = PairedStatus::State::kUnpaired;
-    status.problem = "ambiguous configured remote URLs";
-    status.attention = true;
-    return status;
-  }
-
-  std::tie(status.project, status.remote_url) = *projects.begin();
-  try {
-    const auto server_refs = fetchServerRefs(config, status.project);
-    for (const auto& ref : ckgit::compareRefTips(localRefTips(audit), server_refs)) {
-      switch (ref.relation) {
-        case ckgit::RefRelation::kEqual: ++status.equal; break;
-        case ckgit::RefRelation::kLocalOnly: ++status.local_only; break;
-        case ckgit::RefRelation::kServerOnly: ++status.server_only; break;
-        case ckgit::RefRelation::kMismatched: ++status.mismatched; break;
-      }
-    }
-    // Without server objects locally, a different object ID is intentionally
-    // never guessed to be a fast-forward.  It requires manual review or sync's
-    // later explicit preflight.
-    status.attention = status.mismatched != 0 || status.server_only != 0;
-    status.state = status.attention         ? PairedStatus::State::kDiffers
-                   : status.local_only != 0 ? PairedStatus::State::kUnpublished
-                                            : PairedStatus::State::kInSync;
-  } catch (const std::exception& error) {
-    status.state = PairedStatus::State::kProblem;
-    status.problem = std::string("server ref query failed: ") + error.what();
-    status.attention = true;
-  }
-  return status;
-}
-
-// The detailed form: one block per checkout (--repo, and --verbose).
-void printPairedStatusBlock(const PairedStatus& status) {
-  if (status.project.empty() || status.state == PairedStatus::State::kProblem) {
-    std::cout << ckgit::pathToUtf8(status.path) << "\n  pairing: " << status.problem << "\n";
-  } else {
-    std::cout << ckgit::pathToUtf8(status.path) << "\n"
-              << "  project: " << status.project << "\n"
-              << "  paired remote: " << status.remote_url << "\n"
-              << "  refs: " << status.equal << " equal, " << status.local_only << " local-only, "
-              << status.server_only << " server-only, " << status.mismatched << " mismatched\n";
-  }
-}
-
-// One row of the compact table: a project (or, for an unpaired checkout,
-// its folder name), its state, the non-zero ref counts, and the checkout.
-struct StatusTableRow {
-  std::string name;
-  PairedStatus::State kind{PairedStatus::State::kProblem};
-  std::string state;
-  std::string refs;
-  std::string checkout;
-  bool attention{false};
-};
-
-StatusTableRow statusTableRow(const PairedStatus& status, const std::string& fallback_name) {
-  StatusTableRow row;
-  row.name = status.project.empty() ? fallback_name : status.project;
-  row.kind = status.state;
-  row.checkout = ckgit::pathToUtf8(status.path);
-  row.attention = status.attention;
-  switch (status.state) {
-    case PairedStatus::State::kInSync: row.state = "✓ in sync"; break;
-    case PairedStatus::State::kUnpublished: row.state = "↑ unpublished"; break;
-    case PairedStatus::State::kDiffers: row.state = "! differs"; break;
-    case PairedStatus::State::kUnpaired: row.state = status.attention ? "! unpaired" : "- unpaired"; break;
-    case PairedStatus::State::kProblem: row.state = "! unavailable"; break;
-  }
-  if (status.state == PairedStatus::State::kUnpaired || status.state == PairedStatus::State::kProblem) {
-    row.refs = status.problem;
-    return row;
-  }
-  const auto add = [&row](std::size_t count, const char* label) {
-    if (count == 0) return;
-    row.refs += (row.refs.empty() ? "" : ", ") + std::to_string(count) + " " + label;
-  };
-  add(status.equal, "equal");
-  add(status.local_only, "local-only");
-  add(status.server_only, "server-only");
-  add(status.mismatched, "mismatched");
-  if (row.refs.empty()) row.refs = "no refs";
-  return row;
-}
-
-// Display width of UTF-8 text, counting code points (the table's marks are
-// single-width).
-std::size_t displayWidth(const std::string& text) {
-  return static_cast<std::size_t>(std::count_if(text.begin(), text.end(), [](char character) {
-    return (static_cast<unsigned char>(character) & 0xc0) != 0x80;
-  }));
-}
-
-// `text` followed by spaces up to `width`, plus a two-space column gap.
-std::string paddedTo(const std::string& text, std::size_t width) {
-  const std::size_t shown = displayWidth(text);
-  return text + std::string((shown >= width ? 0 : width - shown) + 2, ' ');
-}
-
-// The compact form: one line per project, attention rows emphasized on a
-// terminal, then a one-line summary.
-void printStatusTable(const std::vector<StatusTableRow>& rows) {
-  if (rows.empty()) return;
-  std::size_t name_width = 7;  // "PROJECT"
-  std::size_t state_width = 5;
-  std::size_t refs_width = 4;
-  for (const auto& row : rows) {
-    name_width = std::max(name_width, displayWidth(row.name));
-    state_width = std::max(state_width, displayWidth(row.state));
-    refs_width = std::max(refs_width, displayWidth(row.refs));
-  }
-  const bool color = isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr;
-  std::cout << paddedTo("PROJECT", name_width) << paddedTo("STATE", state_width) << paddedTo("REFS", refs_width)
-            << "CHECKOUT\n";
-  std::size_t in_sync = 0;
-  std::size_t unpublished = 0;
-  std::size_t attention = 0;
-  for (const auto& row : rows) {
-    const std::string line = paddedTo(row.name, name_width) + paddedTo(row.state, state_width) +
-                             paddedTo(row.refs, refs_width) + row.checkout;
-    std::cout << (row.attention && color ? "\033[1;33m" + line + "\033[0m" : line) << "\n";
-    if (row.attention) {
-      ++attention;
-    } else if (row.kind == PairedStatus::State::kInSync) {
-      ++in_sync;
-    } else if (row.kind == PairedStatus::State::kUnpublished) {
-      ++unpublished;
-    }
-  }
-  std::cout << rows.size() << " checkout(s): " << in_sync << " in sync";
-  if (unpublished != 0) std::cout << ", " << unpublished << " unpublished";
-  std::cout << ", " << attention << " need attention";
-  if (attention != 0) std::cout << " (!); ckgit status --repo PATH shows one in full";
-  std::cout << "\n";
-}
-
-const char* pairedStateName(PairedStatus::State state) {
-  switch (state) {
-    case PairedStatus::State::kInSync: return "in-sync";
-    case PairedStatus::State::kUnpublished: return "unpublished";
-    case PairedStatus::State::kDiffers: return "differs";
-    case PairedStatus::State::kUnpaired: return "unpaired";
-    case PairedStatus::State::kProblem: return "unavailable";
-  }
-  return "unavailable";
-}
-
-int statusCommand(const std::vector<std::string>& arguments) {
-  std::optional<std::filesystem::path> config_path;
-  std::optional<std::filesystem::path> repository_path;
-  bool scan = false;
-  bool verbose = false;
-  bool json = false;
-  for (std::size_t index = 0; index < arguments.size(); ++index) {
-    if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
-      const auto option = arguments[index++];
-      (option == "--config" ? config_path : repository_path) = ckgit::pathFromUtf8(arguments[index]);
-    } else if (arguments[index] == "--scan") {
-      scan = true;
-    } else if (arguments[index] == "--verbose") {
-      verbose = true;
-    } else if (arguments[index] == "--json") {
-      json = true;
-    } else {
-      std::cerr << "ckgit: invalid status option; see ckgit status --help\n";
-      return kUsage;
-    }
-  }
-  if (scan && repository_path.has_value()) {
-    std::cerr << "ckgit: --scan and --repo are mutually exclusive\n";
-    return kUsage;
-  }
-  const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  struct JsonStatusEntry {
-    std::string project;
-    std::string state;
-    bool attention = false;
-    std::string path;
-    std::string remote_url;
-    std::size_t equal = 0, local_only = 0, server_only = 0, mismatched = 0;
-    std::string problem;
-  };
-  const auto emitStatusJson = [&](const char* scope, bool attention, const std::vector<JsonStatusEntry>& entries) {
-    std::cout << "{\"schema_version\":1,\"scope\":\"" << scope << "\",\"server\":\"" << jsonEscape(config.server)
-              << "\",\"attention\":" << (attention ? "true" : "false") << ",\"checkouts\":[";
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-      if (i) std::cout << ",";
-      const auto& e = entries[i];
-      std::cout << "{\"project\":\"" << jsonEscape(e.project)
-                << "\",\"state\":\"" << jsonEscape(e.state)
-                << "\",\"attention\":" << (e.attention ? "true" : "false")
-                << ",\"path\":\"" << jsonEscape(e.path)
-                << "\",\"remote_url\":\"" << jsonEscape(e.remote_url)
-                << "\",\"equal\":" << e.equal
-                << ",\"local_only\":" << e.local_only
-                << ",\"server_only\":" << e.server_only
-                << ",\"mismatched\":" << e.mismatched
-                << ",\"problem\":\"" << jsonEscape(e.problem) << "\"}";
-    }
-    std::cout << "]}\n";
-  };
-  if (!scan && !repository_path.has_value()) {
-    const auto inventory = managedInventory(config);
-    if (!json) printManagedScope(inventory, config);
-    bool attention = inventory.attention;
-    std::vector<StatusTableRow> rows;
-    std::vector<JsonStatusEntry> json_entries;
-    for (const auto& [project, checkout] : inventory.projects) {
-      if (!checkout.audit.has_value()) {
-        if (json) {
-          json_entries.push_back({project, "missing", true, ckgit::pathToUtf8(checkout.path), {}, 0, 0, 0, 0, checkout.problem});
-        } else if (verbose) {
-          printUnavailableCheckout(project, checkout);
-        } else {
-          rows.push_back({project, PairedStatus::State::kProblem, "! missing", checkout.problem,
-                          ckgit::pathToUtf8(checkout.path), true});
-        }
-        continue;
-      }
-      const PairedStatus status = collectPairedStatus(*checkout.audit, config);
-      attention = status.attention || attention;
-      if (json) {
-        json_entries.push_back({project, pairedStateName(status.state), status.attention, ckgit::pathToUtf8(status.path),
-                                status.remote_url, status.equal, status.local_only, status.server_only, status.mismatched,
-                                status.problem});
-      } else if (verbose) {
-        std::cout << "Main checkout on this device" << (checkout.legacy ? " (legacy registration)" : "") << ":\n";
-        printPairedStatusBlock(status);
-      } else {
-        StatusTableRow row = statusTableRow(status, project);
-        if (checkout.legacy) row.checkout += " (legacy registration)";
-        rows.push_back(std::move(row));
-      }
-    }
-    if (json) emitStatusJson("managed", attention, json_entries);
-    else printStatusTable(rows);
-    return attention ? kPartial : 0;
-  }
-  if (!json) {
-    std::cout << "Scope: " << (scan ? "discovered repositories under configured scan roots" : "requested repository")
-              << " on " << config.display_name << " → " << config.server << "\n";
-  }
-  bool attention = false;
-  std::vector<std::filesystem::path> paths;
-  if (repository_path.has_value()) {
-    paths.push_back(*repository_path);
-  } else {
-    const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
-    paths = discovery.repositories;
-    for (const auto& warning : discovery.warnings) {
-      if (!json) std::cerr << "warning: " << warning << "\n";
-      attention = true;
-    }
-  }
-  // A single requested repository is always shown in full.
-  const bool detailed = verbose || repository_path.has_value();
-  std::vector<StatusTableRow> rows;
-  std::vector<JsonStatusEntry> json_entries;
-  for (const auto& path : paths) {
-    try {
-      const auto audit = repository_path.has_value() ? ckgit::inspectRepository(path)
-                                                   : ckgit::inspectDiscoveredRepository(path);
-      const PairedStatus status = collectPairedStatus(audit, config);
-      attention = status.attention || attention;
-      if (json) {
-        const std::string proj = status.project.empty() ? ckgit::pathToUtf8(audit.path.filename()) : status.project;
-        json_entries.push_back({proj, pairedStateName(status.state), status.attention, ckgit::pathToUtf8(status.path),
-                                status.remote_url, status.equal, status.local_only, status.server_only, status.mismatched,
-                                status.problem});
-      } else if (detailed) {
-        printPairedStatusBlock(status);
-      } else {
-        rows.push_back(statusTableRow(status, ckgit::pathToUtf8(audit.path.filename())));
-      }
-    } catch (const std::exception& error) {
-      if (json) {
-        json_entries.push_back({ckgit::pathToUtf8(path.filename()), "unavailable", true, ckgit::pathToUtf8(path), {}, 0, 0, 0, 0, error.what()});
-      } else {
-        std::cerr << "ckgit: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
-      }
-      attention = true;
-    }
-  }
-  if (json) {
-    emitStatusJson(scan ? "scan" : "repo", attention, json_entries);
-  } else {
-    printStatusTable(rows);
-    if (paths.empty()) {
-      std::cout << "No repositories found in this scope.\n";
-    }
-  }
-  return attention ? kPartial : 0;
-}
-
-int branchesCommand(const std::vector<std::string>& arguments) {
-  std::optional<std::filesystem::path> config_path;
-  std::filesystem::path repository_path = ".";
-  bool json = false;
-  for (std::size_t index = 0; index < arguments.size(); ++index) {
-    if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
-      const auto option = arguments[index++];
-      if (option == "--config") config_path = ckgit::pathFromUtf8(arguments[index]);
-      else repository_path = ckgit::pathFromUtf8(arguments[index]);
-    } else if (arguments[index] == "--json") {
-      json = true;
-    } else {
-      std::cerr << "ckgit: invalid branches option; see ckgit branches --help\n";
-      return kUsage;
-    }
-  }
-  const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  const auto audit = ckgit::inspectRepository(repository_path);
-  bool invalid = false;
-  const auto project = pairedProjectForAudit(audit, config, &invalid);
-  if (!project.has_value()) {
-    std::cerr << "ckgit: repository " << ckgit::pathToUtf8(audit.path)
-              << " is not paired with configured server " << config.server << "\n";
-    return 1;
-  }
-  const auto server_refs = fetchServerRefs(config, *project);
-  std::vector<ckgit::RefTip> local_heads;
-  for (const auto& tip : localRefTips(audit)) {
-    if (tip.name.rfind("refs/heads/", 0) == 0) local_heads.push_back(tip);
-  }
-  std::vector<ckgit::RefTip> server_heads;
-  for (const auto& tip : server_refs) {
-    if (tip.name.rfind("refs/heads/", 0) == 0) server_heads.push_back(tip);
-  }
-  const auto compared = ckgit::compareRefTips(local_heads, server_heads);
-  const auto relationName = [](ckgit::RefRelation r) -> const char* {
-    switch (r) {
-      case ckgit::RefRelation::kEqual: return "equal";
-      case ckgit::RefRelation::kLocalOnly: return "local-only";
-      case ckgit::RefRelation::kServerOnly: return "server-only";
-      case ckgit::RefRelation::kMismatched: return "mismatched";
-    }
-    return "unknown";
-  };
-  if (json) {
-    std::cout << "{\"schema_version\":1,\"project\":\"" << jsonEscape(*project)
-              << "\",\"path\":\"" << jsonEscape(ckgit::pathToUtf8(audit.path))
-              << "\",\"current_branch\":\"" << jsonEscape(audit.current_branch)
-              << "\",\"branches\":[";
-    for (std::size_t i = 0; i < compared.size(); ++i) {
-      if (i) std::cout << ",";
-      const auto& c = compared[i];
-      const std::string short_name = c.name.rfind("refs/heads/", 0) == 0 ? c.name.substr(11) : c.name;
-      const bool is_cur = !audit.detached_head && !audit.current_branch.empty() && audit.current_branch == short_name;
-      std::cout << "{\"name\":\"" << jsonEscape(short_name)
-                << "\",\"current\":" << (is_cur ? "true" : "false")
-                << ",\"relation\":\"" << relationName(c.relation)
-                << "\",\"local_oid\":\"" << jsonEscape(c.local_object_id)
-                << "\",\"server_oid\":\"" << jsonEscape(c.server_object_id) << "\"}";
-    }
-    std::cout << "]}\n";
-    return 0;
-  }
-  std::cout << "Project: " << *project << " (" << ckgit::pathToUtf8(audit.path) << ")\n";
-  if (compared.empty()) {
-    std::cout << "No branches found.\n";
-    return 0;
-  }
-  for (const auto& c : compared) {
-    const std::string short_name = c.name.rfind("refs/heads/", 0) == 0 ? c.name.substr(11) : c.name;
-    const bool is_cur = !audit.detached_head && !audit.current_branch.empty() && audit.current_branch == short_name;
-    const std::string oid = !c.local_object_id.empty() ? c.local_object_id.substr(0, 8) : c.server_object_id.substr(0, 8);
-    std::cout << (is_cur ? "* " : "  ") << short_name << "\t" << relationName(c.relation) << "\t" << oid << "\n";
-  }
-  return 0;
-}
+#include "status.inc"
+#include "submodules.inc"
+#include "sync.inc"
 
 int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged = false) {
   std::optional<std::filesystem::path> config_path;
@@ -1440,8 +975,11 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
     clone_command.push_back("--progress");
   }
   clone_command.insert(clone_command.end(), {"--", remote_url, ckgit::pathToUtf8(destination)});
-  const TransferSshGuard ssh_guard(parent);
-  const auto result = ckgit::runProcess(clone_command, transferOptions());
+  // Only the user's own configuration can choose an SSH command here: there is
+  // no repository yet.
+  const auto configured_ssh = ckgit::runProcess({"git", "config", "--get", "core.sshCommand"});
+  const auto result = ckgit::runProcess(
+      clone_command, transferOptions(configured_ssh.exit_code == 0 && !configured_ssh.output.empty()));
   if (result.exit_code != 0 || result.timed_out) {
     std::cerr << "ckgit: Git clone of " << positional.front() << " failed ("
               << describeProcessFailure(result, kTransferTimeout) << ")\n";
@@ -1476,6 +1014,29 @@ int cloneCommand(const std::vector<std::string>& arguments, bool only_unmanaged 
   return 0;
 }
 
+std::set<std::string> fetchPublishedProjects(const ckgit::ClientConfig& config);
+
+// How to go on when a project of that name is already on the server.
+std::string existingProjectText(const ckgit::ClientConfig& config, const std::string& project) {
+  return project + " already exists on " + config.server + ". If this folder is a copy of it, pair them with ckgit link " +
+         project + "; to publish it as a new project choose another name with ckgit publish --name NAME";
+}
+
+// Creates an empty project, or throws the reason. An older server reports a
+// taken name like any internal failure, so the project list decides that.
+void createHostedProject(const ckgit::ClientConfig& config, const std::string& project, const std::string& branch) {
+  try {
+    if (checkedControlReply(config, "create", {project, branch}, "create " + project) != "ok created\n") {
+      throw std::runtime_error("the server's reply was not understood; check ckgit projects before retrying");
+    }
+  } catch (const ControlReplyError& error) {
+    if (error.code() == "exists" || (error.code() == "internal" && fetchPublishedProjects(config).contains(project))) {
+      throw std::runtime_error(existingProjectText(config, project));
+    }
+    throw;
+  }
+}
+
 int createCommand(const std::vector<std::string>& arguments) {
   std::optional<std::filesystem::path> config_path;
   std::optional<std::string> project_name;
@@ -1506,10 +1067,10 @@ int createCommand(const std::vector<std::string>& arguments) {
     return kUsage;
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  const auto result = controlRpc(config, "create", {*project_name, branch});
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated || result.output != "ok created\n") {
-    std::cerr << "ckgit: remote project creation failed (" << describeProcessFailure(result, kControlTimeout)
-              << ")\n";
+  try {
+    createHostedProject(config, *project_name, branch);
+  } catch (const std::exception& error) {
+    std::cerr << "ckgit: remote project creation failed: " << error.what() << "\n";
     return 1;
   }
   std::cout << "Created remote project " << *project_name << " with default branch " << branch << "\n";
@@ -1523,9 +1084,33 @@ bool hasCommittedCurrentBranch(const ckgit::RepositoryAudit& audit) {
          });
 }
 
+struct PublishOptions {
+  PushScope scope;
+  bool confirmed{false};
+  bool dry_run{false};
+  bool verbose{false};
+  bool replace_checkout{false};
+  // Part of a folder whose preview was already shown and confirmed, whose
+  // project name is known to be free, and which already holds the lock.
+  bool from_folder{false};
+};
+
+bool samePublishSource(const ckgit::RepositoryAudit& approved, const ckgit::RepositoryAudit& current) {
+  if (approved.path != current.path || approved.current_branch != current.current_branch ||
+      approved.detached_head != current.detached_head) {
+    return false;
+  }
+  const auto before = localRefTips(approved);
+  const auto after = localRefTips(current);
+  return before.size() == after.size() && std::equal(before.begin(), before.end(), after.begin(),
+      [](const ckgit::RefTip& a, const ckgit::RefTip& b) {
+        return a.name == b.name && a.object_id == b.object_id;
+      });
+}
+
 int publishRepository(const ckgit::ClientConfig& config, const ckgit::RepositoryAudit& audit,
-                      const std::string& project, const PushScope& scope, bool confirmed,
-                      bool replace_checkout, bool lock_held = false, bool verbose = false) {
+                      const std::string& project, const PublishOptions& options) {
+  const auto& scope = options.scope;
   if (!ckgit::isValidProjectName(project) || !hasCommittedCurrentBranch(audit)) {
     std::cerr << "ckgit: publish requires a valid project name and a checked-out, committed branch\n";
     return kUsage;
@@ -1539,8 +1124,6 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
       return kUsage;
     }
   }
-  const std::size_t pushed_branches = scope.branches.empty() ? audit.branches.size() : scope.branches.size();
-  const std::size_t pushed_tags = scope.include_tags ? audit.tags.size() : 0;
   // A new project's default branch must be one that is actually pushed.
   const bool current_in_scope = scope.branches.empty() ||
       std::find(scope.branches.begin(), scope.branches.end(), audit.current_branch) != scope.branches.end();
@@ -1553,68 +1136,97 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     return 1;
   }
   const bool remote_exists = paired.has_value();
-  const auto registered = registeredCheckoutsOrWarn(config);
-  const auto plan = planPublish(audit, config, project, scope, !remote_exists);
+  if (!remote_exists) {
+    // Everything that would make the first upload fail is checked before the
+    // server is asked to create anything.
+    if (audit.shallow) {
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << " is a shallow clone: its history is incomplete, and a "
+                << "new project needs all of it. Nothing was created. Complete it first with git fetch --unshallow, "
+                << "then publish again\n";
+      return 1;
+    }
+    if (!options.from_folder && fetchPublishedProjects(config).contains(project)) {
+      std::cerr << "ckgit: " << existingProjectText(config, project) << "\n";
+      return 1;
+    }
+  }
+  const auto server = serverStateOrWarn(config);
+  const auto comparison = compareWithServer(
+      audit, config, remote_exists ? projectRefs(config, project, &server) : std::vector<ckgit::RefTip>{});
+  const auto plan = planUpload(comparison, scope);
   std::cout << "Would " << (remote_exists ? "push to" : "create and push to") << " " << remote_url
             << " from " << ckgit::pathToUtf8(audit.path) << "\n";
-  printTransferPlan(config, audit, project, plan, !remote_exists, default_branch, replace_checkout, verbose, registered);
-  if (!ensureMainCheckout(config, project, audit, replace_checkout, registered)) {
+  printTransferPlan(config, audit, project, plan, !remote_exists, default_branch, options.replace_checkout,
+                    options.verbose, server.registered);
+  for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  submodule " << warning << "\n";
+  // One main checkout per project and host: refuse a second folder unless
+  // the user explicitly makes it the main one.
+  if (!ensureMainCheckout(config, project, audit, options.replace_checkout, server.registered)) {
     return 1;
   }
-  if (remote_exists) {
-    const TransferSshGuard ssh_guard(audit.path);
-    const auto preflight = ckgit::runProcess(pushCommand(audit.path, config.remote_name, true, scope),
-                                           kTransferTimeout, kTransferOutputLimit);
+  const SharedConnection connection(config, remote_exists && !plan.nothingToPush() ? 3 : 2);
+  if (!remote_exists) {
+    std::cout << "  Git preflight: deferred until project creation; the server may reject creation or upload.\n";
+  } else if (plan.nothingToPush()) {
+    std::cout << "  Git preflight: not needed; there is nothing to upload.\n";
+  } else {
+    const auto preflight = ckgit::runProcess(pushCommand(audit.path, config.remote_name, true, plan),
+                                             serverGitOptions(audit.ssh_command_configured));
     if (preflight.exit_code != 0 || preflight.timed_out || preflight.output_truncated) {
       std::cerr << "ckgit: Git preflight rejected this plan; no refs changed ("
                 << describeProcessFailure(preflight, kTransferTimeout) << ")\n";
       return kPartial;
     }
     std::cout << "  Git preflight: ref updates permitted without force; server hooks run on upload.\n";
-  } else {
-    std::cout << "  Git preflight: deferred until project creation; the server may reject creation or upload.\n";
   }
-  if (!confirmed) {
+  if (options.dry_run || (!options.confirmed && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0))) {
     std::cout << "Run again with --yes to continue.\n";
     return 0;
   }
+  if (!options.confirmed) {
+    if (!confirmManagementPlan(false, remote_exists ? "Upload this to " + project + "?" : "Publish " + project + "?")) {
+      std::cout << "Cancelled; nothing was published.\n";
+      return 0;
+    }
+  }
   std::optional<ckgit::SyncLock> lock;
-  if (!lock_held) {
+  if (!options.from_folder) {
     lock = acquireSyncLock(config, "publish");
     if (!lock.has_value()) {
       return kBusy;
     }
-  }
-  // One main checkout per project and host: refuse a second folder unless
-  // the user explicitly makes it the main one.
-  if (!ensureMainCheckout(config, project, audit, replace_checkout, registeredCheckoutsOrWarn(config))) {
-    return 1;
+    if (!options.confirmed) {
+      // The answer may have taken a while; it approved exactly what was shown.
+      const auto current = ckgit::inspectDiscoveredRepository(audit.path, config.remote_name);
+      if (!samePublishSource(audit, current)) {
+        std::cerr << "ckgit: repository changed after the preview; run publish again to review\n";
+        return 1;
+      }
+    }
   }
   if (!remote_exists) {
-    const auto create_result = controlRpc(config, "create", {project, default_branch});
-    if (create_result.exit_code != 0 || create_result.timed_out || create_result.output_truncated ||
-        create_result.output != "ok created\n") {
-      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": remote project creation failed ("
-                << describeProcessFailure(create_result, kControlTimeout) << "); local repository was unchanged\n";
+    try {
+      createHostedProject(config, project, default_branch);
+    } catch (const std::exception& error) {
+      std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": remote project creation failed: " << error.what()
+                << "; local repository was unchanged\n";
       return 1;
     }
     const auto add_result = ckgit::runProcess(
         {"git", "-C", ckgit::pathToUtf8(audit.path), "remote", "add", config.remote_name, remote_url});
     if (add_result.exit_code != 0 || add_result.timed_out || add_result.output_truncated) {
-      std::cerr << "ckgit: remote project was created but the local remote could not be added\n";
+      std::cerr << "ckgit: remote project was created but the local remote could not be added ("
+                << describeProcessFailure(add_result, std::chrono::seconds(5)) << "); retry with ckgit link " << project
+                << "\n";
       return 1;
     }
   }
-  const bool nothing_to_push = remote_exists && plan.new_refs.empty() && plan.updated_refs.empty();
-  if (nothing_to_push) {
+  if (plan.nothingToPush()) {
     std::cout << "Everything in scope is already published; refreshing the registration only.\n";
   } else {
-    std::cout << "Pushing " << pushed_branches << " branch" << (pushed_branches == 1 ? "" : "es")
-              << " and " << pushed_tags << " tag" << (pushed_tags == 1 ? "" : "s") << " to "
-              << remote_url << " ...\n" << std::flush;
-    const TransferSshGuard ssh_guard(audit.path);
-    const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false, scope),
-                                               transferOptions());
+    std::cout << "Pushing " << describeUpload(plan, options.verbose) << " to " << remote_url << " ...\n" << std::flush;
+    const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false, plan),
+                                               transferOptions(audit.ssh_command_configured));
     if (push_result.exit_code != 0 || push_result.timed_out) {
       std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": non-destructive publish push failed ("
                 << describeProcessFailure(push_result, kTransferTimeout)
@@ -1625,9 +1237,17 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     }
   }
   std::string registration_failure;
-  if (!registerRemoteCheckout(audit, config, project, &registration_failure, replace_checkout)) {
+  if (!recordCheckout(audit, config, project, server, options.replace_checkout,
+                      workReport(audit, plan.held.size() + plan.left_out.size()), &registration_failure)) {
     std::cerr << "ckgit: published " << project
               << " but could not refresh checkout registration: " << registration_failure << "\n";
+    return kPartial;
+  }
+  if (!plan.held.empty()) {
+    for (const auto& ref : plan.held) {
+      std::cerr << "ckgit: " << ref.shortName() << " was not uploaded: " << describeRef(ref) << "; "
+                << adviceFor(ref, config.remote_name) << "\n";
+    }
     return kPartial;
   }
   std::cout << "Published " << project << " from " << ckgit::pathToUtf8(audit.path) << "\n";
@@ -1635,12 +1255,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
 }
 
 std::set<std::string> fetchPublishedProjects(const ckgit::ClientConfig& config) {
-  const auto result = controlRpc(config, "list-projects");
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-    throw std::runtime_error("could not list published projects (" +
-                            describeProcessFailure(result, kControlTimeout) + ")");
-  }
-  const auto& reply = result.output;
+  const auto reply = checkedControlReply(config, "list-projects", {}, "list published projects");
   const auto header_end = reply.find('\n');
   if (reply.rfind("ok ", 0) != 0 || header_end == std::string::npos || reply.back() != '\n') {
     throw std::runtime_error("published project reply has invalid framing");
@@ -1665,21 +1280,8 @@ std::set<std::string> fetchPublishedProjects(const ckgit::ClientConfig& config) 
   return projects;
 }
 
-bool samePublishSource(const ckgit::RepositoryAudit& approved, const ckgit::RepositoryAudit& current) {
-  if (approved.path != current.path || approved.current_branch != current.current_branch ||
-      approved.detached_head != current.detached_head) {
-    return false;
-  }
-  const auto before = localRefTips(approved);
-  const auto after = localRefTips(current);
-  return before.size() == after.size() && std::equal(before.begin(), before.end(), after.begin(),
-      [](const ckgit::RefTip& a, const ckgit::RefTip& b) {
-        return a.name == b.name && a.object_id == b.object_id;
-      });
-}
-
-int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path& folder,
-                  const PushScope& scope, bool confirmed, bool dry_run, bool verbose) {
+int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path& folder, PublishOptions options) {
+  const auto& scope = options.scope;
   const auto discovery = ckgit::discoverImmediateWorkingTrees(folder);
   bool attention = !discovery.warnings.empty();
   for (const auto& warning : discovery.warnings) {
@@ -1706,6 +1308,9 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       if (!hasCommittedCurrentBranch(audit)) {
         throw std::runtime_error("publish requires a checked-out, committed branch");
       }
+      if (audit.shallow) {
+        throw std::runtime_error("a shallow clone has an incomplete history; complete it with git fetch --unshallow first");
+      }
       for (const auto& branch : scope.branches) {
         if (std::none_of(audit.branches.begin(), audit.branches.end(), [&](const ckgit::RefTip& tip) {
               return tip.name == "refs/heads/" + branch;
@@ -1728,7 +1333,9 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       if (!published.contains(ckgit::pathToUtf8(audit.path.filename()))) {
         return false;
       }
-      std::cout << "Skipping " << ckgit::pathToUtf8(audit.path) << ": project name already exists on the server\n";
+      const auto name = ckgit::pathToUtf8(audit.path.filename());
+      std::cout << "Skipping " << ckgit::pathToUtf8(audit.path) << ": project name already exists on the server; "
+                << "if it is a copy, pair it with ckgit link " << name << "\n";
       ++skipped;
       return true;
     });
@@ -1738,22 +1345,22 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
               << ckgit::pathToUtf8(std::filesystem::canonical(folder)) << ".\n";
     return attention ? kPartial : 0;
   }
-  const auto registered = registeredCheckoutsOrWarn(config);
+  const auto registered = serverStateOrWarn(config).registered;
   std::cout << "Unpublished projects to publish to " << config.server << ":\n";
   for (const auto& audit : candidates) {
     const auto project = ckgit::pathToUtf8(audit.path.filename());
     const bool current_in_scope = scope.branches.empty() ||
         std::find(scope.branches.begin(), scope.branches.end(), audit.current_branch) != scope.branches.end();
     const auto default_branch = current_in_scope ? audit.current_branch : scope.branches.front();
-    const auto plan = planPublish(audit, config, project, scope, true);
-    printTransferPlan(config, audit, project, plan, true, default_branch, false, verbose, registered);
+    const auto plan = planUpload(compareWithServer(audit, config, {}), scope);
+    printTransferPlan(config, audit, project, plan, true, default_branch, false, options.verbose, registered);
   }
   std::cout << candidates.size() << " project(s) to publish, " << skipped << " skipped.\n";
-  if (dry_run || (!confirmed && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0))) {
+  if (options.dry_run || (!options.confirmed && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0))) {
     std::cout << "Preview only. Run again in a terminal to confirm, or use --yes to publish.\n";
     return attention ? kPartial : 0;
   }
-  if (!confirmed) {
+  if (!options.confirmed) {
     std::cout << "Publish these " << candidates.size() << " project(s)? [y/N] " << std::flush;
     std::string answer;
     if (!std::getline(std::cin, answer) || (answer != "y" && answer != "Y" && answer != "yes" && answer != "YES")) {
@@ -1765,6 +1372,9 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
   if (!lock.has_value()) {
     return kBusy;
   }
+  options.confirmed = true;
+  options.from_folder = true;
+  const SharedConnection connection(config, candidates.size() * 3);
   std::size_t succeeded = 0;
   for (const auto& candidate : candidates) {
     try {
@@ -1780,7 +1390,7 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
           })) {
         throw std::runtime_error("repository changed after the preview; run publish again to review");
       }
-      if (publishRepository(config, current, ckgit::pathToUtf8(current.path.filename()), scope, true, false, true, verbose) == 0) {
+      if (publishRepository(config, current, ckgit::pathToUtf8(current.path.filename()), options) == 0) {
         ++succeeded;
       } else {
         attention = true;
@@ -1799,11 +1409,8 @@ int publishCommand(const std::vector<std::string>& arguments) {
   std::optional<std::filesystem::path> config_path;
   std::optional<std::string> requested_name;
   std::optional<std::filesystem::path> repository_path;
-  PushScope scope;
-  bool confirmed = false;
-  bool dry_run = false;
-  bool verbose = false;
-  bool replace_checkout = false;
+  PublishOptions options;
+  auto& scope = options.scope;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
     if ((arguments[index] == "--config" || arguments[index] == "--name" || arguments[index] == "--branch") &&
         index + 1 < arguments.size()) {
@@ -1822,15 +1429,15 @@ int publishCommand(const std::vector<std::string>& arguments) {
         requested_name.emplace(value);
       }
     } else if (arguments[index] == "--yes") {
-      confirmed = true;
+      options.confirmed = true;
     } else if (arguments[index] == "--dry-run") {
-      dry_run = true;
+      options.dry_run = true;
     } else if (arguments[index] == "--verbose") {
-      verbose = true;
+      options.verbose = true;
     } else if (arguments[index] == "--no-tags") {
       scope.include_tags = false;
     } else if (arguments[index] == "--replace-checkout") {
-      replace_checkout = true;
+      options.replace_checkout = true;
     } else if (!arguments[index].empty() && arguments[index].front() != '-' && !repository_path.has_value()) {
       repository_path = ckgit::pathFromUtf8(arguments[index]);
     } else {
@@ -1841,18 +1448,20 @@ int publishCommand(const std::vector<std::string>& arguments) {
   }
   const auto config = loadConfiguredClient(resolveConfigPath(config_path));
   const auto path = repository_path.value_or(".");
+  const HistoryInspection inspection;
+  const ServerAttempt attempt;
   try {
     // Preserve errors for broken repositories and Git environment overrides;
     // folder discovery is only for paths outside a repository context.
     if (std::getenv("GIT_DIR") == nullptr && std::getenv("GIT_WORK_TREE") == nullptr &&
         !ckgit::hasRepositoryContext(path)) {
-      if (requested_name.has_value() || replace_checkout) {
+      if (requested_name.has_value() || options.replace_checkout) {
         std::cerr << "ckgit: --name and --replace-checkout require a single repository\n";
         return kUsage;
       }
-      return publishFolder(config, path, scope, confirmed, dry_run, verbose);
+      return publishFolder(config, path, options);
     }
-    const auto audit = ckgit::inspectRepository(path);
+    const auto audit = ckgit::inspectRepository(path, config.remote_name);
     bool invalid = false;
     const auto paired = pairedProjectForAudit(audit, config, &invalid);
     if (invalid) {
@@ -1865,7 +1474,7 @@ int publishCommand(const std::vector<std::string>& arguments) {
       return kUsage;
     }
     const auto project = paired.value_or(requested_name.value_or(ckgit::pathToUtf8(audit.path.filename())));
-    return publishRepository(config, audit, project, scope, confirmed && !dry_run, replace_checkout, false, verbose);
+    return publishRepository(config, audit, project, options);
   } catch (const std::exception& error) {
     std::cerr << "ckgit: cannot publish: " << error.what() << "\n";
     return 1;
@@ -1896,34 +1505,39 @@ std::string reportedPathForRegistration(const ckgit::RepositoryAudit& audit,
                                   : ckgit::pathToUtf8(audit.path.filename());
 }
 
-bool registerRemoteCheckout(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
-                            std::string_view project, std::string* failure_reason, bool replace) {
+std::string registrationConflictText(const std::string& project) {
+  return "this host already registered a different checkout for " + project +
+         "; use --replace-checkout to make this one the main checkout";
+}
+
+// Records the main checkout privately, unless it already is.
+void rememberMainCheckout(const ckgit::ClientConfig& config, const std::string& project, const std::filesystem::path& path) {
+  const auto file = canonicalSelectionPath(config);
+  const auto local = ckgit::loadCanonicalCheckouts(file);
+  const auto selected = local.find(project);
+  if (selected != local.end() && ckgit::pathToUtf8(selected->second) == ckgit::pathToUtf8(path)) return;
   try {
-    if (!ensureMainCheckout(config, std::string(project), audit, replace, {})) {
-      *failure_reason = "another private main checkout is selected; use --replace-checkout to select this folder";
+    ckgit::saveCanonicalCheckout(file, project, path);
+  } catch (const std::exception& error) {
+    throw std::runtime_error("server registration succeeded, but the private local inventory could not be saved: " +
+                             std::string(error.what()) + "; retry the same command to finish management");
+  }
+}
+
+bool registerRemoteCheckout(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
+                            const std::string& project, std::string* failure_reason, bool replace) {
+  try {
+    if (const auto conflict = mainCheckoutConflict(config, project, audit, replace, {})) {
+      *failure_reason = *conflict;
       return false;
     }
-    const std::string encoded_path = ckgit::encodeCheckoutPath(reportedPathForRegistration(audit, config));
-    const auto result = controlRpc(config, replace ? "replace-checkout" : "register",
-                                   {std::string(project), encoded_path});
-    if (result.exit_code == 0 && !result.timed_out && !result.output_truncated &&
-        result.output == "ok registered\n") {
-      try {
-        ckgit::saveCanonicalCheckout(canonicalSelectionPath(config), project, audit.path);
-      } catch (const std::exception& error) {
-        *failure_reason = "server registration succeeded, but the private local inventory could not be saved: " +
-                          std::string(error.what()) + "; retry the same command to finish management";
-        return false;
-      }
-      return true;
-    }
-    if (result.output.rfind("error conflict", 0) == 0) {
-      *failure_reason = "this host already registered a different checkout for " + std::string(project) +
-                        "; use --replace-checkout to make this one the main checkout";
-      return false;
-    }
-    *failure_reason = "remote checkout registration was rejected (" +
-                      describeProcessFailure(result, kControlTimeout) + ")";
+    static_cast<void>(checkedControlReply(config, replace ? "replace-checkout" : "register",
+                                          {project, ckgit::encodeCheckoutPath(reportedPathForRegistration(audit, config))},
+                                          "register this checkout"));
+    rememberMainCheckout(config, project, audit.path);
+    return true;
+  } catch (const ControlReplyError& error) {
+    *failure_reason = error.code() == "conflict" ? registrationConflictText(project) : error.what();
   } catch (const std::exception& error) {
     *failure_reason = error.what();
   }
@@ -1967,7 +1581,8 @@ int registerCommand(const std::vector<std::string>& arguments) {
   if (!project.has_value()) {
     std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": "
               << (invalid_remote ? "configured remote has an unrecognized or ambiguous URL"
-                                 : "registration requires an exactly matched configured remote") << "\n";
+                                 : "registration requires an exactly matched configured remote; ckgit link NAME pairs this "
+                                   "folder with a project on the server, ckgit publish creates a new one") << "\n";
     return 1;
   }
   std::string failure_reason;
@@ -1977,265 +1592,6 @@ int registerCommand(const std::vector<std::string>& arguments) {
   }
   std::cout << "Registered " << *project << " from " << reportedPathForRegistration(audit, config) << "\n";
   return 0;
-}
-
-int syncOne(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, bool dry_run,
-            bool replace_checkout = false, bool verbose = false,
-            const std::map<std::string, std::filesystem::path>* known_registered = nullptr) {
-  bool invalid_remote = false;
-  const auto project = pairedProjectForAudit(audit, config, &invalid_remote);
-  if (!project.has_value()) {
-    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": "
-              << (invalid_remote ? "configured remote has an unrecognized or ambiguous URL"
-                                 : "sync requires an exactly matched configured remote") << "\n";
-    return 1;
-  }
-  const auto registered = known_registered != nullptr ? *known_registered : registeredCheckoutsOrWarn(config);
-  try {
-    const auto plan = planPublish(audit, config, *project, PushScope{});
-    printTransferPlan(config, audit, *project, plan, false, {}, replace_checkout, verbose, registered);
-  } catch (const std::exception& error) {
-    std::cerr << "ckgit: " << *project << ": could not prepare upload plan: " << error.what() << "\n";
-    return kPartial;
-  }
-  if (!ensureMainCheckout(config, *project, audit, replace_checkout, registered)) {
-    return 1;
-  }
-  const TransferSshGuard ssh_guard(audit.path);
-  const auto preflight_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, true),
-                                                  kTransferTimeout, kTransferOutputLimit);
-  if (preflight_result.exit_code != 0 || preflight_result.timed_out || preflight_result.output_truncated) {
-    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path)
-              << ": sync preflight rejected a non-destructive atomic update ("
-              << describeProcessFailure(preflight_result, kTransferTimeout) << ")\n";
-    return kPartial;
-  }
-  std::cout << "  Git preflight: ref updates permitted without force; server hooks run on upload.\n";
-  if (dry_run) {
-    std::cout << "Preview only for " << ckgit::pathToUtf8(audit.path) << "; no refs or checkout management changed.\n";
-    return 0;
-  }
-  std::string registration_failure;
-  if (!registerRemoteCheckout(audit, config, *project, &registration_failure, replace_checkout)) {
-    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path)
-              << ": checkout registration failed; no refs were pushed: " << registration_failure << "\n";
-    return kPartial;
-  }
-  const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false), transferOptions());
-  if (push_result.exit_code != 0 || push_result.timed_out) {
-    std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": sync push failed after preflight ("
-              << describeProcessFailure(push_result, kTransferTimeout)
-              << "); no fallback force push was attempted\n";
-    return kPartial;
-  }
-  std::cout << "Synced " << ckgit::pathToUtf8(audit.path) << " (uploaded committed changes; no download)\n";
-  return 0;
-}
-
-// Ordinary sync uploads exactly the effective managed set also shown by
-// status and checkout list. Privacy only changes the report sent to the server.
-int syncRegistered(const ckgit::ClientConfig& config, bool dry_run, bool verbose) {
-  const auto inventory = managedInventory(config);
-  printManagedScope(inventory, config);
-  bool partial = inventory.attention;
-  std::size_t succeeded = 0;
-  std::size_t skipped = 0;
-  for (const auto& [project, checkout] : inventory.projects) {
-    if (!checkout.audit.has_value()) {
-      printUnavailableCheckout(project, checkout);
-      ++skipped;
-      continue;
-    }
-    if (syncOne(*checkout.audit, config, dry_run, false, verbose, &inventory.reported) != 0) {
-      partial = true;
-    } else {
-      ++succeeded;
-    }
-  }
-  std::cout << (dry_run ? "Would upload " : "Uploaded ") << succeeded << " of " << inventory.projects.size()
-            << " managed project(s); " << skipped << " unavailable.\n";
-  return partial ? kPartial : 0;
-}
-
-int syncCommand(const std::vector<std::string>& arguments) {
-  std::optional<std::filesystem::path> config_path;
-  std::optional<std::filesystem::path> repository_path;
-  bool dry_run = false;
-  bool verbose = false;
-  bool scan = false;
-  bool replace_checkout = false;
-  bool json = false;
-  for (std::size_t index = 0; index < arguments.size(); ++index) {
-    if ((arguments[index] == "--config" || arguments[index] == "--repo") && index + 1 < arguments.size()) {
-      const std::string value = arguments[++index];
-      if (arguments[index - 1] == "--config") {
-        config_path = ckgit::pathFromUtf8(value);
-      } else {
-        repository_path = ckgit::pathFromUtf8(value);
-      }
-    } else if (arguments[index] == "--dry-run") {
-      dry_run = true;
-    } else if (arguments[index] == "--verbose") {
-      verbose = true;
-    } else if (arguments[index] == "--scan") {
-      scan = true;
-    } else if (arguments[index] == "--replace-checkout") {
-      replace_checkout = true;
-    } else if (arguments[index] == "--json") {
-      json = true;
-    } else {
-      std::cerr << "ckgit: invalid sync option; see ckgit sync --help\n";
-      return kUsage;
-    }
-  }
-  if (scan && repository_path.has_value()) {
-    std::cerr << "ckgit: --scan and --repo are mutually exclusive\n";
-    return kUsage;
-  }
-  if (replace_checkout && !repository_path.has_value()) {
-    std::cerr << "ckgit: --replace-checkout needs --repo PATH to name the new main checkout\n";
-    return kUsage;
-  }
-  if (json && !dry_run) {
-    std::cerr << "ckgit: --json on sync requires --dry-run\n";
-    return kUsage;
-  }
-  const auto config = loadConfiguredClient(resolveConfigPath(config_path));
-  if (json) {
-    struct SyncJsonItem {
-      std::string project;
-      std::string path;
-      std::string state;
-      bool ready = false;
-      std::size_t equal = 0, local_only = 0, server_only = 0, mismatched = 0;
-      std::string problem;
-    };
-    std::vector<SyncJsonItem> items;
-    bool partial = false;
-    const auto inspectAndAdd = [&](const std::string& fallback_name, const ckgit::RepositoryAudit& audit) {
-      const PairedStatus st = collectPairedStatus(audit, config);
-      const bool ready = (st.state == PairedStatus::State::kInSync || st.state == PairedStatus::State::kUnpublished);
-      if (!ready) partial = true;
-      items.push_back({st.project.empty() ? fallback_name : st.project, ckgit::pathToUtf8(audit.path),
-                       pairedStateName(st.state), ready, st.equal, st.local_only, st.server_only, st.mismatched,
-                       st.problem});
-    };
-    const char* scope = repository_path.has_value() ? "repo" : (scan ? "scan" : "managed");
-    if (repository_path.has_value()) {
-      try {
-        const auto audit = ckgit::inspectRepository(*repository_path);
-        inspectAndAdd(ckgit::pathToUtf8(audit.path.filename()), audit);
-      } catch (const std::exception& error) {
-        partial = true;
-        items.push_back({ckgit::pathToUtf8(repository_path->filename()), ckgit::pathToUtf8(*repository_path),
-                         "unavailable", false, 0, 0, 0, 0, error.what()});
-      }
-    } else if (!scan) {
-      const auto inventory = managedInventory(config);
-      if (inventory.attention) partial = true;
-      for (const auto& [project, checkout] : inventory.projects) {
-        if (!checkout.audit.has_value()) {
-          partial = true;
-          items.push_back({project, ckgit::pathToUtf8(checkout.path), "missing", false, 0, 0, 0, 0, checkout.problem});
-        } else {
-          inspectAndAdd(project, *checkout.audit);
-        }
-      }
-    } else {
-      const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
-      if (!discovery.warnings.empty()) partial = true;
-      for (const auto& p : discovery.repositories) {
-        try {
-          const auto audit = ckgit::inspectDiscoveredRepository(p);
-          inspectAndAdd(ckgit::pathToUtf8(audit.path.filename()), audit);
-        } catch (const std::exception& error) {
-          partial = true;
-          items.push_back({ckgit::pathToUtf8(p.filename()), ckgit::pathToUtf8(p), "unavailable", false, 0, 0, 0, 0, error.what()});
-        }
-      }
-    }
-    std::cout << "{\"schema_version\":1,\"dry_run\":true,\"scope\":\"" << scope
-              << "\",\"server\":\"" << jsonEscape(config.server)
-              << "\",\"partial\":" << (partial ? "true" : "false") << ",\"projects\":[";
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      if (i) std::cout << ",";
-      const auto& it = items[i];
-      std::cout << "{\"project\":\"" << jsonEscape(it.project)
-                << "\",\"path\":\"" << jsonEscape(it.path)
-                << "\",\"state\":\"" << jsonEscape(it.state)
-                << "\",\"ready\":" << (it.ready ? "true" : "false")
-                << ",\"equal\":" << it.equal
-                << ",\"local_only\":" << it.local_only
-                << ",\"server_only\":" << it.server_only
-                << ",\"mismatched\":" << it.mismatched
-                << ",\"problem\":\"" << jsonEscape(it.problem) << "\"}";
-    }
-    std::cout << "]}\n";
-    return partial ? kPartial : 0;
-  }
-  std::optional<ckgit::SyncLock> lock;
-  if (!dry_run) {
-    lock = acquireSyncLock(config, "sync");
-    if (!lock.has_value()) {
-      return kBusy;
-    }
-  }
-  std::vector<ckgit::RepositoryAudit> audits;
-  bool partial = false;
-  if (repository_path.has_value()) {
-    // Explicit selection names the source but does not replace a different
-    // main checkout unless --replace-checkout was supplied.
-    try {
-      audits.push_back(ckgit::inspectRepository(*repository_path));
-    } catch (const std::exception& error) {
-      std::cerr << "ckgit: cannot inspect repository to sync: " << error.what() << "\n";
-      return 1;
-    }
-    std::cout << "Scope: requested repository on " << config.display_name << " → " << config.server << "\n";
-    return syncOne(audits.front(), config, dry_run, replace_checkout, verbose);
-
-  }
-  if (!scan) {
-    return syncRegistered(config, dry_run, verbose);
-  } else {
-    std::cout << "Scope: discovered paired repositories under configured scan roots on " << config.display_name
-              << " → " << config.server << "\n";
-    const auto discovery = ckgit::discoverWorkingTrees(config.scan_roots, config.exclusions);
-    for (const auto& warning : discovery.warnings) {
-      std::cerr << "warning: " << warning << "\n";
-      partial = true;
-    }
-    for (const auto& path : discovery.repositories) {
-      try {
-        audits.push_back(ckgit::inspectDiscoveredRepository(path));
-      } catch (const std::exception& error) {
-        std::cerr << "warning: " << ckgit::pathToUtf8(path) << ": " << error.what() << "\n";
-        partial = true;
-      }
-    }
-  }
-  const auto inventory = managedInventory(config);
-  auto selections = ckgit::loadCanonicalCheckouts(canonicalSelectionPath(config));
-  for (const auto& [project, checkout] : inventory.projects) {
-    // A legacy absolute registration is the same effective main selected by
-    // ordinary sync. Basename records remain unresolved until explicit discovery.
-    if (checkout.path.is_absolute()) {
-      selections.try_emplace(project, checkout.path);
-    }
-  }
-  partial = partial || !inventory.server_available;
-  const auto groups = groupPairedCheckouts(audits, config, &partial);
-  for (const auto& [project, checkouts] : groups) {
-    std::string reason;
-    const auto* chosen = chooseAutomaticCheckout(project, checkouts, selections, &reason);
-    if (chosen == nullptr) {
-      std::cerr << "ckgit: " << project << ": " << reason << "\n";
-      partial = true;
-      continue;
-    }
-    partial = syncOne(*chosen, config, dry_run, false, verbose, &inventory.reported) != 0 || partial;
-  }
-  return partial ? kPartial : 0;
 }
 
 int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::string>& only_project, bool scan,
@@ -2255,8 +1611,8 @@ int checkoutList(const ckgit::ClientConfig& config, const std::optional<std::str
       continue;
     }
     ++listed;
-    const auto report = inventory.reported.find(project);
-    const std::string reported_str = report != inventory.reported.end() ? ckgit::pathToUtf8(report->second) : std::string{};
+    const auto report = inventory.server.registered.find(project);
+    const std::string reported_str = report != inventory.server.registered.end() ? ckgit::pathToUtf8(report->second) : std::string{};
     if (!checkout.audit.has_value()) {
       if (json) json_checkouts.push_back({project, ckgit::pathToUtf8(checkout.path), reported_str, checkout.problem, false, checkout.legacy});
       else printUnavailableCheckout(project, checkout);
@@ -3400,12 +2756,15 @@ int releaseDownloadCommand(const std::vector<std::string>& arguments) {
   return 0;
 }
 
+#include "versions.inc"
 #include "discovery.inc"
 #include "setup_doctor.inc"
 #include "incoming.inc"
+#include "link.inc"
 #include "ci.inc"
 #include "default_branch.inc"
 #include "open.inc"
+#include "completion.inc"
 
 // `ckgit version`: the local build plus the versions running on the server, so
 // the operator sees all four suite versions at once and can spot a service left
@@ -3441,6 +2800,7 @@ int versionCommand(const std::vector<std::string>& arguments) {
   }
   std::cout << "server " << config->server << ":\n";
   const std::string& body = result.output;
+  std::string advice;
   for (std::size_t pos = kHeader.size(); pos < body.size();) {
     const std::size_t eol = body.find('\n', pos);
     const std::string line = body.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
@@ -3461,8 +2821,82 @@ int versionCommand(const std::vector<std::string>& arguments) {
     if (label.size() < 18) label.append(18 - label.size(), ' ');
     std::cout << "  " << label << (version.empty() ? "unknown" : version)
               << (status.empty() || status == "running" ? "" : "  (" + status + ")") << "\n";
+    if (name == "ck-git-hostingd") advice = versionAdvice(version);
   }
+  if (!advice.empty()) std::cout << "note: " << advice << "\n";
   return 0;
+}
+
+int runCommand(const std::string& command, const std::vector<std::string>& arguments) {
+  if (command == "__complete") return completeCommand(arguments);
+  if (command == "setup") return setupCommand(arguments);
+  if (command == "doctor") return doctorCommand(arguments);
+  if (command == "projects") return projectsCommand(arguments);
+  if (command == "fetch") return fetchCommand(arguments);
+  if (command == "update") return updateCommand(arguments);
+  if (command == "scan") {
+    return scan(arguments);
+  }
+  if (command == "config") {
+    return configCommand(arguments);
+  }
+  if (command == "status") {
+    return statusCommand(arguments);
+  }
+  if (command == "branches") {
+    return branchesCommand(arguments);
+  }
+  if (command == "clone") {
+    return cloneEntryCommand(arguments);
+  }
+  if (command == "create") {
+    return createCommand(arguments);
+  }
+  if (command == "publish") {
+    return publishCommand(arguments);
+  }
+  if (command == "link") {
+    return linkCommand(arguments);
+  }
+  if (command == "register") {
+    return registerCommand(arguments);
+  }
+  if (command == "sync") {
+    return syncCommand(arguments);
+  }
+  if (command == "checkout") {
+    if (!arguments.empty() && arguments.front() == "forget") {
+      return forgetCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
+    }
+    return checkoutCommand(arguments);
+  }
+  if (command == "web") {
+    return webCommand(arguments);
+  }
+  if (command == "open") {
+    return openCommand(arguments);
+  }
+  if (command == "release") {
+    if (!arguments.empty() && arguments.front() == "list") {
+      return releaseListCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
+    }
+    if (!arguments.empty() && arguments.front() == "download") {
+      return releaseDownloadCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
+    }
+    printUsage(std::cerr);
+    return kUsage;
+  }
+  if (command == "ci") {
+    return ciCommand(arguments);
+  }
+  if (command == "default-branch") {
+    return defaultBranchCommand(arguments);
+  }
+  if (command == "version") {
+    return versionCommand(arguments);
+  }
+  printUsage(std::cerr);
+  return kUsage;
 }
 
 }  // namespace
@@ -3500,71 +2934,9 @@ int main(int argc, char* argv[]) {
     }
     const auto& command = invocation.command;
     const auto& arguments = invocation.arguments;
-    if (command == "setup") return setupCommand(arguments);
-    if (command == "doctor") return doctorCommand(arguments);
-    if (command == "projects") return projectsCommand(arguments);
-    if (command == "fetch") return fetchCommand(arguments);
-    if (command == "update") return updateCommand(arguments);
-    if (command == "scan") {
-      return scan(arguments);
-    }
-    if (command == "config") {
-      return configCommand(arguments);
-    }
-    if (command == "status") {
-      return statusCommand(arguments);
-    }
-    if (command == "branches") {
-      return branchesCommand(arguments);
-    }
-    if (command == "clone") {
-      return cloneEntryCommand(arguments);
-    }
-    if (command == "create") {
-      return createCommand(arguments);
-    }
-    if (command == "publish") {
-      return publishCommand(arguments);
-    }
-    if (command == "register") {
-      return registerCommand(arguments);
-    }
-    if (command == "sync") {
-      return syncCommand(arguments);
-    }
-    if (command == "checkout") {
-      if (!arguments.empty() && arguments.front() == "forget") {
-        return forgetCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
-      }
-      return checkoutCommand(arguments);
-    }
-    if (command == "web") {
-      return webCommand(arguments);
-    }
-    if (command == "open") {
-      return openCommand(arguments);
-    }
-    if (command == "release") {
-      if (!arguments.empty() && arguments.front() == "list") {
-        return releaseListCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
-      }
-      if (!arguments.empty() && arguments.front() == "download") {
-        return releaseDownloadCommand(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
-      }
-      printUsage(std::cerr);
-      return kUsage;
-    }
-    if (command == "ci") {
-      return ciCommand(arguments);
-    }
-    if (command == "default-branch") {
-      return defaultBranchCommand(arguments);
-    }
-    if (command == "version") {
-      return versionCommand(arguments);
-    }
-    printUsage(std::cerr);
-    return kUsage;
+    const int status = runCommand(command, arguments);
+    mentionOutdatedClient(command, arguments);
+    return status;
   } catch (const std::exception& error) {
     std::cerr << "ckgit: " << error.what() << "\n";
     return 1;

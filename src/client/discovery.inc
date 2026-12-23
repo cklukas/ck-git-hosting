@@ -147,7 +147,7 @@ int cloneEntryCommand(const std::vector<std::string>& arguments) {
     const auto status = std::filesystem::symlink_status(parent / name, error);
     if ((!error && status.type() != std::filesystem::file_type::not_found) ||
         (error && error != std::errc::no_such_file_or_directory)) {
-      std::cout << "  Skip " << name << ": destination exists or is unavailable; use register for an existing paired checkout.\n";
+      std::cout << "  Skip " << name << ": destination exists or is unavailable; ckgit link pairs an existing clone with the project.\n";
       attention = true; ++skipped; continue;
     }
     std::cout << "  Clone " << name << " -> " << ckgit::pathToUtf8(parent / name) << '\n';
@@ -209,9 +209,10 @@ int forgetCommand(const std::vector<std::string>& arguments) {
   if (dry_run || !confirmManagementPlan(yes, "Stop managing this checkout?")) return 0;
   // Remove the remote report first: a failed connection must not leave a
   // legacy registration that could silently rediscover the forgotten checkout.
-  const auto result = controlRpc(config, "forget-checkout", {project});
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated || result.output != "ok forgotten\n") {
-    std::cerr << "ckgit: could not forget server registration; local selection retained. Retry when connected.\n";
+  try {
+    static_cast<void>(checkedControlReply(config, "forget-checkout", {project}, "forget the registration"));
+  } catch (const std::exception& failure) {
+    std::cerr << "ckgit: could not forget server registration; local selection retained: " << failure.what() << "\n";
     return 1;
   }
   ckgit::forgetCanonicalCheckout(canonicalSelectionPath(config), project);

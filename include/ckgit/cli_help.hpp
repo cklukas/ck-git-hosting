@@ -24,6 +24,24 @@ struct CliInvocation {
 
 CliInvocation prepareClientInvocation(const std::vector<std::string>& arguments);
 
+// The names a shell asks for while the user types: which kind belongs at the
+// cursor, and what was already typed that narrows it. Unlike the rest of the
+// command line these come from the device and the server, so the generated
+// completion scripts ask for them with
+// `ckgit __complete [--prefix=TYPED] [WORD ...]`, WORDs being the complete
+// words between `ckgit` and the cursor. Incomplete and invalid lines are normal
+// here and never an error: they have kind kNone.
+struct CompletionRequest {
+  enum class Kind { kNone, kProjects, kBranches, kRuns, kJobs };
+  Kind kind{Kind::kNone};
+  std::string prefix;
+  std::optional<std::string> config_path;
+  std::optional<std::string> project;
+  std::optional<std::string> repository;
+  std::optional<std::string> run;
+};
+CompletionRequest completionRequest(const std::vector<std::string>& arguments);
+
 // Empty command_path selects the global page. Unknown paths are rejected by
 // prepareClientInvocation rather than being passed here.
 std::string clientHelp(const std::vector<std::string>& command_path = {});

@@ -4,7 +4,6 @@
 // Included inside main.cpp's anonymous namespace, after the shared client
 // helpers. Incoming transfers deliberately bypass configured fetch refspecs:
 // those may write local branches or prune tags, neither of which is authorized.
-constexpr std::chrono::seconds kIncomingInspectionTimeout{120};
 
 struct IncomingOptions {
   std::optional<std::filesystem::path> config_path;
@@ -17,365 +16,506 @@ struct IncomingOptions {
   bool verbose{false};
 };
 
-// Git status may otherwise rewrite the index even during a preview. Virtual
-// replacement history must not turn divergent stored commits into an apparent
-// fast-forward. These settings also cover the shared repository audit.
-class IncomingGitEnvironment {
- public:
-  IncomingGitEnvironment() {
-    try {
-      set("GIT_OPTIONAL_LOCKS", "0");
-      set("GIT_NO_REPLACE_OBJECTS", "1");
-      set("GIT_GRAFT_FILE", "/dev/null");
-      // Git warns even about an empty explicitly selected graft file. Shared
-      // audits capture stderr together with porcelain output, so suppress this
-      // notice for every Git child, without discarding existing config pairs.
-      unsigned count = 0;
-      const auto configured = getEnvUtf8("GIT_CONFIG_COUNT");
-      if (configured.has_value() && !configured->empty()) {
-        const std::string& value = *configured;
-        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
-        if (error != std::errc{} || end != value.data() + value.size() || count > 10000) {
-          throw std::runtime_error("invalid GIT_CONFIG_COUNT; inspect the Git environment before retrying");
-        }
-      }
-      set("GIT_CONFIG_KEY_" + std::to_string(count), "advice.graftFileDeprecated");
-      set("GIT_CONFIG_VALUE_" + std::to_string(count), "false");
-      set("GIT_CONFIG_COUNT", std::to_string(count + 1));
-    } catch (...) {
-      restore();
-      throw;
-    }
-  }
-  ~IncomingGitEnvironment() { restore(); }
- private:
-  void set(const std::string& name, const std::string& value) {
-    environment_.emplace_back(name, getEnvUtf8(name.c_str()));
-    if (setenv(name.c_str(), value.c_str(), 1) != 0) throw std::runtime_error("could not configure safe Git inspection");
-  }
-  void restore() const {
-    for (auto entry = environment_.rbegin(); entry != environment_.rend(); ++entry) {
-      if (entry->second.has_value()) setenv(entry->first.c_str(), entry->second->c_str(), 1);
-      else unsetenv(entry->first.c_str());
-    }
-  }
-  std::vector<std::pair<std::string, std::optional<std::string>>> environment_;
-};
-
-ckgit::ProcessResult incomingGit(const std::filesystem::path& path,
-                                 std::initializer_list<std::string> arguments) {
-  std::vector<std::string> command{"git", "--no-optional-locks", "-C", ckgit::pathToUtf8(path)};
-  command.insert(command.end(), arguments.begin(), arguments.end());
-  return ckgit::runProcess(command, kIncomingInspectionTimeout, kTransferOutputLimit);
-}
-
-std::string incomingOutput(const ckgit::ProcessResult& result, std::string_view operation) {
-  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-    throw std::runtime_error(std::string(operation) + " (" +
-                             describeProcessFailure(result, kIncomingInspectionTimeout) + ")");
-  }
-  auto output = result.output;
-  while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) {
-    output.pop_back();
-  }
-  return output;
-}
-
 // Retain directory handles across the network transfer. Comparing their device
 // and inode catches a moved/replaced checkout, including a replaced .git folder
 // at the same spelling. Re-auditing also checks the selected project and HEAD.
 class IncomingIdentity {
  public:
-  explicit IncomingIdentity(const ckgit::RepositoryAudit& audit) : path_(audit.path) {
-    git_path_ = ckgit::pathFromUtf8(incomingOutput(incomingGit(path_, {"rev-parse", "--absolute-git-dir"}),
-                               "could not locate checkout metadata"));
-    common_path_ = ckgit::pathFromUtf8(incomingOutput(incomingGit(path_, {"rev-parse", "--git-common-dir"}),
-                                  "could not locate shared checkout metadata"));
-    if (common_path_.is_relative()) common_path_ = path_ / common_path_;
-    common_path_ = std::filesystem::canonical(common_path_);
-    root_identity_ = std::make_unique<ckgit::DirectoryIdentity>(path_);
-    git_identity_ = std::make_unique<ckgit::DirectoryIdentity>(git_path_);
-    common_identity_ = std::make_unique<ckgit::DirectoryIdentity>(common_path_);
-  }
+  explicit IncomingIdentity(const ckgit::RepositoryAudit& audit)
+      : path_(audit.path), git_path_(audit.git_directory), common_path_(audit.common_directory), root_identity_(path_),
+        git_identity_(git_path_), common_identity_(common_path_) {}
   IncomingIdentity(const IncomingIdentity&) = delete;
   IncomingIdentity& operator=(const IncomingIdentity&) = delete;
 
-  void verify() const {
-    auto common = ckgit::pathFromUtf8(incomingOutput(incomingGit(path_, {"rev-parse", "--git-common-dir"}),
-                                                       "could not recheck shared checkout metadata"));
-    if (common.is_relative()) common = path_ / common;
-    if (!root_identity_->matches(path_) || !git_identity_->matches(git_path_) || !common_identity_->matches(common_path_) ||
-        std::filesystem::canonical(common) != common_path_ ||
-        incomingOutput(incomingGit(path_, {"rev-parse", "--absolute-git-dir"}),
-                       "could not recheck checkout metadata") != ckgit::pathToUtf8(git_path_)) {
+  // Inspects the checkout again, and only returns if it is still this one and
+  // still paired with the project.
+  ckgit::RepositoryAudit recheck(const ckgit::ClientConfig& config, const std::string& project) const {
+    auto audit = ckgit::inspectDiscoveredRepository(path_, config.remote_name);
+    if (!root_identity_.matches(path_) || !git_identity_.matches(git_path_) || !common_identity_.matches(common_path_) ||
+        audit.git_directory != git_path_ || audit.common_directory != common_path_) {
       throw std::runtime_error("checkout identity changed during the operation; inspect its location and retry");
     }
+    bool invalid = false;
+    const auto paired = pairedProjectForAudit(audit, config, &invalid);
+    if (invalid || !paired.has_value() || *paired != project) {
+      throw std::runtime_error("checkout is not paired with " + project + " on " + config.server +
+                               "; inspect remote " + config.remote_name + " before retrying");
+    }
+    return audit;
   }
 
  private:
   std::filesystem::path path_;
   std::filesystem::path git_path_;
   std::filesystem::path common_path_;
-  std::unique_ptr<ckgit::DirectoryIdentity> root_identity_, git_identity_, common_identity_;
+  ckgit::DirectoryIdentity root_identity_, git_identity_, common_identity_;
 };
 
-void requireIncomingPairing(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
-                            const std::string& project) {
-  bool invalid = false;
-  const auto paired = pairedProjectForAudit(audit, config, &invalid);
-  if (invalid || !paired.has_value() || *paired != project) {
-    throw std::runtime_error("checkout is not paired with " + project + " on " + config.server +
-                             "; inspect remote " + config.remote_name + " before retrying");
+// The files that make a working tree dirty, named for a message.
+std::string describeDirtyFiles(const ckgit::RepositoryAudit& audit) {
+  constexpr std::size_t kNamed = 5;
+  const auto output = inspectionOutput(
+      inspectGit(audit.path, {"status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"}),
+      "could not list the changed files");
+  std::vector<std::string> names;
+  for (std::size_t start = 0; start < output.size();) {
+    const auto end = std::min(output.find('\0', start), output.size());
+    if (end - start > 3) {
+      const bool untracked = output.compare(start, 2, "??") == 0;
+      names.push_back(ckgit::pathToUtf8(ckgit::pathFromUtf8(output.substr(start + 3, end - start - 3))) +
+                      (untracked ? " (untracked)" : ""));
+    }
+    start = end + 1;
   }
+  std::string text;
+  for (std::size_t index = 0; index < std::min(names.size(), kNamed); ++index) text += (index == 0 ? "" : ", ") + names[index];
+  if (names.size() > kNamed) text += ", and " + std::to_string(names.size() - kNamed) + " more";
+  for (auto& character : text) {
+    if (static_cast<unsigned char>(character) < 0x20 || character == 0x7f) character = '?';
+  }
+  return text;
 }
 
-std::string incomingHead(const ckgit::RepositoryAudit& audit) {
-  return incomingOutput(incomingGit(audit.path, {"rev-parse", "--verify", "HEAD^{commit}"}),
-                        "current branch has no commit; use ckgit clone for a new checkout");
+// Why ancestry computed in this checkout cannot be trusted, if so.
+std::optional<std::string> alteredHistory(const ckgit::RepositoryAudit& audit) {
+  const auto grafts = audit.common_directory / "info" / "grafts";
+  std::error_code error;
+  if (!std::filesystem::exists(grafts, error) && !error) return std::nullopt;
+  if (error || std::filesystem::file_size(grafts, error) != 0 || error) {
+    return "legacy Git grafts alter this checkout's history; inspect and remove them yourself before updating";
+  }
+  return std::nullopt;
 }
 
-void requireUpdateReady(const ckgit::RepositoryAudit& audit) {
+// Why the checked-out branch cannot be moved right now, if so. Moving it
+// changes working files, so it needs a branch and a clean tree.
+std::optional<std::string> currentBranchBlocker(const ckgit::RepositoryAudit& audit) {
+  if (!audit.work.operation.empty()) {
+    return ckgit::describeOperation(audit.work.operation) +
+           " is in progress; finish or abort it yourself before updating";
+  }
   if (audit.detached_head || audit.current_branch.empty()) {
-    throw std::runtime_error("detached HEAD; switch to the local branch you want to update, then retry");
+    return "detached HEAD; switch to the local branch you want to update, then retry";
   }
   if (audit.changed_entries != 0 || audit.changed_entries_truncated) {
-    throw std::runtime_error("working tree is not clean; commit or stash tracked, staged, and untracked changes "
-                             "yourself before updating (ckgit does not stash files)");
+    return "working tree is not clean: " + describeDirtyFiles(audit) +
+           "; commit or stash tracked, staged, and untracked changes yourself before updating "
+           "(ckgit does not stash files)";
   }
-  for (const auto* marker : {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"}) {
-    const auto path = incomingOutput(incomingGit(audit.path, {"rev-parse", "--git-path", marker}),
-                                     "could not inspect an in-progress Git operation");
-    std::filesystem::path resolved(path);
-    if (resolved.is_relative()) resolved = audit.path / resolved;
-    std::error_code error;
-    const bool exists = std::filesystem::exists(resolved, error);
-    if (error || exists) {
-      throw std::runtime_error("a Git operation is in progress or cannot be inspected; finish or abort it yourself before updating");
-    }
-  }
-  const auto common_path = incomingOutput(incomingGit(audit.path, {"rev-parse", "--git-common-dir"}),
-                                          "could not inspect legacy grafted history");
-  std::filesystem::path grafts = std::filesystem::path(common_path) / "info/grafts";
-  if (grafts.is_relative()) grafts = audit.path / grafts;
-  std::error_code graft_error;
-  const bool has_grafts = std::filesystem::exists(grafts, graft_error);
-  if (graft_error || (has_grafts && std::filesystem::file_size(grafts, graft_error) != 0) || graft_error) {
-    throw std::runtime_error("legacy Git grafts alter this checkout's history; inspect and remove them yourself before updating");
-  }
-}
-
-bool incomingAncestor(const std::filesystem::path& path, const std::string& ancestor, const std::string& descendant) {
-  const auto result = incomingGit(path, {"merge-base", "--is-ancestor", ancestor, descendant});
-  if (!result.timed_out && !result.output_truncated && (result.exit_code == 0 || result.exit_code == 1)) {
-    return result.exit_code == 0;
-  }
-  throw std::runtime_error("could not verify commit ancestry; inspect local history before updating (" +
-                           describeProcessFailure(result, kIncomingInspectionTimeout) + ")");
+  return std::nullopt;
 }
 
 struct IncomingRef {
   std::string source;
   std::string destination;
   std::string object_id;
+  std::string previous;  // what the destination names before the transfer
 };
 
-std::vector<IncomingRef> incomingRefs(const std::vector<ckgit::RefTip>& hosted,
-                                     const ckgit::ClientConfig& config, const IncomingOptions& options) {
-  std::vector<IncomingRef> selected;
-  std::set<std::string> found_branches;
+// One checkout's download, decided before anything is transferred.
+struct IncomingPlan {
+  std::string project;
+  std::optional<ckgit::RepositoryAudit> audit;
+  std::vector<IncomingRef> transfer;
+  // update: local branches the server has newer commits for, and those that
+  // are ahead of the server. The checked-out branch comes first.
+  std::vector<ComparedRef> candidates;
+  std::vector<std::string> ahead;
+  std::size_t equal{0};
+  std::vector<std::string> attention;  // each needs the user; none stops the others
+};
+
+bool isSymbolicDestination(const ckgit::RepositoryAudit& audit, const std::string& destination) {
+  if (std::find(audit.symbolic_tracking.begin(), audit.symbolic_tracking.end(), destination) !=
+      audit.symbolic_tracking.end()) {
+    return true;
+  }
+  const auto direct = [&](const std::vector<ckgit::RefTip>& refs) {
+    return std::any_of(refs.begin(), refs.end(), [&](const ckgit::RefTip& ref) { return ref.name == destination; });
+  };
+  if (direct(audit.tracking)) return false;
+  // A ref listing omits a symbolic ref that points at nothing, and Git would
+  // create the branch it names. Only a loose ref file can hold one, except in
+  // the newer single-file ref storage, where Git has to be asked.
+  std::error_code error;
+  if (std::filesystem::exists(audit.common_directory / "reftable", error)) {
+    const auto result = inspectGit(audit.path, {"symbolic-ref", "--quiet", destination});
+    if (result.timed_out || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) {
+      throw std::runtime_error("could not inspect fetch destination " + destination + " (" +
+                               describeProcessFailure(result, kInspectionTimeout) + ")");
+    }
+    return result.exit_code == 0;
+  }
+  std::ifstream loose(audit.common_directory / ckgit::pathFromUtf8(destination), std::ios::binary);
+  std::string content;
+  return loose && std::getline(loose, content) && content.rfind("ref:", 0) == 0;
+}
+
+IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string& project,
+                          const ckgit::ClientConfig& config, const ServerState* server, const IncomingOptions& options,
+                          bool update) {
+  IncomingPlan plan;
+  plan.project = project;
+  plan.audit = audit;
+  const auto hosted = projectRefs(config, project, server);
+  std::map<std::string, std::string> hosted_branches;
   for (const auto& ref : hosted) {
-    if (ref.name.rfind("refs/heads/", 0) == 0) {
-      const auto branch = ref.name.substr(11);
+    if (ref.name.rfind("refs/heads/", 0) == 0) hosted_branches.emplace(ref.name.substr(11), ref.object_id);
+  }
+  const auto transferBranch = [&](const std::string& branch, const std::string& object_id) {
+    const auto destination = "refs/remotes/" + config.remote_name + "/" + branch;
+    const auto* known = trackingTip(audit, config.remote_name, branch);
+    if (known != nullptr && *known == object_id) return true;
+    if (isSymbolicDestination(audit, destination)) {
+      plan.attention.push_back("fetch destination " + destination +
+                               " is a symbolic reference; inspect and repair it yourself. Local branches were not changed");
+      return false;
+    }
+    plan.transfer.push_back({"refs/heads/" + branch, destination, object_id, known == nullptr ? std::string{} : *known});
+    return true;
+  };
+
+  if (!update) {
+    for (const auto& branch : options.branches) {
+      if (!hosted_branches.contains(branch)) {
+        throw std::runtime_error("hosted branch " + branch + " is missing; publish it from its source checkout, "
+                                 "or select a branch that exists on the server");
+      }
+    }
+    for (const auto& [branch, object_id] : hosted_branches) {
       if (options.branches.empty() ||
           std::find(options.branches.begin(), options.branches.end(), branch) != options.branches.end()) {
-        found_branches.insert(branch);
-        selected.push_back({ref.name, "refs/remotes/" + config.remote_name + "/" + branch, ref.object_id});
+        static_cast<void>(transferBranch(branch, object_id));
       }
-    } else if (options.tags && ref.name.rfind("refs/tags/", 0) == 0) {
-      selected.push_back({ref.name, ref.name, ref.object_id});
+    }
+  } else {
+    if (const auto altered = alteredHistory(audit)) throw std::runtime_error(*altered);
+    if (audit.work.operation.empty() && !audit.detached_head && !hosted_branches.contains(audit.current_branch)) {
+      plan.attention.push_back("hosted branch " + audit.current_branch + " is missing; ckgit sync uploads it, "
+                               "or switch to a branch that exists on the server");
+    }
+    const auto comparison = compareWithServer(audit, config, hosted);
+    for (const auto& ref : comparison.refs) {
+      if (!ref.isBranch()) continue;
+      const auto branch = ref.shortName();
+      switch (ref.state) {
+        case RefState::kEqual: ++plan.equal; break;
+        case RefState::kAhead: plan.ahead.push_back(branch); break;
+        case RefState::kBehind:
+        case RefState::kDiverged:
+        case RefState::kServerNewer:
+          if (branch == audit.current_branch) plan.candidates.insert(plan.candidates.begin(), ref);
+          else plan.candidates.push_back(ref);
+          break;
+        default: break;
+      }
+    }
+    // A checked-out branch that cannot move leaves everything about it alone,
+    // including what is known of the server's side; `ckgit fetch` is for that.
+    if (const auto blocker = currentBranchBlocker(audit)) {
+      const bool wanted = !plan.candidates.empty() && plan.candidates.front().shortName() == audit.current_branch;
+      if (wanted) plan.candidates.erase(plan.candidates.begin());
+      if (wanted || audit.detached_head) {
+        plan.attention.push_back((wanted ? audit.current_branch + " was not updated: " : std::string{}) + *blocker);
+      }
+    }
+    std::erase_if(plan.candidates, [&](const ComparedRef& ref) {
+      return !transferBranch(ref.shortName(), ref.server_object_id);
+    });
+  }
+
+  if (options.tags) {
+    std::map<std::string, std::string> local_tags;
+    for (const auto& tag : audit.tags) local_tags.emplace(tag.name, tag.object_id);
+    for (const auto& ref : hosted) {
+      if (ref.name.rfind("refs/tags/", 0) != 0) continue;
+      const auto local = local_tags.find(ref.name);
+      if (local == local_tags.end()) {
+        if (isSymbolicDestination(audit, ref.name)) {
+          plan.attention.push_back("fetch destination " + ref.name +
+                                   " is a symbolic reference; inspect and repair it yourself. Local branches were not changed");
+        } else {
+          plan.transfer.push_back({ref.name, ref.name, ref.object_id, {}});
+        }
+      } else if (local->second != ref.object_id) {
+        const ComparedRef differing{ref.name, RefState::kTagDiffers, local->second, ref.object_id, 0, 0, false};
+        plan.attention.push_back("tag " + ref.name.substr(10) + " differs (" + local->second.substr(0, 12) + " here, " +
+                                 ref.object_id.substr(0, 12) + " on the server) and was left alone; " +
+                                 adviceFor(differing, config.remote_name) + "; --no-tags skips tags");
+      }
     }
   }
-  for (const auto& branch : options.branches) {
-    if (found_branches.count(branch) == 0) {
-      throw std::runtime_error("hosted branch " + branch + " is missing; publish it from its source checkout, "
-                               "or select a local branch that exists on the server");
-    }
-  }
-  return selected;
+  return plan;
 }
 
-void printIncomingPlan(const std::vector<IncomingRef>& refs, bool verbose, bool dry_run) {
-  std::cout << "  " << (dry_run ? "Would fetch " : "Fetch ") << refs.size() << " hosted reference(s):\n";
-  const std::size_t shown = verbose ? refs.size() : std::min<std::size_t>(refs.size(), 12);
+void printTransfer(const IncomingPlan& plan, bool verbose, bool dry_run) {
+  std::cout << "  " << (dry_run ? "Would fetch " : "Fetch ") << counted(plan.transfer.size(), "hosted reference") << ":\n";
+  const std::size_t shown = verbose ? plan.transfer.size() : std::min<std::size_t>(plan.transfer.size(), 12);
   for (std::size_t index = 0; index < shown; ++index) {
-    const auto& ref = refs[index];
+    const auto& ref = plan.transfer[index];
     std::cout << "    " << ref.source << " @ " << ref.object_id.substr(0, 12) << " → " << ref.destination << "\n";
   }
-  if (shown < refs.size()) {
-    std::cout << "    " << refs.size() - shown << " more; --verbose to show all\n";
+  if (shown < plan.transfer.size()) {
+    std::cout << "    " << plan.transfer.size() - shown << " more; --verbose to show all\n";
   }
-  std::cout << "  Local branches and working files are unchanged by fetch; existing tags are never replaced; no refs are pruned.\n";
 }
 
-void requireDirectIncomingRefs(const std::filesystem::path& path, const std::vector<IncomingRef>& refs) {
-  // A general ref listing omits dangling symbolic refs. Ask Git directly so
-  // a symbolic destination pointing at a nonexistent local branch is caught.
+// A private file that lives as long as one Git command reads it. Its fixed
+// name is safe because downloads hold the operation lock, and means that an
+// interrupted run leaves at most one behind, which the next run replaces.
+class TransferInput {
+ public:
+  TransferInput(const ckgit::ClientConfig& config, const std::string& content)
+      : path_(config.config_directory / "transfer-refs") {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output << content;
+    output.close();
+    if (!output) {
+      std::filesystem::remove(path_, error);
+      throw std::runtime_error("could not write " + ckgit::pathToUtf8(path_));
+    }
+  }
+  ~TransferInput() {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+  }
+  TransferInput(const TransferInput&) = delete;
+  TransferInput& operator=(const TransferInput&) = delete;
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// Fetches exactly the given refs. Remote-tracking branches follow the server
+// wherever it went; a tag is only ever created. Explicit URL and destination
+// refspecs avoid remote.<name>.fetch and remote-specific pruning settings, and
+// the empty refmap also suppresses opportunistic updates from any configured
+// fetch mappings. The refspecs travel on standard input, because a project may
+// have more refs than a command line can hold.
+void fetchRefs(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, const std::string& project,
+               const std::vector<IncomingRef>& refs) {
+  std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(audit.path), "-c", "fetch.prune=false",
+      "-c", "fetch.pruneTags=false", "-c", "core.logAllRefUpdates=true", "fetch", "--atomic", "--no-tags", "--no-prune",
+      "--no-prune-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "--stdin"};
+  if (isatty(STDERR_FILENO) != 0) command.push_back("--progress");
+  command.push_back("--");
+  command.push_back(ckgit::hostedRepositoryUrl(config.server, project));
+  std::string refspecs;
   for (const auto& ref : refs) {
-    // Only the exit status matters: following a symbolic chain still reports
-    // a symbolic destination, while a cycle fails closed below. Omitting
-    // --no-recurse also supports existing Git for Windows 2.37 installations.
-    const auto result = incomingGit(path, {"symbolic-ref", "--quiet", ref.destination});
-    if (result.timed_out || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) {
-      throw std::runtime_error("could not inspect fetch destination " + ref.destination + " (" +
-                              describeProcessFailure(result, kIncomingInspectionTimeout) + ")");
-    }
-    if (result.exit_code == 0) {
-      throw std::runtime_error("fetch destination " + ref.destination +
-                               " is a symbolic reference; inspect and repair it yourself before fetching. Local branches were not changed");
-    }
+    refspecs += (ref.destination.rfind("refs/tags/", 0) == 0 ? "" : "+") + ref.source + ":" + ref.destination + "\n";
+  }
+  const TransferInput input(config, refspecs);
+  auto options = transferOptions(audit.ssh_command_configured);
+  options.input_file = std::filesystem::absolute(input.path());
+  const auto result = ckgit::runProcess(command, options);
+  if (result.exit_code != 0 || result.timed_out) {
+    noteFailedTransfer(config);
+    throw std::runtime_error("fetch failed; working files and local branches were not updated (" +
+                             describeProcessFailure(result, kTransferTimeout) + ")");
   }
 }
 
-int incomingOne(const ckgit::RepositoryAudit& original, const std::string& project,
-                const ckgit::ClientConfig& config, IncomingOptions options, bool update) {
-  std::cout << "Project " << project << " ← " << config.server << "\n  checkout: " << ckgit::pathToUtf8(original.path) << "\n";
-  try {
-    const IncomingIdentity identity(original);
-    identity.verify();
-    auto audit = ckgit::inspectDiscoveredRepository(original.path);
-    requireIncomingPairing(audit, config, project);
-    std::string head;
-    if (update) {
-      requireUpdateReady(audit);
-      head = incomingHead(audit);
-      options.branches = {audit.current_branch};
-    }
-    const auto refs = incomingRefs(fetchServerRefs(config, project), config, options);
-    printIncomingPlan(refs, options.verbose, options.dry_run);
-    // An atomic Git fetch also rejects a tag that changes between this plan
-    // and transfer. Preflight makes an already known conflict actionable.
-    for (const auto& ref : refs) {
-      if (ref.source.rfind("refs/tags/", 0) != 0) continue;
-      for (const auto& tag : audit.tags) {
-        if (tag.name == ref.source && tag.object_id != ref.object_id) {
-          throw std::runtime_error("tag " + ref.source.substr(10) +
-                                   " differs locally and on the server; inspect both versions yourself. "
-                                   "No tag will be replaced" + (update ? std::string{} : "; use --no-tags to fetch branches only"));
-        }
-      }
-    }
-    const auto branch_ref = std::find_if(refs.begin(), refs.end(), [](const IncomingRef& ref) {
-      return ref.source.rfind("refs/heads/", 0) == 0;
-    });
-    if (update) {
-      std::cout << "  Current branch: " << audit.current_branch << " @ " << head.substr(0, 12)
-                << "\n  " << (options.dry_run ? "Would update" : "Update") << " only refs/heads/"
-                << audit.current_branch << " from " << branch_ref->source << " @ " << branch_ref->object_id.substr(0, 12)
-                << " by fast-forward; all other local branches stay unchanged.\n";
-    }
-    if (options.dry_run) {
-      requireDirectIncomingRefs(audit.path, refs);
-      if (update && head != branch_ref->object_id) {
-        const auto present = incomingGit(audit.path, {"cat-file", "-e", branch_ref->object_id + "^{commit}"});
-        if (present.timed_out || present.output_truncated) {
-          throw std::runtime_error("could not inspect the target commit for this preview");
-        }
-        if (present.exit_code != 0) {
-          std::cout << "  Ancestry will be checked after fetch; the hosted commit is not available locally yet.\n";
-        } else if (incomingAncestor(audit.path, head, branch_ref->object_id)) {
-          std::cout << "  Fast-forward verified for the advertised commit.\n";
-        } else if (incomingAncestor(audit.path, branch_ref->object_id, head)) {
-          std::cout << "  Local branch is ahead; its commits will be kept. Use ckgit sync to upload them.\n";
-        } else {
-          throw std::runtime_error("local and hosted branches have diverged; inspect and reconcile them yourself before retrying. No merge or rebase was performed");
-        }
-      }
-      std::cout << "  Preview only; nothing fetched or updated.\n";
-      return 0;
-    }
-    identity.verify();
-    auto fresh = ckgit::inspectDiscoveredRepository(audit.path);
-    requireIncomingPairing(fresh, config, project);
-    if (update) {
-      requireUpdateReady(fresh);
-      if (fresh.current_branch != audit.current_branch || incomingHead(fresh) != head) {
-        throw std::runtime_error("current branch changed while preparing the update; review it and retry");
-      }
-    }
-    if (!refs.empty()) {
-      // Explicit URL and destination refspecs avoid remote.<name>.fetch and
-      // remote-specific pruning settings. The empty refmap also suppresses
-      // opportunistic updates from any configured fetch mappings.
-      std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(audit.path), "-c", "fetch.prune=false",
-          "-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune", "--no-prune-tags",
-          "--no-recurse-submodules", "--no-auto-maintenance", "--refmap="};
-      if (isatty(STDERR_FILENO) != 0) command.push_back("--progress");
-      command.push_back("--");
-      command.push_back(ckgit::hostedRepositoryUrl(config.server, project));
-      for (const auto& ref : refs) command.push_back(ref.source + ":" + ref.destination);
-      requireDirectIncomingRefs(audit.path, refs);
-      std::cout << "  Downloading from server ...\n" << std::flush;
-      const TransferSshGuard ssh_guard(audit.path);
-      const auto result = ckgit::runProcess(command, transferOptions());
-      if (result.exit_code != 0 || result.timed_out) {
-        throw std::runtime_error("fetch failed; working files and local branches were not updated (" +
-                                 describeProcessFailure(result, kTransferTimeout) + ")");
-      }
-    }
-    identity.verify();
-    fresh = ckgit::inspectDiscoveredRepository(audit.path);
-    requireIncomingPairing(fresh, config, project);
-    if (!update) {
-      std::cout << "  Fetched " << project << "; local branches and working files unchanged.\n";
-      return 0;
-    }
-    requireUpdateReady(fresh);
-    if (fresh.current_branch != audit.current_branch || incomingHead(fresh) != head) {
-      throw std::runtime_error("current branch changed during fetch; fetched references are available, but no local branch was updated");
-    }
-    // Read the fetched ref rather than using the earlier advertisement: the
-    // server may have advanced during the transfer. Merge takes the verified
-    // object ID so later changes to the remote-tracking ref cannot change it.
-    const auto target = incomingOutput(incomingGit(audit.path,
-        {"rev-parse", "--verify", branch_ref->destination + "^{commit}"}), "could not read the fetched branch");
-    if (head == target) {
-      std::cout << "  Already up to date: " << audit.current_branch << ".\n";
-      return 0;
-    }
-    if (!incomingAncestor(audit.path, head, target)) {
-      if (incomingAncestor(audit.path, target, head)) {
-        std::cout << "  Local branch is ahead; its commits were kept. Use ckgit sync to upload them.\n";
-        return 0;
-      }
-      throw std::runtime_error("local and hosted branches have diverged; inspect and reconcile them yourself before retrying. No merge or rebase was performed");
-    }
-    // Repeat after ancestry inspection, immediately before Git's own locked
-    // fast-forward. Git still protects files that change after this check.
-    identity.verify();
-    fresh = ckgit::inspectDiscoveredRepository(audit.path);
-    requireIncomingPairing(fresh, config, project);
-    requireUpdateReady(fresh);
-    if (fresh.current_branch != audit.current_branch || incomingHead(fresh) != head) {
-      throw std::runtime_error("current branch changed before fast-forward; review it and retry");
-    }
-    const auto result = incomingGit(audit.path, {"-c", "core.hooksPath=/dev/null", "-c", "merge.autoStash=false",
-        "-c", "submodule.recurse=false", "-c", "branch." + audit.current_branch + ".mergeOptions=",
-        "merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", target});
-    if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
-      throw std::runtime_error("Git could not finish the fast-forward; inspect git status before retrying (" +
-                               describeProcessFailure(result, kIncomingInspectionTimeout) + ")");
-    }
-    std::cout << "  Updated " << audit.current_branch << " by fast-forward: " << head.substr(0, 12)
-              << " → " << target.substr(0, 12) << ".\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << "ckgit: " << project << ": " << error.what() << "\n";
-    return kPartial;
+bool isAncestor(const std::filesystem::path& path, const std::string& ancestor, const std::string& descendant) {
+  const auto result = inspectGit(path, {"merge-base", "--is-ancestor", ancestor, descendant});
+  if (!result.timed_out && !result.output_truncated && (result.exit_code == 0 || result.exit_code == 1)) {
+    return result.exit_code == 0;
   }
+  throw std::runtime_error("could not verify commit ancestry; inspect local history before updating (" +
+                           describeProcessFailure(result, kInspectionTimeout) + ")");
+}
+
+// Says which branches were rewritten on the server, and keeps a name for what
+// each of them was before, so that nothing seen here once can disappear.
+void reportRewrittenBranches(const ckgit::RepositoryAudit& fresh, const ckgit::ClientConfig& config,
+                             const std::vector<IncomingRef>& fetched) {
+  for (const auto& ref : fetched) {
+    if (ref.previous.empty() || ref.source.rfind("refs/heads/", 0) != 0) continue;
+    const auto branch = ref.source.substr(11);
+    const auto* now = trackingTip(fresh, config.remote_name, branch);
+    if (now == nullptr || *now == ref.previous || isAncestor(fresh.path, ref.previous, *now)) continue;
+    const auto kept = "refs/ckgit/replaced/" + branch + "/" + ref.previous.substr(0, 12);
+    const auto result = inspectGit(fresh.path, {"update-ref", "-m", "ckgit: rewritten on the server", kept, ref.previous});
+    std::cout << "  " << branch << " was rewritten on the server: " << ref.previous.substr(0, 12) << " → "
+              << now->substr(0, 12) << "; "
+              << (result.exit_code == 0 && !result.timed_out ? "the previous commits stay available as " + kept
+                                                             : "the previous commit was " + ref.previous)
+              << "\n";
+  }
+}
+
+// What to do about a branch with commits on both sides. When all of its own
+// commits came from the server, which has since rewritten the branch, there is
+// nothing to reconcile and following the server is enough.
+std::string divergedText(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, const ComparedRef& ref) {
+  const auto branch = ref.shortName();
+  std::string text = "local and hosted branches " + branch + " have diverged (" + std::to_string(ref.ahead) + " here, " +
+                     std::to_string(ref.behind) + " on the server); ";
+  const auto known = inspectGit(audit.path, {"for-each-ref", "--count=1", "--format=%(refname)", "--contains",
+                                             ref.local_object_id, "refs/ckgit/replaced/" + branch + "/"});
+  if (known.exit_code == 0 && !known.timed_out && known.output.rfind("refs/", 0) == 0) {
+    const auto target = config.remote_name + "/" + branch;
+    text += "the server rewrote it and none of the commits here are your own, so to follow the server run " +
+            (branch == audit.current_branch ? "git reset --keep " + target : "git branch --force " + branch + " " + target);
+  } else {
+    text += adviceFor(ref, config.remote_name);
+  }
+  return text + ". No merge or rebase was performed";
+}
+
+// Moves one local branch forward to the server's commit, or throws the reason
+// why not. The checked-out branch takes its working files along through Git's
+// own merge; any other branch only changes its name's commit.
+void fastForward(const ckgit::RepositoryAudit& audit, const ComparedRef& ref) {
+  const auto branch = ref.shortName();
+  const auto& target = ref.server_object_id;
+  if (audit.detached_head || branch != audit.current_branch) {
+    if (const auto user = ckgit::branchInUse(audit, branch)) {
+      throw std::runtime_error(branch + " was not updated: it is " + *user);
+    }
+    const auto result = inspectGit(audit.path, {"update-ref", "--create-reflog", "-m", "ckgit update: Fast-forward",
+                                                "refs/heads/" + branch, target, ref.local_object_id});
+    if (result.exit_code != 0 || result.timed_out) {
+      throw std::runtime_error(branch + " was not updated (" + describeProcessFailure(result, kInspectionTimeout) + ")");
+    }
+    return;
+  }
+  auto options = serverGitOptions(audit.ssh_command_configured);
+  options.timeout = kInspectionTimeout;
+  const auto result = ckgit::runProcess(
+      {"git", "-C", ckgit::pathToUtf8(audit.path), "-c", "core.hooksPath=/dev/null", "-c", "merge.autoStash=false", "-c",
+       "submodule.recurse=false", "-c", "branch." + branch + ".mergeOptions=", "merge", "--ff-only", "--no-edit",
+       "--no-autostash", "--no-overwrite-ignore", target},
+      options);
+  if (result.exit_code == 0 && !result.timed_out) return;
+  const bool in_the_way = result.output.find("would be overwritten by merge") != std::string::npos;
+  throw std::runtime_error(branch + " was not updated: " +
+                           (in_the_way ? "local files are in the way of the server's; move or rename them, then retry ("
+                                       : "Git could not finish the fast-forward; inspect git status before retrying (") +
+                           describeProcessFailure(result, kInspectionTimeout) + ")");
+}
+
+// Compares a candidate with the server's commit as it was just fetched, which
+// may be newer than the one the plan saw.
+ComparedRef compareFetched(const ckgit::RepositoryAudit& fresh, const ckgit::ClientConfig& config, const ComparedRef& planned) {
+  const auto local = std::find_if(fresh.branches.begin(), fresh.branches.end(),
+                                  [&](const ckgit::RefTip& tip) { return tip.name == planned.name; });
+  if (local == fresh.branches.end() || local->object_id != planned.local_object_id) {
+    throw std::runtime_error(planned.shortName() + " changed during the update and was left alone; review it and retry");
+  }
+  const auto* target = trackingTip(fresh, config.remote_name, planned.shortName());
+  if (target == nullptr) throw std::runtime_error("could not read the fetched branch " + planned.shortName());
+  ComparedRef ref = planned;
+  ref.server_object_id = *target;
+  if (ref.local_object_id == *target) {
+    ref.state = RefState::kEqual;
+    ref.ahead = ref.behind = 0;
+    return ref;
+  }
+  std::tie(ref.ahead, ref.behind) = countApart(fresh.path, ref.local_object_id, *target);
+  ref.state = ref.behind == 0 ? RefState::kAhead : ref.ahead == 0 ? RefState::kBehind : RefState::kDiverged;
+  return ref;
+}
+
+void previewUpdate(const IncomingPlan& plan, const ckgit::ClientConfig& config, std::vector<std::string>* attention) {
+  for (const auto& ref : plan.candidates) {
+    const auto branch = ref.shortName();
+    if (ref.state == RefState::kDiverged) {
+      attention->push_back(divergedText(*plan.audit, config, ref));
+      continue;
+    }
+    if (branch != plan.audit->current_branch) {
+      if (const auto user = ckgit::branchInUse(*plan.audit, branch)) {
+        attention->push_back(branch + " would not be updated: it is " + *user);
+        continue;
+      }
+    }
+    std::cout << "  Would update " << ref.name << " @ " << ref.local_object_id.substr(0, 12) << " to "
+              << ref.server_object_id.substr(0, 12) << " by fast-forward"
+              << (branch == plan.audit->current_branch ? " (checked out)" : "") << ".\n    "
+              << (ref.state == RefState::kBehind
+                      ? "Fast-forward verified for the advertised commit.\n"
+                      : "Ancestry will be checked after fetch; the hosted commit is not available locally yet.\n");
+  }
+}
+
+int runIncoming(const IncomingPlan& plan, const ckgit::ClientConfig& config, const IncomingOptions& options, bool update) {
+  std::cout << "Project " << plan.project << " ← " << config.server << "\n  checkout: "
+            << ckgit::pathToUtf8(plan.audit->path) << "\n";
+  auto attention = plan.attention;
+  try {
+    if (!plan.transfer.empty()) printTransfer(plan, options.verbose, options.dry_run);
+    if (options.dry_run) {
+      if (update) previewUpdate(plan, config, &attention);
+      if (plan.transfer.empty() && plan.candidates.empty()) std::cout << "  Nothing to download.\n";
+      std::cout << "  Preview only; nothing fetched or updated.\n";
+    } else {
+      const IncomingIdentity identity(*plan.audit);
+      ckgit::RepositoryAudit fresh = *plan.audit;
+      if (!plan.transfer.empty()) {
+        // The plan of a sweep over many projects may be minutes old by now.
+        fresh = identity.recheck(config, plan.project);
+        std::cout << "  Downloading from server ...\n" << std::flush;
+        fetchRefs(fresh, config, plan.project, plan.transfer);
+        fresh = identity.recheck(config, plan.project);
+        reportRewrittenBranches(fresh, config, plan.transfer);
+      }
+      std::vector<std::string> ahead = plan.ahead;
+      std::size_t updated = 0;
+      for (const auto& planned : plan.candidates) {
+        try {
+          const auto ref = compareFetched(fresh, config, planned);
+          const auto branch = ref.shortName();
+          if (ref.state == RefState::kDiverged) {
+            attention.push_back(divergedText(fresh, config, ref));
+          } else if (ref.state == RefState::kAhead) {
+            ahead.push_back(branch);
+          } else if (ref.state == RefState::kBehind) {
+            // Repeat all checks immediately before Git's own locked move. Git
+            // still protects files that change after this.
+            fresh = identity.recheck(config, plan.project);
+            if (const auto altered = alteredHistory(fresh)) throw std::runtime_error(*altered);
+            if (branch == plan.audit->current_branch) {
+              if (const auto blocker = currentBranchBlocker(fresh)) {
+                throw std::runtime_error(branch + " was not updated: " + *blocker);
+              }
+              if (fresh.current_branch != branch || fresh.head_commit != ref.local_object_id) {
+                throw std::runtime_error("current branch changed before fast-forward; review it and retry");
+              }
+            }
+            fastForward(fresh, ref);
+            ++updated;
+            std::cout << "  Updated " << branch << " by fast-forward: " << ref.local_object_id.substr(0, 12) << " → "
+                      << ref.server_object_id.substr(0, 12) << " (" << counted(ref.behind, "commit") << ").\n";
+          }
+        } catch (const std::exception& error) {
+          attention.push_back(error.what());
+        }
+      }
+      if (update) {
+        for (const auto& branch : ahead) {
+          std::cout << "  Local branch is ahead: " << branch << "; its commits were kept. Use ckgit sync to upload them.\n";
+        }
+        if (updated == 0 && attention.empty()) {
+          std::cout << "  Already up to date" << (plan.audit->current_branch.empty() ? "" : ": " + plan.audit->current_branch)
+                    << ".\n";
+        }
+      } else {
+        std::cout << "  Fetched " << plan.project << (plan.transfer.empty() ? ": nothing new" : "")
+                  << "; local branches and working files unchanged.\n";
+      }
+    }
+  } catch (const std::exception& error) {
+    attention.push_back(error.what());
+  }
+  std::cout << std::flush;
+  for (const auto& text : attention) std::cerr << "ckgit: " << plan.project << ": " << text << "\n";
+  return attention.empty() ? 0 : kPartial;
 }
 
 int incomingCommand(const std::vector<std::string>& arguments, bool update) {
-  const IncomingGitEnvironment git_environment;
   IncomingOptions options;
   const std::string verb = update ? "update" : "fetch";
   for (std::size_t index = 0; index < arguments.size(); ++index) {
@@ -394,7 +534,7 @@ int incomingCommand(const std::vector<std::string>& arguments, bool update) {
     } else if (argument == "--dry-run") options.dry_run = true;
     else if (argument == "--verbose") options.verbose = true;
     else if (argument == "--all") options.all = true;
-    else if (!update && argument == "--no-tags") options.tags = false;
+    else if (argument == "--no-tags") options.tags = false;
     else {
       std::cerr << "ckgit: invalid or incomplete " << argument << "; try ckgit help " << verb << "\n";
       return kUsage;
@@ -411,37 +551,62 @@ int incomingCommand(const std::vector<std::string>& arguments, bool update) {
     lock = acquireSyncLock(config, verb);
     if (!lock.has_value()) return kBusy;
   }
+  const HistoryInspection inspection;
+  const ServerAttempt attempt;
+
+  std::vector<IncomingPlan> plans;
+  bool partial = false;
+  // A project that cannot even be planned must not stop the others.
+  const auto add = [&](const ckgit::RepositoryAudit& audit, const std::string& project, const ServerState* server) {
+    try {
+      plans.push_back(planIncoming(audit, project, config, server, options, update));
+    } catch (const std::exception& error) {
+      std::cerr << "ckgit: " << project << ": " << error.what() << "\n";
+      partial = true;
+    }
+  };
   if (options.repository.has_value()) {
     try {
-      const auto audit = ckgit::inspectRepository(*options.repository);
+      const auto audit = ckgit::inspectRepository(*options.repository, config.remote_name);
       bool invalid = false;
       const auto project = pairedProjectForAudit(audit, config, &invalid);
       if (invalid || !project.has_value()) {
-        throw std::runtime_error("repository is not paired with this configured server; inspect its " + config.remote_name + " remote");
+        throw std::runtime_error("repository is not paired with this configured server; " +
+                                 (invalid ? "inspect its " + config.remote_name + " remote"
+                                          : "ckgit link NAME pairs it with a hosted project"));
       }
       std::cout << "Scope: requested repository on " << config.display_name << " ← " << config.server << "\n";
-      return incomingOne(audit, *project, config, options, update);
+      add(audit, *project, nullptr);
     } catch (const std::exception& error) {
       std::cerr << "ckgit: cannot " << verb << " requested repository: " << error.what() << "\n";
       return kPartial;
     }
-  }
-  const auto inventory = managedInventory(config);
-  printManagedScope(inventory, config);
-  if (options.project.has_value() && inventory.projects.count(*options.project) == 0) {
-    std::cerr << "ckgit: " << *options.project << " is not managed on this device; clone it or select an existing checkout with --repo PATH\n";
-    return kPartial;
-  }
-  bool partial = !inventory.server_available;
-  for (const auto& [project, checkout] : inventory.projects) {
-    if (options.project.has_value() && project != *options.project) continue;
-    if (!checkout.audit.has_value()) {
-      printUnavailableCheckout(project, checkout);
-      partial = true;
-      continue;
+  } else {
+    const auto inventory = managedInventory(config, InventoryScope{true, options.project});
+    printManagedScope(inventory, config);
+    if (options.project.has_value() && !inventory.projects.contains(*options.project)) {
+      std::cerr << "ckgit: " << *options.project << " is not managed on this device; clone it or select an existing checkout with --repo PATH\n";
+      return kPartial;
     }
-    partial = incomingOne(*checkout.audit, project, config, options, update) != 0 || partial;
+    partial = !inventory.server_available;
+    if (ServerAttempt::knownFailure() != nullptr) {
+      std::cerr << "ckgit: nothing was " << (update ? "updated" : "fetched") << "; retry when the server is reachable\n";
+      return kPartial;
+    }
+    for (const auto& [project, checkout] : inventory.projects) {
+      if (options.project.has_value() && project != *options.project) continue;
+      if (!checkout.audit.has_value()) {
+        printUnavailableCheckout(project, checkout);
+        partial = true;
+        continue;
+      }
+      add(*checkout.audit, project, &inventory.server);
+    }
   }
+  const auto transfers = static_cast<std::size_t>(
+      std::count_if(plans.begin(), plans.end(), [](const IncomingPlan& plan) { return !plan.transfer.empty(); }));
+  const SharedConnection connection(config, options.dry_run ? 0 : transfers);
+  for (const auto& plan : plans) partial = runIncoming(plan, config, options, update) != 0 || partial;
   return partial ? kPartial : 0;
 }
 

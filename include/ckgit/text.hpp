@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ckgit {
 
@@ -31,5 +32,11 @@ std::string hexEncode(std::string_view bytes);
 // Strict inverse of hexEncode: lowercase digits only, an even length, and at
 // most `maximum_bytes` decoded bytes. std::nullopt for anything else.
 std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_bytes);
+
+// The choice a mistyped word most likely meant: the one with the fewest
+// inserted, dropped, replaced, or swapped letters, or the only one the word
+// abbreviates. Empty when nothing is close, or when two are equally close and
+// a suggestion would be a guess.
+std::string closestMatch(std::string_view word, const std::vector<std::string>& choices);
 
 }  // namespace ckgit
