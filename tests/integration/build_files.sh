@@ -2,8 +2,8 @@
 # Copyright (c) 2026 C. Klukas. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-# The Makefile and CMakeLists.txt must run the same tests: a file only one of
-# them knows is a test nobody runs in the other.
+# The Makefile and CMakeLists.txt must build the same sources and run the same
+# tests: a test only one of them knows is a test nobody runs in the other.
 
 set -eu
 test_root_parent=${CKGIT_TEST_ROOT:-${TMPDIR:-/tmp}}
@@ -18,12 +18,25 @@ source_root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$source_root"
 # This may itself run below make, whose settings are not for this one.
 unset MAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES 2>/dev/null || true
+# Listing needs no ckplots. Were that to change, it must fail here and not
+# fetch it.
+export CKPLOTS_DIR= CKPLOTS_URL="$test_root/no-such-repository"
 
-make -s BUILD_ROOT="$test_root" BUILD_DIR="$test_root/build" list-tests | LC_ALL=C sort >"$test_root/make"
+make -s BUILD_ROOT="$test_root" BUILD_DIR="$test_root/build" list-tests >"$test_root/make.list"
+LC_ALL=C sort "$test_root/make.list" >"$test_root/make"
 cmake -P tests/test_files.cmake | LC_ALL=C sort >"$test_root/cmake"
 diff "$test_root/make" "$test_root/cmake" >"$test_root/difference" ||
   fail "the Makefile (<) and tests/test_files.cmake (>) do not name the same tests:
 $(cat "$test_root/difference")"
+
+# Both take the sources from their directories, without those for Windows. What
+# CMakeLists.txt calls portable must not be taken for one of these.
+make -s BUILD_ROOT="$test_root" BUILD_DIR="$test_root/build" list-sources >"$test_root/sources"
+sed -n '/^set(PORTABLE_SOURCES/,/)/p' CMakeLists.txt | tr -s ' ()' '\n' | grep '\.cpp$' >"$test_root/portable"
+[ -s "$test_root/portable" ] || fail "found no PORTABLE_SOURCES in CMakeLists.txt"
+while IFS= read -r file; do
+  grep -qxF "$file" "$test_root/sources" || fail "$file is portable, and the Makefile leaves it out"
+done <"$test_root/portable"
 
 # Neither may leave out a file that looks like a test.
 for file in tests/unit/*.cpp tests/mermaid/*.cpp tests/fuzz/*_fuzz.cpp tests/platform/*_tests.cpp tests/integration/*.sh; do

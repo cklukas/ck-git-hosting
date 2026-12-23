@@ -62,10 +62,12 @@ CKGIT_GIT_VERSION := $(strip $(shell e=`tr -cd '0-9a-f' < .ckgit/build-commit 2>
 endif
 CKGIT_BUILD_VERSION ?= $(CKGIT_RELEASE_VERSION)$(if $(CKGIT_GIT_VERSION),+g$(CKGIT_GIT_VERSION),+source)
 
-# Every source in these directories belongs to the build, except those for
-# Windows, which only CMakeLists.txt builds.
-COMMON_SOURCES := $(foreach source,$(sort $(wildcard src/archive/*.cpp src/common/*.cpp src/common/web/*.cpp)),\
-	$(if $(findstring windows,$(source)),,$(source)))
+# Every source in these directories belongs to the build, except those that need
+# Windows itself; only CMakeLists.txt builds these. (windows_command_line.cpp
+# is Windows' rules for names and quoting as plain functions, and portable.)
+WINDOWS_SOURCES := $(wildcard src/common/*_windows.cpp) src/common/windows.cpp \
+	src/common/windows_ci_executor.cpp src/common/windows_sandbox.cpp
+COMMON_SOURCES := $(filter-out $(WINDOWS_SOURCES),$(sort $(wildcard src/archive/*.cpp src/common/*.cpp src/common/web/*.cpp)))
 COMMON_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(COMMON_SOURCES))
 COMMON_HEADERS := $(wildcard include/ckgit/*.hpp)
 
@@ -113,8 +115,8 @@ CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
 # from CKPLOTS_URL into this build directory, verified by its hash. CI sets
 # CKPLOTS_REQUIRE_PIN=ON so that only the pinned commit builds. See
 # third_party/ckplots/README.md.
-# Listing the tests builds nothing and needs no other project.
-ifneq ($(MAKECMDGOALS),list-tests)
+# Listing files builds nothing and needs no other project.
+ifeq ($(filter list-tests list-sources,$(MAKECMDGOALS)),)
 CKPLOTS_ROOT := $(shell mkdir -p $(BUILD_DIR_ABS)/test-tmp && TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(CMAKE) \
 	-DCKPLOTS_DIR="$(CKPLOTS_DIR)" -DCKPLOTS_URL="$(CKPLOTS_URL)" -DCKPLOTS_REQUIRE_PIN="$(CKPLOTS_REQUIRE_PIN)" \
 	-DCKPLOTS_FETCH_DIR=$(BUILD_DIR_ABS)/_deps/ckplots-src -P third_party/ckplots/ckplots.cmake)
@@ -161,7 +163,7 @@ TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-unit-tests
 PROGRAMS := $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
 
 .DEFAULT_GOAL := all
-.PHONY: all client check test test-unit test-fuzz test-platform test-integration list-tests force-build-version
+.PHONY: all client check test test-unit test-fuzz test-platform test-integration list-tests list-sources force-build-version
 
 all: $(PROGRAMS)
 
@@ -317,6 +319,9 @@ test-programs: $(TEST_BIN) $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN) $(PLATFORM_TE
 
 list-tests:
 	@printf '%s\n' $(UNIT_TESTS) $(MERMAID_TESTS) $(PLATFORM_TESTS) $(FUZZ_TARGETS) $(INTEGRATION_TESTS)
+
+list-sources:
+	@printf '%s\n' $(COMMON_SOURCES)
 
 # The same tests with memory and undefined-behaviour checks, in a build of
 # their own below this one. Every finding ends the run.
