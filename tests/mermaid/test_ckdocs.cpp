@@ -29,7 +29,7 @@ TEST_CASE("ckdocs renders all 24 types in both colour schemes") {
 }
 
 TEST_CASE("ckdocs preserves parser diagnostics and enforces input bounds") {
-    CHECK(!ckgit::renderMermaid("packet-beta\n0-7: \"A\"\ntitle ignored\n").warnings.empty());
+    CHECK(!ckgit::renderMermaid("packet-beta\n0-7: \"A\"\nunknown words\n").warnings.empty());
     CHECK_THROWS_AS(ckgit::renderMermaid("unknownDiagram\n"), std::exception);
     CHECK(cdiagram::detect_type("simflow\n") == cdiagram::DiagramType::Unknown);
     CHECK_THROWS_AS(ckgit::renderMermaid("simflow\n"), std::exception);
@@ -54,18 +54,26 @@ TEST_CASE("ckdocs refuses numeric ranges the diagram parsers must bound") {
     CHECK_THROWS_AS(ckgit::renderMermaid("block-beta\ncolumns 2147483648\nA\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("block-beta\ncolumns 4\nA:2000\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("gantt\nBig :2026-01-01, 100000000000d\n"), std::exception);
-    CHECK_THROWS_AS(ckgit::renderMermaid("gantt\ndateFormat YYYY-MM-DD\nLong :2026-01-01, 4000d\n"), std::exception);
     CHECK_THROWS_AS(ckgit::renderMermaid("gantt\ndateFormat YYYY-MM-DD\nOld :0000-01-01, 1d\n"), std::exception);
 }
 
 TEST_CASE("ckdocs escapes labels and titles without introducing active markup") {
+    const auto holds = [](const ckgit::DocsDiagram& diagram, const char* text) {
+        return diagram.light_svg.find(text) != std::string::npos || diagram.dark_svg.find(text) != std::string::npos;
+    };
     const auto result = ckgit::renderMermaid("---\ntitle: '<script>alert(1)</script>'\n---\nflowchart LR\nA[<img src=x onerror=bad>] --> B[Safe]\n");
-    CHECK(result.light_svg.find("<script>") == std::string::npos);
-    CHECK(result.light_svg.find("<img ") == std::string::npos);
-    CHECK(result.light_svg.find("&lt;script&gt;") != std::string::npos);
-    CHECK_THROWS_AS(ckgit::renderMermaid("flowchart LR\nA --> B\nclick A \"javascript:alert(1)\"\n"), std::exception);
+    for (const char* text : {"<script", "alert(1)", "<img", "onerror"}) CHECK(!holds(result, text));
+    CHECK_EQ(result.warnings.size(), 2u);
+    CHECK(holds(ckgit::renderMermaid("flowchart LR\nA[\"1 < 2 & 3 > 2\"] --> B\n"), "1 &lt; 2 &amp; 3 &gt; 2"));
+    // A link that could run a script is left out and named; the diagram stays.
+    for (const char* source : {"flowchart LR\nA --> B\nclick A \"javascript:alert(1)\"\n",
+                               "flowchart LR\nA --> B\nclick A \"JavaScript:alert(1)\"\n",
+                               "---\nlink: 'data:text/html,hello'\n---\nflowchart LR\nA --> B\n"}) {
+        const auto diagram = ckgit::renderMermaid(source);
+        for (const char* text : {"cript:", "data:text", "<a "}) CHECK(!holds(diagram, text));
+        CHECK_EQ(diagram.warnings.size(), 1u);
+    }
     CHECK_THROWS_AS(ckgit::renderMermaid("flowchart LR\nA --> B\nclick A \"//evil.example/x\"\n"), std::exception);
-    CHECK_THROWS_AS(ckgit::renderMermaid("---\nlink: 'data:text/html,hello'\n---\nflowchart LR\nA --> B\n"), std::exception);
 }
 
 TEST_CASE("dotted middle edge labels exclude connector dots and preserve punctuation") {

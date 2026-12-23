@@ -1,5 +1,189 @@
 # Changes
 
+## 1.2.0 — 2026-12-23
+
+### Before you update a server
+
+- The dashboard answers only to `localhost` and loopback addresses, the way
+  `ckgit web` reaches it. Behind a proxy, set the public name with `http_hosts=`
+  in `server.ini`. The pages server also answers to addresses, private names such
+  as `rpi4` or `server.local`, and the host in `pages_public_url`; further names
+  go into `pages_http_hosts=`. Other names get `421`.
+- Without a working sandbox a runner refuses jobs, unless
+  `ci_allow_degraded=true` is set.
+- A build step on Linux sees the installed software, read-only, and its own
+  checkout and caches. `/home`, `/srv` and other places are gone. Name what your
+  builds need from there in `ci_host_paths=`.
+- Cron: when both the day of month and the day of week are restricted, either is
+  enough, as in cron(8). Check schedules that set both.
+- Running an old build again no longer puts its Pages site back. Revert the
+  commit and push instead.
+- `ckgit status` ends with exit code 3 when something needs a decision;
+  unpublished or missing commits alone are exit code 0.
+- In `.ckgit/ci.yml` and `ckdocs.yml`, a `#` line indented less than the script it
+  stands in ends the script, as YAML says. A value that starts with `>` or `|`,
+  such as `>= 1.2`, needs quotes.
+- `ckdocs` publishes only files Git tracks. `publish` names the exceptions.
+
+### New
+
+- **Messages.** The server can tell you when something is wrong: a failed run
+  and its recovery, a run that is stuck or waits too long, an absent runner, a
+  failed publication, trouble with backup, disk, power or temperature. They go to
+  a command, a mail program, ntfy, Slack, Mattermost, Discord or a web address.
+  Off until you [set it up](docs/operations/messages.md).
+- **Mirrors.** `ckgit-admin mirror add PROJECT ADDRESS` copies selected branches
+  and tags of a project to GitHub or another Git server, over SSH and with a key
+  of its own. It never overwrites or deletes anything there by itself. Off for
+  every project until you [add one](docs/operations/mirror-to-github.md).
+- **Start CI from the dashboard.** Start a run for a branch or tag, or repeat a
+  run, its failed jobs, or one job. The page shows beforehand what would be built
+  and published. The buttons work through `ckgit web` and on the server itself;
+  `http_public_actions=true` allows them behind a proxy that asks for a login.
+- **Scheduled backups.** Name a directory in `backup_root` and enable
+  `ck-git-hosting-backup.timer`. Every backup is complete, but only what is new
+  takes space. Old ones are rotated, and a second copy can go to another disk or
+  machine. A clock that contradicts the dates of the backups removes none of
+  them, and one unreadable file does not keep the rest from being saved. [How to set it up, and how to restore](docs/operations/03-backup-and-recovery.md).
+- **Delete a branch or tag, and get it back** for 90 days:
+  `ckgit-admin delete-ref` and `restore-ref`.
+- `ck-outbox.service` sends the messages and pushes the mirrors. It is the only
+  part of the server that connects to other machines, and idle until one of the
+  two is set up.
+
+### CI
+
+- Lines of a script that start with `#`, and tabs, reach the shell. They were
+  left out, which broke here-documents and `#include` lines.
+- A run that is finished or cancelled stays that way. A late report could change
+  its result and block every later run of the branch; runs stuck like this settle
+  by themselves when the server starts.
+- The newest push always wins, also after the server's clock was set back. Its run
+  could be cancelled as the older one, and its commit was never built.
+- A `.ckgit/ci.yml` that Git cannot read for a moment no longer counts as
+  missing. Such a run lost its labels and ended the runs before it; now whoever
+  pushed is told, and nothing is queued.
+- A single job can be run again. The result could not be published and blocked
+  the branch for good. A partial run keeps its artifacts and publishes a release
+  or site only when earlier results complete it.
+- Results that cannot be published are tried again for about 18 minutes. Then the
+  run ends with the reason, and the branch goes on.
+- Waiting runs say why: missing labels, offline or busy runners, an earlier run,
+  or a job they need. `ci_queue_timeout_seconds` can end them.
+- A build step on Linux gets a file system of its own, in which the server's
+  files, keys and backups do not exist. Before, it could remove the mounts that
+  hid them, and some paths were not hidden at all. Every run has its own `/tmp`
+  and `/var/tmp`.
+- On a full disk no part of a job's output is lost without a word.
+- A step ends with its main process. Background processes it leaves behind are
+  ended and no longer count as a timeout.
+- Schedules are kept while the runner is busy; times missed within 24 hours are
+  made up for by one run. `ckgit ci lint` shows the next times.
+- New in `.ckgit/ci.yml`: `timeout_minutes` for jobs and steps, and
+  `artifacts.when: on_success|on_failure|always`.
+- `needs_artifacts` works on remote Linux runners, and all jobs of a run build
+  the same commits of other projects.
+- Artifacts are stored once instead of twice. The newest successful build is kept
+  when later runs fail.
+- One damaged file no longer stops CI for all projects.
+- `ckgit ci log --follow` no longer fails when the run is cancelled or ends between
+  two steps.
+- `ckgit ci log RUN` shows the running or failed job; `ckgit-admin ci rerun
+  --failed` repeats only what did not succeed.
+
+### Storage
+
+- A confirmed push survives a power cut. Existing repositories get the settings
+  by themselves. A push of many small objects takes longer.
+- `ckgit-admin backup` works beside the running server: pushes do not wait, and a
+  push during a backup no longer makes it fail.
+- An empty or unmounted repository directory no longer removes the metadata of
+  its projects. A repository that disappears without `ckgit-admin
+  remove-project` counts as lost: its metadata stays, the doctor and the backup
+  name it, and its last copy is not rotated away.
+  `ckgit-admin restore-project PROJECT --from BACKUP` brings back a single one.
+- `ckgit-admin restore` also works after the services were started once, and
+  completes a restore that was interrupted when it is repeated.
+- A record file with an unfinished line repairs itself and loses nothing else.
+- `ckgit-admin doctor` also checks backups, disks, power, clock, services, CI and
+  repositories, and says what to do.
+- On a slow or busy disk a project no longer appears without its default branch:
+  the commands behind the list had only five seconds.
+- A nightly check reads the repositories back in turns and reports damage.
+
+### Runners
+
+- macOS: a native runner survives updates of macOS, which move its build account
+  into another group. It waits for a missing disk or SDK instead of ending every
+  ten seconds, says why, and has a log.
+- Windows runners follow a step's `when:` and no longer open an SSH connection
+  every five seconds.
+- A runner's key goes in with `ckgit-admin authorized-key --runner --install`.
+
+### Dashboard and pages
+
+- Actions need a token and a request from the dashboard's own page.
+- The CI page starts with the runs. A failed run shows the job, the step and its
+  last lines.
+- The project list can be filtered by name and by failing CI. `/search` searches
+  all projects.
+- File histories show every commit; "Older" repeated the same page. Folders of
+  any size and files with any name can be opened.
+- Downloads no longer break off after 30 seconds, and archives have no size
+  limit.
+- `/healthz` tells a monitor whether the index and the control socket work.
+- A site is completely on disk before it goes live.
+- Browsers no longer keep an old release file after its tag was built again, and
+  slow readers of large files no longer hold up a pages server.
+- A run cancelled in the dashboard leaves an event that says so.
+
+### ckgit
+
+- `ckgit status` shows work that exists only in a checkout: changed files,
+  stashes, unfinished operations, commits on no branch, and what each branch is
+  ahead or behind.
+- `ckgit sync` uploads what can be uploaded and reports the rest one by one.
+  `ckgit update` also brings branches forward that are not checked out, and never
+  one that is in use, under whatever name.
+- `ckgit sync` and `ckgit publish` do not upload when Git's configuration would
+  send it to another server than the one named; the message names the address.
+- A submodule that was left behind after an update is named, with the command
+  that brings it forward. Trouble with one project no longer ends `ckgit sync`.
+- `ckgit link NAME` connects an existing clone with a hosted project.
+- All projects take one request over one connection, and one attempt when the
+  server cannot be reached.
+- Mistyped commands and options get a suggestion. Completion offers projects,
+  branches, runs and jobs, also in PowerShell and Git Bash.
+
+### ckdocs
+
+- **Full-text search** finds every word, ranks the results, forgives typing
+  errors, and works in any language and from `file://`.
+- Markdown is read by CommonMark's rules, with reference links, nested emphasis
+  and images with a size and a caption. An unclosed `<!--` no longer hides the
+  rest of a page. In a table, write `\|` for a pipe, also inside code.
+- Charts and diagrams come from ckplots 0.2.0: all Mermaid types follow their
+  documented syntax, lines keep clear of boxes and labels, and names of points
+  stand at their points. See its
+  [changes](https://github.com/cklukas/ckplots/blob/main/CHANGES.md).
+- `redirects` and `redirect_from` for moved pages, a `404.html`, edit links and
+  dates of the last change.
+- Links between languages and to headings are checked, with line numbers. A link
+  to Markdown that is not a page is reported and does not publish the file.
+- `--clean` replaces only what ckdocs wrote; `.git`, `CNAME` and other files stay.
+- `serve` answers to local names only and no longer rebuilds without end.
+
+### Installation and build
+
+- `ckgit-admin authorized-key --install` pairs a device: it puts the key into the
+  file sshd reads and refuses duplicates.
+- Packages name the libraries they need and are built on Debian 12. An update
+  keeps services disabled that the administrator disabled; one that fails puts
+  the previous files back.
+- Releases appear only when they are complete and are never overwritten. The
+  Apple silicon client may follow later.
+- `make test-asan`, `make fuzz`, and the CMake preset `asan`.
+
 ## 1.1.6 — 2026-12-22
 
 ### ckdocs

@@ -7,7 +7,7 @@ verbatim; it is identical to this project's `LICENSE`). ckplots is a build
 dependency at one pinned commit, not a copy in this repository.
 
 - Repository: https://github.com/cklukas/ckplots.git
-- Commit: `cc4ef47bf79b2cbf8c956159d500367afb277ba2` (ckplots 0.1.2)
+- Commit: `6960bb04d99010a190cdb75a79420d6be7e05fcc` (ckplots 0.2.0)
 - Pin, fetch and checks: `ckplots.cmake`, used by both the Make and the CMake
   build.
 
@@ -16,7 +16,8 @@ Only `ckdocs` and the two diagram test programs link ckplots
 this project's compiler and flags, plus `-ffp-contract=off`, which the
 byte-identical SVG output needs). `src/ckdocs/mermaid.cpp` is the ckdocs
 adapter: it bounds source size, line count, SVG size and canvas dimensions,
-refuses unsafe link URLs, and renders each diagram in light and dark.
+leaves out unsafe links and reports them, and renders each diagram in light and
+dark.
 
 ## Where the source comes from
 
