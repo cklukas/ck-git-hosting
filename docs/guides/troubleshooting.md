@@ -36,11 +36,12 @@ or force-push cannot erase server history or releases.
   (`git tag -d NAME`) and run `ckgit fetch`; otherwise publish yours under a new
   name.
 
-## Several projects report the same connection failure
+## The server cannot be reached
 
-`ckgit status`, `sync`, `fetch`, and `update` try an unreachable server once and
-report the failure for every project. Run `ckgit doctor`; when it succeeds, run
-the command again. Nothing is changed while the server cannot be reached.
+`ckgit status`, `sync`, `fetch`, and `update` try to connect once, not once per
+project, and then stop with the reason SSH gave. `status` still shows
+uncommitted work on this device. Nothing is changed. Run `ckgit doctor`; when it
+succeeds, run the command again.
 
 ## A project with this name already exists
 
