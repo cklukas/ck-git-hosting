@@ -114,6 +114,7 @@ figure.mermaid{padding-top:3rem}.diagram-tools{display:flex;gap:3px;position:abs
 .page.no-sidebar{grid-template-columns:minmax(0,1fr);max-width:1100px}.layout-home .page.no-sidebar{max-width:1240px}
 .fallback-notice{margin:0 0 1.25rem;padding:.6rem .9rem;border:1px dashed var(--line);border-radius:.4rem;color:var(--muted);font-size:.92rem}
 nav.page-tags{display:flex;flex-wrap:wrap;align-items:baseline;gap:.5rem;margin:2rem 0 0;font-size:.9rem;color:var(--muted)}nav.page-tags ul{display:flex;flex-wrap:wrap;gap:.4rem;margin:0;padding:0;list-style:none}
+.nav-more:after{content:" ›";color:var(--muted)}[dir=rtl] .nav-more:after{content:" ‹"}
 .page-source{display:flex;flex-wrap:wrap;gap:.35rem 1.5rem;margin:2rem 0 0;font-size:.88rem;color:var(--muted)}
 nav.page-tags a,.tag-list a{display:inline-block;padding:.1rem .6rem;border:1px solid var(--line);border-radius:1rem;background:var(--panel)}nav.page-tags a:hover,.tag-list a:hover{background:var(--tint);text-decoration:none}
 .tag-list{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:.6rem 1rem}.tag-count{color:var(--muted);font-size:.85rem}.tagged-pages li{margin:.4rem 0}

@@ -18,6 +18,7 @@ read at all is covered under [Security](security.md).
 | Rendered page | 4 MiB of HTML | The build stops, naming the page. |
 | Navigation depth | 4 levels (tab, two levels of group, pages) | A configuration error; derived navigation folds deeper directories into their parent. |
 | Navigation entries | 4,096 | A configuration error. |
+| Entries a page's menus show in full | 256 | The menus show [the part that leads on from the page](pages.md#how-pages-are-found-named-and-ordered). |
 | Sites in a portal | 8 | A configuration error. |
 | Translations | 16 | A configuration error. |
 | Header links | 8 | A configuration error. |

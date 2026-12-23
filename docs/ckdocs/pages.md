@@ -68,6 +68,15 @@ description: How ckdocs finds pages, names and orders them, and builds the tabs,
   directly; every page it does not mention is still built and reachable
   from the generated site index, so nothing tracked ever silently
   disappears.
+- **Menus of large sites.** Up to 256 entries, every page's menus hold the
+  whole navigation. In a larger site they hold what leads on from the page:
+  the header's menus list what stands directly in each tab, a group as a link
+  to its first page (if that is still more than 256 entries, the tabs are links
+  without menus); the sidebar shows the tab's pages, and in a tab of more than
+  256 entries only the groups the page is in are unfolded. Of a single list
+  longer than that, the part around the page is shown, with a link to the site
+  index for the rest. Every page stays reachable without scripting, and the
+  size of the site grows with its pages, not with their square.
 - **Markdown versions.** By default, every HTML page also has a clean `.html.md` version. Use the **Markdown** footer link to read its unrendered text. The [llms publishing setting](search.md#llmstxt-and-markdown-versions) controls these versions and discovery links together.
 - **Outline and heading anchors.** On wide desktop viewports (`1180px` and wider), a page's "On this page" outline docks into a sticky third column beside the article and highlights the active section as you scroll; hovering a section heading reveals a `#` permalink anchor.
 - **The site index.** `site-index.html` lists every tab, page, and second-

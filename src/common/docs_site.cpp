@@ -1871,10 +1871,42 @@ std::string externalLink(const DocsNavItem& item, std::string_view css_class) {
          "\" rel=\"noopener\">" + escapeHtml(item.title) + "</a>";
 }
 
+// How much of the navigation a menu shows.
+enum class MenuDetail {
+  Full,    // every entry, groups folded
+  Trail,   // the groups the page is in; any other is a link to its first page
+  Direct,  // no groups at all: each is a link to its first page
+};
+
+std::size_t navEntries(const std::vector<DocsNavItem>& items) {
+  std::size_t count = items.size();
+  for (const auto& item : items) count += navEntries(item.children);
+  return count;
+}
+
 void renderSidebarItems(std::string& out, const std::vector<DocsNavItem>& items, const DocsSiteModel& model,
-                        std::size_t current, std::string_view from_dir) {
+                        std::size_t current, std::string_view from_dir, MenuDetail detail) {
+  // Of a list too long to show, the part around the page; the site index has
+  // the rest.
+  std::size_t begin = 0, end = items.size();
+  if (detail != MenuDetail::Full && items.size() > kDocsFullMenuEntries) {
+    std::vector<const DocsNavItem*> ignored;
+    const auto here = std::find_if(items.begin(), items.end(), [&](const DocsNavItem& item) {
+      return item.page == current || findTrail(item.children, current, ignored);
+    });
+    const auto at = here == items.end() ? std::size_t{0} : static_cast<std::size_t>(here - items.begin());
+    begin = std::min(at - std::min(at, kDocsFullMenuEntries / 2), items.size() - kDocsFullMenuEntries);
+    end = begin + kDocsFullMenuEntries;
+  }
+  const auto rest = [&](bool shown) {
+    if (!shown) return;
+    out += "<li><a class=\"nav-rest\" href=\"" + escapeHtml(relativeUrl(from_dir, kDocsSiteIndexPage)) + "\">\xe2\x80\xa6 " +
+           escapeHtml(model.ui.site_index) + "</a></li>";
+  };
   out += "<ul>";
-  for (const auto& item : items) {
+  rest(begin > 0);
+  for (std::size_t index = begin; index < end; ++index) {
+    const auto& item = items[index];
     out += "<li>";
     const auto link = [&](std::string_view title, std::optional<std::size_t> page) {
       if (!page && !item.url.empty()) return externalLink(item, "");
@@ -1883,19 +1915,25 @@ void renderSidebarItems(std::string& out, const std::vector<DocsNavItem>& items,
       return "<a href=\"" + escapeHtml(relativeUrl(from_dir, model.pages[*page].output)) + "\"" +
              (active ? " aria-current=\"page\"" : "") + ">" + escapeHtml(title) + "</a>";
     };
+    std::vector<const DocsNavItem*> trail;
+    const bool active = !item.children.empty() && (item.page == current || findTrail(item.children, current, trail));
     if (item.children.empty()) {
       out += link(item.title, item.page);
+    } else if (detail == MenuDetail::Direct || (detail == MenuDetail::Trail && !active)) {
+      const auto first = firstPageOf(item);
+      out += first ? "<a class=\"nav-more" + std::string(active ? " is-active" : "") + "\" href=\"" +
+                         escapeHtml(relativeUrl(from_dir, model.pages[*first].output)) + "\">" + escapeHtml(item.title) + "</a>"
+                   : escapeHtml(item.title);
     } else {
-      std::vector<const DocsNavItem*> trail;
-      const bool active = item.page == current || findTrail(item.children, current, trail);
       if (item.page) out += "<div class=\"nav-split\">" + link(item.title, item.page);
       out += std::string("<details class=\"nav-group\"") + (active ? " open" : "") + ">" +
              navSummary(item.title, item.page.has_value());
-      renderSidebarItems(out, item.page ? item.children : menuChildren(item, model), model, current, from_dir);
+      renderSidebarItems(out, item.page ? item.children : menuChildren(item, model), model, current, from_dir, detail);
       out += item.page ? "</details></div>" : "</details>";
     }
     out += "</li>";
   }
+  rest(end < items.size());
   out += "</ul>";
 }
 
@@ -2624,6 +2662,13 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
       out += renderStandaloneSiteSelector(model.config, context.selector_link_icons, from_dir, ui);
     }
   }
+  // The tabs' menus: every page of the site, or else what stands directly in
+  // each tab, or else none. The sidebar of the page a tab leads to has the
+  // tab's pages.
+  std::size_t direct = 0;
+  for (const auto& item : model.nav) direct += item.children.size();
+  const bool full = navEntries(model.nav) <= kDocsFullMenuEntries;
+  const bool menus = full || direct <= kDocsFullMenuEntries;
   out += "<nav class=\"tabs\" aria-label=\"" + escapeHtml(ui.sections) + "\">";
   for (const auto& item : model.nav) {
     const auto first = firstPageOf(item);
@@ -2631,7 +2676,7 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     out += "<div class=\"tab-group\">";
     if (!item.url.empty()) {
       out += externalLink(item, "tab-link");
-    } else if (!item.children.empty()) {
+    } else if (!item.children.empty() && (menus || !first)) {
       const std::string active = tab == &item ? " is-active" : "";
       if (item.page) {
         out += "<a class=\"tab-link" + active + "\" href=\"" + url(model.pages[*item.page].output) + "\"" +
@@ -2639,11 +2684,11 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
       }
       out += "<details class=\"tab-menu" + active + "\">" + navSummary(item.title, item.page.has_value());
       renderSidebarItems(out, item.page ? item.children : menuChildren(item, model), model,
-                         in.page.value_or(model.pages.size()), from_dir);
+                         in.page.value_or(model.pages.size()), from_dir, full ? MenuDetail::Full : MenuDetail::Direct);
       out += "</details>";
     } else {
-      out += "<a class=\"tab-link\" href=\"" + url(model.pages[*first].output) + "\"" +
-             (tab == &item ? " aria-current=\"page\"" : "") + ">" + escapeHtml(item.title) + "</a>";
+      out += "<a class=\"tab-link" + std::string(tab == &item && !item.children.empty() ? " is-active" : "") + "\" href=\"" +
+             url(model.pages[*first].output) + "\"" + (tab == &item && (item.children.empty() || in.page == first) ? " aria-current=\"page\"" : "") + ">" + escapeHtml(item.title) + "</a>";
     }
     out += "</div>";
   }
@@ -2694,7 +2739,10 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
       sidebar += escapeHtml(tab->title);
     }
     sidebar += "</p>";
-    if (!tab->children.empty()) renderSidebarItems(sidebar, menuChildren(*tab, model), model, current, from_dir);
+    if (!tab->children.empty()) {
+      renderSidebarItems(sidebar, menuChildren(*tab, model), model, current, from_dir,
+                         navEntries(tab->children) <= kDocsFullMenuEntries ? MenuDetail::Full : MenuDetail::Trail);
+    }
     sidebar += "</nav>";
   }
   if (doc && in.outline != nullptr && (page == nullptr || page->toc)) {

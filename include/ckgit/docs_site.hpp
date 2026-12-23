@@ -45,6 +45,10 @@ inline constexpr std::size_t kMaximumDocsTagBytes = 64;
 inline constexpr std::size_t kMaximumDocsHeroActions = 8;   // buttons in a landing page's hero
 inline constexpr std::size_t kMaximumDocsRedirects = 4096;   // of a site, in ckdocs.yml
 inline constexpr std::size_t kMaximumDocsPageRedirects = 32;  // redirect_from of one page
+// A page's menus list every page of the site up to this many entries. Beyond
+// it they are cut down to what leads on from the page, or else the menus of a
+// site of n pages would hold n * n links.
+inline constexpr std::size_t kDocsFullMenuEntries = 256;
 inline constexpr std::size_t kMaximumDocsFeatures = 16;      // cards on a landing page
 
 struct DocsLink {
