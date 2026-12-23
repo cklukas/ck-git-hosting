@@ -90,12 +90,15 @@ echo "docs screenshots: backend_sha256=$(sha256_file "$CKGIT_HOSTINGD")"
 echo "docs screenshots: runner_sha256=$(sha256_file "$CK_CI_RUNNER")"
 echo "docs screenshots: fixture_sha256=$(sha256_file "$0") browser_version=$("$browser" --version)"
 
+# The only steps it runs are the ones written below, so it also works where no
+# sandbox can be made: on macOS, and inside the sandbox of a CI step.
 cat >"$fixture/server.ini" <<EOF
 schema_version=1
 repo_root=$fixture/repos
 control_socket=$fixture/control.sock
 state_root=$fixture/state
 ci_build_root=$fixture/ci-build
+ci_allow_degraded=true
 EOF
 
 seed_project() {
@@ -307,6 +310,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 browser, target, profile, url, height, log_path = sys.argv[1:]
 command = [
@@ -318,25 +322,36 @@ command = [
     "--virtual-time-budget=1500", f"--user-data-dir={profile}",
     f"--screenshot={target}", url,
 ]
+
+
+def complete():
+    """Whether the picture is there to its last byte."""
+    try:
+        with open(target, "rb") as image:
+            return image.read().endswith(b"IEND\xaeB`\x82")
+    except FileNotFoundError:
+        return False
+
+
+# The picture counts, not how the browser ends: Chrome 159 on macOS writes it
+# and may then hang while it shuts down, or report that as a failure.
 with open(log_path, "wb") as log:
     child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                              start_new_session=True)
-    try:
-        result = child.wait(timeout=45)
-    except subprocess.TimeoutExpired:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(child.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=3)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        raise SystemExit(f"Browser capture timed out after 45 seconds: {url}")
-if result and not (os.path.isfile(target) and os.stat(target).st_size >= 4096):
-    raise SystemExit(f"Browser capture failed with exit {result}: {url}")
+    deadline = time.monotonic() + 45
+    while child.poll() is None and not complete() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(child.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # it has ended by itself
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+if not complete():
+    raise SystemExit(f"The browser made no picture within 45 seconds: {url}")
 PY
     cat "$fixture/chrome-$name.log" >&2
     echo "Browser failed to capture $name" >&2
