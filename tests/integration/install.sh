@@ -84,6 +84,10 @@ grep -q '^ReadWritePaths=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos$' "$u
 grep -q '^ExecStart=/usr/bin/ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini$' "$runner_unit"
 grep -q '^User=ckgit$' "$runner_unit"
 grep -q '^RestrictNamespaces=user mnt net pid ipc$' "$runner_unit"
+# It writes what a build produces, not the rest of the service's home, where
+# other programs find what they execute or read as configuration.
+[ "$(grep '^ReadWritePaths=' "$runner_unit")" = 'ReadWritePaths=/var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build
+ReadWritePaths=/var/lib/ck-git-hosting/ci-cache /var/lib/ck-git-hosting/pages' ] || fail "the CI runner unit may write elsewhere"
 # A stop must reach only the runner, which hands its job back to the queue;
 # the default control-group kill would fail the running step instead.
 grep -q '^KillMode=mixed$' "$runner_unit" || fail "the CI runner unit does not let the runner hand its job back"

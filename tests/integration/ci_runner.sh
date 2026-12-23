@@ -170,6 +170,89 @@ curl --path-as-is --max-time 60 --silent -o "$test_root/build.tar" \
   "$base/project/demo/ci/$run_id/artifacts/build" || fail "curl artifact"
 tar -tf "$test_root/build.tar" | grep -q 'out/artifact.txt' || fail "downloaded artifact is not the expected bundle"
 
+# A build step looks around: it runs under the service's own account, and must
+# find nothing of the service all the same -- wherever its places are, and
+# whether or not they exist when it starts. Everything it must not find is
+# called ck-secret here, and lies beneath a directory the administrator shows to
+# the steps, so that only the server's own knowledge of its places hides it.
+if [ "$(uname -s)" = "Linux" ]; then
+  host="$test_root/host"
+  mkdir -p "$host/tools" "$host/etc" "$host/keys" "$host/home/.ssh" "$host/second" "$host/repos" "$host/build"
+  mkdir -m 700 "$host/state"
+  echo 7 > "$host/tools/version"
+  for place in etc keys home home/.ssh second repos state; do echo secret > "$host/$place/ck-secret"; done
+  echo secret > "$host/keys/backup"
+  cat > "$host/etc/server.ini" <<INI
+schema_version=1
+repo_root=$host/repos
+control_socket=$test_root/look.sock
+state_root=$host/state
+ci_build_root=$host/build
+ci_host_paths=$host
+backup_root=$host/backup
+backup_copy_to=$host/second
+backup_copy_key=$host/keys/backup
+INI
+  git -C "$test_root" -c init.defaultBranch=main init -q look
+  mkdir "$test_root/look/.ckgit"
+  cat > "$test_root/look/look.sh" <<'LOOK'
+host=$1
+echo "looking around"
+waited=0
+until [ -e "$host/tools/go" ]; do
+  waited=$((waited + 1)); [ "$waited" -lt 600 ] || { echo "never told to go on"; exit 1; }
+  sleep .2
+done
+echo "tools $(cat "$host/tools/version")"
+find / -name 'ck-secret*' 2>/dev/null | sed 's/^/found /'
+for place in etc keys home second repos state build backup; do
+  [ ! -e "$host/$place" ] || echo "found $host/$place"
+  if mkdir -p "$host/$place" 2>/dev/null; then echo "made $host/$place"; fi
+done
+[ ! -e "$HOME/ck-secret" ] || echo "found its home"
+find / \( -path /proc -o -path /mnt -o -path /tmp -o -path /var/tmp -o -path /run -o -path /dev \) -prune \
+  -o -type d -writable -print 2>/dev/null | sed 's/^/may write to /'
+echo "looked around"
+LOOK
+  cat > "$test_root/look/.ckgit/ci.yml" <<YML
+version: 1
+jobs:
+  - name: look
+    steps:
+      - run: sh look.sh $host
+YML
+  git -C "$test_root/look" add -A
+  git -C "$test_root/look" -c user.email=t@example.invalid -c user.name=Test commit -q -m look
+  git -C "$host/repos" -c init.defaultBranch=main init --bare -q look.git
+  git -C "$test_root/look" push -q "$host/repos/look.git" main
+  "$CKGIT_ADMIN" ci enable look --config "$host/etc/server.ini" >/dev/null || fail "ci enable (look) failed"
+  "$CKGIT_ADMIN" ci trigger look --ref main --config "$host/etc/server.ini" >/dev/null || fail "ci trigger (look) failed"
+  HOME="$host/home" "$CK_CI_RUNNER" serve --config "$host/etc/server.ini" --once > "$test_root/look.out" 2>&1 &
+  runner_pid=$!
+  attempt=0
+  until grep -rqs "looking around" "$host/state/ci/runs/look"; do
+    if ! kill -0 "$runner_pid" 2>/dev/null; then
+      grep -q 'ci_allow_degraded=true' "$test_root/look.out" && break  # no namespaces on this machine
+      cat "$test_root/look.out" >&2; fail "the step that looks around never started"
+    fi
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the step that looks around never started"
+    sleep .1
+  done
+  if kill -0 "$runner_pid" 2>/dev/null; then
+    # The first backup is made while the step runs.
+    mkdir -m 700 "$host/backup"; echo secret > "$host/backup/ck-secret"
+    touch "$host/tools/go"
+    wait "$runner_pid" || { cat "$test_root/look.out" >&2; fail "serve (look) failed"; }
+    looked=$(cat "$host"/state/ci/runs/look/*/steps/0.log)
+    [ "$looked" = "looking around
+tools 7
+looked around" ] || { echo "$looked" >&2; fail "a build step sees or writes what is not its own"; }
+  else
+    echo "note: no Linux namespaces here; what a step sees was not tested"
+  fi
+  runner_pid=''
+fi
+
 # A tag push turns the same build's artifacts into a durable release.
 git -C "$work" -c user.email=t@example.invalid -c user.name=Test tag -a -m 'Release 1.0' v1.0.0
 git -C "$work" push -q "$repos/demo.git" v1.0.0

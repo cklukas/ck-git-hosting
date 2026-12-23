@@ -34,7 +34,7 @@ fail() {
 
 repos="$test_root/repos"
 state="$test_root/state"
-mkdir -p "$repos" "$state/ci" "$test_root/build" "$test_root/run"
+mkdir -p "$repos" "$state/ci" "$test_root/build" "$test_root/run" "$test_root/signals"
 chmod 700 "$state" "$state/ci"
 
 project() {  # NAME, the workflow on standard input
@@ -54,13 +54,14 @@ state_root=$state
 ci_build_root=$test_root/build
 ci_claim_delay_ms=0
 ci_allow_degraded=true
+ci_host_paths=$test_root/signals
 INI
 project busy <<YML
 version: 1
 jobs:
   - name: hold
     steps:
-      - run: while [ ! -e "$test_root/release" ]; do sleep 0.2; done
+      - run: while [ ! -e "$test_root/signals/release" ]; do sleep 0.2; done
 YML
 # Yearly times never come by themselves while the test runs; a schedule that was
 # due two minutes ago does.
@@ -108,7 +109,7 @@ wait_for 30 "the scheduled run while the runner is busy" scheduled
 busy_running || fail "the busy job had ended before the scheduled run was queued"
 
 # Once the runner is free, the run is carried out; a restart repeats nothing.
-touch "$test_root/release"
+touch "$test_root/signals/release"
 wait_for 60 "the scheduled run to finish" finished
 stop_runner
 start_runner

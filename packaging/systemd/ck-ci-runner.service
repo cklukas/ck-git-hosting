@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Hardened service for the ck-git-hosting CI runner. It runs as the same ckgit
-# user as the daemon so it can read the job spool the post-receive hook writes,
-# and it needs write access only to the private state root (which holds the spool,
-# the per-run scratch build root, and the run records). It reads the bare
-# repositories read-only.
+# user as the daemon so it can read the job spool the post-receive hook writes.
+# It writes to the state root (the spool and the run records), its scratch build
+# root, the build caches and the published sites, and to nothing else; it reads
+# the bare repositories read-only. A build step sees none of these: it runs in a
+# file system of its own (docs/operations/ci-runner.md).
 #
 # Unlike the daemon, the runner must be allowed to create the unprivileged user,
 # mount, IPC, and network namespaces that confine each build step — hence the
@@ -76,7 +77,11 @@ SystemCallArchitectures=native
 # the namespace types the per-step sandbox needs; isolation otherwise
 # comes from those namespaces, the read-only filesystem, and the rlimits and
 # wall-clock timeout the runner applies to each step.
-ReadWritePaths=/var/lib/ck-git-hosting
+# Not the service's whole home: that also holds what other programs execute or
+# read as their configuration (.ssh, the packages the deploy program goes back
+# to). Roots elsewhere need the same line in a drop-in.
+ReadWritePaths=/var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build
+ReadWritePaths=/var/lib/ck-git-hosting/ci-cache /var/lib/ck-git-hosting/pages
 
 [Install]
 WantedBy=multi-user.target

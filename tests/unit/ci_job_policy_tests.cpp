@@ -178,9 +178,10 @@ struct PolicyFixture {
 
 void testBackgroundProcessIsNoted() {
   PolicyFixture fixture;
-  const auto started = std::chrono::steady_clock::now();
-  const auto record = fixture.run("    steps:\n      - name: serve\n        run: sleep 300 & echo finished\n");
-  require(record.status == ckgit::CiRunStatus::Success && std::chrono::steady_clock::now() - started < std::chrono::seconds(20),
+  // Waiting for the background process would take the step over its limit and
+  // end the run as a time-out, on a busy machine as well.
+  const auto record = fixture.run("    steps:\n      - name: serve\n        run: sleep 3000 & echo finished\n");
+  require(record.status == ckgit::CiRunStatus::Success,
           "a step that leaves a background process succeeds: " + record.detail);
   require(contains(record.detail, "serve") && contains(record.detail, "background"), "the run says so: " + record.detail);
   require(contains(fixture.log(record, 0), "finished\n") && contains(fixture.log(record, 0), "background"),

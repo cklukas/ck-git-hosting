@@ -5,8 +5,13 @@
 // nothing left behind by a crash, a race or an earlier version keeps later runs
 // waiting.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <fcntl.h>
+#include <future>
 #include <iostream>
+#include <sys/file.h>
+#include <thread>
 
 #include "ci_lab.hpp"
 #include "ckgit/ci_schedule.hpp"
@@ -190,6 +195,7 @@ void testPublicationFailureIsLimitedAndSaid() {
   check(attempt().size() == 1, "a failed attempt is reported");
   auto state = ckgit::loadCiPublicationState(lab.state, "demo", id);
   check(state && state->attempts == 1 && !state->error.empty() && state->next_epoch_seconds > 0, "and remembered");
+  check(ckgit::nextCiPublicationAttempt(lab.state) == state->next_epoch_seconds, "the runner knows when to try again");
   check(attempt().empty() && attempt().empty() && ckgit::loadCiPublicationState(lab.state, "demo", id)->attempts == 1,
         "it is not repeated before its time");
   check(!lab.claim(), "meanwhile the next run of the branch waits");
@@ -206,6 +212,7 @@ void testPublicationFailureIsLimitedAndSaid() {
   check(failed.status == CiRunStatus::Error && failed.detail.find("could not be published") != std::string::npos,
         "the run ends with an error that says why: " + failed.detail);
   check(attempt().empty(), "and is left alone");
+  check(!ckgit::nextCiPublicationAttempt(lab.state), "nothing is due any more");
   fs::rename(away, lab.repository());
   const auto after = lab.claim();
   check(after && after->job.parent_run_id == next, "the next run of the branch starts");
@@ -238,6 +245,162 @@ void testUnpublishedRunCanBeCancelled() {
             !fs::exists(lab.runDirectory(id) / "cancel"),
         "it ends at once, whatever kept it from being published");
   check(!ckgit::cancelCiRun(lab.state, "demo", ckgit::generateCiId()), "an unknown run is reported");
+}
+
+// Publishing a large site takes minutes. Everything that needs the queue goes on
+// meanwhile, above all what asks the run being published to stop: a push to its
+// branch, or a person.
+void testPublicationDoesNotHoldTheQueue() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  const auto id = lab.push(commit);
+  lab.finish(*lab.claim(), CiRunStatus::Success, "one", false);
+  lab.finish(*lab.claim(), CiRunStatus::Success, "two", false);
+  lab.commit(kOneJob, "other");
+  lab.push(Lab::git(lab.repository("other"), {"rev-parse", "main"}), "refs/heads/main", "other");
+  const auto held = lab.claim();
+  check(held && held->job.project_name == "other", "another project's job runs");
+  // What a publication holds for as long as it takes.
+  int publication = ::open(lab.runDirectory(id).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  check(publication >= 0 && ::flock(publication, LOCK_EX) == 0, "could not hold the publication lock");
+  auto others = std::async(std::launch::async, [&] {
+    const auto pushed = lab.push(commit, "refs/heads/main", "demo", true);
+    const bool renewed = ckgit::renewCiLease(lab.state, held->job.job_id, held->lease.token, 90);
+    const bool cancelled = ckgit::cancelCiRun(lab.state, "demo", id);
+    ckgit::reapCiLeases(lab.state, {});
+    return renewed && cancelled ? pushed : std::string();
+  });
+  const bool went_on = others.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
+  ::close(publication);
+  const auto pushed = others.get();
+  check(went_on, "a push, a lease and a cancellation do not wait for a publication");
+  check(!pushed.empty(), "and all of them succeed");
+  check(lab.run(id).status == CiRunStatus::Success && ckgit::isCiCancelRequested(lab.state, "demo", id),
+        "the publication is asked to stop, and left to decide");
+  lab.recover();
+  check(lab.run(id).status == CiRunStatus::Cancelled && !fs::exists(lab.runDirectory(id) / "cancel"),
+        "it had not decided yet, so nothing is published");
+  const auto next = lab.claim();
+  check(next && next->job.parent_run_id == pushed, "the newer run goes on");
+  // After the decision a request comes too late and leaves nothing behind.
+  lab.finish(*next, CiRunStatus::Success, "one");
+  lab.finishAll();
+  check(ckgit::requestCiCancel(lab.state, "demo", pushed) && lab.run(pushed).status == CiRunStatus::Success &&
+            !fs::exists(lab.runDirectory(pushed) / "cancel"),
+        "a published run is not cancelled any more");
+}
+
+// A removal that does not get to its end. Here because one directory cannot be
+// emptied; after a power cut the disk looks the same.
+void testInterruptedRemovalLeavesNoPart() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  const auto stubborn = [&](const fs::path& directory) {
+    fs::create_directories(directory / "stuck");
+    writePrivate(directory / "stuck/file", "x");
+    check(::chmod((directory / "stuck").c_str(), 0500) == 0, "could not protect a directory");
+  };
+  const auto leftoversIn = [](const fs::path& parent) {
+    std::vector<fs::path> left;
+    for (const auto& entry : fs::directory_iterator(parent))
+      if (entry.path().filename().string().starts_with(".staging-")) left.push_back(entry.path());
+    return left;
+  };
+  const auto quiet = [&](const std::string& what) {
+    lab.recover();
+    check(!lab.claim(), what + " starts nothing again");
+    check(fs::is_empty(lab.ci("groups")) && fs::is_empty(lab.ci("spool")), what + " leaves nothing in the queue");
+  };
+  std::vector<std::string> runs;
+  for (int i = 0; i < 3; ++i) {
+    runs.push_back(lab.push(commit));
+    lab.finishAll();
+    check(lab.run(runs.back()).status == CiRunStatus::Success, "a run is published");
+  }
+  ckgit::CiArtifactSweepOptions sweep;
+  sweep.runs_keep = 2;
+  stubborn(lab.runDirectory(runs[0]));
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(!fs::exists(lab.runDirectory(runs[0])), "a run is there as a whole or not at all");
+  const auto left = leftoversIn(lab.ci("runs/demo"));
+  check(left.size() == 1, "what could not be removed has a name nobody looks for");
+  quiet("an interrupted sweep");
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  quiet("the sweep after it");
+
+  stubborn(lab.runDirectory(runs[1]));
+  ckgit::CiPruneOptions prune;
+  prune.keep_runs = 1;
+  ckgit::pruneCiRuns(lab.state, "demo", prune);
+  check(!fs::exists(lab.runDirectory(runs[1])) && fs::exists(lab.runDirectory(runs[2])), "the same for a removal by hand");
+  quiet("an interrupted removal by hand");
+
+  // A project deleted while its workflow waits.
+  const auto waiting = lab.push(commit);
+  stubborn(lab.runDirectory(waiting));
+  ckgit::removeProjectCi(lab.state, "demo");
+  check(!fs::exists(lab.ci("runs/demo")), "a deleted project has no runs");
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  quiet("a deleted project");
+
+  for (const auto& entry : fs::recursive_directory_iterator(lab.ci("runs")))
+    if (entry.path().filename() == "stuck") ::chmod(entry.path().c_str(), 0700);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(leftoversIn(lab.ci("runs")).empty(), "a later sweep removes what was left");
+}
+
+// One run whose directory cannot be used keeps what it has; retention goes on
+// for all the others.
+void testOneUnusableRunDoesNotStopRetention() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  std::vector<std::string> runs;
+  for (int i = 0; i < 4; ++i) {
+    runs.push_back(lab.push(commit));
+    lab.finishAll();
+  }
+  const auto child = lab.child(runs[1], "mac");
+  for (const auto& id : {runs[1], child}) ::chmod(lab.runDirectory(id).c_str(), 0755);
+  ckgit::CiArtifactSweepOptions sweep;
+  sweep.runs_keep = 1;
+  sweep.now_epoch_seconds = 1790000000;
+  const auto failure = failureOf([&] { ckgit::sweepCiArtifacts(lab.state, sweep); });
+  check(failure.empty(), "the sweep goes on: " + failure);
+  check(!fs::exists(lab.runDirectory(runs[0])) && !fs::exists(lab.runDirectory(runs[2])) && fs::exists(lab.runDirectory(runs[3])),
+        "the other runs are removed when their time has come");
+  check(fs::exists(lab.runDirectory(runs[1]) / "outputs-committed"), "the unusable one is kept as it is");
+  for (const auto& id : {runs[1], child}) ::chmod(lab.runDirectory(id).c_str(), 0700);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(!fs::exists(lab.runDirectory(runs[1])), "and removed once it can be read again");
+}
+
+// A release that is replaced is there at every moment, the old one or the new.
+void testReleaseIsReplacedInOneStep() {
+  Lab lab;
+  const auto commit = lab.commit(kOneJob);
+  const auto publish = [&](int number) {
+    const auto staging = lab.root / "staging";
+    fs::create_directory(staging);
+    check(::chmod(staging.c_str(), 0700) == 0, "could not make the staging directory private");
+    ckgit::CiReleaseRecord release;
+    release.tag = "v1";
+    release.commit_id = commit;
+    release.created_epoch_seconds = static_cast<std::uint64_t>(number);
+    check(ckgit::publishCiRelease(lab.state, "demo", release, staging, {}), "a release is published");
+  };
+  publish(1);
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> looked{0}, missed{0};
+  std::thread reader([&] {
+    while (!done) {
+      ++looked;
+      if (!fs::exists(lab.state / "releases/demo/v1")) ++missed;
+    }
+  });
+  for (int number = 2; number < 300; ++number) publish(number);
+  done = true;
+  reader.join();
+  check(looked > 1000 && missed == 0, "the release was missing " + std::to_string(missed) + " times of " + std::to_string(looked));
 }
 
 void testCancelEndsWhatNobodyRuns() {
@@ -565,6 +728,10 @@ void testCiLifecycle() {
       {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
       {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
       {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
+      {"testPublicationDoesNotHoldTheQueue", testPublicationDoesNotHoldTheQueue},
+      {"testInterruptedRemovalLeavesNoPart", testInterruptedRemovalLeavesNoPart},
+      {"testOneUnusableRunDoesNotStopRetention", testOneUnusableRunDoesNotStopRetention},
+      {"testReleaseIsReplacedInOneStep", testReleaseIsReplacedInOneStep},
       {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
       {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
       {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},

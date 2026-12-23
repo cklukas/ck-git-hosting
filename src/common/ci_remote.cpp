@@ -356,7 +356,10 @@ void RemoteCiSink::stepStarted(const CiRunRecord&, std::size_t index) {
 
 void RemoteCiSink::appendLog(std::size_t index, std::string_view bytes) {
   if (index >= steps_.size() || bytes.empty()) return;
-  std::ofstream relay(relayPath(index), std::ios::binary | std::ios::app);
+  // Written where the last complete piece ends, not where the file does: after a
+  // failure it may hold part of a piece, which the offsets know nothing of.
+  std::ofstream relay(relayPath(index), std::ios::binary | std::ios::in | std::ios::out);
+  relay.seekp(static_cast<std::streamoff>(steps_[index].size));
   relay.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   relay.close();
   if (!relay) throw std::runtime_error("could not append runner step log");

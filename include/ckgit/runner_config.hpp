@@ -21,6 +21,7 @@ namespace ckgit {
 //   ci_allow_network=false           # optional; may only tighten the server
 //   ci_timeout_seconds=...           # optional; may only tighten the server
 //   ci_allow_degraded=false          # optional; run without a sandbox?
+//   ci_host_paths=/srv/toolchains    # Linux: more of the host for steps to read
 //   ci_macos_vm_base=...            # macOS: prepared Apple VM base
 //   ci_macos_vm_work_root=...       # macOS: private disposable VM directory
 //   ci_macos_vm_min_free_gib=20     # reserve in addition to one full VM disk
@@ -40,6 +41,8 @@ struct RunnerConfig {
   bool allow_network = true;  // true = whatever the server allows
   std::optional<unsigned> timeout_seconds;
   bool allow_degraded = false;
+  // Linux: directories of the host a step may read besides installed software.
+  std::vector<std::filesystem::path> host_paths;
   // Windows: operator-prepared tool tree, copied read-only into each LPAC job.
   std::string windows_backend = "lpac";
   std::optional<std::filesystem::path> windows_vm_profile;

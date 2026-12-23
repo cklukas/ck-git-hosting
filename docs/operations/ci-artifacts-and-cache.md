@@ -37,9 +37,9 @@ network and no submodules. A project can also list itself with a `ref` to get
 another of its own branches beside the checkout, as a
 [documentation portal](../ckdocs/publishing.md#several-sites-from-several-branches)
 does. The cache is a directory private to this project,
-owned by the runner account — on Linux, with the service tree masked (see
-[sandbox requirements](ci-runner.md#the-sandbox-and-its-requirements)), the checkout and this project's
-own declared caches are the only places a step can write — exported here as
+owned by the runner account — on Linux, the checkout and this project's own
+declared caches are the only places a step can write that outlast it (see
+[what a step sees](ci-runner.md#what-a-step-sees)) — exported here as
 both `CKGIT_CACHE_CCACHE` and `CCACHE_DIR`. Because every run executes at the
 same fixed path, ccache's stored objects stay valid from one run to the next:
 the first build fills the store and later builds recompile only what changed.

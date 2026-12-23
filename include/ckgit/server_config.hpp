@@ -63,6 +63,9 @@ struct ServerConfig {
   // Allow the primary runner to execute steps without Linux namespaces when
   // namespaces are unavailable on the host (default: false, fail closed).
   bool ci_allow_degraded = false;
+  // Directories of the host a build step may read besides the installed
+  // software (comma-separated in the file).
+  std::vector<std::filesystem::path> ci_host_paths;
 
   // Artifact retention, enforced by the runner's periodic sweep. Days default
   // and cap bound how long an ephemeral CI artifact is kept; the byte budgets
@@ -109,6 +112,11 @@ struct ServerConfig {
     std::optional<std::filesystem::path> copy_key;  // private SSH key for it
     std::optional<unsigned short> copy_port;
   } backup;
+
+  // Every path the file names, except ci_host_paths, in its order: the server's
+  // own places, which no build step may see. The parser fills it, so that a new
+  // setting with a path is hidden without anybody having to think of it.
+  std::vector<std::filesystem::path> paths;
 };
 
 // The two parts of a second copy's USER@HOST:/DIRECTORY; `target` is empty for

@@ -39,17 +39,26 @@ bool isAbsoluteConfiguredPath(std::string_view value) {
                            std::to_string(line) + ": " + std::string(message));
 }
 
+// The one way to take a path from the file: it is also remembered as one of the
+// server's places (see ServerConfig::paths).
+bool takePath(ServerConfig& config, const std::string& value) {
+  if (!isAbsoluteConfiguredPath(value)) return false;
+  config.paths.emplace_back(value);
+  return true;
+}
+
 // Reads one backup_* key; returns what is wrong with it, or nothing.
-std::string readBackupSetting(ServerConfig::Backup& backup, const std::string& key, const std::string& value) {
+std::string readBackupSetting(ServerConfig& config, const std::string& key, const std::string& value) {
+  ServerConfig::Backup& backup = config.backup;
   if (key == "backup_root" || key == "backup_copy_key") {
-    if (!isAbsoluteConfiguredPath(value)) return key + " must be an absolute path";
+    if (!takePath(config, value)) return key + " must be an absolute path";
     (key == "backup_root" ? backup.root : backup.copy_key).emplace(value);
     return {};
   }
   if (key == "backup_copy_to") {
-    if (!parseBackupCopyDestination(value).has_value()) {
-      return "backup_copy_to must be an absolute path or USER@HOST:/DIRECTORY";
-    }
+    const auto destination = parseBackupCopyDestination(value);
+    if (!destination.has_value()) return "backup_copy_to must be an absolute path or USER@HOST:/DIRECTORY";
+    if (destination->target.empty()) config.paths.push_back(destination->directory);
     backup.copy_to = value;
     return {};
   }
@@ -162,7 +171,7 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
     } else if (key == "repo_root" || key == "control_socket" || key == "state_root" ||
                key == "hook_directory" || key == "ci_build_root" || key == "ci_cache_root" ||
                key == "pages_root") {
-      if (!isAbsoluteConfiguredPath(value) || value.find('=') != std::string::npos) {
+      if (value.find('=') != std::string::npos || !takePath(config, value)) {
         configError(path, line_number, "expected an absolute path without '='");
       }
       if (key == "repo_root") {
@@ -274,6 +283,10 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
                     "ci_runner_labels must be comma-separated labels of lowercase letters, digits, '.', '_', '-'");
       }
       config.ci_runner_labels = *labels;
+    } else if (key == "ci_host_paths") {
+      auto directories = parseCiHostPaths(value);
+      if (!directories.has_value()) configError(path, line_number, std::string("ci_host_paths ") + kCiHostPathsRule);
+      config.ci_host_paths = std::move(*directories);
     } else if (key == "ssh_clone_target") {
       if (!isValidSshCloneTarget(value)) {
         configError(path, line_number, "ssh_clone_target must be user@host; use an SSH alias for custom ports or IPv6");
@@ -285,7 +298,7 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
       }
       config.pages_public_url = value;
     } else if (key.starts_with("backup_")) {
-      if (const auto problem = readBackupSetting(config.backup, key, value); !problem.empty()) {
+      if (const auto problem = readBackupSetting(config, key, value); !problem.empty()) {
         configError(path, line_number, problem);
       }
     } else if (key == "http_hosts" || key == "pages_http_hosts") {
@@ -313,6 +326,15 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
   if (!config.backup.root.has_value() && (config.backup.copy_to.has_value() || config.backup.copy_key.has_value() ||
                                           config.backup.copy_port.has_value())) {
     throw std::runtime_error("server configuration sets backup_copy_* without backup_root: " + path.string());
+  }
+  for (const auto& shared : config.ci_host_paths) {
+    for (const auto& place : config.paths) {
+      const auto relative = shared.lexically_normal().lexically_relative(place.lexically_normal());
+      if (!relative.empty() && *relative.begin() != "..") {
+        throw std::runtime_error("ci_host_paths would show build steps a place of the server itself, " + shared.string() +
+                                 ": " + path.string());
+      }
+    }
   }
   if (!has_schema || config.repo_root.empty() || config.control_socket.empty()) {
     throw std::runtime_error("server configuration is missing schema_version, repo_root, or control_socket: " +
@@ -378,6 +400,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.ci_allow_degraded) {
     rendered += "ci_allow_degraded=true\n";
+  }
+  if (!config.ci_host_paths.empty()) {
+    rendered += "ci_host_paths=" + formatCiHostPaths(config.ci_host_paths) + "\n";
   }
   if (config.ci_artifact_retention_days.has_value()) {
     rendered += "ci_artifact_retention_days=" + std::to_string(*config.ci_artifact_retention_days) + "\n";

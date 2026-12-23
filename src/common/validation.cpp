@@ -200,6 +200,29 @@ std::string formatCiLabelList(const std::vector<std::string>& labels) {
   return text;
 }
 
+std::optional<std::vector<std::filesystem::path>> parseCiHostPaths(std::string_view text) {
+  std::vector<std::filesystem::path> paths;
+  for (std::size_t start = 0;;) {
+    const std::size_t comma = text.find(',', start);
+    std::string_view path = text.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
+    while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
+    // Safe below "/" also means: no "..", no empty part, and not "/" itself.
+    if (path.empty() || path.front() != '/' || !isSafeRelativePath(path.substr(1))) return std::nullopt;
+    for (const std::string_view own : {"/mnt", "/tmp", "/var/tmp", "/run", "/proc", "/dev"}) {
+      if (path.starts_with(own) && (path.size() == own.size() || path[own.size()] == '/')) return std::nullopt;
+    }
+    paths.emplace_back(path);
+    if (comma == std::string_view::npos) return paths;
+    start = comma + 1;
+  }
+}
+
+std::string formatCiHostPaths(const std::vector<std::filesystem::path>& paths) {
+  std::string text;
+  for (const auto& path : paths) text += (text.empty() ? "" : ",") + path.generic_string();
+  return text;
+}
+
 bool ciIsolationLabelsMatch(std::string_view name, const std::vector<std::string>& labels,
                             std::string_view backend) {
   const auto has = [&](std::string_view label) {

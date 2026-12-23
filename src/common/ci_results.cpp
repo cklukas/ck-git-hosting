@@ -19,6 +19,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "ckgit/durable_file.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/pages_store.hpp"
@@ -267,19 +268,9 @@ std::uint64_t appendCiStagedUpload(const std::filesystem::path& state_root, std:
   if (offset < meta->held) return meta->held;
   if (offset > meta->held) fail("an upload chunk skips bytes the server does not hold");
   if (bytes.empty()) return meta->held;
-  const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (fd < 0) fail("could not open a staged upload");
-  std::size_t written_total = 0;
-  while (written_total < bytes.size()) {
-    const ssize_t written = ::write(fd, bytes.data() + written_total, bytes.size() - written_total);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) {
-      ::close(fd);
-      fail("could not write a staged upload");
-    }
-    written_total += static_cast<std::size_t>(written);
-  }
-  ::close(fd);
+  // The size of the file is what the server holds: a chunk that could not be
+  // written as a whole is not held at all.
+  appendToFile(part, bytes, "a staged upload");
   return meta->held + bytes.size();
 }
 
@@ -692,6 +683,15 @@ std::optional<CiPublicationState> loadCiPublicationState(const std::filesystem::
   state.next_epoch_seconds = *next;
   state.error = *text;
   return state;
+}
+
+std::optional<std::uint64_t> nextCiPublicationAttempt(const std::filesystem::path& state_root) {
+  std::optional<std::uint64_t> next;
+  for (const auto& parent : listCiUnpublishedWorkflows(state_root)) {
+    const auto state = loadCiPublicationState(state_root, parent.project_name, parent.job_id);
+    if (state && (!next || state->next_epoch_seconds < *next)) next = state->next_epoch_seconds;
+  }
+  return next;
 }
 
 std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& policy,

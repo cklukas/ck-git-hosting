@@ -363,6 +363,7 @@ known_hosts=/var/lib/ck-git-runner/.ssh/known_hosts
 # ci_timeout_seconds=600          # may only tighten the server's policy
 # ci_cache_root=...               # keep cache: directories (opts out of a clean runner)
 # ci_allow_degraded=false         # true: run without the namespace sandbox
+# ci_host_paths=/srv/sdk          # Linux: further directories of this machine that steps may read
 ```
 
 The server's limits — step timeout, log cap, artifact cap, network — are
@@ -483,10 +484,14 @@ runner's configured backend.
 - **Trust.** A remote runner receives the source of every CI-enabled project
   (and their sisters) and reports results for the jobs it claims. Use only
   machines you trust as much as the server.
-- **Its own secrets stay hidden.** Steps run in the same sandbox as on the
-  server; the runner's SSH key directory is masked from them. Without
-  unprivileged user namespaces a remote runner refuses to run jobs at all
-  unless `ci_allow_degraded=true`.
+- **Its own secrets stay hidden.** On Linux, steps run in the same sandbox as on
+  the server: they [see](ci-runner.md#what-a-step-sees) the installed software,
+  read-only, and nothing of the runner: not its home directory, its SSH key and
+  known hosts, `runner.ini` and the files beside it, or its shared SSH
+  connections. [Windows](runner-windows.md) and
+  [macOS](runner-macos-native.md) steps run under an identity of their own that
+  may read only the tools given to it. Without unprivileged user namespaces a
+  Linux runner refuses to run jobs at all unless `ci_allow_degraded=true`.
 
 ## Reported execution properties
 
@@ -507,9 +512,9 @@ inspect their individual jobs for execution properties. Linux and macOS also rep
 channel closed before executing job code. A successful namespace preflight does
 not substitute for the child's own result. Linux reports `linux-namespaces`
 only after namespace creation succeeded, with `loopback-only`, `denied` or
-`unrestricted` network access as applied. The mounts that hide the runner's own
-files belong to that sandbox and are checked before each run; a runner that
-cannot establish all of them runs no steps without `ci_allow_degraded=true`.
+`unrestricted` network access as applied. What hides the runner's own
+files belongs to that sandbox and is checked before each run; a runner that
+cannot establish all of it runs no steps without `ci_allow_degraded=true`.
 Degraded execution is explicitly reported as `none` with `unrestricted`
 networking; macOS development execution uses that mode too. No new isolation fallback is introduced.
 

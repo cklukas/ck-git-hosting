@@ -41,6 +41,7 @@
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/dir_watch.hpp"
+#include "ckgit/install_layout.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/validation.hpp"
@@ -104,16 +105,15 @@ std::filesystem::path validateVmBuildRoot(const std::filesystem::path& build,
 volatile std::sig_atomic_t g_stop = 0;
 void onStop(int) { g_stop = 1; }
 
-// What hides the daemon's control socket from a step, which runs under the
-// same account and could otherwise give the daemon orders. The directory rather
-// than the socket: a daemon that restarts during a step makes a new socket, and
-// a cover on the old one would go with it. A directory that is not the
-// account's own (/run, say) holds other things, so there only the socket goes.
-std::filesystem::path controlSocketCover(const std::filesystem::path& socket) {
-  if (socket.empty()) return {};
-  struct stat info {};
-  const auto parent = socket.parent_path();
-  return ::stat(parent.c_str(), &info) == 0 && info.st_uid == ::geteuid() ? parent : socket;
+// Everything of the server's a step must not see: all that its configuration
+// names, whatever it is for, and the configuration itself with what is kept
+// beside it (the device keys, the settings of other services).
+std::vector<std::filesystem::path> serverPlaces(const ckgit::ServerConfig& config, const std::filesystem::path& config_path) {
+  std::vector<std::filesystem::path> places = config.paths;
+  places.push_back(ckgit::ciPrivateDirectory(std::filesystem::absolute(config_path)));
+  places.push_back(ckgit::ciPrivateDirectory(config.control_socket));
+  if (config.backup.copy_key) places.push_back(ckgit::ciPrivateDirectory(*config.backup.copy_key));
+  return places;
 }
 
 int usage(std::ostream& out, int code) {
@@ -209,6 +209,7 @@ int serve(const std::filesystem::path& config_path, bool once) {
   ckgit::recordRuntimeComponent(state_root, "ck-ci-runnerd", ckgit::buildVersion());
   const std::filesystem::path repo_root = config.repo_root;
   const std::filesystem::path build_root = *config.ci_build_root;
+  const std::vector<std::filesystem::path> service_places = serverPlaces(config, config_path);
   // Where notifications are unavailable the rescan is the only way to notice a
   // job, so it falls back to the old, short poll interval.
   const unsigned fallback_poll = config.ci_poll_seconds.value_or(5);
@@ -292,8 +293,8 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: warning: spool notifications unavailable — rescanning every " << rescan
               << "s\n";
   }
-  // Waits until the queue changes, the next safety rescan or maintenance sweep
-  // is due, or a stop is requested. Waiting happens in short slices only so a
+  // Waits until the queue changes, the next safety rescan, repeated publication
+  // or maintenance sweep is due, or a stop is requested. Waiting happens in short slices only so a
   // signal is noticed promptly; the spool itself is not read while waiting.
   const auto waitForWork = [&]() {
     const auto start = std::chrono::steady_clock::now();
@@ -308,6 +309,17 @@ int serve(const std::filesystem::path& config_path, bool once) {
       const auto lapse_in =
           std::chrono::seconds(*next_lease_expiry + 1 > now ? *next_lease_expiry + 1 - now : 0);
       if (start + lapse_in < deadline) deadline = start + lapse_in;
+    }
+    try {
+      if (const auto due = ckgit::nextCiPublicationAttempt(state_root)) {
+        // One that is overdue could not even be tried (the repositories' disk
+        // is not there, say): look again soon, but not all the time.
+        const std::uint64_t now = nowEpoch();
+        const auto due_in = std::chrono::seconds(std::max<std::uint64_t>(*due > now ? *due - now : 0, 5));
+        if (start + due_in < deadline) deadline = start + due_in;
+      }
+    } catch (const std::exception& error) {
+      std::cerr << "ck-ci-runnerd: could not look for results to publish: " << error.what() << "\n";
     }
     if (last_sweep != 0) {
       const std::uint64_t now = nowEpoch();
@@ -420,9 +432,8 @@ int serve(const std::filesystem::path& config_path, bool once) {
     options.pages_keep_versions = config.pages_keep_versions.value_or(3);
     options.cache_root = config.ci_cache_root.value_or(std::filesystem::path{});
     options.require_sandbox = !config.ci_allow_degraded;
-    if (const auto socket = controlSocketCover(config.control_socket); !socket.empty()) {
-      options.hidden_paths.push_back(socket);
-    }
+    options.hidden_paths = service_places;
+    options.visible_paths = config.ci_host_paths;
     {
       const std::string job_id = job->job_id;
       options.keep_alive = [state_root, job_id, lease_token, lease_seconds]() {
@@ -672,16 +683,15 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     execution.artifact_max_bytes = static_cast<std::size_t>(job->policy.artifact_max_bytes);
     execution.cache_root = config.cache_root.value_or(std::filesystem::path{});
     execution.require_sandbox = !config.macos_native_socket && !config.allow_degraded;
-    // The runner's own secrets and OpenSSH ControlMaster sockets: a step must
-    // never read the SSH key or connect to a multiplexed control socket that
-    // could impersonate this runner. Without a configured identity ssh takes
-    // the account's own.
-    if (const struct passwd* account = ::getpwuid(::geteuid()); account != nullptr && account->pw_dir != nullptr) {
-      execution.hidden_paths.push_back(std::filesystem::path(account->pw_dir) / ".ssh");
+    // The runner's own places besides its home: its configuration, its key, and
+    // the OpenSSH ControlMaster sockets, through which a step could pass itself
+    // off as this runner.
+    execution.hidden_paths = {ckgit::ciPrivateDirectory(std::filesystem::absolute(config_path)),
+                              ckgit::ciRemoteSshControlDirectory(config.build_root)};
+    for (const auto& file : {config.identity, config.known_hosts}) {
+      if (file.has_value()) execution.hidden_paths.push_back(ckgit::ciPrivateDirectory(*file));
     }
-    if (config.identity.has_value()) execution.hidden_paths.push_back(config.identity->parent_path());
-    if (config.known_hosts.has_value()) execution.hidden_paths.push_back(config.known_hosts->parent_path());
-    execution.hidden_paths.push_back(ckgit::ciRemoteSshControlDirectory(config.build_root));
+    execution.visible_paths = config.host_paths;
     ckgit::RemoteCiSource source(transport, run_id, job->token);
     ckgit::RemoteCiSink sink(transport, *job, config.build_root / (run_id + ".relay"), [] { return g_stop != 0; }, vm_active);
     try {
@@ -1024,6 +1034,8 @@ int main(int argc, char** argv) {
 
     ckgit::CiRunnerOptions options;
     options.ref = "refs/heads/main";
+    // No server.ini is read here that would name the server's places.
+    options.hidden_paths = {std::filesystem::path(ckgit::kInstalledServerConfig).parent_path()};
     for (int i = 2; i < argc; ++i) {
       const std::string option = argv[i];
       if (option == "--repo") options.repository = need(i, argc, argv, option);

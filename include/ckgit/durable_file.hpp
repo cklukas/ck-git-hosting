@@ -20,6 +20,12 @@ namespace ckgit {
 // in the error message.
 void writeAllBytes(int descriptor, std::string_view bytes, std::string_view description);
 
+// Adds all bytes to the end of the file, or none: when it throws, the file is as
+// long as it was before. The caller is the file's only writer meanwhile.
+void appendAllBytes(int descriptor, std::string_view bytes, std::string_view description);
+// The same for a private file (mode 0600), which is created if it is missing.
+void appendToFile(const std::filesystem::path& path, std::string_view bytes, std::string_view description);
+
 struct CopiedFile {
   std::uint64_t bytes{};
   std::string sha256;

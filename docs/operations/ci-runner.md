@@ -49,6 +49,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_queue_timeout_seconds=0         # give up a job no runner could have taken for this long (60..2592000; 0 = never)
 # ci_allow_network=false             # true skips network isolation: the step shares the host's real network
 # ci_allow_degraded=false            # true allows running steps unsandboxed when Linux namespaces are unavailable
+# ci_host_paths=/srv/sdk,/home/tools # further directories of this machine that steps may read
 # ci_runner_labels=linux,arm64       # comma-separated labels for the local runner (`runs_on:` matching)
 # ci_cache_root=/var/lib/ck-git-hosting/ci-cache   # persist `cache:` dirs (ccache, ...) across runs; unset = per-run
 # --- artifact retention (enforced by the runner's periodic sweep) ---
@@ -210,25 +211,63 @@ network namespace of its own: it has no network beyond loopback.
 the step an isolated one of its own, so a step run that way sees the host's real
 interfaces and the LAN, not a sandboxed copy.
 
-The mount namespace gives a step its own checkout and declared caches, and
-private, initially empty `/tmp`, `/var/tmp`, `/run`, and `/dev/shm`. `/tmp` and
-`/var/tmp` lie beside the run's scratch checkout under `ci_build_root`, so a large
-build fills that disk rather than memory; every step of a run sees the same ones,
-and they are removed with the run. It also **masks the service tree**: the
-private state root, the CI build root (other runs' scratch), the cache root
-(other projects' caches), Pages, and the bare-repository root are each covered
-with an empty, read-only `tmpfs`, and so is the directory of the daemon's control
-socket, which should therefore hold nothing a build needs. A step can see and write only what is its own — not the CI spool or run
-records, not another project's release or cache, not the repositories directly (a
-`sisters` entry is the sanctioned, read-only way to reach another hosted
-project's source). The rest of the host's file system stays visible as far as the
-runner's account may read it, so toolchains work wherever they are installed.
+### What a step sees
 
-The runner arranges these mounts in one pair of user and mount namespaces and
-runs the step in a second pair below it. The kernel locks mounts that a mount
-namespace inherits from one that belongs to another user namespace: although a
-step appears as root and may mount what it likes on top, it cannot unmount, move,
-or remount a cover, nor see beneath it. The step is also given no open file, no
+A step runs under the service's own account, which may read every repository,
+key, and backup of the server. It therefore gets a root directory of its own that
+holds only this:
+
+| Directories | What a step finds there |
+|---|---|
+| `/mnt` | its checkout and declared caches, which it may write |
+| `/tmp`, `/var/tmp`, `/run`, `/dev/shm` | empty at first, its own, writable |
+| `/bin`, `/sbin`, `/lib*`, `/usr`, `/etc`, `/opt`, `/nix`, `/gnu`, `/snap`, `/var/lib`, `/var/cache`, `/sys` | the machine's, read-only |
+| what `ci_host_paths` names | the machine's, read-only |
+
+Nothing else of the machine exists for it: no home directories, no `/srv`, no
+`/media`, no logs, no other disks. `/tmp` and `/var/tmp` lie beside the run's
+scratch checkout under `ci_build_root`, so a large build fills that disk rather
+than memory; every step of a run sees the same ones, and they are removed with
+the run.
+
+Left out of the directories above are the places of the service itself:
+
+- every path `server.ini` names: repositories, state, build and cache roots,
+  Pages, hooks, backups, and a second copy of them on this machine;
+- the directories of `server.ini`, of the control socket, and of the key for the
+  second copy, with everything else in them (of a directory that belongs to the
+  system, such as `/etc` itself, only the file);
+- the service account's home directory;
+- what belongs to the service account in `/etc`, `/var/lib`, and `/var/cache`.
+
+They are absent rather than covered, and stay so when the service makes one of
+them while a step runs. A `sisters` entry is the sanctioned, read-only way to
+reach another hosted project's source.
+
+If builds need tools or data somewhere else, for example a toolchain in
+`/home/tools`, name the directory in `ci_host_paths`. An entry within a place of
+the server is refused. In an entry with such a place in it, the place is left out.
+
+Because all of the machine is read-only to a step, it cannot change anything that
+another program executes or reads as its configuration later. The runner's own
+unit is limited in the same way: it may write below the state, build, cache, and
+Pages directories in `/var/lib/ck-git-hosting`, not elsewhere in the service's
+home. If you keep one of these somewhere else, tell the unit with
+`sudo systemctl edit ck-ci-runner.service`:
+
+```text
+[Service]
+ReadWritePaths=/data/ci-build
+```
+
+### How the sandbox holds
+
+The runner puts this root directory together in one pair of user and mount
+namespaces and runs the step in a second pair below it. The kernel locks mounts
+that a mount namespace inherits from one that belongs to another user namespace:
+although a step appears as root and may mount what it likes on top, it cannot
+unmount or move one of these mounts, make one writable, or get back to the
+machine's root directory. The step is also given no open file, no
 terminal, and no way into the namespaces of the runner or of other processes. On
 Linux 6.12 and later it can neither signal processes outside the sandbox nor
 connect to their abstract Unix sockets. On an older kernel without a PID
@@ -267,8 +306,8 @@ sysctl kernel.unprivileged_userns_clone   # 1 means enabled (if the key exists)
 cat /proc/sys/user/max_user_namespaces    # a non-zero value
 ```
 
-The runner builds the complete sandbox once before each run, and checks that its
-covers hold. It is applied as a whole or not at all: if any part cannot be
+The runner builds the complete sandbox once before each run, and checks that it
+hides what it should. It is applied as a whole or not at all: if any part cannot be
 established (user namespaces are disabled, or a security module refuses the
 mounts), `ck-ci-runnerd` names the part and refuses to start, and a run on a
 runner already started ends as an error. `ci_allow_degraded=true` accepts such a

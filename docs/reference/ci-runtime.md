@@ -129,18 +129,15 @@ namespace, on a throwaway checkout under `/mnt`:
 | `/mnt/.cache/<cache-name>` | each declared cache, whether persisted across runs (`ci_cache_root` configured) or ephemeral (this run only) |
 | `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
 
-**What gets masked.** The step's mount namespace also covers every one of
-the following, when configured, with an empty, read-only tmpfs: the private
-state root (other projects' CI records, run spool, and release metadata), the CI
-build root (other runs' scratch trees), the cache root (other projects'
-persistent caches; this project's own appear only under `/mnt/.cache`), the
-Pages storage root, the directory containing every hosted project's bare
-repository, and the daemon's control socket. On a remote runner, the runner's
-own SSH key directory and shared SSH connections are masked the same way. A
-symbolic link among these paths is followed and its target covered; a path that
-does not exist is skipped. A step cannot remove a cover, although it runs as
-root in its own namespace: see
-[the sandbox](../operations/ci-runner.md#the-sandbox-and-its-requirements).
+**The rest of the machine.** Of the host's file system a step sees the installed
+software and its configuration (`/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt`,
+`/nix`, `/gnu`, `/snap`, `/var/lib`, `/var/cache`, `/sys`), read-only, and the
+directories the administrator names in `ci_host_paths`, read-only as well.
+Everything else is absent: home directories, `/srv`, `/media`, logs, other disks.
+The service's own places are absent wherever they lie: repositories, state, other
+projects' caches, Pages, backups, keys, and configuration, and on a remote runner
+its own home, key, and configuration. See
+[what a step sees](../operations/ci-runner.md#what-a-step-sees).
 
 **Networking.** Unless `ci_allow_network=true`, the step gets its own
 network namespace with only loopback (`127.0.0.1`/`::1`) brought up — no
@@ -165,7 +162,8 @@ or Virtualization.framework VMs ([macOS VM runners](../operations/runner-macos-d
 On a Linux host where unprivileged user namespaces are unavailable (and
 `ci_allow_degraded=true` is explicitly enabled), steps run in degraded mode
 directly against the real scratch tree at its physical path instead of
-`/mnt/...`, with full host network access, the host's `/tmp`, and no masking.
+`/mnt/...`, with full host network access, and with everything of the host that
+the runner's account can read or write, `/tmp` included.
 Without that setting the runner refuses to run steps there. The dashboard and
 the daemon log make this visibility gap explicit rather than silently pretending
 the isolation happened; see

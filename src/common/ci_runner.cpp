@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <pwd.h>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -29,6 +30,7 @@
 #include "ckgit/ci_step.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
+#include "ckgit/durable_file.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/process.hpp"
@@ -710,17 +712,22 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 
   const std::filesystem::path work = scratch / "src";  // physical: host-side packing/publishing
 
-  // The service tree a step must never see or write: the configured paths,
-  // every other run's scratch and every cache. The step's own scratch and the
-  // caches it declares are bound to their fixed places before this is covered.
-  // Whole roots, not the entries they have now: another run or cache can appear
-  // while a step is running.
+  // The service's own places, which a step must never see: what the caller
+  // names, every other run's scratch, every cache, and the account's home. That
+  // one holds all of the service in a standard installation, and in any other
+  // the account's keys and the configuration ssh and git read. The step's own
+  // scratch and the caches it declares it finds at their fixed places.
   CiStepSandbox sandbox_plan;
   sandbox_plan.workspace = scratch;
   sandbox_plan.allow_network = options.allow_network;
   sandbox_plan.hidden = options.hidden_paths;
   sandbox_plan.hidden.push_back(options.build_root);
   if (!options.cache_root.empty()) sandbox_plan.hidden.push_back(options.cache_root);
+  if (const struct passwd* account = ::getpwuid(::geteuid()); account != nullptr && account->pw_dir != nullptr) {
+    sandbox_plan.hidden.emplace_back(account->pw_dir);
+  }
+  if (const char* home = std::getenv("HOME"); home != nullptr && *home == '/') sandbox_plan.hidden.emplace_back(home);
+  sandbox_plan.visible = options.visible_paths;
   if (ciSandboxCompiledIn()) {
     std::error_code error;
     const auto privateDirectory = [&](const char* name) {
@@ -1102,12 +1109,14 @@ void LocalCiSink::stepStarted(const CiRunRecord& record, std::size_t index) {
 
 void LocalCiSink::appendLog(std::size_t, std::string_view bytes) {
   if (log_fd_ < 0 || lease_lost_) return;
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t written = ::write(log_fd_, bytes.data() + offset, bytes.size() - offset);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) return;
-    offset += static_cast<std::size_t>(written);
+  try {
+    appendAllBytes(log_fd_, bytes, "a step log");
+  } catch (const std::exception& error) {
+    // What is there is the beginning of the output. Going on after a gap that
+    // nobody can see would make it something the step never wrote.
+    std::cerr << "ck-ci-runnerd: the rest of a step's output is not kept: " << error.what() << "\n";
+    ::close(log_fd_);
+    log_fd_ = -1;
   }
 }
 
@@ -1425,11 +1434,12 @@ CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandb
   execution.cache_root = options.cache_root;
   execution.extra_env = options.extra_env;
   execution.require_sandbox = options.require_sandbox;
-  // The primary's service tree: the private state root (spool, run records,
-  // other projects' releases), Pages, and the bare-repository root (every
-  // hosted project's real Git data; sisters are the sanctioned, read-only way
-  // to reach another one), plus what the caller knows of.
+  // The primary's places: the private state root (spool, run records, other
+  // projects' releases), Pages, and the bare-repository root (every hosted
+  // project's real Git data; sisters are the sanctioned, read-only way to reach
+  // another one), plus what the caller knows of.
   execution.hidden_paths = options.hidden_paths;
+  execution.visible_paths = options.visible_paths;
   execution.hidden_paths.push_back(options.state_root);
   execution.hidden_paths.push_back(options.pages_root);
   if (!options.repository.empty()) execution.hidden_paths.push_back(options.repository.parent_path());

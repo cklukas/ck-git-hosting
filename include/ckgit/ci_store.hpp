@@ -576,7 +576,9 @@ std::optional<std::string> readCiArtifact(const std::filesystem::path& state_roo
 // run is harmless.
 
 // Writes the cancel marker for a run. Returns false when the run directory does
-// not exist (nothing to cancel); true once the marker is committed.
+// not exist (nothing to cancel); true once the marker is committed. Never waits
+// for a publication: one that has already decided to publish goes on, and the
+// request is then dropped.
 bool requestCiCancel(const std::filesystem::path& state_root, std::string_view project_name,
                      std::string_view run_id);
 
@@ -722,9 +724,12 @@ std::size_t countCiSetAsideFiles(const std::filesystem::path& state_root);
 void completeCiPublication(const std::filesystem::path& state_root, const CiRunRecord& record);
 // Gives up publishing a finished workflow: a success becomes `status` with
 // `reason` as its detail; any other result stands and the reason is added.
-// Takes the publication lock. False when there was nothing left to publish.
+// Takes the publication lock. False when there was nothing left to publish, or
+// when `wait` is false and it is being published right now: whoever holds the
+// queue's lock must not wait for that.
 bool abandonCiPublication(const std::filesystem::path& state_root, std::string_view project_name,
-                          std::string_view run_id, CiRunStatus status, const std::string& reason);
+                          std::string_view run_id, CiRunStatus status, const std::string& reason,
+                          bool wait = true);
 
 // The runs whose final result became known and was not acknowledged yet, oldest
 // first: a run of one job when its result is stored, a workflow when its

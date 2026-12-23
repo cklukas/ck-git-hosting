@@ -30,6 +30,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/ci_dependency_store.hpp"
@@ -128,6 +131,15 @@ void lockExclusive(int descriptor) {
   }
 }
 
+// False when somebody else holds the lock.
+bool tryLockExclusive(int descriptor) {
+  while (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) return false;
+    if (errno != EINTR) fail("could not lock the CI spool");
+  }
+  return true;
+}
+
 void lockShared(int descriptor) {
   while (::flock(descriptor, LOCK_SH) != 0) {
     if (errno != EINTR) fail("could not share-lock CI state");
@@ -223,6 +235,34 @@ void reportOnce(const std::string& problem) {
   static std::mutex guard;
   const std::lock_guard<std::mutex> lock(guard);
   if (reported.size() < 1000 && reported.insert(problem).second) std::cerr << "ci store: " << problem << "\n";
+}
+
+// Removes a directory whose files mean something together: a run, a release,
+// all runs of a project. It first gets a name nobody looks for. A removal that
+// is interrupted then leaves something to be thrown away, which
+// clearRemovedDirectories() does, and never a part that reads as the whole: a
+// run without its marker of publication, say, is one that still has work to do.
+// Like everything called .staging-, it is not part of the state or a backup.
+constexpr std::string_view kRemovedPrefix = ".staging-removed-";
+bool removeWhole(const std::filesystem::path& directory) {
+  const auto aside = directory.parent_path() / (std::string(kRemovedPrefix) + directory.filename().string());
+  std::error_code error;
+  std::filesystem::remove_all(aside, error);
+  if (::rename(directory.c_str(), aside.c_str()) != 0) return false;
+  // The new name reaches the disk before the first file is gone. If that cannot
+  // be had now, the files are left to a later call.
+  Descriptor parent(::open(directory.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (parent >= 0 && ::fsync(parent) == 0) std::filesystem::remove_all(aside, error);
+  return true;
+}
+
+void clearRemovedDirectories(const std::filesystem::path& parent) {
+  std::error_code error;
+  std::vector<std::filesystem::path> leftovers;
+  for (std::filesystem::directory_iterator entry(parent, error), end; !error && entry != end; entry.increment(error)) {
+    if (entry->path().filename().string().starts_with(kRemovedPrefix)) leftovers.push_back(entry->path());
+  }
+  for (const auto& leftover : leftovers) std::filesystem::remove_all(leftover, error);
 }
 
 // Moves a damaged file out of the way as `<name>.rejected`: kept for
@@ -663,8 +703,6 @@ int openRunDir(const std::filesystem::path& state_root, std::string_view project
                std::string_view run_id, bool* missing);
 CiRunRecord queuedRecord(const CiJobRequest& job);
 bool outputsCommitted(int run_fd);
-void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spool, int working);
-
 }
 
 void enqueueCiJob(const std::filesystem::path& state_root, const CiJobRequest& request) {
@@ -1652,12 +1690,13 @@ void completeCiPublication(const std::filesystem::path& state_root, const CiRunR
 }
 
 bool abandonCiPublication(const std::filesystem::path& state_root, std::string_view project_name,
-                          std::string_view run_id, CiRunStatus status, const std::string& reason) {
+                          std::string_view run_id, CiRunStatus status, const std::string& reason, bool wait) {
   if (!isValidProjectName(project_name) || !isValidCiId(run_id)) fail("invalid run to give up publishing");
   bool missing = false;
   Descriptor run_fd(openRunDir(state_root, project_name, run_id, &missing));
   if (missing) return false;
-  lockExclusive(run_fd);
+  if (wait) lockExclusive(run_fd);
+  else if (!tryLockExclusive(run_fd)) return false;
   if (outputsCommitted(run_fd)) return false;
   auto record = loadCiRun(state_root, project_name, run_id);
   if (!record || !record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) return false;
@@ -2038,17 +2077,18 @@ bool requestCiCancel(const std::filesystem::path& state_root, std::string_view p
   bool missing = false;
   Descriptor run_fd(openRunDir(state_root, project_name, run_id, &missing));
   if (missing) return false;
-  // Parent publication holds this same lock, so a cancel either precedes the
-  // publication decision or observes its durable completion as a no-op.
-  lockExclusive(run_fd);
-  bool committed_missing = false;
-  (void)readCappedAt(run_fd, "outputs-committed", 128, &committed_missing);
-  if (!committed_missing) return true;
+  // Without the run's own lock: a publication holds that one for as long as it
+  // takes to store a release or to unpack a site, and most callers hold the
+  // queue, which must not wait for it. The publication writes its marker and
+  // then removes this one; here it is the other way round. So whichever comes
+  // second sees the other, and nothing is left of a request that came too late.
+  if (outputsCommitted(run_fd)) return true;
   // The marker says all it can say once it exists. A superseded workflow is
   // asked to stop on every pass over the queue until it has.
   struct stat status {};
   if (::fstatat(run_fd, kCancelMarkerName, &status, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(status.st_mode)) return true;
   atomicWriteAt(run_fd, kCancelMarkerName, "cancel\n");
+  if (outputsCommitted(run_fd)) ::unlinkat(run_fd, kCancelMarkerName, 0);
   return true;
 }
 
@@ -2067,10 +2107,12 @@ bool cancelCiRun(const std::filesystem::path& state_root, std::string_view proje
     cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
   reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
   // A workflow that is over but not published has nothing left that would see
-  // the request; what remains is not to publish it.
+  // the request; what remains is not to publish it. One that is being published
+  // at this moment decides for itself.
   for (const auto& parent : listCiUnpublishedWorkflows(root)) {
     if (parent.job_id == run_id && parent.project_name == project_name)
-      abandonCiPublication(root, project_name, run_id, CiRunStatus::Cancelled, "cancelled before publishing results");
+      abandonCiPublication(root, project_name, run_id, CiRunStatus::Cancelled, "cancelled before publishing results",
+                           /*wait=*/false);
   }
   return true;
 }
@@ -2288,7 +2330,7 @@ void failDamagedWorkflow(const GroupDirs& dirs, const std::string& id) {
     parent->detail = reason;
     completeCiPublication(dirs.root, *parent);
   } else {
-    abandonCiPublication(dirs.root, *project, id, CiRunStatus::Error, reason);
+    abandonCiPublication(dirs.root, *project, id, CiRunStatus::Error, reason, /*wait=*/false);
   }
 }
 
@@ -3189,7 +3231,12 @@ namespace {
 std::vector<std::string> runsNeededBy(const std::filesystem::path& root, const std::string& project,
                                       const std::string& group) {
   std::vector<std::string> needed;
-  const auto workflow = readRunWorkflow(root, project, group);
+  std::optional<WorkflowGroup> workflow;
+  try {
+    workflow = readRunWorkflow(root, project, group);
+  } catch (const std::exception& error) {
+    reportOnce("ci/runs/" + project + "/" + group + ": " + error.what());
+  }
   if (!workflow) return needed;
   for (const auto& reused : workflow->parent.reused_results) needed.push_back(reused.run_id);
   for (const auto& child : workflow->children) {
@@ -3314,7 +3361,16 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   }
 
   const std::filesystem::path runs_root = root / "ci" / "runs";
+  // What an interrupted removal left, of projects, runs and releases.
   std::error_code ec;
+  for (const auto& tree : {runs_root, root / "releases"}) {
+    clearRemovedDirectories(tree);
+    for (std::filesystem::directory_iterator entry(tree, ec), end; !ec && entry != end; entry.increment(ec)) {
+      std::error_code entry_ec;
+      if (entry->is_directory(entry_ec) && !entry->is_symlink(entry_ec)) clearRemovedDirectories(entry->path());
+    }
+  }
+  ec.clear();
   if (!std::filesystem::is_directory(runs_root, ec)) return 0;
 
   const auto queueHolds = [&](const std::string& id) {
@@ -3371,11 +3427,19 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     std::set<std::string> active_groups;
     std::set<std::string> release_groups;
     std::set<std::string> good_groups;
+    // One run that cannot be read (its directory has another owner or mode, say)
+    // keeps everything it has and is reported. It must not keep the rest.
+    const auto report = [&project](const std::string& id, const std::exception& error) {
+      reportOnce("ci/runs/" + project + "/" + id + ": " + error.what());
+    };
     for (const auto& id : ids) {
       settleOrphanRun(root, ci_fd, project, id, queueHolds(id), options.now_epoch_seconds);
-      if (bool absent = false; true) {
+      try {
+        bool absent = false;
         Descriptor run_fd(openRunDir(root, project, id, &absent));
         if (!absent) pruneOld(run_fd, ".rejected");
+      } catch (const std::exception& error) {
+        report(id, error);
       }
       const auto record = loadCiRun(root, project, id);
       const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
@@ -3385,8 +3449,9 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
       if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
       if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
       const auto parent_dir = project_entry.path() / group;
-      if (std::filesystem::exists(parent_dir / "workflow.ini") &&
-          !std::filesystem::exists(parent_dir / "outputs-committed")) active_groups.insert(group);
+      std::error_code exists_ec;
+      if (std::filesystem::exists(parent_dir / "workflow.ini", exists_ec) &&
+          !std::filesystem::exists(parent_dir / "outputs-committed", exists_ec)) active_groups.insert(group);
     }
     for (const auto& group : std::set<std::string>(active_groups)) {
       for (const auto& id : runsNeededBy(root, project, group)) {
@@ -3400,19 +3465,16 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
         const bool retain = index++ < options.runs_keep || active_groups.count(group) || release_groups.count(group);
         if (retain) continue;
         for (const auto& id : members) {
-          std::error_code remove_ec;
-          std::filesystem::remove_all(project_entry.path() / id, remove_ec);
-          if (!remove_ec) {
-            std::error_code permit_ec;
-            std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
-            removed_ids.insert(id);
-          }
+          if (!removeWhole(project_entry.path() / id)) continue;
+          std::error_code permit_ec;
+          std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
+          removed_ids.insert(id);
         }
       }
       ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const auto& id) { return removed_ids.count(id); }), ids.end());
     }
 
-    for (const std::string& id : ids) {
+    for (const std::string& id : ids) try {
       // Staging left behind by a run that has ended (a crash between upload
       // and commit) is never committed any more.
       const std::filesystem::path incoming = project_entry.path() / id / "incoming";
@@ -3514,6 +3576,8 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
           if (std::filesystem::remove(art_dir / (base + ".tar"), remove_ec)) ++removed;
         }
       }
+    } catch (const std::exception& error) {
+      report(id, error);
     }
   }
 
@@ -3826,10 +3890,7 @@ bool removeCiReleaseIf(const std::filesystem::path& state_root, std::string_view
     }
     if (!condition(release)) return false;
   }
-  std::error_code error;
-  const auto removed =
-      std::filesystem::remove_all(root / "releases" / std::string(project_name) / std::string(tag), error);
-  return !error && removed != 0;
+  return removeWhole(root / "releases" / std::string(project_name) / std::string(tag));
 }
 
 void removeCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
@@ -3908,9 +3969,9 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
   if (::fsync(leases) != 0 || ::fsync(working) != 0 || ::fsync(spool_fd) != 0)
     fail("could not commit CI queue removal");
   std::error_code error;
-  std::filesystem::remove_all(root / "ci" / "runs" / std::string(project_name), error);
+  removeWhole(root / "ci" / "runs" / std::string(project_name));
   std::filesystem::remove(root / "ci" / "projects" / (std::string(project_name) + ".ini"), error);
-  std::filesystem::remove_all(root / "releases" / std::string(project_name), error);
+  removeWhole(root / "releases" / std::string(project_name));
   // Remove any per-project CI dependency review records under lock.
   bool deps_missing = false;
   Descriptor deps(openDirAt(ci_fd, "dependencies", &deps_missing));
@@ -4095,8 +4156,7 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
           const auto run_dir = proj_runs / id;
           const std::uint64_t bytes = treeSize(run_dir);
           if (!options.dry_run) {
-            std::error_code rm_ec;
-            std::filesystem::remove_all(run_dir, rm_ec);
+            if (!removeWhole(run_dir)) continue;
             std::error_code permit_ec;
             std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
           }
