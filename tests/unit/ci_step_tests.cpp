@@ -326,7 +326,8 @@ int hostileStep(const std::string& root, pid_t outside, const std::string& socke
     }
   };
   nothingVisible("from the start");
-  expect(readFile(root + "/tools/version") == "tools", "what is not hidden beside it is missing");
+  // Below /mnt (this test is a step itself) there is only the step's own.
+  expect(root.starts_with("/mnt/") || readFile(root + "/tools/version") == "tools", "what is not hidden beside it is missing");
   const std::string own = "/mnt/hostile";
   ::mkdir(own.c_str(), 0700);
 
@@ -702,9 +703,14 @@ void testCiStep() {
   testRemoveCiTree();
 #if defined(__linux__)
   testSandboxedStepStillWorks();
-  testCuriousStep();
-  testHiddenPathMadeLater();
-  testVisiblePaths();
+  // What a step sees of the host is not tested in a step (CKGIT_CI): the only
+  // places it may write are its own in any sandbox, and what it finds in the
+  // others belongs to the sandbox around it.
+  if (std::getenv("CKGIT_CI") == nullptr) {
+    testCuriousStep();
+    testHiddenPathMadeLater();
+    testVisiblePaths();
+  }
   testHostileStep();
   testStepThatEndsItsSupervisor();
 #endif

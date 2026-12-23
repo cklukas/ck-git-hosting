@@ -221,6 +221,7 @@ holds only this:
 |---|---|
 | `/mnt` | its checkout and declared caches, which it may write |
 | `/tmp`, `/var/tmp`, `/run`, `/dev/shm` | empty at first, its own, writable |
+| `/dev`, `/proc` | devices and processes, with terminals of its own |
 | `/bin`, `/sbin`, `/lib*`, `/usr`, `/etc`, `/opt`, `/nix`, `/gnu`, `/snap`, `/var/lib`, `/var/cache`, `/sys` | the machine's, read-only |
 | what `ci_host_paths` names | the machine's, read-only |
 
