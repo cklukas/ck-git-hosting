@@ -559,12 +559,38 @@ class RepositoryCopy {
 // takes its time without a lock; the last one, which sees a state in which no
 // writer is active, only has to look at every file and copy the few that
 // changed in between.
+//
+// The copy is private whatever the modes of the files are. One that cannot be
+// read ends the copy, or with `keep_going` is left out and listed.
 class StateCopy {
  public:
   // Files of `previous` named in `unlinked` are not taken from there.
-  StateCopy(const fs::path& source, const fs::path& destination, const fs::path& previous, std::set<fs::path> unlinked)
-      : source_(source), destination_(destination), previous_(previous), unlinked_(std::move(unlinked)) {
+  StateCopy(const fs::path& source, const fs::path& destination, const fs::path& previous, std::set<fs::path> unlinked,
+            bool keep_going)
+      : source_(source), destination_(destination), previous_(previous), unlinked_(std::move(unlinked)), keep_going_(keep_going) {
     privateDirectory(destination);
+  }
+
+  // What the last pass could not read, and why.
+  const std::map<fs::path, std::string>& failures() const { return failures_; }
+
+  // Puts what the earlier backup has of it in its place, after the last pass.
+  void keepEarlierCopies() {
+    if (previous_.empty()) return;
+    const auto take = [this](const fs::path& relative) {
+      const auto from = previous_ / relative, to = destination_ / relative;
+      if (entryExists(to)) return;
+      if (fs::is_directory(fs::symlink_status(from))) privateDirectory(to);
+      else if (!unlinked_.contains(relative) && !linkFile(from, to)) copyRegularFile(from, to, 0600, true);
+    };
+    for (auto& [relative, reason] : failures_) {
+      if (!entryExists(previous_ / relative) || unlinked_.contains(relative)) continue;
+      take(relative);
+      if (fs::is_directory(fs::symlink_status(previous_ / relative))) {
+        for (const auto& child : treeEntries(previous_ / relative)) take(relative / child);
+      }
+      reason += "; its copy from the previous backup was kept";
+    }
   }
 
   // Walks over everything once and returns the number of files that were new,
@@ -573,20 +599,25 @@ class StateCopy {
     std::set<fs::path> seen;
     std::size_t changes = 0;
     complete_ = true;
+    failures_.clear();
     for (auto entry = fs::recursive_directory_iterator(source_); entry != fs::recursive_directory_iterator(); ) {
       const auto path = entry->path();
       const auto relative = path.lexically_relative(source_);
       struct stat status {};
       const bool present = lstat(path.c_str(), &status) == 0;
-      const bool left_out = isMachineState(relative) || path.filename().string().starts_with(".staging-");
-      if (left_out || !present || !S_ISDIR(status.st_mode)) entry.disable_recursion_pending();
+      const bool left_out = isMachineState(relative) || isRecoveryData(relative) || path.filename().string().starts_with(".staging-");
+      // Asked for in advance, because a directory that was removed meanwhile
+      // gives an error as well when it is read.
+      const bool readable = !present || left_out || !S_ISDIR(status.st_mode) || access(path.c_str(), R_OK | X_OK) == 0 || errno == ENOENT;
+      const auto reason = readable ? std::string{} : std::string(std::strerror(errno));
+      if (left_out || !present || !readable || !S_ISDIR(status.st_mode)) entry.disable_recursion_pending();
       complete_ = complete_ && (present || left_out);
       if (present && !left_out) {
-        requirePrivate(path, status);
         if (seen.insert(relative).second && seen.size() > kEntryLimit) throw std::runtime_error("recovery file count exceeds its safety limit");
         if (S_ISDIR(status.st_mode)) takeDirectory(relative);
         else if (S_ISREG(status.st_mode)) changes += takeFile(relative, status) ? 1 : 0;
-        else throw std::runtime_error("recovery rejects symlinks and special files: " + path.string());
+        else if (fail(relative, "it is a symbolic link or a special file, which no backup contains")) seen.erase(relative);
+        if (!readable) fail(relative, reason);
       }
       std::error_code error;
       entry.increment(error);
@@ -649,6 +680,13 @@ class StateCopy {
     copied_[relative] = stamp;
   }
 
+  // Always true.
+  bool fail(const fs::path& relative, const std::string& reason) {
+    if (!keep_going_) throw std::runtime_error("cannot save " + (source_ / relative).string() + ": " + reason);
+    failures_.emplace(relative, reason);
+    return true;
+  }
+
   bool takeFile(const fs::path& relative, const struct stat& status) {
     const auto stamp = stampOf(status);
     const auto found = copied_.find(relative);
@@ -671,13 +709,16 @@ class StateCopy {
       const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
       try {
         copyRegularFile(source_ / relative, to, 0600, stamp.modified < now - 2000000000);
-      } catch (const std::exception&) {
-        // Another file took its place while it was read, or none did.
-        struct stat now {};
-        if (lstat((source_ / relative).c_str(), &now) == 0 && stampOf(now) == stamp) throw;
+      } catch (const UnreadableFile& error) {
         fs::remove(to);
-        complete_ = false;
-        return true;
+        // Another file took its place while it was read, or none did.
+        struct stat current {};
+        if (lstat((source_ / relative).c_str(), &current) != 0 || stampOf(current) != stamp) {
+          complete_ = false;
+          return true;
+        }
+        fail(relative, error.what());
+        return false;
       }
     }
     // The stamp from before the copy: a change during it shows as a difference
@@ -690,7 +731,9 @@ class StateCopy {
   fs::path destination_;
   fs::path previous_;
   std::set<fs::path> unlinked_;
+  bool keep_going_;
   std::map<fs::path, Stamp> copied_;
+  std::map<fs::path, std::string> failures_;
   bool complete_{false};
 };
 
@@ -893,15 +936,6 @@ void install(const RecoveryPaths& paths, Stage& stage, const fs::path& repositor
   }
 }
 
-std::optional<std::string> trashProject(std::string_view entry) {
-  const auto split = entry.rfind(".git.");
-  if (split == std::string_view::npos || !isValidProjectName(entry.substr(0, split))) return std::nullopt;
-  const auto suffix = entry.substr(split + 5);
-  if (suffix.empty() || suffix.front() == '.' || suffix.back() == '.' ||
-      suffix.find("..") != std::string_view::npos ||
-      !std::all_of(suffix.begin(), suffix.end(), [](unsigned char byte) { return (byte >= '0' && byte <= '9') || byte == '.'; })) return std::nullopt;
-  return std::string(entry.substr(0, split));
-}
 }  // namespace
 
 BackupManifest readBackupManifest(std::string_view text) {
@@ -1006,18 +1040,31 @@ class MetadataStandstill {
   std::vector<std::unique_ptr<DirectoryLock>> locks_;
 };
 
-// Projects the server knows but does not find. In the right directory they were
-// deleted; anywhere else a backup would record an empty server, and rotation
-// would in the end leave only such backups.
-void requireRepositoriesPresent(const RecoveryPaths& paths, const fs::path& state, const std::vector<std::string>& names) {
-  for (const auto& project : listProjectMetadataNames(state)) {
-    if (std::binary_search(names.begin(), names.end(), project)) continue;
-    const auto identity = inspectRepositoryRoot(paths.repo_root, paths.state_root);
-    if (identity.confirmed) return;
-    throw std::runtime_error("the repository of " + project + " is missing, and " + identity.doubt +
-                             "; check that the disk with the repositories is mounted");
+// Projects that the server or its previous backup knows, that nobody removed,
+// and that are not there. In the wrong directory that is every project; a backup
+// would record an empty server, and rotation would in the end leave only such
+// backups.
+std::vector<std::string> missingProjects(const RecoveryPaths& paths, const fs::path& state, const fs::path& previous,
+                                         const std::vector<std::string>& names) {
+  std::set<std::string> known;
+  for (const auto& project : listProjectMetadataNames(state)) known.insert(project);
+  if (!previous.empty()) for (const auto& project : projects(previous / "repositories")) known.insert(project);
+  std::vector<std::string> missing;
+  for (const auto& project : known) {
+    if (!std::binary_search(names.begin(), names.end(), project) && !wasProjectRemoved(paths.state_root, project)) missing.push_back(project);
   }
+  if (!missing.empty()) {
+    const auto identity = inspectRepositoryRoot(paths.repo_root, paths.state_root);
+    if (!identity.confirmed) {
+      throw std::runtime_error("the repository of " + missing.front() + " is missing, and " + identity.doubt +
+                               "; check that the disk with the repositories is mounted");
+    }
+  }
+  return missing;
 }
+
+constexpr std::string_view kMissing = "its repository is gone, and nobody removed the project with remove-project; "
+                                      "restore it, or confirm the removal with remove-project";
 
 class BackupRun {
  public:
@@ -1033,7 +1080,7 @@ class BackupRun {
       if (*part == "repositories" && ++part != path.end()) distrusted_.insert(part->string());
     }
     state_ = std::make_unique<StateCopy>(paths_.state_root, stage_ / "state",
-                                         previous_.empty() ? fs::path{} : previous_ / "state", std::move(unlinked));
+                                         previous_.empty() ? fs::path{} : previous_ / "state", std::move(unlinked), options_.keep_going);
   }
 
   BackupSummary run() {
@@ -1047,6 +1094,9 @@ class BackupRun {
       if (round == 5) throw std::runtime_error("projects were removed again and again while the backup ran");
     }
     std::erase_if(summary_.failures, [this](const auto& failure) { return !std::binary_search(names_.begin(), names_.end(), failure.first); });
+    for (const auto& name : summary_.missing) fail(name, std::string(kMissing));
+    state_->keepEarlierCopies();
+    for (const auto& [path, reason] : state_->failures()) fail((paths_.state_root / path).string(), reason);
     for (const auto& entry : unsafe) fail(entry, "it is not a repository directory with a valid project name");
     finish();
     return std::move(summary_);
@@ -1127,7 +1177,7 @@ class BackupRun {
       }
       state_->settle();
     }
-    requireRepositoriesPresent(paths_, stage_ / "state", names_);
+    summary_.missing = missingProjects(paths_, stage_ / "state", previous_, names_);
     for (const auto& name : names_) {
       if (summary_.failures.contains(name)) continue;
       if (!copies_.contains(name)) {
@@ -1157,7 +1207,10 @@ class BackupRun {
       fs::remove(state / "checkouts" / (record + ".ini"));
       summary_.notes.push_back("the damaged checkout report " + record + " was left out");
     }
-    for (const auto& name : names_) {
+    auto names = names_;
+    names.insert(names.end(), summary_.missing.begin(), summary_.missing.end());
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) {
       if (copies_.contains(name)) {
         writeFile(stage_ / "configs" / (name + ".config"), configs_.at(name));
         summary_.projects.push_back(name);
@@ -1177,9 +1230,11 @@ class BackupRun {
   // A project that cannot be read today is likely to be the one somebody will
   // need from a backup. Its last good copy moves on with every new backup.
   bool keepEarlierCopy(const std::string& name) {
-    if (previous_.empty() || distrusted_.contains(name + ".git")) return false;
     const auto repository = previous_ / "repositories" / (name + ".git");
-    if (!entryExists(repository)) return false;
+    if (previous_.empty() || distrusted_.contains(name + ".git") || !entryExists(repository)) {
+      summary_.failures[name] += "; the previous backup has no good copy of it either";
+      return false;
+    }
     privateDirectory(target(name));
     for (const auto& relative : treeEntries(repository)) {
       const auto from = repository / relative, to = target(name) / relative;
@@ -1214,9 +1269,12 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
   const auto destination = parent / output.filename();
   if (below(destination, paths.repo_root) || below(destination, paths.state_root)) throw std::runtime_error("backup output must be outside repository and metadata roots");
   absentDestination(destination);
+  if (!options.dry_run) settleRemovalRecords(paths.repo_root, paths.state_root);
   std::vector<std::string> unsafe;
   const auto names = projects(paths.repo_root, options.keep_going ? &unsafe : nullptr);
-  requireRepositoriesPresent(paths, paths.state_root, names);
+  if (const auto missing = missingProjects(paths, paths.state_root, options.previous, names); !missing.empty() && !options.keep_going) {
+    throw std::runtime_error(missing.front() + ": " + std::string(kMissing));
+  }
   if (options.dry_run) {
     if (options.check == BackupCheck::kFull) {
       for (const auto& name : names) fsckRepository(paths.repo_root / (name + ".git"), options.allow_legacy_fsck);
@@ -1434,6 +1492,36 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   return summary.projects;
 }
 
+fs::path restoreProjectFromBackup(const RecoveryPaths& requested, std::string_view project, const fs::path& backup, bool dry_run,
+                                  bool allow_legacy_fsck) {
+  if (!isValidProjectName(project)) throw std::runtime_error("invalid project name");
+  const std::string name(project);
+  // The inventory of the whole backup, and every object of this project.
+  const auto summary = verifyBackup(backup, BackupCheck::kInventory, allow_legacy_fsck);
+  if (!std::binary_search(summary.projects.begin(), summary.projects.end(), name)) {
+    throw std::runtime_error("the backup " + backup.string() + " has no project named " + name);
+  }
+  const auto source = directory(backup) / "repositories" / (name + ".git");
+  fsckRepository(source, allow_legacy_fsck);
+  const auto paths = validatedPaths(requested);
+  const DirectoryLock lifecycle(paths.repo_root);
+  const auto destination = paths.repo_root / (name + ".git");
+  absentDestination(destination);
+  // A new disk is not the place for a single project: the others are missing too.
+  static_cast<void>(missingProjects(paths, paths.state_root, {}, projects(paths.repo_root)));
+  if (dry_run) return destination;
+  removeAbandonedRecoveryStages(paths.repo_root);
+  const PrivateMask mask;
+  Stage stage(paths.repo_root);
+  privateDirectory(stage.path() / "repositories");
+  const auto copy = stage.path() / "repositories" / (name + ".git");
+  static_cast<void>(RepositoryCopy(source, copy, {}, stage.path()));
+  configureHosted(copy, paths.hook_directory);
+  syncTree(stage.path());
+  install(paths, stage, stage.path() / "repositories", {name}, std::nullopt);
+  return destination;
+}
+
 std::vector<TrashedRepository> listTrashedRepositories(const RecoveryPaths& requested) {
   const auto paths = validatedPaths(requested);
   const DirectoryLock lifecycle(paths.repo_root);
@@ -1443,7 +1531,7 @@ std::vector<TrashedRepository> listTrashedRepositories(const RecoveryPaths& requ
   std::vector<TrashedRepository> result;
   for (const auto& entry : fs::directory_iterator(trash)) {
     const auto name = entry.path().filename().string();
-    const auto project = trashProject(name);
+    const auto project = trashedProject(name);
     if (!project.has_value() || !fs::is_directory(entry.symlink_status())) throw std::runtime_error("unsafe or unrecognized trash entry: " + name);
     result.push_back({name, *project});
   }
@@ -1454,7 +1542,7 @@ std::vector<TrashedRepository> listTrashedRepositories(const RecoveryPaths& requ
 fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_view entry,
                                   const std::optional<std::string>& name, bool dry_run,
                                   bool allow_legacy_fsck) {
-  const auto original = trashProject(entry);
+  const auto original = trashedProject(entry);
   if (!original.has_value() || (name.has_value() && !isValidProjectName(*name))) throw std::runtime_error("invalid trash entry or restored project name");
   const auto paths = validatedPaths(requested);
   const DirectoryLock lifecycle(paths.repo_root);
@@ -1469,6 +1557,7 @@ fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_vi
   const DirectoryLock state_lock(paths.state_root);
   fsckRepository(source, allow_legacy_fsck);
   if (dry_run) return destination;
+  removeAbandonedRecoveryStages(paths.repo_root);
   const PrivateMask mask;
   Stage stage(paths.repo_root);
   fs::create_directory(stage.path() / "repositories");
@@ -1481,4 +1570,3 @@ fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_vi
 }
 
 }  // namespace ckgit
-  removeAbandonedRecoveryStages(paths.repo_root);

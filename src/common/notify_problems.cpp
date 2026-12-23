@@ -52,7 +52,7 @@ constexpr std::array<Finding, 31> kFindings = {{
     {"repos.config", "repository-config", "The Git configuration of a repository cannot be read"},
     {"repos.hooks", "hooks", "A repository does not report its pushes, so CI does not start"},
     {"repos.durability", "durability", "A power cut could lose confirmed pushes"},
-    {"metadata.consistency", "missing-repositories", "Repositories the server knows are missing"},
+    {"metadata.consistency", "missing-repositories", "Repositories are missing that nobody removed"},
     {"metadata.", "damaged-records", "Records of the server are damaged"},
     {"integrity", "integrity", "The repositories were not checked for damage for a long time"},
     {"integrity!", "damaged-repository", "Git found damage in a repository"},

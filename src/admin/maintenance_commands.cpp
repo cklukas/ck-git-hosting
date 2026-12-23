@@ -319,7 +319,8 @@ int adoptRepoRoot(int argc, char* argv[]) {
   if (missing.empty()) {
     std::cout << "Every project this server knows is there.\n";
   } else {
-    std::cout << "These projects are not there. Their checkout registrations, settings and events will be deleted for good:\n";
+    std::cout << "These projects are not there. What the server knows about them is kept until you bring them back with\n"
+              << "`ckgit-admin restore-project` or give them up with `ckgit-admin remove-project`:\n";
     for (const auto& project : missing) std::cout << "  " << project << "\n";
   }
   if (!confirmed(arguments)) return 0;

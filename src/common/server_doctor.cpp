@@ -437,24 +437,31 @@ class Doctor {
 
   void checkMetadataConsistency() {
     if (!repositories_ok_) return;
+    // The last backup knows projects without metadata as well.
+    std::set<std::string> known;
+    for (const auto& project : listProjectMetadataNames(state_root_)) known.insert(project);
+    for (const auto& project : loadBackupStatus(state_root_).missing) known.insert(project);
     std::vector<std::string> orphans;
-    for (const auto& project : listProjectMetadataNames(state_root_)) {
+    for (const auto& project : known) {
       struct stat status {};
-      if (lstat((repo_root_ / (project + ".git")).c_str(), &status) != 0 && errno == ENOENT) orphans.push_back(project);
+      if (lstat((repo_root_ / (project + ".git")).c_str(), &status) != 0 && errno == ENOENT &&
+          !wasProjectRemoved(state_root_, project)) orphans.push_back(project);
     }
     const auto identity = inspectRepositoryRoot(repo_root_, state_root_);
     if (orphans.empty()) {
       add("metadata.consistency", DoctorSeverity::Ok, "All state metadata records match existing hosted repositories.");
     } else if (identity.confirmed) {
-      add("metadata.consistency", DoctorSeverity::Warn, "Orphaned metadata found for missing repositories: " + joined(orphans),
-          "The server removes it within a minute. If these projects should exist, stop ck-git-hostingd now and restore "
-          "their repositories.");
+      add("metadata.consistency", DoctorSeverity::Error,
+          "The repositories of " + std::to_string(orphans.size()) + " project(s) are gone, although nobody removed them with "
+              "remove-project: " + joined(orphans) + ".",
+          "Bring each back with `ckgit-admin restore-project PROJECT --from BACKUP" + configArgument() + "`, or, if it was "
+          "deleted on purpose, confirm that with `ckgit-admin remove-project PROJECT" + configArgument() + "`.");
     } else {
       add("metadata.consistency", DoctorSeverity::Error,
           "The repositories of " + std::to_string(orphans.size()) + " known project(s) are missing (" + joined(orphans) +
               "), and " + identity.doubt + ".",
-          "Nothing was deleted. Check that the disk with the repositories is mounted. If the directory is right and the "
-          "projects are really gone, run `ckgit-admin adopt-repo-root" + configArgument() + "`.");
+          "Nothing was deleted. Check that the disk with the repositories is mounted. If this is the right directory, although "
+          "the projects are missing from it, run `ckgit-admin adopt-repo-root" + configArgument() + "`.");
     }
   }
 
@@ -700,13 +707,6 @@ class Doctor {
     }
     if (backup.success_at == 0) return;
 
-    const std::uint64_t verify_within = (std::uint64_t{settings.verify_days} * 2 + 1) * kDay;
-    if (status.verified_at + verify_within < now_) {
-      add("backup.verified", DoctorSeverity::Warn,
-          status.verified_at == 0 ? "No backup was ever read back completely."
-                                  : "The last complete check of a backup is from " + age(now_, status.verified_at) + ".",
-          "Run `ckgit-admin backup --verify" + configArgument() + "` as the service user.");
-    } else {
     const std::string trust = "If the clock is right now, run `ckgit-admin backup --trust-clock" + configArgument() +
                               "` once as the service user. Otherwise set the clock, for instance with `sudo timedatectl set-ntp true`.";
     if (!status.clock_doubt.empty()) {
@@ -717,6 +717,13 @@ class Doctor {
           "The last backup, " + backup.success_set + ", was made later than the clock says it is now, so its age is not known.", trust);
     }
 
+    const std::uint64_t verify_within = (std::uint64_t{settings.verify_days} * 2 + 1) * kDay;
+    if (status.verified_at + verify_within < now_) {
+      add("backup.verified", DoctorSeverity::Warn,
+          status.verified_at == 0 ? "No backup was ever read back completely."
+                                  : "The last complete check of a backup is from " + age(now_, status.verified_at) + ".",
+          "Run `ckgit-admin backup --verify" + configArgument() + "` as the service user.");
+    } else {
       add("backup.verified", DoctorSeverity::Ok,
           "A backup was read back completely " + age(now_, status.verified_at) + " (" + status.verified_set + ").");
     }

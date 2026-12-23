@@ -127,8 +127,15 @@ void testMissingDisk(const Server& server) {
   fs::remove(repos);
   fs::rename(server.root / "disk", repos);
   ckgit::registerCheckout(state, "gone", "client", ckgit::encodeCheckoutPath("/work"));
-  server.expect("metadata.consistency", Warn, "gone");
+  server.expect("metadata.consistency", Error, "remove-project: gone");
   ckgit::sweepOrphanProjectMetadata(repos, state);
+  server.expect("metadata.consistency", Error, "remove-project: gone");
+  // One without metadata, of which only the last backup knew.
+  ckgit::BackupStatus status;
+  status.missing = {"alpha", "lost"};
+  ckgit::saveBackupStatus(state, status);
+  server.expect("metadata.consistency", Error, "remove-project: gone, lost");
+  for (const char* name : {"gone", "lost"}) ckgit::removeProject(repos, state, name);
   server.expect("metadata.consistency", Ok, "match");
 
   privateDirectory(state / "events");

@@ -65,6 +65,7 @@ ckgit-admin restore-backup BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [
 ckgit-admin trash list --config SERVER-CONFIG [--json]
 ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin restore-project PROJECT --from BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin delete-ref PROJECT (--branch NAME | --tag NAME) --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin deleted-refs PROJECT --config SERVER-CONFIG [--json]
 ckgit-admin restore-ref PROJECT (--branch NAME | --tag NAME) [--as NAME] --config SERVER-CONFIG

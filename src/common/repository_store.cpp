@@ -298,117 +298,6 @@ bool branchHasCommit(const std::filesystem::path& repository, std::string_view b
 
 }  // namespace
 
-DefaultBranchStatus readDefaultBranch(const std::filesystem::path& repo_root, std::string_view project_name) {
-  const auto repository = requireHostedRepository(bareRepositoryPath(repo_root, project_name), project_name);
-  DefaultBranchStatus status;
-  status.branch = headBranch(repository);
-  status.exists = status.branch.has_value() && branchHasCommit(repository, *status.branch);
-  return status;
-}
-
-DefaultBranchChange setDefaultBranch(const std::filesystem::path& repo_root, std::string_view project_name,
-                                     std::string_view branch, bool dry_run) {
-  const auto repository = bareRepositoryPath(repo_root, project_name);
-  if (!isValidBranchName(branch)) {
-    throw std::invalid_argument("invalid branch name: " + std::string(branch));
-  }
-  const RepositoryMutationLock lifecycle(repository.parent_path());
-  requireHostedRepository(repository, project_name);
-  DefaultBranchChange change;
-  change.previous = headBranch(repository);
-  // Hosted repositories deny ref deletion, so a branch verified here still
-  // exists when HEAD is pointed at it a moment later.
-  if (!branchHasCommit(repository, branch)) {
-    throw DefaultBranchError("nobranch", "branch " + std::string(branch) + " does not exist in " +
-                                             std::string(project_name) + "; push it first");
-  }
-  if (change.previous.has_value() && *change.previous == branch) return change;
-  change.changed = true;
-  if (dry_run) return change;
-  runGitOrThrow({"git", "--git-dir", repository.string(), "symbolic-ref", "-m", "ckgit: set default branch", "HEAD",
-                 "refs/heads/" + std::string(branch)},
-                "update the default branch");
-  return change;
-}
-
-std::filesystem::path removeProject(const std::filesystem::path& repo_root,
-                                    const std::filesystem::path& state_root,
-                                    std::string_view project_name, bool dry_run) {
-  const auto root = validatedRepositoryRoot(repo_root);
-  const RepositoryMutationLock lifecycle(root);
-  const auto repository = bareRepositoryPath(root, project_name);
-  struct stat repository_status {};
-  if (lstat(repository.c_str(), &repository_status) != 0 || !S_ISDIR(repository_status.st_mode)) {
-    throw std::runtime_error("repository to remove must be an existing non-symlink directory");
-  }
-  // Check metadata and trash before moving the repository, so unsafe state
-  // does not turn an ordinary validation failure into a partial removal.
-  removeProjectMetadata(state_root, project_name, true);
-  const auto trash = root / ".trash";
-  struct stat trash_status {};
-  if (lstat(trash.c_str(), &trash_status) == 0) {
-    if (!S_ISDIR(trash_status.st_mode) || trash_status.st_uid != geteuid() ||
-        (trash_status.st_mode & 0022) != 0) {
-      throw std::runtime_error("repository trash must be a non-symlink directory owned by the current user");
-    }
-  } else if (errno != ENOENT) {
-    throw std::runtime_error("could not inspect repository trash");
-  }
-  const auto raw_seconds = std::chrono::duration_cast<std::chrono::seconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  const std::uint64_t seconds = raw_seconds < 0 ? 0u : static_cast<std::uint64_t>(raw_seconds);
-  const std::string prefix = std::string(project_name) + ".git." + std::to_string(seconds);
-  std::filesystem::path destination;
-  for (unsigned sequence = 0; sequence < 1000000; ++sequence) {
-    destination = trash / (prefix + (sequence == 0 ? std::string{} : "." + std::to_string(sequence)));
-    struct stat existing {};
-    if (lstat(destination.c_str(), &existing) != 0) {
-      if (errno != ENOENT) throw std::runtime_error("could not inspect repository trash destination");
-      break;
-    }
-    destination.clear();
-  }
-  if (destination.empty()) throw std::runtime_error("repository trash sequence exhausted");
-  if (dry_run) return destination;
-  if (mkdir(trash.c_str(), 0700) != 0 && errno != EEXIST) {
-    throw std::runtime_error("could not create repository trash");
-  }
-  const int root_descriptor = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  const int trash_descriptor = root_descriptor < 0 ? -1 : openat(root_descriptor, ".trash",
-      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (root_descriptor < 0 || trash_descriptor < 0) {
-    if (root_descriptor >= 0) close(root_descriptor);
-    throw std::runtime_error("could not open repository trash");
-  }
-  try {
-    struct stat checked {};
-    if (fstat(trash_descriptor, &checked) != 0 || checked.st_uid != geteuid() ||
-        (checked.st_mode & 0022) != 0) throw std::runtime_error("repository trash is unsafe");
-    const std::string repository_name = repository.filename().string();
-    if (fstatat(root_descriptor, repository_name.c_str(), &checked, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISDIR(checked.st_mode) || checked.st_dev != repository_status.st_dev ||
-        checked.st_ino != repository_status.st_ino) {
-      throw std::runtime_error("repository changed while preparing removal");
-    }
-    const std::string destination_name = destination.filename().string();
-    // Atomically move without pre-creating an empty placeholder directory.
-    if (!renameExclusiveAt(root_descriptor, repository_name.c_str(), trash_descriptor, destination_name.c_str())) {
-      throw std::runtime_error("could not move repository to trash");
-    }
-    if (fsync(root_descriptor) != 0 || fsync(trash_descriptor) != 0) {
-      throw std::runtime_error("could not sync repository removal");
-    }
-    close(trash_descriptor);
-    close(root_descriptor);
-  } catch (...) {
-    close(trash_descriptor);
-    close(root_descriptor);
-    throw;
-  }
-  removeProjectMetadata(state_root, project_name);
-  return destination;
-}
-
 namespace {
 
 constexpr std::string_view kRootMarker = ".ckgit-root";
@@ -452,7 +341,217 @@ void adoptIdentity(const std::filesystem::path& root, const std::filesystem::pat
   saveRuntimeRecord(state_root, kRootRecord, {{"id", identity}, {"path", root.string()}});
 }
 
+// One small file for each project that was removed on purpose. It describes this
+// server and its backups, so it lies with the other records of that kind.
+std::filesystem::path removalRecords(const std::filesystem::path& state_root) {
+  return validatedMetadataRoot(state_root) / "runtime" / "removed-projects";
+}
+
+void makeRemovalRecords(const std::filesystem::path& directory) {
+  for (const auto& path : {directory.parent_path(), directory}) {
+    if (mkdir(path.c_str(), 0700) == 0) syncDirectory(path.parent_path());
+    else if (errno != EEXIST) throw std::runtime_error("could not create " + path.string() + ": " + std::strerror(errno));
+  }
+}
+
+// For the right repository root, with its lifecycle lock held.
+void settleRemovals(const std::filesystem::path& root, const std::filesystem::path& state_root) {
+  const auto present = [&](const std::string& name) {
+    struct stat status {};
+    return lstat((root / (name + ".git")).c_str(), &status) == 0;
+  };
+  const auto records = removalRecords(state_root);
+  struct stat status {};
+  std::error_code none;
+  if (lstat(records.c_str(), &status) != 0 && errno == ENOENT) {
+    // Versions without these records left only the trash behind. They removed
+    // the metadata at once, or within a minute after a crash, so a project that
+    // still has some was not removed.
+    const auto known = listProjectMetadataNames(state_root);
+    std::vector<std::string> removed;
+    for (const auto& entry : std::filesystem::directory_iterator(root / ".trash", none)) {
+      const auto name = trashedProject(entry.path().filename().string());
+      if (name.has_value() && !present(*name) && std::find(known.begin(), known.end(), *name) == known.end()) removed.push_back(*name);
+    }
+    makeRemovalRecords(records);
+    for (const auto& name : removed) replaceFileDurably(records, name, "0\n");
+  }
+  // A record says nothing about a project of the same name that exists again.
+  for (const auto& entry : std::filesystem::directory_iterator(records, none)) {
+    const auto name = entry.path().filename().string();
+    if (isValidProjectName(name) && present(name)) unlink(entry.path().c_str());
+  }
+}
+
 }  // namespace
+
+std::optional<std::string> trashedProject(std::string_view entry) {
+  const auto split = entry.rfind(".git.");
+  if (split == std::string_view::npos || !isValidProjectName(entry.substr(0, split))) return std::nullopt;
+  const auto suffix = entry.substr(split + 5);
+  if (suffix.empty() || suffix.front() == '.' || suffix.back() == '.' ||
+      suffix.find("..") != std::string_view::npos ||
+      !std::all_of(suffix.begin(), suffix.end(), [](unsigned char byte) { return (byte >= '0' && byte <= '9') || byte == '.'; })) return std::nullopt;
+  return std::string(entry.substr(0, split));
+}
+
+void settleRemovalRecords(const std::filesystem::path& repo_root, const std::filesystem::path& state_root) {
+  const auto root = validatedRepositoryRoot(repo_root);
+  const RepositoryMutationLock lifecycle(root);
+  if (inspectIdentity(root, state_root).confirmed) settleRemovals(root, state_root);
+}
+
+bool wasProjectRemoved(const std::filesystem::path& state_root, std::string_view project_name) {
+  if (!isValidProjectName(project_name)) return false;
+  struct stat status {};
+  return lstat((removalRecords(state_root) / std::string(project_name)).c_str(), &status) == 0 && S_ISREG(status.st_mode);
+}
+
+DefaultBranchStatus readDefaultBranch(const std::filesystem::path& repo_root, std::string_view project_name) {
+  const auto repository = requireHostedRepository(bareRepositoryPath(repo_root, project_name), project_name);
+  DefaultBranchStatus status;
+  status.branch = headBranch(repository);
+  status.exists = status.branch.has_value() && branchHasCommit(repository, *status.branch);
+  return status;
+}
+
+DefaultBranchChange setDefaultBranch(const std::filesystem::path& repo_root, std::string_view project_name,
+                                     std::string_view branch, bool dry_run) {
+  const auto repository = bareRepositoryPath(repo_root, project_name);
+  if (!isValidBranchName(branch)) {
+    throw std::invalid_argument("invalid branch name: " + std::string(branch));
+  }
+  const RepositoryMutationLock lifecycle(repository.parent_path());
+  requireHostedRepository(repository, project_name);
+  DefaultBranchChange change;
+  change.previous = headBranch(repository);
+  // Hosted repositories deny ref deletion, so a branch verified here still
+  // exists when HEAD is pointed at it a moment later.
+  if (!branchHasCommit(repository, branch)) {
+    throw DefaultBranchError("nobranch", "branch " + std::string(branch) + " does not exist in " +
+                                             std::string(project_name) + "; push it first");
+  }
+  if (change.previous.has_value() && *change.previous == branch) return change;
+  change.changed = true;
+  if (dry_run) return change;
+  runGitOrThrow({"git", "--git-dir", repository.string(), "symbolic-ref", "-m", "ckgit: set default branch", "HEAD",
+                 "refs/heads/" + std::string(branch)},
+                "update the default branch");
+  return change;
+}
+
+namespace {
+
+// Whether anything here still speaks of a project without a repository.
+bool isKnownProject(const std::filesystem::path& state_root, std::string_view project_name) {
+  const auto names = listProjectMetadataNames(state_root);
+  if (std::find(names.begin(), names.end(), project_name) != names.end()) return true;
+  const auto missing = loadBackupStatus(state_root).missing;
+  return std::find(missing.begin(), missing.end(), project_name) != missing.end();
+}
+
+}  // namespace
+
+std::filesystem::path removeProject(const std::filesystem::path& repo_root,
+                                    const std::filesystem::path& state_root,
+                                    std::string_view project_name, bool dry_run) {
+  const auto root = validatedRepositoryRoot(repo_root);
+  const RepositoryMutationLock lifecycle(root);
+  const auto repository = bareRepositoryPath(root, project_name);
+  const auto raw_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const std::uint64_t seconds = raw_seconds < 0 ? 0u : static_cast<std::uint64_t>(raw_seconds);
+  struct stat repository_status {};
+  if (lstat(repository.c_str(), &repository_status) != 0) {
+    if (errno != ENOENT) throw std::runtime_error("could not inspect " + repository.string() + ": " + std::strerror(errno));
+    // Its repository is gone already. The administrator says that this is right.
+    if (!isKnownProject(state_root, project_name)) {
+      throw std::runtime_error("no hosted project named " + std::string(project_name));
+    }
+    const auto identity = inspectRepositoryRoot(root, state_root);
+    if (!identity.confirmed) {
+      throw std::runtime_error("the repository of " + std::string(project_name) + " is not in " + root.string() + ", and " + identity.doubt +
+                               "; mount the disk with the repositories, or accept this directory with `ckgit-admin adopt-repo-root`");
+    }
+    removeProjectMetadata(state_root, project_name, true);
+    if (dry_run) return {};
+    settleRemovals(root, state_root);
+    replaceFileDurably(removalRecords(state_root), project_name, std::to_string(seconds) + "\n");
+    removeProjectMetadata(state_root, project_name);
+    return {};
+  }
+  if (!S_ISDIR(repository_status.st_mode)) {
+    throw std::runtime_error("repository to remove must be an existing non-symlink directory");
+  }
+  // Check metadata and trash before moving the repository, so unsafe state
+  // does not turn an ordinary validation failure into a partial removal.
+  removeProjectMetadata(state_root, project_name, true);
+  const auto trash = root / ".trash";
+  struct stat trash_status {};
+  if (lstat(trash.c_str(), &trash_status) == 0) {
+    if (!S_ISDIR(trash_status.st_mode) || trash_status.st_uid != geteuid() ||
+        (trash_status.st_mode & 0022) != 0) {
+      throw std::runtime_error("repository trash must be a non-symlink directory owned by the current user");
+    }
+  } else if (errno != ENOENT) {
+    throw std::runtime_error("could not inspect repository trash");
+  }
+  const std::string prefix = std::string(project_name) + ".git." + std::to_string(seconds);
+  std::filesystem::path destination;
+  for (unsigned sequence = 0; sequence < 1000000; ++sequence) {
+    destination = trash / (prefix + (sequence == 0 ? std::string{} : "." + std::to_string(sequence)));
+    struct stat existing {};
+    if (lstat(destination.c_str(), &existing) != 0) {
+      if (errno != ENOENT) throw std::runtime_error("could not inspect repository trash destination");
+      break;
+    }
+    destination.clear();
+  }
+  if (destination.empty()) throw std::runtime_error("repository trash sequence exhausted");
+  if (dry_run) return destination;
+  // First, so that whoever finds the repository gone also finds the reason, and
+  // the next sweep completes a removal that a crash interrupts. If the move
+  // fails, the repository is still there, and the record means nothing.
+  settleRemovals(root, state_root);
+  replaceFileDurably(removalRecords(state_root), project_name, std::to_string(seconds) + "\n");
+  if (mkdir(trash.c_str(), 0700) != 0 && errno != EEXIST) {
+    throw std::runtime_error("could not create repository trash");
+  }
+  const int root_descriptor = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  const int trash_descriptor = root_descriptor < 0 ? -1 : openat(root_descriptor, ".trash",
+      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (root_descriptor < 0 || trash_descriptor < 0) {
+    if (root_descriptor >= 0) close(root_descriptor);
+    throw std::runtime_error("could not open repository trash");
+  }
+  try {
+    struct stat checked {};
+    if (fstat(trash_descriptor, &checked) != 0 || checked.st_uid != geteuid() ||
+        (checked.st_mode & 0022) != 0) throw std::runtime_error("repository trash is unsafe");
+    const std::string repository_name = repository.filename().string();
+    if (fstatat(root_descriptor, repository_name.c_str(), &checked, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISDIR(checked.st_mode) || checked.st_dev != repository_status.st_dev ||
+        checked.st_ino != repository_status.st_ino) {
+      throw std::runtime_error("repository changed while preparing removal");
+    }
+    const std::string destination_name = destination.filename().string();
+    // Atomically move without pre-creating an empty placeholder directory.
+    if (!renameExclusiveAt(root_descriptor, repository_name.c_str(), trash_descriptor, destination_name.c_str())) {
+      throw std::runtime_error("could not move repository to trash");
+    }
+    if (fsync(root_descriptor) != 0 || fsync(trash_descriptor) != 0) {
+      throw std::runtime_error("could not sync repository removal");
+    }
+    close(trash_descriptor);
+    close(root_descriptor);
+  } catch (...) {
+    close(trash_descriptor);
+    close(root_descriptor);
+    throw;
+  }
+  removeProjectMetadata(state_root, project_name);
+  return destination;
+}
 
 RepositoryRootIdentity inspectRepositoryRoot(const std::filesystem::path& repo_root,
                                              const std::filesystem::path& state_root) {
@@ -469,23 +568,27 @@ MetadataSweep sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
                                          const std::filesystem::path& state_root) {
   const auto root = validatedRepositoryRoot(repo_root);
   const RepositoryMutationLock lifecycle(root);
-  std::vector<std::string> orphans;
+  const auto identity = inspectIdentity(root, state_root);
+  if (identity.confirmed) settleRemovals(root, state_root);
+  MetadataSweep sweep;
   for (const auto& name : listProjectMetadataNames(state_root)) {
     struct stat status {};
     // Whatever stands at the repository's path, only its absence means that
     // the project is gone.
     if (lstat((root / (name + ".git")).c_str(), &status) == 0) continue;
     if (errno != ENOENT) throw std::runtime_error("could not inspect orphan repository");
-    orphans.push_back(name);
+    (wasProjectRemoved(state_root, name) ? sweep.removed : sweep.kept).push_back(name);
   }
-  const auto identity = inspectIdentity(root, state_root);
   if (!identity.confirmed) {
-    if (!orphans.empty()) return {{}, orphans, identity.doubt};
-    adoptIdentity(root, state_root);
-    return {};
+    if (!sweep.kept.empty()) {
+      sweep.doubt = identity.doubt;
+    } else {
+      adoptIdentity(root, state_root);
+      settleRemovals(root, state_root);
+    }
   }
-  for (const auto& name : orphans) removeProjectMetadata(state_root, name);
-  return {orphans, {}, {}};
+  for (const auto& name : sweep.removed) removeProjectMetadata(state_root, name);
+  return sweep;
 }
 
 void registerHostedCheckout(const std::filesystem::path& repo_root,

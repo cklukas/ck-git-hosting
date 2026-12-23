@@ -147,6 +147,41 @@ second=$(ls "$test_root/backups" | grep Z)
 "$CKGIT_ADMIN" verify-backup "$test_root/second/$second" >/dev/null || fail 'the second copy is not a backup'
 admin 0 backup --verify
 contains "$output" 'reading back'
+admin 0 backup --trust-clock
+admin 0 backup status --json
+contains "$output" '"clock_doubt":"","missing_projects":[]'
+
+# A repository disappears although nobody removed the project: it is named
+# everywhere, stays in the backups, and comes back from there.
+admin 0 create lost
+CKGIT_STATE_ROOT="$test_root/state" CKGIT_CLIENT_ID=laptop CKGIT_PROJECT_NAME=lost CKGIT_REPOSITORY_ROOT="$test_root/repos" \
+  git -C "$test_root/work" push -q "$test_root/repos/lost.git" main
+admin 0 backup
+rm -rf "$test_root/repos/lost.git"
+admin 1 backup
+contains "$output" 'lost: its repository is gone'
+admin 1 backup status
+contains "$output" '  lost'
+admin 1 backup status --json
+contains "$output" '"missing_projects":["lost"]'
+admin 3 doctor
+contains "$output" 'remove-project: lost.'
+newest=$(ls "$test_root/backups" | grep Z | tail -n 1)
+[ -d "$test_root/backups/$newest/repositories/lost.git" ] || fail 'the last copy of a lost project is not in the newest backup'
+admin 2 restore-project lost --from "$test_root/backups/$newest" --name other
+admin 0 restore-project lost --from "$test_root/backups/$newest"
+contains "$output" 'Preview only'
+[ ! -e "$test_root/repos/lost.git" ] || fail 'a preview restored the project'
+admin 0 restore-project lost --from "$test_root/backups/$newest" --yes
+[ "$(git -C "$test_root/repos/lost.git" rev-parse main)" = "$(git -C "$test_root/work" rev-parse main)" ] || fail 'the lost project did not come back'
+admin 0 backup
+rm -rf "$test_root/repos/lost.git"
+admin 0 remove-project lost --dry-run
+contains "$output" 'is gone already'
+admin 0 remove-project lost --yes
+contains "$output" 'Removed the metadata of lost'
+admin 0 backup
+admin 1 remove-project lost --yes
 
 # Integrity of the repositories themselves.
 admin 0 check-repositories
@@ -212,6 +247,6 @@ case "$output" in *'  notify.ini'*) fail 'a credential that is there again was c
 [ -e "$test_root/new-state/events/events.log" ] || fail 'the restored server has no events'
 contains "$(git -C "$test_root/new-repos/alpha.git" config --list --local)" 'transfer.hiderefs=refs/ckgit'
 admin 1 restore-backup "$test_root/second/$newest" --yes
+contains "$output" "$test_root/new-state/"
 
 echo 'backup integration: all checks passed'
-contains "$output" "$test_root/new-state/"

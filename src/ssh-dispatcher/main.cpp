@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -234,6 +235,9 @@ int dispatchRunner(const Options& options, const char* original) {
   std::vector<char*> environment;
   for (auto& value : environment_values) environment.push_back(value.data());
   environment.push_back(nullptr);
+  // As the runner of the server itself: what it stores in the state directory
+  // belongs to this account alone, whatever mask sshd started this with.
+  umask(0077);
   execve(program.c_str(), argv_raw.data(), environment.data());
   throw std::runtime_error("could not start the runner gateway: " + std::string(std::strerror(errno)));
 }

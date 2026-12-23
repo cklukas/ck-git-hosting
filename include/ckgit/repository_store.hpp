@@ -83,6 +83,8 @@ DefaultBranchChange setDefaultBranch(const std::filesystem::path& repo_root, std
 // Renames a repository into durable repo_root/.trash and removes all project
 // metadata. Never follows a repository, trash-directory, or metadata symlink.
 // The returned path is the retained bare repository; --dry-run only validates.
+// A project whose repository is missing is taken off the list of missing ones,
+// together with its metadata; the returned path is empty then.
 std::filesystem::path removeProject(const std::filesystem::path& repo_root,
                                     const std::filesystem::path& state_root,
                                     std::string_view project_name, bool dry_run = false);
@@ -100,17 +102,28 @@ RepositoryRootIdentity inspectRepositoryRoot(const std::filesystem::path& repo_r
                                              const std::filesystem::path& state_root);
 // Gives repo_root a new identity and remembers it. For an administrator who
 // knows that this is the right directory although projects are missing from it.
+// Deletes nothing.
 void adoptRepositoryRoot(const std::filesystem::path& repo_root, const std::filesystem::path& state_root);
 
+// Whether removeProject() removed the project of this name, and none of that
+// name was made since. A repository that is gone without this was lost: to a
+// stray command, a repair of the file system, or a disk that is not mounted.
+bool wasProjectRemoved(const std::filesystem::path& state_root, std::string_view project_name);
+// Drops the records of projects that exist again, and makes the ones that a
+// version without them did not. Does nothing in a doubtful repository root.
+void settleRemovalRecords(const std::filesystem::path& repo_root, const std::filesystem::path& state_root);
+// The project of an entry in repo_root/.trash, or nothing for a foreign name.
+std::optional<std::string> trashedProject(std::string_view entry);
+
 struct MetadataSweep {
-  std::vector<std::string> removed;  // projects whose metadata was cleaned
-  std::vector<std::string> kept;     // projects without a repository, left alone because of `doubt`
-  std::string doubt;
+  std::vector<std::string> removed;  // removed projects whose metadata was still there
+  std::vector<std::string> kept;     // projects that nobody removed and whose repositories are missing
+  std::string doubt;                 // whether this is the right repository root at all
 };
-// Cleans metadata for repositories deleted outside the administrator command.
-// Called by the index sweep. It removes nothing unless the repository root is
-// confirmed; a root without the right marker is adopted only when every project
-// the server knows is present in it, because then nothing can be lost.
+// Completes removals that were interrupted. Called by the index sweep. The
+// metadata of a repository that is missing for another reason stays: it is
+// needed when the repository comes back. A root without the right marker is
+// adopted when no project is missing from it, because then nothing can be lost.
 MetadataSweep sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
                                          const std::filesystem::path& state_root);
 

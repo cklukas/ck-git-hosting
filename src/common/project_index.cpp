@@ -1087,15 +1087,21 @@ class ProjectIndex::Impl {
     if (state_root_) {
       const auto swept = sweepOrphanProjectMetadata(root_, *state_root_);
       for (const auto& name : swept.removed) {
-        std::cerr << "ckgit: removed the metadata of " << name << ": its repository no longer exists\n";
+        std::cerr << "ckgit: removed the metadata of " << name << ", which was removed with remove-project\n";
       }
-      // Once per reason, not once per minute.
-      if (swept.doubt != sweep_doubt_) {
+      // Once per change, not once per minute.
+      if (swept.doubt != sweep_doubt_ || swept.kept != missing_) {
         sweep_doubt_ = swept.doubt;
+        missing_ = swept.kept;
         if (!swept.doubt.empty()) {
           std::cerr << "ckgit: " << swept.kept.size() << " project(s) have metadata but no repository, and "
                     << swept.doubt << "; nothing was removed. Check that the disk with the repositories is mounted, "
                     << "then see ckgit-admin doctor\n";
+        } else {
+          for (const auto& name : swept.kept) {
+            std::cerr << "ckgit: the repository of " << name << " is gone, and nobody removed the project with "
+                      << "remove-project; its metadata is kept, see ckgit-admin doctor\n";
+          }
         }
       }
     }
@@ -1354,6 +1360,7 @@ class ProjectIndex::Impl {
   std::set<std::string> settled_;
   bool state_settled_{false};
   std::string sweep_doubt_;
+  std::vector<std::string> missing_;
   // For health(); guarded by mutex_.
   bool sweep_failed_{false};
   Clock::time_point last_progress_{Clock::now()};

@@ -80,17 +80,17 @@ A run
 - reads the whole backup back when that is due, every byte and every object. A
   file that went bad on the backup disk is copied again for the new backup, and
   the doctor tells you to look at that disk;
-- goes on when one project cannot be read: the others are saved, the last good
-  copy of that project moves on into the new backup, and the run counts as failed
-  until the cause is gone;
+- goes on when a project or a file of the state directory cannot be read: the rest
+  is saved, the last good copy of what is missing moves on into the new backup,
+  and the run counts as failed until the cause is gone;
+- does the same for a project whose repository has
+  [disappeared](#a-repository-has-disappeared) although nobody removed it with
+  `remove-project`;
 - removes expired backups. The newest one always stays;
 - refuses to run when the repositories or the backup disk seem to be missing. An
   empty mount point is not taken for a server without projects or for a new
   backup disk. After you replaced the backup disk on purpose, run
   `ckgit-admin backup --config FILE --new-directory` once.
-
-Only one run is active at a time. An interrupted one leaves nothing that looks
-like a backup, and the next run cleans up after it.
 
 **The clock.** Backups are named after the time and removed for their age, and a
 small computer without a battery can start with an old time. While a backup is
@@ -102,6 +102,9 @@ check the clock and run `ckgit-admin backup --config FILE --trust-clock` once. I
 those backups are of more days than have passed since the one before them, they
 stay as they are; give them other names by hand, or delete the ones you do not
 need.
+
+Only one run is active at a time. An interrupted one leaves nothing that looks
+like a backup, and the next run cleans up after it.
 
 `ckgit-admin backup --verify --config FILE` reads the newest backup and its
 second copy back at once.
@@ -258,9 +261,6 @@ activated; review `configs/PROJECT.config` if you need any of it. Instead of
 and `--hook-directory PATH` selects the hooks. The two roots must be separate
 directories outside the backup, and may be on different filesystems.
 
-## A single backup to a place of your choice
-
-Before a risky change, or for a server without the daily backup:
 ### When a restore was interrupted
 
 After a power cut or a closed terminal, run the same command with the same backup
@@ -278,6 +278,9 @@ To begin from nothing instead, with the services stopped, remove
 Directories named `.ckgit-retained-...` hold what was prepared when installing
 failed for another reason. Nothing removes them but you.
 
+## A single backup to a place of your choice
+
+Before a risky change, or for a server without the daily backup:
 
 ```sh
 sudo -u ckgit ckgit-admin backup --config /etc/ck-git-hosting/server.ini --output /mnt/backup/ck-git-hosting/before-upgrade --dry-run
@@ -351,21 +354,46 @@ registrations and events stay deleted. The restored project uses fresh hosting
 settings and the destination hooks, just like full restore. Clients can register
 their existing paired checkouts again after confirming the restored project.
 
+## A repository has disappeared
+
+Only `remove-project` removes a project. When a repository is gone for another
+reason, such as a stray `rm` or the repair of a file system, the server keeps
+what it knows about the project: its checkouts, settings and events. The doctor,
+`ckgit-admin backup status` and the [messages](messages.md) name the project, and
+every new backup takes over its last good copy, so that it does not expire. Each
+of these backups counts as failed until you decide.
+
+Bring the project back from the newest backup that has it:
+
+```sh
+sudo -u ckgit ckgit-admin restore-project PROJECT --from /mnt/backup/ck-git-hosting/20260105T013000Z \
+  --config /etc/ck-git-hosting/server.ini
+```
+
+This restores the Git repository; what the server still knows about the project
+applies to it again. Pushes made after that backup are not in it: push them again
+from a checkout. If the project was deleted on purpose, say so, and its metadata
+and its copy in new backups are given up:
+
+```sh
+sudo -u ckgit ckgit-admin remove-project PROJECT --config /etc/ck-git-hosting/server.ini
+```
+
 ## When the repositories are not where they were
 
-The server removes the checkout registrations, settings and events of a project
-when its repository is gone. A disk that is not mounted looks the same, so the
-repository directory carries an identity (`.ckgit-root`), and nothing is removed
-while that identity is missing or another one. The doctor then says so. Mount the
-disk and everything is as before. If you moved the repositories on purpose, tell
-the server:
+When the disk with the repositories is not mounted, all of them seem to be gone.
+The repository directory therefore carries an identity (`.ckgit-root`), and while
+that identity is missing or another one, no backup is made and nothing is removed.
+The doctor then says so. Mount the disk and everything is as before. If you moved
+the repositories on purpose, tell the server:
 
 ```sh
 sudo -u ckgit ckgit-admin adopt-repo-root --config /etc/ck-git-hosting/server.ini
 ```
 
-It lists the projects that are missing there and what will be deleted with them,
-and asks before it changes anything.
+It lists the projects that are missing there, and asks before it changes
+anything. It deletes nothing: each missing project then counts as one whose
+repository [has disappeared](#a-repository-has-disappeared).
 
 The service units wait for the disks of `/var/lib/ck-git-hosting` and
 `/srv/ck-git-hosting/repos`. If your roots or the backup are elsewhere, add their

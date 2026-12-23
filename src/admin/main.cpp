@@ -90,7 +90,8 @@ void usage(std::ostream& output) {
          << "  ckgit-admin restore-backup BACKUP [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin trash list [ROOT OPTIONS] [--json]\n"
          << "  ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] (--config FILE | --repo-root ROOT) [--dry-run] [--yes]\n"
-         << "  ckgit-admin restore-project ENTRY [--name NAME] [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
+         << "  ckgit-admin restore-project (ENTRY [--name NAME] | PROJECT --from BACKUP) [ROOT OPTIONS]\n"
+         << "                             [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin doctor (--config FILE | --repo-root ROOT --state-root ROOT) [--json]\n"
          << "  ckgit-admin notify test [--target NAME] --config FILE\n"
          << "  ckgit-admin notify status [--json] --config FILE\n"
@@ -479,6 +480,7 @@ int recoveryCommand(int argc, char* argv[]) {
   std::optional<std::filesystem::path> hooks;
   std::optional<std::filesystem::path> output;
   std::optional<std::string> name;
+  std::optional<std::filesystem::path> from;
   std::vector<std::string> positional;
   ckgit::RecoveryPaths paths;
   bool dry_run = false, yes = false, allow_legacy_fsck = false, json = false, positional_only = false;
@@ -500,7 +502,7 @@ int recoveryCommand(int argc, char* argv[]) {
     else if (verb != "trash" && argument == "--allow-legacy-fsck") allow_legacy_fsck = true;
     else if (argument == "--config" || argument == "--repo-root" || argument == "--state-root" ||
              argument == "--hook-directory" || (verb == "backup" && argument == "--output") ||
-             (verb == "restore-project" && argument == "--name")) {
+             (verb == "restore-project" && (argument == "--name" || argument == "--from"))) {
       if (index + 1 == argc) { std::cerr << "ckgit-admin: " << argument << " requires a value\n"; return kUsage; }
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
@@ -508,6 +510,7 @@ int recoveryCommand(int argc, char* argv[]) {
       else if (argument == "--state-root") paths.state_root = value;
       else if (argument == "--hook-directory") hooks = value;
       else if (argument == "--output") output = value;
+      else if (argument == "--from") from = value;
       else name = value;
     } else if (!argument.empty() && argument.front() != '-') positional.push_back(argument);
     else { std::cerr << "ckgit-admin: unknown " << verb << " option: " << argument << "\n"; return kUsage; }
@@ -531,7 +534,7 @@ int recoveryCommand(int argc, char* argv[]) {
   }
   if ((verb == "backup" && (!output.has_value() || !positional.empty())) ||
       ((verb == "restore-backup" || verb == "restore-project") && positional.size() != 1) ||
-      (verb == "trash" && (!positional.empty() || dry_run || yes))) {
+      (from.has_value() && name.has_value()) || (verb == "trash" && (!positional.empty() || dry_run || yes))) {
     std::cerr << "ckgit-admin: invalid " << verb << " arguments; use ckgit-admin --help\n";
     return kUsage;
   }
@@ -573,6 +576,11 @@ int recoveryCommand(int argc, char* argv[]) {
                                     dry_run ? ckgit::BackupCheck::kFull : ckgit::BackupCheck::kInventory);
     std::cout << "Would restore " << affected.size() << " project(s) to " << paths.repo_root.string()
               << " and metadata to " << paths.state_root.string() << ".\n";
+  } else if (from.has_value()) {
+    const auto destination = ckgit::restoreProjectFromBackup(paths, positional.front(), *from, true, allow_legacy_fsck);
+    affected.push_back(positional.front());
+    std::cout << "Would restore Git from " << from->string() << " to " << destination.string()
+              << "; keep the backup and change no metadata.\n";
   } else {
     const auto destination = ckgit::restoreTrashedRepository(paths, positional.front(), name, true, allow_legacy_fsck);
     affected.push_back(destination.stem().string());
@@ -581,7 +589,7 @@ int recoveryCommand(int argc, char* argv[]) {
   for (const auto& project : affected) std::cout << "  " << project << "\n";
   if (verb != "backup") {
     std::cout << "Fresh hosting safety settings will be installed. Original Git config stays in the "
-              << (verb == "restore-project" ? "retained trash copy" : "backup") << " for review.\n"
+              << (verb == "restore-project" && !from.has_value() ? "retained trash copy" : "backup") << " for review.\n"
               << "Destination hooks: " << (paths.hook_directory.has_value() ? paths.hook_directory->string() : "none configured") << "\n";
   }
   if (dry_run) { std::cout << "Preview only; nothing changed.\n"; return 0; }
@@ -617,6 +625,9 @@ int recoveryCommand(int argc, char* argv[]) {
       std::cout << "Keys and tokens are never in a backup. The old server had these in its state/secrets, and what needs\n"
                 << "them does not work before you set them up again:\n" << credentials;
     }
+  } else if (from.has_value()) {
+    const auto restored = ckgit::restoreProjectFromBackup(paths, positional.front(), *from, false, allow_legacy_fsck);
+    std::cout << "Restored Git to " << restored.string() << "; the backup was kept, and no metadata was changed.\n";
   } else {
     const auto restored = ckgit::restoreTrashedRepository(paths, positional.front(), name, false, allow_legacy_fsck);
     std::cout << "Restored Git to " << restored.string() << "; retained trash copy, no metadata recreated.\n";
@@ -896,6 +907,11 @@ int removeProject(int argc, char* argv[]) {
   // Validate project name and repository existence before printing a plan or
   // prompting for interactive confirmation.
   const auto preview_destination = ckgit::removeProject(repo_root, state_root, *name, true);
+  const bool missing = preview_destination.empty();
+  if (dry_run && missing) {
+    std::cout << "The repository of " << *name << " is gone already. Would remove what the server still knows about the project\n";
+    return 0;
+  }
   if (dry_run) {
     std::cout << "Would move repository to " << preview_destination.string() << " and remove its metadata\n";
     return 0;
@@ -903,7 +919,11 @@ int removeProject(int argc, char* argv[]) {
   // The exact trash destination is computed at execution time (its suffix is
   // derived from that moment), so the plan describes the operation rather
   // than promising a path that an interactive confirmation delay could miss.
-  std::cout << "Remove hosted project " << *name << ": moves its Git repository into "
+  if (missing) {
+    std::cout << "Remove hosted project " << *name << ": its repository is gone already, so nothing can be moved into the trash.\n"
+              << "Clears its checkout registrations, derived metadata, and event-archive entries. New backups no longer keep\n"
+              << "its last copy; to bring the project back, use ckgit-admin restore-project PROJECT --from BACKUP instead.\n";
+  } else std::cout << "Remove hosted project " << *name << ": moves its Git repository into "
             << (repo_root / ".trash").string()
             << " and clears its checkout registrations, derived metadata, and event-archive entries.\n"
                "The repository stays recoverable with ckgit-admin trash list / restore-project.\n";
@@ -918,12 +938,13 @@ int removeProject(int argc, char* argv[]) {
     if (answer != "yes") { std::cout << "Cancelled; nothing changed.\n"; return 0; }
   }
   const auto destination = ckgit::removeProject(repo_root, state_root, *name, false);
+  const std::string done = missing ? "metadata removed" : "repository moved to " + destination.string();
   bool cleanup_failed = false;
   try {
     ckgit::removeProjectCi(state_root, *name);
   } catch (const std::exception& error) {
     cleanup_failed = true;
-    std::cerr << "ckgit-admin: warning: repository moved to " << destination.string()
+    std::cerr << "ckgit-admin: warning: " << done
               << ", but CI cleanup failed: " << error.what() << "\n";
   }
   if (!pages_root.empty()) {
@@ -931,7 +952,7 @@ int removeProject(int argc, char* argv[]) {
       ckgit::removeProjectPages(pages_root, *name);
     } catch (const std::exception& error) {
       cleanup_failed = true;
-      std::cerr << "ckgit-admin: warning: repository moved to " << destination.string()
+      std::cerr << "ckgit-admin: warning: " << done
                 << ", but Pages cleanup failed: " << error.what() << "\n";
     }
   }
@@ -943,7 +964,8 @@ int removeProject(int argc, char* argv[]) {
       // The periodic index sweep also discovers the removed repository.
     }
   }
-  std::cout << "Moved repository to " << destination.string() << " and removed its metadata\n";
+  if (missing) std::cout << "Removed the metadata of " << *name << "\n";
+  else std::cout << "Moved repository to " << destination.string() << " and removed its metadata\n";
   return cleanup_failed ? 1 : 0;
 }
 
@@ -1941,6 +1963,10 @@ int authorizedKey(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
   try {
     ckgit::installChildTerminationForwarding();
+    // As in the units of the services: what Git does to the repositories does
+    // not depend on the settings of whoever runs a command by hand. Root keeps
+    // them, because Git may need its safe.directory there.
+    if (geteuid() != 0) setenv("GIT_CONFIG_GLOBAL", "/dev/null", 0);
     if (argc >= 2) {
       const std::string first = argv[1];
       if (first == "--help" || first == "-h" || first == "help") {
@@ -1963,10 +1989,6 @@ int main(int argc, char* argv[]) {
             return 0;
           }
         }
-    // As in the units of the services: what Git does to the repositories does
-    // not depend on the settings of whoever runs a command by hand. Root keeps
-    // them, because Git may need its safe.directory there.
-    if (geteuid() != 0) setenv("GIT_CONFIG_GLOBAL", "/dev/null", 0);
       }
     }
     if (const auto result = maintenanceCommand(argc, argv)) return *result;

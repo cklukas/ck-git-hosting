@@ -326,11 +326,20 @@ class ScheduledRun {
     for (const auto& text : summary.notes) note(text);
     log(name + " is complete: " + std::to_string(summary.projects.size()) + " project(s), " + formatBytes(summary.bytes) + ", " +
         formatBytes(summary.new_bytes) + " of it new");
+    status_.missing = summary.missing;
     if (!summary.failures.empty()) {
-      const auto& [project, reason] = *summary.failures.begin();
-      failed(outcome, "Not every project could be saved: ",
-             (summary.failures.size() == 1 ? std::string() : std::to_string(summary.failures.size()) + " projects, among them ") +
-                 project + ": " + reason);
+      // All of them in the log, their names in the record, which has a limit.
+      constexpr std::size_t kNamed = 10;
+      std::string names;
+      std::size_t count = 0;
+      for (const auto& [what, reason] : summary.failures) {
+        if (summary.failures.size() > 1) log(what + ": " + reason);
+        if (++count <= kNamed) names += (names.empty() ? "" : ", ") + what;
+      }
+      if (count > kNamed) names += " and " + std::to_string(count - kNamed) + " more";
+      const auto& [first, reason] = *summary.failures.begin();
+      failed(outcome, "Not everything could be saved: ",
+             count == 1 ? first + ": " + reason : names + ". The first one: " + reason);
     }
     save();
     return name;
@@ -368,6 +377,9 @@ class ScheduledRun {
       request.verify = copy_check_;
       request.keep_daily = settings.keep_daily;
       request.keep_weekly = settings.keep_weekly;
+      request.now = started;
+      request.clock_is_right = clockIsRight();
+      request.keep_all = !status_.clock_doubt.empty();
       request.scratch = scratch.path();
       request.log = schedule_.log;
       const auto result = copyBackup(request);
@@ -376,10 +388,11 @@ class ScheduledRun {
       succeeded(outcome, started);
       outcome.success_bytes = result.bytes;
       outcome.success_new_bytes = result.new_bytes;
-      request.now = started;
-      request.clock_is_right = clockIsRight();
-      request.keep_all = !status_.clock_doubt.empty();
       outcome.success_set = set;
+      if (!result.clock_doubt.empty() && status_.clock_doubt.empty()) {
+        status_.clock_doubt = "in the second copy, " + result.clock_doubt;
+        log("no copy is removed for its age: " + result.clock_doubt + ". " + std::string(kClockRemedy));
+      }
       if (result.repaired != 0) {
         note(std::to_string(result.repaired) + " file(s) had gone bad in the second copy and were sent again; check the health of that disk");
       }
@@ -389,10 +402,6 @@ class ScheduledRun {
     }
   }
 
-      if (!result.clock_doubt.empty() && status_.clock_doubt.empty()) {
-        status_.clock_doubt = "in the second copy, " + result.clock_doubt;
-        log("no copy is removed for its age: " + result.clock_doubt + ". " + std::string(kClockRemedy));
-      }
   const BackupSchedule& schedule_;
   fs::path state_root_;
   RunLock lock_;
@@ -449,15 +458,6 @@ std::vector<BackupSet> listBackupSets(const fs::path& root) {
   return sets;
 }
 
-std::vector<std::string> expiredBackupSets(const std::vector<BackupSet>& sets, unsigned daily, unsigned weekly) {
-  std::set<std::uint64_t> days, weeks;
-  std::vector<std::string> expired;
-  for (auto set = sets.rbegin(); set != sets.rend(); ++set) {
-    const auto day = set->made_at / kDay, week = weekOf(set->made_at);
-    const bool newest = set == sets.rbegin();
-    // The first one met of a day or a week is its newest.
-    const bool of_day = !days.contains(day) && days.size() < daily;
-    const bool of_week = !weeks.contains(week) && weeks.size() < weekly;
 BackupDates settleBackupDates(const std::vector<BackupSet>& sets, std::uint64_t now, bool clock_is_right) {
   BackupDates result;
   const auto first = std::find_if(sets.begin(), sets.end(), [&](const BackupSet& set) { return set.made_at > now + kClockTolerance; });
@@ -499,6 +499,15 @@ BackupDates settleBackupDates(const std::vector<BackupSet>& sets, std::uint64_t 
   return result;
 }
 
+std::vector<std::string> expiredBackupSets(const std::vector<BackupSet>& sets, unsigned daily, unsigned weekly) {
+  std::set<std::uint64_t> days, weeks;
+  std::vector<std::string> expired;
+  for (auto set = sets.rbegin(); set != sets.rend(); ++set) {
+    const auto day = set->made_at / kDay, week = weekOf(set->made_at);
+    const bool newest = set == sets.rbegin();
+    // The first one met of a day or a week is its newest.
+    const bool of_day = !days.contains(day) && days.size() < daily;
+    const bool of_week = !weeks.contains(week) && weeks.size() < weekly;
     if (of_day) days.insert(day);
     if (of_week) weeks.insert(week);
     if (!newest && !of_day && !of_week) expired.push_back(set->name);
