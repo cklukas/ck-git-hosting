@@ -111,6 +111,7 @@ wait_for 30 "the scheduled run while the runner is busy" scheduled
 busy_running || fail "the busy job had ended before the scheduled run was queued"
 
 # Once the runner is free, the run is carried out; a restart repeats nothing.
+wait_for 30 "the busy job's cache" test -d "$test_root/cache/busy/signals"
 touch "$test_root/cache/busy/signals/release"
 wait_for 60 "the scheduled run to finish" finished
 stop_runner
