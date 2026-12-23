@@ -54,7 +54,9 @@ if(APPLE AND CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
 endif()
 if(MSVC)
   target_compile_options(ckgit_options INTERFACE /W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus)
-  target_compile_definitions(ckgit_options INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+  # getenv() is standard C++; MSVC's replacement for it exists nowhere else.
+  target_compile_definitions(ckgit_options INTERFACE
+    NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
   target_link_options(ckgit_options INTERFACE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/utf8.manifest")
 else()
   target_compile_options(ckgit_options INTERFACE -Wall -Wextra -Wpedantic -Werror)
