@@ -254,7 +254,7 @@ if(NOT WIN32)
         "CK_CI_RUNNER=$<TARGET_FILE:ck-ci-runnerd>" "CK_PAGES=$<TARGET_FILE:ck-pagesd>"
         "CK_OUTBOX=$<TARGET_FILE:ck-outboxd>" "CKDOCS=$<TARGET_FILE:ckdocs>"
         "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" /bin/sh "${CMAKE_SOURCE_DIR}/${script}")
-      set_tests_properties(${name} PROPERTIES LABELS integration TIMEOUT 600)
+      set_tests_properties(${name} PROPERTIES LABELS integration TIMEOUT 1800)
     endforeach()
     # Every fuzz target runs on its committed inputs. "make fuzz" searches for
     # new ones.

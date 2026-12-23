@@ -132,6 +132,8 @@
 - Downloads no longer break off after 30 seconds, and archives have no size
   limit.
 - `/healthz` tells a monitor whether the index and the control socket work.
+- On a very busy server a request no longer fails with an unexplained error when its
+  program has to wait two seconds for the processor.
 - A site is completely on disk before it goes live.
 - Browsers no longer keep an old release file after its tag was built again, and
   slow readers of large files no longer hold up a pages server.

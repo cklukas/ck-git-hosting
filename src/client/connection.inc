@@ -134,7 +134,7 @@ class SharedConnection {
         {"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "RequestTTY=no", "-o", "ClearAllForwardings=yes",
          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=yes",
          "-o", "ControlPersist=20", "-o", "ControlPath=" + escapedPath(), "-E", "/dev/null", server_, "ckgit-rpc 1 ping"},
-        std::chrono::seconds(20), 4096);
+        ckgit::kProcessTimeout, 4096);
     opened_ = std::filesystem::is_socket(std::filesystem::symlink_status(socket, error));
     if (opened_ && opened.exit_code == 0 && !opened.timed_out) active_ = this;
 #else

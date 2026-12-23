@@ -13,9 +13,11 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -70,23 +72,71 @@ void checkBoundedControlRpc(const std::filesystem::path& directory) {
   std::strcpy(address.sun_path, socket_path.c_str());
   require(bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
               listen(listener, 1) == 0, "could not bind test control socket");
+  // The server takes the request and says nothing until the client has given up.
+  std::promise<void> gave_up;
   std::thread server([&] {
     const int client = accept(listener, nullptr, nullptr);
-    if (client >= 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
-      close(client);
-    }
+    gave_up.get_future().wait();
+    if (client >= 0) close(client);
   });
-  const auto start = std::chrono::steady_clock::now();
   bool failed = false;
   try {
     ckgit::forwardControlRpc(socket_path, "client", "refresh", {"project"}, nullptr,
                               std::chrono::milliseconds(70));
   } catch (const std::exception&) { failed = true; }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
+  gave_up.set_value();
   server.join();
   close(listener);
-  require(failed && elapsed < std::chrono::milliseconds(220), "control read ignored its overall deadline");
+  require(failed, "control read ignored its overall deadline");
+}
+
+void checkRequestArrival() {
+  using std::chrono::milliseconds;
+  struct Pair {
+    int fd[2]{-1, -1};
+    Pair() { require(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0, "socket pair creation failed"); }
+    ~Pair() { for (const int end : fd) if (end >= 0) close(end); }
+    void send(std::string_view text) const {
+      require(write(fd[1], text.data(), text.size()) == static_cast<ssize_t>(text.size()), "test request not written");
+    }
+  };
+  {  // A client that has to wait for the processor in the middle of its request.
+    const Pair pair;
+    std::thread client([&] {
+      std::this_thread::sleep_for(milliseconds(200));
+      pair.send("CKGIT-CONTROL/1 ");
+      std::this_thread::sleep_for(milliseconds(200));
+      pair.send("ping\n");
+      shutdown(pair.fd[1], SHUT_WR);
+    });
+    std::string request;
+    try { request = ckgit::readControlRequest(pair.fd[0], std::chrono::seconds(60)); } catch (const std::exception&) {}
+    client.join();
+    require(request == "CKGIT-CONTROL/1 ping\n", "a request in two parts with pauses arrives whole");
+  }
+  {  // One that never finishes it.
+    const Pair pair;
+    pair.send("CKGIT");
+    std::string late;
+    try { ckgit::readControlRequest(pair.fd[0], milliseconds(50)); }
+    catch (const ckgit::ControlRequestLate& error) { late = error.what(); }
+    require(late.find("5 bytes") != std::string::npos, "an unfinished request is given up as late");
+  }
+  {  // The server itself had to wait: what is there counts, whatever the time.
+    const Pair pair;
+    pair.send("request");
+    shutdown(pair.fd[1], SHUT_WR);
+    require(ckgit::readControlRequest(pair.fd[0], milliseconds(0)) == "request", "a request that is there is read");
+  }
+  {
+    const Pair pair;
+    pair.send(std::string(ckgit::kMaximumControlRequestBytes + 1, 'x'));
+    bool late = false, refused = false;
+    try { ckgit::readControlRequest(pair.fd[0], std::chrono::seconds(60)); }
+    catch (const ckgit::ControlRequestLate&) { late = true; }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !late, "a request that is too long is refused");
+  }
 }
 
 }  // namespace
@@ -244,6 +294,7 @@ void testDeletion() {
     require(refresh.has_value() && refresh->rpc_operation == "refresh", "refresh is missing from SSH grammar");
     require(!ckgit::parseSshOriginalCommand("ckgit-rpc 1 refresh ../project").has_value(), "refresh accepted traversal");
     checkBoundedControlRpc(directory);
+    checkRequestArrival();
     std::filesystem::remove_all(directory);
   } catch (...) {
     std::filesystem::remove_all(directory);

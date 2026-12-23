@@ -65,6 +65,33 @@ void sendAll(int descriptor, std::string_view message, Deadline deadline) {
 }
 
 }
+std::string readControlRequest(int descriptor, std::chrono::milliseconds limit) {
+  const Deadline deadline = std::chrono::steady_clock::now() + limit;
+  std::array<char, kMaximumControlRequestBytes> buffer{};
+  std::string request;
+  for (;;) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    pollfd state{descriptor, POLLIN, 0};
+    // What has arrived is read even when the time is up.
+    const int ready = poll(&state, 1, static_cast<int>(std::max<std::int64_t>(remaining.count(), 0)));
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready < 0) throw std::runtime_error("could not wait for a control request: " + std::string(std::strerror(errno)));
+    if (ready == 0) {
+      throw ControlRequestLate("a control request did not arrive in time (" + std::to_string(request.size()) +
+                               " bytes of it did)");
+    }
+    const ssize_t received = recv(descriptor, buffer.data(), buffer.size(), 0);
+    if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+    if (received < 0) throw std::runtime_error("could not read control request: " + std::string(std::strerror(errno)));
+    if (received == 0) return request;
+    if (request.size() + static_cast<std::size_t>(received) > kMaximumControlRequestBytes) {
+      throw std::runtime_error("control request exceeds limit");
+    }
+    request.append(buffer.data(), static_cast<std::size_t>(received));
+  }
+}
+
 bool forwardControlRpc(const std::filesystem::path& socket_path,
                        std::string_view client_id,
                        std::string_view operation,

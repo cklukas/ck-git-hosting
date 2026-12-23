@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +54,15 @@ bool isValidControlOperation(std::string_view operation, const std::vector<std::
 // valid client ID, and an operation the table above accepts. std::nullopt for
 // anything else.
 std::optional<ControlRequest> parseControlRequest(std::string_view line);
+
+// Reads what a client sends until it closes its side. Throws ControlRequestLate
+// when that takes longer than `limit`, and std::runtime_error for more than
+// kMaximumControlRequestBytes or a broken connection.
+class ControlRequestLate : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+std::string readControlRequest(int descriptor, std::chrono::milliseconds limit);
 
 // Sends the fixed, line-based version-1 request to the local control socket.
 // It throws std::invalid_argument for a request the table above rejects,

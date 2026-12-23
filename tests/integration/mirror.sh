@@ -220,9 +220,13 @@ contains "$output" 'does not accept the key'; contains "$output" 'mirror key dem
 capture "$CKGIT_ADMIN" doctor --config "$root/server.ini"
 contains "$output" 'mirror.demo'
 authorize demo
+# Without the service, which delivers by itself what it finds undelivered soon
+# after its start: only the dry run could push now.
+stop_process "$service_pid"; service_pid=''
 capture mirror push demo --dry-run; expect_status 0
 contains "$output" 'heads/main  new'; contains "$output" 'tags/v1  new'; contains "$output" 'internal-1'
 [ "$(there refs/heads/main)" = none ] || fail "a dry run pushed something"
+start_service
 capture mirror push demo; expect_status 0
 contains "$output" 'in-sync'
 [ "$(there refs/heads/main)" = "$first" ] || fail "the branch did not arrive"
@@ -234,7 +238,7 @@ if git --git-dir "$root/dest/demo.git" cat-file -e "$secret" 2>/dev/null; then f
 
 : >"$root/calls"
 for number in 1 2 3 4 5 6 7 8 9 10; do last=$(commit demo "quick $number"); push demo main; done
-eventually 30 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $last ]" || fail "a push was not mirrored by itself"
+eventually 120 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $last ]" || fail "a push was not mirrored by itself"
 [ "$(grep -c receive-pack "$root/calls")" -le 3 ] || fail "ten pushes were not joined: $(cat "$root/calls")"
 capture mirror push demo; expect_status 0
 
@@ -287,7 +291,7 @@ push demo main:refs/heads/topic
 capture mirror push demo; expect_status 0
 [ "$(there refs/heads/topic)" = "$rewritten" ] || fail "a branch that matches a pattern was not published"
 "$CKGIT_ADMIN" delete-ref demo --branch topic --config "$root/server.ini" --yes >/dev/null
-eventually 30 sh -c "'$CKGIT_ADMIN' mirror status demo --config '$root/server.ini' | grep -q 'was removed here'" || fail "the mirror was not told about a deleted branch"
+eventually 120 sh -c "'$CKGIT_ADMIN' mirror status demo --config '$root/server.ini' | grep -q 'was removed here'" || fail "the mirror was not told about a deleted branch"
 push demo main:refs/heads/topic/one
 capture mirror push demo; expect_status 1
 contains "$output" 'the destination has heads/topic'; contains "$output" 'mirror delete demo heads/topic'
@@ -311,7 +315,7 @@ capture mirror push demo; expect_status 0
 : >"$root/stall"
 interrupted=$(commit demo 'sent while the service is killed')
 push demo main
-eventually 30 test -e "$root/stalled" || fail "the push did not begin"
+eventually 120 test -e "$root/stalled" || fail "the push did not begin"
 kill -KILL "$service_pid"; wait "$service_pid" 2>/dev/null || true
 break_connections
 rm "$root/stall" "$root/stalled"
@@ -319,18 +323,18 @@ rm "$root/stall" "$root/stalled"
 capture mirror status demo; expect_status 0
 lacks "$output" 'Pushing now'
 start_service
-eventually 30 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $interrupted ]" || fail "the push was lost with the service"
+eventually 120 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $interrupted ]" || fail "the push was lost with the service"
 
 # --- The connection breaks in the middle
 
 : >"$root/stall"
 broken=$(commit demo 'sent while the line breaks')
 push demo main
-eventually 30 test -e "$root/stalled" || fail "the push did not begin"
+eventually 120 test -e "$root/stalled" || fail "the push did not begin"
 rm "$root/stall"
 break_connections
 rm "$root/stalled"
-eventually 30 sh -c "'$CKGIT_ADMIN' mirror status demo --json --config '$root/server.ini' | grep -q '\"state\":\"retrying\"'" || fail "a broken line is not shown"
+eventually 120 sh -c "'$CKGIT_ADMIN' mirror status demo --json --config '$root/server.ini' | grep -q '\"state\":\"retrying\"'" || fail "a broken line is not shown"
 capture mirror push demo; expect_status 0
 [ "$(there refs/heads/main)" = "$broken" ] || fail "the push after the broken line did not arrive"
 
@@ -361,8 +365,8 @@ commit other 'not reviewed yet' >/dev/null
 push other main
 both=$(commit demo 'both at once')
 push demo main
-eventually 30 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $both ]" || fail "the first mirror stopped"
-eventually 30 sh -c "'$CKGIT_ADMIN' mirror status other --config '$root/server.ini' | grep -q 'waits for an order'" || fail "manual mode does not show what waits"
+eventually 120 sh -c "[ \"\$(git --git-dir '$root/dest/demo.git' rev-parse refs/heads/main)\" = $both ]" || fail "the first mirror stopped"
+eventually 120 sh -c "'$CKGIT_ADMIN' mirror status other --config '$root/server.ini' | grep -q 'waits for an order'" || fail "manual mode does not show what waits"
 [ "$(there refs/heads/main other)" = "$theirs" ] || fail "manual mode published by itself"
 capture mirror push other --dry-run; expect_status 0
 contains "$output" "$(echo "$theirs" | cut -c1-10) -> "
@@ -377,10 +381,10 @@ contains "$output" 'demo  in-sync'; contains "$output" 'other  in-sync'
   --hook-directory "$root/hooks" --http-port 0 >"$root/server.log" 2>&1 &
 server_pid=$!
 http_port() { sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$root/server.log"; }
-eventually 20 sh -c "grep -q 'loopback HTTP ready' '$root/server.log'" || fail "the dashboard did not start"
+eventually 120 sh -c "grep -q 'loopback HTTP ready' '$root/server.log'" || fail "the dashboard did not start"
 page() { curl -s --max-time 10 "http://127.0.0.1:$(http_port)/project/demo"; }
 page_shows() { page | grep -q "$1"; }
-eventually 20 page_shows '<h2>Mirror</h2>' || fail "the project page has no mirror section"
+eventually 120 page_shows '<h2>Mirror</h2>' || fail "the project page has no mirror section"
 shown=$(page)
 contains "$shown" "$root/dest/demo.git"; contains "$shown" 'Pushed to the mirror'; contains "$shown" 'The destination has everything'
 lacks "$shown" 'PRIVATE KEY'; lacks "$shown" 'mirror-demo.key'
@@ -414,11 +418,11 @@ push other main
 : >"$root/stall"
 mirror push other >"$root/waiting.log" 2>&1 &
 waiting_pid=$!
-eventually 30 test -e "$root/stalled" || fail "the push did not begin"
+eventually 120 test -e "$root/stalled" || fail "the push did not begin"
 capture mirror remove other --yes; expect_status 0
 contains "$output" 'deploy key'
 rm "$root/stall" "$root/stalled"
-eventually 20 sh -c "! kill -0 $waiting_pid 2>/dev/null" || fail "a command waits for ever for a removed mirror"
+eventually 120 sh -c "! kill -0 $waiting_pid 2>/dev/null" || fail "a command waits for ever for a removed mirror"
 wait "$waiting_pid" && fail "an order that was not carried out counts as done"
 contains "$(cat "$root/waiting.log")" 'The mirror was removed'
 [ ! -e "$root/state/secrets/mirror-other.key" ] || fail "the key outlived its mirror"

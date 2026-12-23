@@ -748,31 +748,26 @@ void answerControlRequest(int client, const ckgit::ControlRequest& request,
   }
 }
 
+// How long a program may take to send its request, and to take the reply. All
+// of them send at once, but on a busy machine they may wait for the processor in
+// between. The requests are answered one after the other and most clients wait
+// ten seconds for theirs, so one that hangs must not take all of that.
+constexpr std::chrono::seconds kControlTransferLimit{5};
+
 std::string readRequest(int descriptor) {
-  std::array<char, 128> buffer{};
-  std::string request;
-  while (true) {
-    const ssize_t received = recv(descriptor, buffer.data(), buffer.size(), 0);
-    if (received == 0) {
-      return request;
-    }
-    if (received < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      throw std::runtime_error("could not read control request after " + std::to_string(request.size()) +
-                               " bytes: " + std::strerror(errno));
-    }
-    if (request.size() + static_cast<std::size_t>(received) > ckgit::kMaximumControlRequestBytes) {
-      throw std::runtime_error("control request exceeds limit");
-    }
-    request.append(buffer.data(), static_cast<std::size_t>(received));
+  try {
+    return ckgit::readControlRequest(descriptor, kControlTransferLimit);
+  } catch (const ckgit::ControlRequestLate& late) {
+    std::cerr << "ck-git-hostingd: warning: " + std::string(late.what()) + "\n" << std::flush;
+    throw RequestRefusal("slow", "the request did not reach the server within " +
+                                     std::to_string(kControlTransferLimit.count()) +
+                                     " seconds; it may be busy, try again");
   }
 }
 
 void setSocketTimeouts(int descriptor) {
   timeval timeout{};
-  timeout.tv_sec = 2;
+  timeout.tv_sec = kControlTransferLimit.count();
   if (setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
       setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
     throw std::runtime_error("could not configure control socket timeout");
@@ -1221,9 +1216,10 @@ struct HttpService {
 // served. It names nothing that is stored here. The control socket is asked as
 // a client would ask it, at most every few seconds however often this is
 // requested. The one control thread may be busy with a request for many
-// projects (checkoutRefsResponse) for some seconds, which is no failure.
+// projects (checkoutRefsResponse) or with a client that hangs for some seconds,
+// which is no failure.
 ckgit::DashboardResponse healthResponse(HttpService& service) {
-  constexpr std::chrono::seconds kPingLimit{kCheckoutRefsBudget + std::chrono::seconds(5)};
+  constexpr std::chrono::seconds kPingLimit{kCheckoutRefsBudget + kControlTransferLimit + std::chrono::seconds(5)};
   bool control_works;
   {
     std::lock_guard lock(service.health_mutex);
