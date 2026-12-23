@@ -260,7 +260,7 @@ void testReleasesOfReruns() {
 void testSistersAreFixedWhenQueued() {
   Lab lab;
   const auto library = lab.commit("one", "library", "main", "file");
-  const std::string text = std::string("version: 2\nsisters: [{ name: library }]\n") +
+  const std::string text = std::string("version: 2\nsisters: [library]\n") +
                            "on: { branches: [main] }\njobs:\n"
                            "  - name: first\n    runs_on: [primary]\n    steps:\n      - run: [make]\n"
                            "  - name: second\n    runs_on: [primary]\n    needs: [first]\n    steps:\n      - run: [make]\n";
@@ -317,7 +317,7 @@ void testSistersAreFixedWhenQueued() {
 void testPublicationNeedsNoTriggerAndNoSister() {
   Lab lab;
   lab.commit("one", "library", "main", "file");
-  const std::string text = std::string("version: 2\nsisters: [{ name: library }]\non: { branches: [topic] }\njobs:\n") +
+  const std::string text = std::string("version: 2\nsisters: [library]\non: { branches: [topic] }\njobs:\n") +
                            "  - name: build\n    runs_on: [primary]\n    steps:\n      - run: [make]\n    artifacts: { name: out, paths: [out] }\n";
   const auto id = lab.push(lab.commit(text, "demo", "topic"), "refs/heads/topic");
   const auto claim = lab.claim();
