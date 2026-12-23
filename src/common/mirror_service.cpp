@@ -113,7 +113,7 @@ void noteMirrorWork(const std::filesystem::path& state_root, std::string_view pr
     if (::lstat((mirrorDirectory(state_root, project) / "mirror.ini").c_str(), &status) != 0) return;
     enqueue(state_root, project, kLook, false);
   } catch (const std::exception& error) {
-    std::cerr << "ckgit post-receive: the mirror was not told about this push; its daily comparison will notice: " << error.what() << "\n";
+    std::cerr << "ckgit: the mirror was not told about this change; its daily comparison will notice: " << error.what() << "\n";
   }
 }
 

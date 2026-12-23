@@ -51,7 +51,6 @@ constexpr std::size_t kMaximumConfigBytes = 64 * 1024;
 constexpr std::size_t kMaximumStatusBytes = 32 * 1024 * 1024;
 constexpr std::size_t kMaximumRequestBytes = 32 * 1024 * 1024;
 constexpr std::size_t kMaximumSmallFileBytes = 16 * 1024;
-constexpr std::size_t kMaximumRefBytes = 1024;
 constexpr std::size_t kMaximumDetailBytes = 1024;
 constexpr std::size_t kMaximumBranchPatterns = 256;
 constexpr std::size_t kProgressBytes = 256;  // padded with spaces
@@ -343,7 +342,7 @@ std::string parseObject(std::string_view text) {
 }
 
 std::string parseRef(std::string_view hex) {
-  std::string ref = parseText(hex, kMaximumRefBytes);
+  std::string ref = parseText(hex, kMaximumMirrorRefBytes);
   if (!ref.starts_with("refs/heads/") && !ref.starts_with("refs/tags/")) fail("a record names an invalid ref");
   return ref;
 }
@@ -397,7 +396,7 @@ std::optional<Value> valueOf(const std::array<std::pair<Value, std::string_view>
 }
 
 using enum MirrorProblem;
-constexpr std::array<std::pair<MirrorProblem, std::string_view>, 12> kProblems{{
+constexpr std::array<std::pair<MirrorProblem, std::string_view>, 13> kProblems{{
     {kNone, "none"},
     {kNetwork, "network"},
     {kKeyRefused, "key-refused"},
@@ -409,10 +408,11 @@ constexpr std::array<std::pair<MirrorProblem, std::string_view>, 12> kProblems{{
     {kRepositoryReadOnly, "repository-read-only"},
     {kOtherRepository, "other-repository"},
     {kLocal, "local"},
+    {kBusy, "busy"},
     {kUnknown, "unknown"},
 }};
 
-constexpr std::array<std::pair<MirrorRefState, std::string_view>, 12> kRefStates{{
+constexpr std::array<std::pair<MirrorRefState, std::string_view>, 13> kRefStates{{
     {MirrorRefState::kInSync, "in-sync"},
     {MirrorRefState::kWaiting, "waiting"},
     {MirrorRefState::kHeldBack, "held-back"},
@@ -424,7 +424,14 @@ constexpr std::array<std::pair<MirrorRefState, std::string_view>, 12> kRefStates
     {MirrorRefState::kTagDiffers, "tag-differs"},
     {MirrorRefState::kGoneHere, "gone-here"},
     {MirrorRefState::kGoneThere, "gone-there"},
+    {MirrorRefState::kNameTaken, "name-taken"},
     {MirrorRefState::kRefused, "refused"},
+}};
+
+constexpr std::array<std::pair<MirrorCover, std::string_view>, 3> kCovers{{
+    {MirrorCover::kThere, "there"},
+    {MirrorCover::kHere, "here"},
+    {MirrorCover::kNowhere, "nowhere"},
 }};
 
 constexpr std::array<std::pair<MirrorRefusal, std::string_view>, 6> kRefusals{{
@@ -574,7 +581,7 @@ std::string_view mirrorProblemName(MirrorProblem problem) { return nameOf(kProbl
 std::optional<MirrorProblem> parseMirrorProblem(std::string_view name) { return valueOf(kProblems, name); }
 
 bool mirrorProblemIsPermanent(MirrorProblem problem) {
-  return problem != kNone && problem != kNetwork && problem != kUnknown && problem != kLocal;
+  return problem != kNone && problem != kNetwork && problem != kUnknown && problem != kLocal && problem != kBusy;
 }
 
 std::string_view mirrorRefStateName(MirrorRefState state) { return nameOf(kRefStates, state); }
@@ -586,6 +593,7 @@ bool mirrorRefStateIsStopped(MirrorRefState state) {
     case MirrorRefState::kRewrittenHere:
     case MirrorRefState::kTagMovedHere:
     case MirrorRefState::kTagDiffers:
+    case MirrorRefState::kNameTaken:
     case MirrorRefState::kRefused: return true;
     default: return false;
   }
@@ -593,6 +601,9 @@ bool mirrorRefStateIsStopped(MirrorRefState state) {
 
 std::string_view mirrorRefusalName(MirrorRefusal refusal) { return nameOf(kRefusals, refusal); }
 std::optional<MirrorRefusal> parseMirrorRefusal(std::string_view name) { return valueOf(kRefusals, name); }
+
+std::string_view mirrorCoverName(MirrorCover cover) { return nameOf(kCovers, cover); }
+std::optional<MirrorCover> parseMirrorCover(std::string_view name) { return valueOf(kCovers, name); }
 
 bool isValidMirrorBranchPattern(std::string_view pattern) {
   std::string name(pattern);
@@ -708,12 +719,13 @@ std::string formatMirrorStatus(const MirrorStatus& status) {
                      "\nproblem_detail=" + hexEncode(status.problem_detail) +
                      "\nproblem_since_epoch=" + std::to_string(status.problem_since_epoch_seconds) +
                      "\ntaken_request=" + status.taken_request + "\ndone_request=" + status.done_request +
-                     "\nrequest_note=" + hexEncode(status.request_note) + "\n";
+                     "\nrequest_note=" + hexEncode(status.request_note) + "\nleft_out=" + hexEncode(status.left_out) + "\n";
   for (const auto& record : status.refs) {
     text += "ref=" + hexEncode(record.ref) + "\t" + std::string(mirrorRefStateName(record.state)) + "\t" +
             orDash(record.here) + "\t" + orDash(record.pushed) + "\t" + orDash(record.there) + "\t" +
             orDash(record.attempt) + "\t" + orDash(record.refused) + "\t" + std::string(mirrorRefusalName(record.refusal)) +
-            "\t" + std::to_string(record.since_epoch_seconds) + "\t" + hexEncode(record.detail) + "\n";
+            "\t" + std::string(mirrorCoverName(record.cover)) + "\t" + std::to_string(record.raced) + "\t" +
+            std::to_string(record.since_epoch_seconds) + "\t" + hexEncode(record.detail) + "\n";
   }
   return text;
 }
@@ -738,13 +750,16 @@ MirrorStatus parseMirrorStatus(std::string_view text) {
     else if (key == "taken_request") status.taken_request = id(value);
     else if (key == "done_request") status.done_request = id(value);
     else if (key == "request_note") status.request_note = parseText(value, kMaximumDetailBytes);
+    else if (key == "left_out") status.left_out = parseText(value, kMaximumDetailBytes);
     else if (key == "ref") {
-      const auto fields = fieldsOf(value, 10);
+      const auto fields = fieldsOf(value, 12);
       MirrorRefRecord record;
       record.ref = parseRef(fields[0]);
       const auto state = parseMirrorRefState(fields[1]);
       const auto refusal = parseMirrorRefusal(fields[7]);
-      if (!state || !refusal) fail("the status has an unknown state");
+      const auto cover = parseMirrorCover(fields[8]);
+      const auto raced = parseNumber(fields[9]);
+      if (!state || !refusal || !cover || raced > 1000) fail("the status has an unknown state");
       record.state = *state;
       record.here = parseObject(fields[2]);
       record.pushed = parseObject(fields[3]);
@@ -752,8 +767,10 @@ MirrorStatus parseMirrorStatus(std::string_view text) {
       record.attempt = parseObject(fields[5]);
       record.refused = parseObject(fields[6]);
       record.refusal = *refusal;
-      record.since_epoch_seconds = parseNumber(fields[8]);
-      record.detail = parseText(fields[9], kMaximumDetailBytes);
+      record.cover = *cover;
+      record.raced = static_cast<unsigned>(raced);
+      record.since_epoch_seconds = parseNumber(fields[10]);
+      record.detail = parseText(fields[11], kMaximumDetailBytes);
       status.refs.push_back(std::move(record));
     } else return false;
     return true;
@@ -915,7 +932,7 @@ MirrorConfig createMirror(const MirrorPaths& paths, MirrorConfig config, std::st
   return config;
 }
 
-void updateMirror(const MirrorPaths& paths, const MirrorConfig& requested,
+void updateMirror(const MirrorPaths& paths, const MirrorConfig& before, const MirrorConfig& requested,
                   const std::optional<std::string>& known_hosts) {
   requireConfig(requested);
   MirrorConfig config = requested;
@@ -924,7 +941,8 @@ void updateMirror(const MirrorPaths& paths, const MirrorConfig& requested,
   const Descriptor root = lockStateRoot(paths.state_root);
   const Descriptor directory = requireMirror(root.get(), config.project);
   const auto current = parseMirrorConfig(*readFileAt(directory.get(), kConfigFile, kMaximumConfigBytes), config.project);
-  if (current.id != config.id) fail("the mirror was changed at the same time; repeat the command");
+  if (current.id != config.id || formatMirrorConfig(current) != formatMirrorConfig(before))
+    fail("the mirror was changed at the same time, and nothing was changed now; repeat the command");
   if (current.address != config.address) {
     if (!known_hosts) throw std::invalid_argument("mirror: a new address needs a confirmed host key");
     requireKnownHosts(*known_hosts);
@@ -959,11 +977,15 @@ void renewMirrorKey(const MirrorPaths& paths, std::string_view project) {
   replaceFileAt(repository.get(), kBindingFile, config.id + "\n", 0640);
 }
 
-void replaceMirrorKnownHosts(const MirrorPaths& paths, std::string_view project, std::string_view known_hosts) {
-  requireName(project);
+void replaceMirrorKnownHosts(const MirrorPaths& paths, const MirrorConfig& mirror, std::string_view known_hosts) {
+  requireName(mirror.project);
   requireKnownHosts(known_hosts);
   const Descriptor root = lockStateRoot(paths.state_root);
-  replaceFileAt(requireMirror(root.get(), project).get(), kKnownHostsFile, known_hosts);
+  const Descriptor directory = requireMirror(root.get(), mirror.project);
+  // Another id: perhaps with another address, whose host nobody confirmed.
+  if (parseMirrorConfig(*readFileAt(directory.get(), kConfigFile, kMaximumConfigBytes), mirror.project).id != mirror.id)
+    fail("the mirror was changed at the same time, and nothing was changed now; repeat the command");
+  replaceFileAt(directory.get(), kKnownHostsFile, known_hosts);
 }
 
 bool removeMirror(const MirrorPaths& paths, std::string_view project) {
@@ -1027,6 +1049,9 @@ bool saveMirrorStatus(const fs::path& state_root, std::string_view project, std:
   requireName(project);
   const std::string text = formatMirrorStatus(status);
   if (text.size() > kMaximumStatusBytes) fail("the project has too many refs for a mirror");
+  // The parser is the one place that knows what can be read again. A status
+  // that cannot would switch the mirror off for good.
+  static_cast<void>(parseMirrorStatus(text));
   const Descriptor root = openStateRoot(state_root);
   if (!lockDescriptor(root.get(), should_continue)) return false;
   const Descriptor directory = openMirrorDirectory(root.get(), project);

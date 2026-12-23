@@ -68,6 +68,8 @@ Words describeProblem(const MirrorConfig& config, MirrorProblem problem) {
               "If it is the right one, " + command("key", project, "--new") + " binds the mirror to it with a new key. Otherwise end the mirror with " +
                   command("remove", project) + "."};
     case MirrorProblem::kLocal: return {"Git or the disk of this server failed.", "The service tries again by itself. Run `ckgit-admin doctor` if it stays."};
+    case MirrorProblem::kBusy:
+      return {"The destination did not take a branch or tag, because it changed or was in use there at that moment.", "The service tries again by itself."};
     case MirrorProblem::kUnknown: return {"The push failed for a reason this server does not know.", "The service tries again by itself."};
   }
   return {};
@@ -83,11 +85,22 @@ std::string describeRefusal(MirrorRefusal refusal) {
   }
 }
 
+// What replaces a tag at the destination. An order alone does not when the tag
+// would carry commits there that no branch has brought.
+std::string replaceTag(const MirrorConfig& config, const MirrorRefRecord& record, const std::string& purpose, const std::string& word) {
+  const auto order = command("overwrite", config.project, word);
+  if (record.cover == MirrorCover::kThere) return purpose + ": " + order + ".";
+  if (record.cover == MirrorCover::kHere) return purpose + ", publish the commits of its branch first, then run " + order + ".";
+  return purpose + ", first mirror a branch that contains it: " + command("change", config.project, "--add-branch BRANCH") +
+         " shows what that publishes. Then run " + order + ".";
+}
+
 Words describeRef(const MirrorConfig& config, const MirrorRefRecord& record) {
   const auto& project = config.project;
   const auto label = mirrorRefLabel(record.ref);
   const auto word = commandWord(label);
   const bool tag = record.ref.starts_with("refs/tags/");
+  const std::string outside = tag && record.cover == MirrorCover::kNowhere ? "; its commit is in no mirrored branch" : "";
   switch (record.state) {
     case MirrorRefState::kInSync: return {"in sync", ""};
     case MirrorRefState::kWaiting:
@@ -111,15 +124,21 @@ Words describeRef(const MirrorConfig& config, const MirrorRefRecord& record) {
               "To replace it there once: " + command("overwrite", project, word) + ". To allow that always for this branch: " +
                   command("change", project, "--allow-rewrite " + commandWord(label.substr(6))) + "."};
     case MirrorRefState::kTagMovedHere:
-      return {"names " + shortId(record.here) + " here, but " + shortId(record.there) + " was mirrored",
-              "To move it there too: " + command("overwrite", project, word) + "."};
+      return {"names " + shortId(record.here) + " here, but " + shortId(record.there) + " was mirrored" + outside,
+              replaceTag(config, record, "To move it there too", word)};
     case MirrorRefState::kTagDiffers:
-      return {"the destination has another tag of this name (" + shortId(record.there) + ")",
-              "To replace it: " + command("overwrite", project, word) + "."};
+      return {"the destination has another tag of this name (" + shortId(record.there) + ")" + outside,
+              replaceTag(config, record, "To replace it", word)};
     case MirrorRefState::kGoneHere:
       return {"was removed here and is still at the destination", "To remove it there too: " + command("delete", project, word) + "."};
     case MirrorRefState::kGoneThere:
-      return {"was removed at the destination and is not put back", "To put it back: " + command("overwrite", project, word) + "."};
+      return {"was removed at the destination and is not put back" + outside, replaceTag(config, record, "To put it back", word)};
+    case MirrorRefState::kNameTaken: {
+      const auto other = mirrorRefLabel(record.detail);
+      return {"cannot be created: the destination has " + other + ", and Git cannot keep both names",
+              "Rename one of them, or remove " + other + " there. If it was mirrored from here and is gone here: " +
+                  command("delete", project, commandWord(other)) + "."};
+    }
     case MirrorRefState::kRefused: {
       Words words{"refused: " + describeRefusal(record.refusal) + (record.detail.empty() ? "" : " (" + record.detail + ")"), ""};
       if (record.refusal == MirrorRefusal::kRule) {
@@ -239,6 +258,7 @@ MirrorOverview describeMirror(const MirrorConfig& config, const MirrorStatus& st
     mirror.health = MirrorHealth::kInSync;
     mirror.text = "The destination has everything that is selected.";
   }
+  if (!status.left_out.empty()) mirror.detail += (mirror.detail.empty() ? "" : " ") + status.left_out + ".";
   if (!status.request_note.empty() && !ordered)
     mirror.detail += (mirror.detail.empty() ? "" : " ") + std::string("The last order was ") + status.request_note + ".";
   return mirror;
@@ -297,15 +317,22 @@ std::optional<MirrorOverview> loadMirrorOverview(const std::filesystem::path& st
 }
 
 MirrorOrderState mirrorOrderState(const std::filesystem::path& state_root, std::string_view project, std::string_view order) {
-  auto status = loadMirrorStatus(state_root, project);
-  if (status.done_request == order) return MirrorOrderState::kDone;
-  if (status.taken_request != order) return MirrorOrderState::kWaiting;
+  // Nobody carries out an order of a mirror that is gone or starts over, so
+  // whoever waits for it has to be told.
+  const auto config = loadMirrorConfig(state_root, project);
+  if (!config || !config->started) return MirrorOrderState::kEnded;
   // The run that took the order still shows the problem of the one before it.
   // It writes its own before it lets go of the lock, so only what is read
   // after that counts.
-  if (MirrorRunLock::isHeld(state_root, project)) return MirrorOrderState::kRunning;
-  status = loadMirrorStatus(state_root, project);
+  const bool taken = loadMirrorStatus(state_root, project).taken_request == order;
+  const bool running = taken && MirrorRunLock::isHeld(state_root, project);
+  const auto request = loadMirrorRequest(state_root, project);
+  const auto status = loadMirrorStatus(state_root, project);
   if (status.done_request == order) return MirrorOrderState::kDone;
+  if (running) return MirrorOrderState::kRunning;
+  // Only the last order is kept.
+  if (!request || request->id != order) return MirrorOrderState::kReplaced;
+  if (!taken) return MirrorOrderState::kWaiting;
   return status.problem == MirrorProblem::kNone ? MirrorOrderState::kRunning : MirrorOrderState::kFailed;
 }
 

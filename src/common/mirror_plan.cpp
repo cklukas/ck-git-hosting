@@ -27,6 +27,8 @@ MirrorRefRecord continueRecord(const MirrorPlanInput& input, const std::string& 
   MirrorRefRecord record;
   if (const auto* previous = input.previous.find(ref)) record = *previous;
   record.ref = ref;
+  // Something changed on one side: whatever happened before was no obstacle.
+  if (record.here != here || record.there != valueOr(input.there, ref)) record.raced = 0;
   record.here = std::move(here);
   record.there = valueOr(input.there, ref);
   if (!record.attempt.empty() && record.there == record.attempt) record.pushed = record.there;
@@ -40,6 +42,7 @@ void settle(MirrorRefRecord& record, const MirrorPlanInput& input, MirrorRefStat
   if (previous == nullptr || previous->state != state || record.since_epoch_seconds == 0)
     record.since_epoch_seconds = input.now;
   record.state = state;
+  if (state != MirrorRefState::kWaiting) record.raced = 0;
   if (state == MirrorRefState::kInSync) record.pushed = record.there;
   if (state == MirrorRefState::kRefused) {
     if (previous != nullptr) record.detail = previous->detail;
@@ -50,13 +53,37 @@ void settle(MirrorRefRecord& record, const MirrorPlanInput& input, MirrorRefStat
 }
 
 // An order for one ref that still describes both sides exactly as the
-// administrator saw them.
-const MirrorRequest::Replace* orderFor(const MirrorPlanInput& input, const MirrorRefRecord& record) {
+// administrator saw them. To delete was confirmed for a ref that was gone here.
+const MirrorRequest::Replace* orderFor(const MirrorPlanInput& input, const std::string& ref, const std::string& here,
+                                       const std::string& there) {
   if (input.request == nullptr || !input.request->replace) return nullptr;
   const auto& replace = *input.request->replace;
-  if (replace.ref != record.ref || replace.there != record.there) return nullptr;
-  if (!replace.here.empty() && replace.here != record.here) return nullptr;
-  return &replace;
+  return replace.ref == ref && replace.there == there && replace.here == here ? &replace : nullptr;
+}
+
+const MirrorRequest::Replace* orderFor(const MirrorPlanInput& input, const MirrorRefRecord& record) {
+  return orderFor(input, record.ref, record.here, record.there);
+}
+
+// The ref at the destination that keeps `ref` from being created there, or
+// nothing: Git cannot hold both feature and feature/x. The order being
+// carried out may remove it first. Without this look the destination would
+// refuse the push after receiving everything, in words of its own that may
+// sound like a passing trouble.
+std::string nameInTheWay(const MirrorPlanInput& input, const std::string& ref) {
+  const auto stays = [&](const std::string& other, const std::string& there) {
+    const bool here = input.here.branches.contains(other) || input.here.tags.contains(other);
+    return here || orderFor(input, other, {}, there) == nullptr;
+  };
+  const auto prefix = ref.starts_with(kHeads) ? kHeads.size() : kTags.size();
+  for (auto slash = ref.find('/', prefix); slash != std::string::npos; slash = ref.find('/', slash + 1)) {
+    const auto found = input.there.find(ref.substr(0, slash));
+    if (found != input.there.end() && stays(found->first, found->second)) return found->first;
+  }
+  const auto below = ref + "/";
+  for (auto found = input.there.lower_bound(below); found != input.there.end() && found->first.starts_with(below); ++found)
+    if (stays(found->first, found->second)) return found->first;
+  return {};
 }
 
 // True when the destination refused exactly this object before. It would be
@@ -96,7 +123,16 @@ MirrorPlan planMirrorBranches(const MirrorPlanInput& input, const MirrorHistory&
 
   for (const auto& ref : names) {
     auto record = continueRecord(input, ref, valueOr(input.here.branches, ref));
-    if (const auto* order = orderFor(input, record)) {
+    const auto* order = orderFor(input, record);
+    if (!record.here.empty() && record.there.empty() && (record.pushed.empty() || order != nullptr)) {
+      if (auto taken = nameInTheWay(input, ref); !taken.empty()) {
+        settle(record, input, MirrorRefState::kNameTaken);
+        record.detail = std::move(taken);
+        plan.refs.push_back(std::move(record));
+        continue;
+      }
+    }
+    if (order != nullptr) {
       if (order->here.empty()) {
         if (!record.there.empty()) plan.pushes.push_back({ref, {}, record.there});
       } else if (record.there.empty()) {
@@ -203,15 +239,33 @@ MirrorPlan planMirrorTags(const MirrorPlanInput& input, const MirrorHistory& his
   };
   unique(published);
   unique(selected);
-  const auto published_tags = published.empty() ? std::set<std::string>{} : history.tags_in(published);
+  const auto& tags = input.here.tags;
+  const auto published_tags = published.empty() ? std::set<std::string>{} : history.tags_in(tags, published);
   const auto selected_tags = selected.empty()         ? std::set<std::string>{}
                              : selected == published ? published_tags
-                                                     : history.tags_in(selected);
+                                                     : history.tags_in(tags, selected);
 
   for (const auto& ref : names) {
     const auto local = input.here.tags.find(ref);
     auto record = continueRecord(input, ref, local == input.here.tags.end() ? std::string() : local->second.object);
-    if (const auto* order = orderFor(input, record)) {
+    const bool names_commit = local != input.here.tags.end() && !local->second.commit.empty();
+    record.cover = record.here.empty() || (names_commit && published_tags.contains(ref)) ? MirrorCover::kThere
+                   : names_commit && selected_tags.contains(ref)                         ? MirrorCover::kHere
+                                                                                         : MirrorCover::kNowhere;
+    const auto* order = orderFor(input, record);
+    if (!record.here.empty() && record.there.empty() && record.cover == MirrorCover::kThere &&
+        (record.pushed.empty() || order != nullptr)) {
+      if (auto taken = nameInTheWay(input, ref); !taken.empty()) {
+        settle(record, input, MirrorRefState::kNameTaken);
+        record.detail = std::move(taken);
+        plan.refs.push_back(std::move(record));
+        continue;
+      }
+    }
+    // An order replaces a tag. It selects no history: that is what adding a
+    // branch does, which shows what it publishes. So the rule below holds for
+    // an order as well, and the record then says why nothing happened.
+    if (order != nullptr && record.cover == MirrorCover::kThere) {
       if (order->here.empty()) {
         if (!record.there.empty()) plan.pushes.push_back({ref, {}, record.there});
       } else if (record.there != record.here) {
@@ -231,12 +285,12 @@ MirrorPlan planMirrorTags(const MirrorPlanInput& input, const MirrorHistory& his
       settle(record, input, record.there == record.pushed ? MirrorRefState::kTagMovedHere : MirrorRefState::kTagDiffers);
     } else if (!record.pushed.empty()) {
       settle(record, input, MirrorRefState::kGoneThere);
-    } else if (local->second.commit.empty()) {
+    } else if (!names_commit) {
       settle(record, input, MirrorRefState::kHeldBack);
       record.detail = "it does not name a commit";
-    } else if (!selected_tags.contains(ref)) {
+    } else if (record.cover == MirrorCover::kNowhere) {
       settle(record, input, MirrorRefState::kHeldBack);
-    } else if (!published_tags.contains(ref)) {
+    } else if (record.cover == MirrorCover::kHere) {
       settle(record, input, MirrorRefState::kWaitingForBranch);
     } else if (refusedBefore(record)) {
       settle(record, input, MirrorRefState::kRefused);
@@ -247,6 +301,18 @@ MirrorPlan planMirrorTags(const MirrorPlanInput& input, const MirrorHistory& his
     plan.refs.push_back(std::move(record));
   }
   return plan;
+}
+
+std::string describeLeftOutRefs(const MirrorConfig& config, const MirrorLocalRefs& here) {
+  std::size_t count = 0;
+  std::string example;
+  for (const auto& ref : here.too_long) {
+    if (!(ref.starts_with(kHeads) ? mirrorSelectsBranch(config, std::string_view(ref).substr(kHeads.size())) : config.tags)) continue;
+    if (++count == 1) example = mirrorPrintable(std::string_view(ref).substr(std::string_view("refs/").size()), 60);
+  }
+  if (count == 0) return {};
+  return std::to_string(count) + (count == 1 ? " branch or tag has a name" : " branches and tags have names") + " of more than " +
+         std::to_string(kMaximumMirrorRefBytes) + " bytes and cannot be mirrored: " + example + (count == 1 ? "" : ", and others");
 }
 
 // --- Messages of ssh, Git and the providers
@@ -415,7 +481,8 @@ MirrorPushReport parseMirrorPushReport(std::string_view output) {
       if (const auto open = summary.find(" ("); open != std::string_view::npos && summary.ends_with(')'))
         reason = summary.substr(open + 2, summary.size() - open - 3);
       // "[rejected]" is this side's Git, "[remote rejected]" the destination.
-      // A lock or an update that lost a race over there is no refusal either.
+      // A lock or an update that lost a race over there is no refusal either,
+      // unless it happens again and again: the caller counts.
       if (summary.starts_with("[rejected]") || summary.starts_with("[remote failure]") ||
           containsAny(reason, {"failed to update ref", "cannot lock ref", "failed to lock", "incorrect old value",
                                "reference already exists", "internal server error"})) {

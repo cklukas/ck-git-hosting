@@ -34,7 +34,10 @@ class MirrorScratch {
   std::filesystem::path path_;
 };
 
-// Reads the hosted repository. It never writes to it and takes no lock in it.
+// Reads the hosted repository. It never writes to it and takes no lock in it,
+// so its refs change while a run is under way: refs() is one picture of them,
+// the questions about history are about objects, and stillHolds() compares the
+// picture with the present before and while something is sent.
 // Every function throws MirrorInterrupted when should_continue says stop.
 class MirrorGit {
  public:
@@ -46,8 +49,12 @@ class MirrorGit {
   bool hasCommit(const std::string& object);
   // True when `older` is `newer` or one of its ancestors.
   bool contains(const std::string& newer, const std::string& older);
-  std::optional<std::string> branchValue(const std::string& ref);
-  std::set<std::string> tagsIn(const std::vector<std::string>& commits);
+  // What every branch and tag names now.
+  std::map<std::string, std::string> values();
+  // True when the refs still justify these pushes: a branch contains the
+  // commit, a tag names the object, and what is deleted there is absent here.
+  bool stillHolds(const std::vector<MirrorPlannedPush>& pushes);
+  std::set<std::string> tagsIn(const std::map<std::string, MirrorTag>& tags, const std::vector<std::string>& commits);
   // The size of all objects reachable from `wanted` and not from `excluded`,
   // compressed as they are stored; std::nullopt when Git cannot tell.
   std::optional<std::uint64_t> storedBytes(const std::vector<std::string>& wanted,
@@ -63,6 +70,8 @@ class MirrorGit {
   const Environment& environment() const { return environment_; }
 
  private:
+  std::map<std::string, std::string> listRefs(std::vector<std::string> arguments);
+
   std::filesystem::path repository_;
   std::function<bool()> should_continue_;
   MirrorScratch scratch_;

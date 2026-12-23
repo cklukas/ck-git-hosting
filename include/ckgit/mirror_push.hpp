@@ -30,21 +30,27 @@ struct MirrorLocalRefs {
   std::map<std::string, std::string> branches;  // refs/heads/... -> commit
   std::map<std::string, MirrorTag> tags;        // refs/tags/...
   std::string default_branch;                   // short name, may be unborn
+  std::vector<std::string> too_long;            // refs beyond kMaximumMirrorRefBytes
 };
 
 MirrorLocalRefs readMirrorLocalRefs(const std::filesystem::path& repository);
+// Says which selected refs have a name too long to be mirrored; empty for none.
+std::string describeLeftOutRefs(const MirrorConfig& config, const MirrorLocalRefs& here);
 
 // --- What to do about each ref: pure decisions, without Git or network
 
 enum class MirrorRelation { kSame, kHereNewer, kThereNewer, kDiverged };
 
-// The questions about history a plan has to ask.
+// The questions about history a plan has to ask. Every one is about objects,
+// never about what a ref names at the moment of the question: the repository
+// changes while a run is under way, and an answer about another object than
+// the one that is sent would be worthless.
 struct MirrorHistory {
   // How two commits relate, asked for a branch. The second one may be known
   // only at the destination.
   std::function<MirrorRelation(const std::string& ref, const std::string& here, const std::string& there)> relation;
-  // The full names of the local tags whose commit is contained in one of these.
-  std::function<std::set<std::string>(const std::vector<std::string>& commits)> tags_in;
+  // The names of those of `tags` whose commit is contained in one of `commits`.
+  std::function<std::set<std::string>(const std::map<std::string, MirrorTag>& tags, const std::vector<std::string>& commits)> tags_in;
 };
 
 struct MirrorPlannedPush {
@@ -198,6 +204,7 @@ struct MirrorPreview {
   std::vector<std::string> branches;   // short names
   std::vector<std::string> tags;       // short names
   std::vector<std::string> held_back;  // tags that would publish other commits
+  std::string left_out;                // names too long to be mirrored
   std::uint64_t commits{};
   std::optional<Commit> oldest, newest;
   std::optional<std::uint64_t> bytes;       // compressed, as stored here
@@ -209,5 +216,8 @@ struct MirrorPreview {
 MirrorPreview previewMirror(const MirrorPaths& paths, const MirrorConfig& config,
                             const std::vector<std::string>& published = {},
                             const std::filesystem::path& scratch_root = {});
+// The commits, sizes and addresses alone: what `object` adds to `published`.
+MirrorPreview previewMirrorObject(const MirrorPaths& paths, std::string_view project, const std::string& object,
+                                  const std::vector<std::string>& published, const std::filesystem::path& scratch_root = {});
 
 }  // namespace ckgit

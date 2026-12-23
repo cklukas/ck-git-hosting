@@ -23,6 +23,10 @@ using Clock = std::chrono::steady_clock;
 constexpr std::string_view kHeads = "refs/heads/";
 // One command line must stay far below the limits of the system.
 constexpr std::size_t kTagsPerPush = 200;
+// So many runs may lose what looks like a race for the same object; with the
+// growing delays of the service that is a quarter of an hour. Nothing changed
+// on either side meanwhile, so it is no race, and sending it for ever is no use.
+constexpr unsigned kRaces = 5;
 
 std::uint64_t now() { return static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr))); }
 
@@ -59,14 +63,16 @@ MirrorHistory historyOf(MirrorGit& git, MirrorRemote* remote, const MirrorStatus
   return {[&git, remote, &previous](const std::string& ref, const std::string& ours, const std::string& theirs) {
             return relationOf(git, remote, previous, ref, ours, theirs);
           },
-          [&git](const std::vector<std::string>& commits) { return git.tagsIn(commits); }};
+          [&git](const std::map<std::string, MirrorTag>& tags, const std::vector<std::string>& commits) { return git.tagsIn(tags, commits); }};
 }
 
-// Asked again and again while anything runs. Besides the caller's wish it
-// watches the mirror itself: a transfer ends within a second or two when the
-// mirror is removed or changed, when the project is removed or renamed, and
-// when a branch being sent no longer contains what is sent. The last one is
-// what somebody does who finds a password in the history just in time.
+// A run decides from one picture of the configuration and of the refs, and both
+// change while it asks, compares and sends. Before anything is sent this looks
+// whether the picture still holds, and again and again while it is sent. So a
+// transfer does not begin, or ends within seconds, when the mirror is removed
+// or changed, when the project is removed or renamed, and when a branch or tag
+// no longer has what is sent. The last one is what somebody does who finds a
+// password in the history just in time.
 class Watch {
  public:
   Watch(const MirrorPaths& paths, const MirrorConfig& config, std::function<bool()> outer)
@@ -75,38 +81,27 @@ class Watch {
   bool operator()() {
     if (changed_ || gone_ || rewritten_) return false;
     if (outer_ && !outer_()) return false;
-    const auto time = Clock::now();
-    if (time - last_config_ >= std::chrono::seconds(1)) {
-      last_config_ = time;
-      std::optional<MirrorConfig> current;
-      try { current = loadMirrorConfig(paths_.state_root, config_.project); } catch (const std::exception&) {}
-      gone_ = !current || current->id != config_.id;
-      changed_ = !gone_ && (formatMirrorConfig(*current) != text_ || !mirrorBelongsToRepository(paths_.repo_root, config_));
-      if (gone_ || changed_) return false;
+    if (Clock::now() - last_config_ >= std::chrono::seconds(1) && !sameMirror()) return false;
+    if (checking_ || git_ == nullptr || Clock::now() - last_refs_ < std::chrono::seconds(2)) return true;
+    try {
+      return sameRefs();
+    } catch (const MirrorInterrupted&) {
+      return false;
+    } catch (const std::exception&) {
+      rewritten_ = true;  // it cannot be told, so nothing more is sent
+      return false;
     }
-    if (!checking_ && git_ != nullptr && !sent_.empty() && time - last_refs_ >= std::chrono::seconds(5)) {
-      checking_ = true;
-      try {
-        for (const auto& [ref, object] : sent_) {
-          const auto current = git_->branchValue(ref);
-          if (!current || (*current != object && !git_->contains(*current, object))) rewritten_ = true;
-        }
-      } catch (const MirrorInterrupted&) {
-        checking_ = false;
-        return false;
-      }
-      checking_ = false;
-      last_refs_ = Clock::now();
-      if (rewritten_) return false;
-    }
-    return true;
   }
 
-  // While an ordinary push of these runs.
-  void sending(MirrorGit* git, std::map<std::string, std::string> sent) {
-    git_ = git;
-    sent_ = std::move(sent);
-    last_refs_ = Clock::now();
+  // Directly before these are sent; stays with them until sent().
+  void sending(MirrorGit& git, const std::vector<MirrorPlannedPush>& pushes) {
+    git_ = &git;
+    pushes_ = pushes;
+    if (!sameMirror() || !sameRefs()) throw MirrorInterrupted();
+  }
+  void sent() {
+    git_ = nullptr;
+    pushes_.clear();
   }
 
   MirrorRunEnd end() const {
@@ -117,12 +112,35 @@ class Watch {
   bool outerContinues() const { return !outer_ || outer_(); }
 
  private:
+  bool sameMirror() {
+    std::optional<MirrorConfig> current;
+    try { current = loadMirrorConfig(paths_.state_root, config_.project); } catch (const std::exception&) {}
+    gone_ = !current || current->id != config_.id;
+    changed_ = !gone_ && (formatMirrorConfig(*current) != text_ || !mirrorBelongsToRepository(paths_.repo_root, config_));
+    last_config_ = Clock::now();
+    return !gone_ && !changed_;
+  }
+
+  // Runs Git, which asks this object in turn whether to go on.
+  bool sameRefs() {
+    checking_ = true;
+    try {
+      rewritten_ = !git_->stillHolds(pushes_);
+    } catch (...) {
+      checking_ = false;
+      throw;
+    }
+    checking_ = false;
+    last_refs_ = Clock::now();
+    return !rewritten_;
+  }
+
   const MirrorPaths& paths_;
   const MirrorConfig& config_;
   std::string text_;
   std::function<bool()> outer_;
   MirrorGit* git_{nullptr};
-  std::map<std::string, std::string> sent_;
+  std::vector<MirrorPlannedPush> pushes_;
   Clock::time_point last_config_{Clock::now()}, last_refs_{};
   bool changed_{false}, gone_{false}, rewritten_{false}, checking_{false};
 };
@@ -145,7 +163,7 @@ class Run {
       result_.end = watch_.end();
       result_.reason = result_.end == MirrorRunEnd::kGone          ? "the mirror was removed"
                        : result_.end == MirrorRunEnd::kInterrupted ? "the service was stopped"
-                                                                   : "the mirror or a branch changed meanwhile";
+                                                                   : "the mirror, a branch or a tag changed meanwhile";
     } catch (const MirrorTransportError& error) {
       problem(error.failure().problem, error.failure().detail);
     } catch (const std::exception& error) {
@@ -173,7 +191,11 @@ class Run {
   }
 
   void problem(MirrorProblem kind, const std::string& detail) {
-    if (status_.problem != kind) status_.problem_since_epoch_seconds = now();
+    // The same problem as at the end of the run before goes on, even when this
+    // run got further at first: only then does somebody hear of it in the end.
+    const auto& before = result_.before;
+    status_.problem_since_epoch_seconds =
+        before.problem == kind && before.problem_since_epoch_seconds != 0 ? before.problem_since_epoch_seconds : now();
     status_.problem = kind;
     status_.problem_detail = detail;
     status_.last_run_epoch_seconds = now();
@@ -183,7 +205,16 @@ class Run {
     result_.end = mirrorProblemIsPermanent(kind) ? MirrorRunEnd::kStopped : MirrorRunEnd::kRetry;
     result_.reason = detail;
     try {
-      save();
+      try {
+        save();
+      } catch (const MirrorInterrupted&) {
+        throw;
+      } catch (const std::exception&) {
+        // What this run found about the refs cannot be stored. The problem
+        // can, with the records that are on the disk already.
+        status_.refs = result_.before.refs;
+        save();
+      }
     } catch (const MirrorInterrupted&) {
       result_.end = watch_.end();
     }
@@ -192,7 +223,7 @@ class Run {
   void finishRequest(const std::string& note) {
     if (!request_) return;
     status_.done_request = request_->id;
-    status_.request_note = note;
+    status_.request_note = mirrorPrintable(note, 600);
     request_.reset();
   }
 
@@ -208,6 +239,7 @@ class Run {
         if (item.state == MirrorRefState::kRefused) item.state = MirrorRefState::kWaiting;
         item.refused.clear();
         item.refusal = MirrorRefusal::kNone;
+        item.raced = 0;
       }
       save();
     }
@@ -227,6 +259,7 @@ class Run {
     previous_ = status_;
     MirrorGit git(bareRepositoryPath(paths_.repo_root, config_.project), options_.should_continue, options_.scratch_root);
     const auto here = git.refs();
+    status_.left_out = describeLeftOutRefs(config_, here);
     if (!connect_ && !request_ && compareLocally(git, here)) return;
 
     MirrorRemote remote(git, paths_, config_, options_);
@@ -257,12 +290,13 @@ class Run {
     status_.refs = std::move(branch_records);
     status_.refs.insert(status_.refs.end(), tags.refs.begin(), tags.refs.end());
     std::vector<MirrorPlannedPush> group;
+    for (auto& push : tags.pushes) if (push.expected) pushGroup(git, remote, {push}, there);
     for (auto& push : tags.pushes) {
-      if (push.expected) { pushGroup(remote, {push}, there); continue; }
+      if (push.expected) continue;
       group.push_back(std::move(push));
-      if (group.size() == kTagsPerPush) { pushGroup(remote, std::move(group), there); group.clear(); }
+      if (group.size() == kTagsPerPush) { pushGroup(git, remote, std::move(group), there); group.clear(); }
     }
-    if (!group.empty()) pushGroup(remote, std::move(group), there);
+    if (!group.empty()) pushGroup(git, remote, std::move(group), there);
     conclude();
   }
 
@@ -309,7 +343,7 @@ class Run {
     std::uint64_t room = std::max<std::uint64_t>(options_.chunk_bytes, 1);
     bool complete = true;
     for (auto& push : pushes) {
-      if (push.expected) { pushGroup(remote, {push}, there); continue; }
+      if (push.expected) { pushGroup(git, remote, {push}, there); continue; }
       if (!complete) continue;
       std::vector<std::string> known;
       for (const auto& [ref, object] : there) known.push_back(object);
@@ -328,8 +362,8 @@ class Run {
       group.push_back(std::move(push));
       if (complete) room = 0;
     }
-    if (!group.empty()) pushGroup(remote, std::move(group), there, &git);
-    return complete || raced_;
+    if (!group.empty()) pushGroup(git, remote, std::move(group), there);
+    return complete || !raced_.empty();
   }
 
   // A commit on the main line of the branch up to which about one part of the
@@ -358,15 +392,10 @@ class Run {
     return line[std::max(index, first)];
   }
 
-  void pushGroup(MirrorRemote& remote, std::vector<MirrorPlannedPush> group, std::map<std::string, std::string>& there,
-                 MirrorGit* git = nullptr) {
+  void pushGroup(MirrorGit& git, MirrorRemote& remote, std::vector<MirrorPlannedPush> group, std::map<std::string, std::string>& there) {
     // On the disk before anything is sent: if this process ends in between,
     // the next run recognizes its own work at the destination.
-    std::map<std::string, std::string> sent;
-    for (const auto& push : group) {
-      record(push.ref).attempt = push.object;
-      if (!push.object.empty()) sent.emplace(push.ref, push.object);
-    }
+    for (const auto& push : group) record(push.ref).attempt = push.object;
     save();
     auto last_note = Clock::now() - std::chrono::hours(1);
     const auto progress = [&](std::string_view bytes) {
@@ -377,18 +406,17 @@ class Run {
       writeMirrorProgress(paths_.state_root, config_.project,
                           shortName(group.front().ref) + ": " + std::string(bytes.substr(start, bytes.find_first_of("\r\n", start) - start)));
     };
-    // Overwriting was allowed for exactly these values, so only an ordinary
-    // push watches whether the branch still contains what is being sent.
-    if (git != nullptr) watch_.sending(git, sent);
     MirrorPushReport report;
     try {
+      // The last step before the transfer: saving may have waited for a lock.
+      watch_.sending(git, group);
       report = remote.push(group, progress);
     } catch (...) {
-      watch_.sending(nullptr, {});
+      watch_.sent();
       writeMirrorProgress(paths_.state_root, config_.project, "");
       throw;
     }
-    watch_.sending(nullptr, {});
+    watch_.sent();
     writeMirrorProgress(paths_.state_root, config_.project, "");
 
     const bool any_accepted = std::any_of(report.refs.begin(), report.refs.end(), [](const auto& item) { return item.second.accepted; });
@@ -398,10 +426,15 @@ class Run {
       if (found != report.refs.end() && found->second.accepted) {
         accept(push, there);
       } else if (found == report.refs.end() || found->second.raced) {
-        raced_ = true;
         auto& item = record(push.ref);
         item.attempt.clear();
         item.detail = found == report.refs.end() ? "the destination did not say what it did" : found->second.detail;
+        if (++item.raced < kRaces) {
+          if (raced_.empty()) raced_ = mirrorPrintable(shortName(push.ref), 100) + ": " + item.detail;
+        } else {
+          item.raced = 0;
+          refuse(push, {false, false, MirrorRefusal::kOther, item.detail});
+        }
       } else if (group.size() > 1 && !any_accepted) {
         // A provider refuses the whole push for one bad ref; apart, the
         // others get through.
@@ -417,8 +450,8 @@ class Run {
     const auto half = again.begin() + static_cast<std::ptrdiff_t>((again.size() + 1) / 2);
     std::vector<MirrorPlannedPush> second(std::make_move_iterator(half), std::make_move_iterator(again.end()));
     again.erase(half, again.end());
-    pushGroup(remote, std::move(again), there, git);
-    if (!second.empty()) pushGroup(remote, std::move(second), there, git);
+    pushGroup(git, remote, std::move(again), there);
+    if (!second.empty()) pushGroup(git, remote, std::move(second), there);
   }
 
   void accept(const MirrorPlannedPush& push, std::map<std::string, std::string>& there) {
@@ -427,6 +460,7 @@ class Run {
     auto& item = record(push.ref);
     item.attempt.clear();
     item.detail.clear();
+    item.raced = 0;
     item.refused.clear();
     item.refusal = MirrorRefusal::kNone;
     item.there = push.object;
@@ -462,10 +496,8 @@ class Run {
 
   void conclude() {
     status_.last_run_epoch_seconds = now();
-    if (raced_) {
-      save();
-      result_.end = MirrorRunEnd::kRetry;
-      result_.reason = "the destination changed during the push";
+    if (!raced_.empty()) {
+      problem(MirrorProblem::kBusy, raced_);
       return;
     }
     if (request_) {
@@ -476,10 +508,7 @@ class Run {
         const bool carried_out = std::find(result_.pushed.begin(), result_.pushed.end(), order.ref) != result_.pushed.end();
         const bool nothing_to_do = order.here.empty() ? item == nullptr || item->there.empty()
                                                       : item != nullptr && item->there == order.here;
-        if (!carried_out && !nothing_to_do)
-          note = item != nullptr && item->state == MirrorRefState::kRefused
-                     ? "refused by the destination: " + item->detail
-                     : "not carried out: " + shortName(order.ref) + " changed after the command; look at the status again";
+        if (!carried_out && !nothing_to_do) note = whyNot(order, item);
       }
       for (const auto& [ref, object] : request_->approved) {
         const auto* item = status_.find(ref);
@@ -497,6 +526,17 @@ class Run {
     result_.reason = stopped ? "some branches or tags need a decision" : "";
   }
 
+  static std::string whyNot(const MirrorRequest::Replace& order, const MirrorRefRecord* item) {
+    const auto name = mirrorPrintable(shortName(order.ref), 200);
+    if (item != nullptr && item->state == MirrorRefState::kRefused) return "refused by the destination: " + item->detail;
+    if (item != nullptr && item->state == MirrorRefState::kNameTaken)
+      return "not carried out: the destination has " + mirrorPrintable(shortName(item->detail), 200) + ", which excludes the name " + name;
+    if (item == nullptr || item->here != order.here || item->there != order.there || item->cover == MirrorCover::kThere)
+      return "not carried out: " + name + " changed after the command; look at the status again";
+    return "not carried out: the commits of the tag " + name +
+           (item->cover == MirrorCover::kHere ? " have not reached the destination with their branch" : " are in no mirrored branch");
+  }
+
   MirrorPaths paths_;
   MirrorConfig config_;
   bool connect_;
@@ -506,14 +546,14 @@ class Run {
   MirrorStatus previous_;  // what the plans start from
   std::optional<MirrorRequest> request_;
   MirrorRunResult result_;
-  bool raced_{false};
+  std::string raced_;  // the first ref the destination did not take this time
 };
 
 }  // namespace
 
 MirrorRunResult runMirror(const MirrorPaths& paths, std::string_view project, bool connect, const MirrorRunOptions& options) {
   MirrorRunResult result;
-  const auto config = loadMirrorConfig(paths.state_root, project);
+  auto config = loadMirrorConfig(paths.state_root, project);
   if (!config) {
     result.end = MirrorRunEnd::kGone;
     result.reason = "the project has no mirror";
@@ -523,6 +563,14 @@ MirrorRunResult runMirror(const MirrorPaths& paths, std::string_view project, bo
   if (!lock) {
     result.end = MirrorRunEnd::kRetry;
     result.reason = "another process works on this mirror";
+    return result;
+  }
+  // Again, now that no other run is under way: one may just have ended because
+  // the mirror was changed.
+  config = loadMirrorConfig(paths.state_root, project);
+  if (!config) {
+    result.end = MirrorRunEnd::kGone;
+    result.reason = "the mirror was removed";
     return result;
   }
   return Run(paths, *config, connect, options).execute();
@@ -569,7 +617,7 @@ std::map<std::string, std::string> selectedMirrorRefs(const MirrorPaths& paths, 
     tips.push_back(object);
   }
   if (config.tags) {
-    for (const auto& ref : git.tagsIn(tips)) {
+    for (const auto& ref : git.tagsIn(here.tags, tips)) {
       if (const auto tag = here.tags.find(ref); tag != here.tags.end() && !tag->second.commit.empty()) selected.emplace(ref, tag->second.object);
     }
   }
@@ -642,32 +690,12 @@ std::string storedMirrorHostKeyFingerprint(const fs::path& state_root, std::stri
 
 // --- Preview
 
-MirrorPreview previewMirror(const MirrorPaths& paths, const MirrorConfig& config, const std::vector<std::string>& published,
-                            const fs::path& scratch_root) {
-  MirrorGit git(bareRepositoryPath(paths.repo_root, config.project), {}, scratch_root);
-  const auto here = git.refs();
-  MirrorPreview preview;
-  preview.default_branch = here.default_branch;
-  std::vector<std::string> tips, wanted;
-  for (const auto& [ref, object] : here.branches) {
-    const auto name = shortName(ref);
-    if (!mirrorSelectsBranch(config, name)) continue;
-    preview.branches.push_back(name);
-    tips.push_back(object);
-  }
-  wanted = tips;
-  if (config.tags) {
-    const auto contained = git.tagsIn(tips);
-    for (const auto& [ref, tag] : here.tags) {
-      if (!tag.commit.empty() && contained.contains(ref)) {
-        preview.tags.push_back(shortName(ref));
-        wanted.push_back(tag.object);
-      } else {
-        preview.held_back.push_back(shortName(ref));
-      }
-    }
-  }
-  if (tips.empty()) return preview;
+namespace {
+
+// Fills in the commits, addresses and sizes of what `tips` and `wanted` add to
+// `published`.
+void describeHistory(MirrorGit& git, MirrorPreview& preview, const std::vector<std::string>& tips, const std::vector<std::string>& wanted,
+                     const std::vector<std::string>& published) {
   auto input = tips;
   for (const auto& object : published) input.push_back("^" + object);
   std::set<std::string> addresses;
@@ -702,9 +730,48 @@ MirrorPreview previewMirror(const MirrorPaths& paths, const MirrorConfig& config
     }
     rest.erase(0, start);
   });
-  if (result.exit_code != 0 || result.timed_out) throw std::runtime_error("Git cannot read the history of " + config.project);
+  if (result.exit_code != 0 || result.timed_out) throw std::runtime_error("Git cannot read the history of " + git.repository().string());
   preview.bytes = git.storedBytes(wanted, published);
   preview.mail_addresses.assign(addresses.begin(), addresses.end());
+}
+
+}  // namespace
+
+MirrorPreview previewMirror(const MirrorPaths& paths, const MirrorConfig& config, const std::vector<std::string>& published,
+                            const fs::path& scratch_root) {
+  MirrorGit git(bareRepositoryPath(paths.repo_root, config.project), {}, scratch_root);
+  const auto here = git.refs();
+  MirrorPreview preview;
+  preview.default_branch = here.default_branch;
+  std::vector<std::string> tips, wanted;
+  for (const auto& [ref, object] : here.branches) {
+    const auto name = shortName(ref);
+    if (!mirrorSelectsBranch(config, name)) continue;
+    preview.branches.push_back(name);
+    tips.push_back(object);
+  }
+  wanted = tips;
+  if (config.tags) {
+    const auto contained = git.tagsIn(here.tags, tips);
+    for (const auto& [ref, tag] : here.tags) {
+      if (!tag.commit.empty() && contained.contains(ref)) {
+        preview.tags.push_back(shortName(ref));
+        wanted.push_back(tag.object);
+      } else {
+        preview.held_back.push_back(shortName(ref));
+      }
+    }
+  }
+  preview.left_out = describeLeftOutRefs(config, here);
+  if (!tips.empty()) describeHistory(git, preview, tips, wanted, published);
+  return preview;
+}
+
+MirrorPreview previewMirrorObject(const MirrorPaths& paths, std::string_view project, const std::string& object,
+                                  const std::vector<std::string>& published, const fs::path& scratch_root) {
+  MirrorGit git(bareRepositoryPath(paths.repo_root, project), {}, scratch_root);
+  MirrorPreview preview;
+  describeHistory(git, preview, {object}, {object}, published);
   return preview;
 }
 

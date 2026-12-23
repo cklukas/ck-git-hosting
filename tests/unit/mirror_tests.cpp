@@ -19,8 +19,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -125,9 +127,14 @@ void testRecords() {
   record.refused = std::string(64, '2');
   record.refusal = MirrorRefusal::kLargeFile;
   record.detail = "too large";
+  record.cover = ckgit::MirrorCover::kNowhere;
+  record.raced = 3;
   status.refs.push_back(record);
+  status.left_out = "1 branch";
   const auto status_text = ckgit::formatMirrorStatus(status);
   require(ckgit::formatMirrorStatus(ckgit::parseMirrorStatus(status_text)) == status_text, "the status is read as written");
+  const auto read = ckgit::parseMirrorStatus(status_text);
+  require(read.refs[0].cover == ckgit::MirrorCover::kNowhere && read.refs[0].raced == 3 && read.left_out == "1 branch", "with every field");
 
   ckgit::MirrorRequest request;
   request.id = std::string(32, 'b');
@@ -167,9 +174,9 @@ struct Plan {
               if (ancestors.at(ours).contains(theirs)) return MirrorRelation::kHereNewer;
               return ancestors.at(theirs).contains(ours) ? MirrorRelation::kThereNewer : MirrorRelation::kDiverged;
             },
-            [this](const std::vector<std::string>& commits) {
+            [this](const std::map<std::string, ckgit::MirrorTag>& tags, const std::vector<std::string>& commits) {
               std::set<std::string> result;
-              for (const auto& [ref, tag] : here.tags) {
+              for (const auto& [ref, tag] : tags) {
                 for (const auto& commit : commits) if (ancestors.at(commit).contains(tag.commit)) result.insert(ref);
               }
               return result;
@@ -270,6 +277,11 @@ void testBranchPlan() {
     require(std::any_of(ordered.pushes.begin(), ordered.pushes.end(), [](const auto& push) {
               return push.ref == "refs/heads/release/1" && push.object.empty() && push.expected == "a";
             }), "a deletion is an order with the value seen there");
+    // Made again here after the order: nobody confirmed to delete that.
+    plan.here.branches["refs/heads/release/1"] = "b";
+    const auto again = plan.branches();
+    require(std::none_of(again.pushes.begin(), again.pushes.end(), [](const auto& push) { return push.object.empty(); }),
+            "an order to delete is void when the branch exists here again");
   }
   {
     // The service ended between the push and the note about it.
@@ -304,6 +316,49 @@ void testBranchPlan() {
             "a refused commit is not sent again");
     plan.previous.refs[0].refused = "b";
     require(plan.branches().pushes.size() == 1, "a new commit is tried");
+  }
+  {
+    // Lost races count for one object at one value there.
+    Plan plan;
+    plan.here.branches = {{main, "c"}};
+    auto& record = plan.remember(main, "a", MirrorRefState::kWaiting);
+    record.here = "c";
+    record.raced = 4;
+    require(plan.branches().refs[0].raced == 4, "nothing changed: it goes on counting");
+    plan.there[main] = "b";
+    require(plan.branches().refs[0].raced == 0, "the destination did change");
+    plan.there[main] = "a";
+    plan.here.branches[main] = "b";
+    require(plan.branches().refs[0].raced == 0, "another commit begins anew");
+  }
+  {
+    // Git holds either feature or feature/x.
+    Plan plan;
+    plan.config.branches = {"main", "feature*"};
+    plan.here.branches = {{main, "b"}, {"refs/heads/feature/x", "b"}};
+    plan.remember("refs/heads/feature", "a");
+    const auto pushes = [&](const std::string& ref) {
+      const auto result = plan.branches();
+      return std::count_if(result.pushes.begin(), result.pushes.end(), [&](const auto& push) { return push.ref == ref; });
+    };
+    const auto recordOf = [&](const std::string& ref) {
+      for (const auto& record : plan.branches().refs) if (record.ref == ref) return record;
+      throw std::runtime_error("mirror: no record of " + ref);
+    };
+    require(pushes("refs/heads/feature/x") == 0 && pushes(main) == 1, "a name that is taken there is not tried");
+    require(recordOf("refs/heads/feature/x").state == MirrorRefState::kNameTaken && recordOf("refs/heads/feature/x").detail == "refs/heads/feature",
+            "the ref in the way is named");
+    plan.request = ckgit::MirrorRequest{};
+    plan.request->replace = ckgit::MirrorRequest::Replace{"refs/heads/feature", "a", ""};
+    const auto ordered = plan.branches();
+    require(ordered.pushes.size() == 3 && ordered.pushes[0].object.empty() && ordered.pushes[1].ref == "refs/heads/feature/x",
+            "the order that removes it makes room in the same run");
+    plan.request.reset();
+    plan.previous.refs.clear();
+    plan.there = {{"refs/heads/feature/x/y", "a"}};
+    require(pushes("refs/heads/feature/x") == 0 && recordOf("refs/heads/feature/x").detail == "refs/heads/feature/x/y", "a longer name is in the way too");
+    plan.there = {{"refs/heads/feature/x-y", "a"}, {"refs/heads/feat", "a"}, {"refs/tags/feature", "a"}};
+    require(pushes("refs/heads/feature/x") == 1, "a similar name is not");
   }
 }
 
@@ -362,6 +417,41 @@ void testTagPlan() {
     require(tags.pushes.empty() && tags.refs[0].state == MirrorRefState::kGoneHere, "a tag removed here is not deleted there");
     moved.config.tags = false;
     require(moved.tags(synced("b")).refs.empty(), "tags can be left out");
+  }
+  {
+    // An order replaces a tag. It does not publish what no branch published.
+    using ckgit::MirrorCover;
+    Plan ordered;
+    ordered.remember("refs/tags/v1", "a");
+    const auto order = [&](const std::string& object, const std::vector<ckgit::MirrorRefRecord>& branches) {
+      ordered.here.tags = {{"refs/tags/v1", {object, object == "z" ? "" : object}}};
+      ordered.request = ckgit::MirrorRequest{};
+      ordered.request->replace = ckgit::MirrorRequest::Replace{"refs/tags/v1", "a", object};
+      return ordered.tags(branches);
+    };
+    auto tags = order("b", synced("b"));
+    require(tags.pushes.size() == 1 && tags.pushes[0].object == "b" && tags.pushes[0].expected == "a" && tags.refs[0].cover == MirrorCover::kThere,
+            "a tag inside a published branch is replaced");
+    tags = order("c", synced("b"));
+    require(tags.pushes.empty() && tags.refs[0].state == MirrorRefState::kTagMovedHere && tags.refs[0].cover == MirrorCover::kNowhere,
+            "a tag outside every mirrored branch is not");
+    auto behind = synced("b", MirrorRefState::kWaiting);
+    behind[0].here = "c";
+    tags = order("c", behind);
+    require(tags.pushes.empty() && tags.refs[0].cover == MirrorCover::kHere, "nor one whose branch did not get there");
+    tags = order("z", synced("b"));
+    require(tags.pushes.empty() && tags.refs[0].cover == MirrorCover::kNowhere, "nor one that names no commit");
+    // The same for one that was removed there, or was never there.
+    ordered.there.clear();
+    ordered.here.tags = {{"refs/tags/v1", {"c", "c"}}};
+    ordered.request->replace = ckgit::MirrorRequest::Replace{"refs/tags/v1", "", "c"};
+    require(ordered.tags(synced("b")).pushes.empty() && ordered.tags(synced("b")).refs[0].state == MirrorRefState::kGoneThere, "nor one removed there");
+    ordered.previous.refs.clear();
+    require(ordered.tags(synced("b")).pushes.empty() && ordered.tags(synced("b")).refs[0].state == MirrorRefState::kHeldBack, "nor one held back");
+    ordered.there = {{"refs/tags/v1/x", "a"}};
+    ordered.request.reset();
+    ordered.here.tags = {{"refs/tags/v1", {"b", "b"}}};
+    require(ordered.tags(synced("b")).pushes.empty() && ordered.tags(synced("b")).refs[0].state == MirrorRefState::kNameTaken, "a taken name of a tag");
   }
 }
 
@@ -486,9 +576,10 @@ class World {
     if (config.address.empty()) config.address = address();
     if (config.branches.empty()) config.branches = {"main"};
     config = ckgit::createMirror(paths_, config, "example.invalid ssh-ed25519 AAAA\n");
-    config.started = true;
-    ckgit::updateMirror(paths_, config);
-    return config;
+    auto started = config;
+    started.started = true;
+    ckgit::updateMirror(paths_, config, started);
+    return started;
   }
   ckgit::MirrorRunResult run(bool connect = true, const std::string& project = {}) {
     return ckgit::runMirror(paths_, project.empty() ? project_ : project, connect, options_);
@@ -508,6 +599,30 @@ class World {
     const auto* record = status.find(ref);
     require(record != nullptr, "no record of " + ref);
     return record->state;
+  }
+  // Does something here while the first connection for `command` is open: before
+  // the answer when `release`, otherwise the connection stands still for a while.
+  void during(const std::string& command, std::function<void()> action, bool release = true) {
+    for (const auto* file : {"open", "go"}) fs::remove(root_ / file);
+    writeFile(root_ / "before", "case \"$*\" in *" + command + "*) if [ ! -e \"$here/open\" ]; then : > \"$here/open\"; count=0\n"
+              "while [ ! -e \"$here/go\" ] && [ $count -lt 100 ]; do sleep 0.1; count=$((count + 1)); done; fi;; esac\n");
+    // Shared: every run has a copy of this function.
+    options_.should_continue = [this, action = std::move(action), release, done = std::make_shared<bool>(false)] {
+      if (!*done && fs::exists(root_ / "open")) {
+        *done = true;
+        action();
+        if (release) writeFile(root_ / "go", "");
+      }
+      return true;
+    };
+  }
+  // Runs as the service does: again at once while a run asks for it.
+  ckgit::MirrorRunResult settle() {
+    for (int count = 0;; ++count) {
+      require(count < 6, "the runs come to an end");
+      auto result = run();
+      if (result.end != MirrorRunEnd::kContinue) return result;
+    }
   }
   std::string address() const { return "ssh://git@example.invalid" + destination().string(); }
   fs::path destination() const { return root_ / "dest" / "demo.git"; }
@@ -558,7 +673,7 @@ void testFirstPushAndTags() {
   require(!fs::exists(world.root() / "calls"), "... not even a connection");
   auto started = created;
   started.started = true;
-  ckgit::updateMirror(world.paths(), started);
+  ckgit::updateMirror(world.paths(), created, started);
   requireDone(world.run(), "first push");
   require(world.there("refs/heads/main") == second, "the branch arrived");
   require(!world.there("refs/tags/v1").empty() && !world.there("refs/tags/light").empty() && !world.there("refs/tags/nested").empty(), "its tags arrived");
@@ -662,8 +777,9 @@ void testDeletionAndRewriteSetting() {
   requireDone(world.order(order), "delete");
   require(world.there("refs/heads/release/1").empty(), "deleted by an order");
 
-  config.rewrite_branches = {"main"};
-  ckgit::updateMirror(world.paths(), config);
+  auto allowed = config;
+  allowed.rewrite_branches = {"main"};
+  ckgit::updateMirror(world.paths(), config, allowed);
   world.work({"commit", "--quiet", "--amend", "--allow-empty", "-m", "amended"});
   world.push({"main"});
   requireDone(world.run(), "allowed rewrite");
@@ -722,9 +838,10 @@ void testProblems() {
   world.work({"branch", "good"});
   const auto two = world.commit("two");
   world.push({"main", "good"});
-  auto config = *ckgit::loadMirrorConfig(world.paths().state_root, "demo");
-  config.branches = {"main", "good"};
-  ckgit::updateMirror(world.paths(), config);
+  const auto config = *ckgit::loadMirrorConfig(world.paths().state_root, "demo");
+  auto wider = config;
+  wider.branches = {"main", "good"};
+  ckgit::updateMirror(world.paths(), config, wider);
   const auto hook = world.destination() / "hooks" / "pre-receive";
   fs::create_directories(hook.parent_path());
   writeFile(hook, "#!/bin/sh\nwhile read -r old new ref; do case $ref in refs/heads/main) echo 'error: GH006: Protected branch update failed for refs/heads/main.' >&2; exit 1;; esac; done\n", 0700);
@@ -865,12 +982,24 @@ void testStore() {
   requireDone(world.run(), "first push");
   auto moved = config;
   moved.address = "git@example.org:other/demo.git";
-  require(!refusalOf([&] { ckgit::updateMirror(world.paths(), moved); }).empty(), "a new address needs a host key");
-  ckgit::updateMirror(world.paths(), moved, "example.org ssh-ed25519 BBBB\n");
+  require(!refusalOf([&] { ckgit::updateMirror(world.paths(), config, moved); }).empty(), "a new address needs a host key");
+  ckgit::updateMirror(world.paths(), config, moved, "example.org ssh-ed25519 BBBB\n");
   const auto after = *ckgit::loadMirrorConfig(state, "demo");
   require(after.id != config.id && !after.started && ckgit::loadMirrorStatus(state, "demo").refs.empty(), "a new address starts over");
   require(ckgit::readMirrorPublicKey(state, "demo") != first_public, "with another key");
-  require(!refusalOf([&] { ckgit::updateMirror(world.paths(), config); }).empty(), "a stale change is refused");
+  require(!refusalOf([&] { ckgit::updateMirror(world.paths(), config, config); }).empty(), "a stale change is refused");
+  require(!refusalOf([&] { ckgit::replaceMirrorKnownHosts(world.paths(), config, "example.invalid ssh-ed25519 CCCC\n"); }).empty(),
+          "a host key confirmed for the old address is not stored for the new one");
+  // Two commands at the same time: what one took out, the other must not put
+  // back, only because it asked somebody in between.
+  auto wide = after, narrow = after, manual = after;
+  wide.branches = {"main", "internal"};
+  ckgit::updateMirror(world.paths(), after, wide);
+  ckgit::updateMirror(world.paths(), wide, narrow);
+  manual = wide;
+  manual.mode = ckgit::MirrorMode::kManual;
+  require(!refusalOf([&] { ckgit::updateMirror(world.paths(), wide, manual); }).empty() &&
+              ckgit::loadMirrorConfig(state, "demo")->branches == std::vector<std::string>{"main"}, "a change made from an older selection is refused");
   require(!ckgit::saveMirrorStatus(state, "demo", config.id, {}), "a run of the old mirror cannot write any more");
 
   const auto before_renewal = ckgit::readMirrorPublicKey(state, "demo");
@@ -998,7 +1127,8 @@ void testReport() {
   // somebody say what to do.
   for (const auto problem : {MirrorProblem::kNetwork, MirrorProblem::kKeyRefused, MirrorProblem::kKeyReadOnly, MirrorProblem::kKeyMissing,
                              MirrorProblem::kHostKeyUnknown, MirrorProblem::kHostKeyChanged, MirrorProblem::kRepositoryMissing,
-                             MirrorProblem::kRepositoryReadOnly, MirrorProblem::kOtherRepository, MirrorProblem::kLocal, MirrorProblem::kUnknown}) {
+                             MirrorProblem::kRepositoryReadOnly, MirrorProblem::kOtherRepository, MirrorProblem::kLocal, MirrorProblem::kBusy,
+                             MirrorProblem::kUnknown}) {
     auto failed = good;
     failed.problem = problem;
     failed.problem_since_epoch_seconds = now - 60;
@@ -1012,7 +1142,7 @@ void testReport() {
   }
   for (const auto state : {MirrorRefState::kHeldBack, MirrorRefState::kDestinationAhead, MirrorRefState::kDiverged, MirrorRefState::kRewrittenHere,
                            MirrorRefState::kTagMovedHere, MirrorRefState::kTagDiffers, MirrorRefState::kGoneHere, MirrorRefState::kGoneThere,
-                           MirrorRefState::kRefused}) {
+                           MirrorRefState::kNameTaken, MirrorRefState::kRefused}) {
     auto stopped = good;
     ckgit::MirrorRefRecord record;
     record.ref = "refs/heads/it's";
@@ -1025,6 +1155,20 @@ void testReport() {
     require(mirror.refs.size() == 1 && !mirror.refs[0].text.empty() && !mirror.refs[0].action.empty(), "words for " + name);
     require((mirror.health == MirrorHealth::kDecision) == ckgit::mirrorRefStateIsStopped(state), "state of " + name);
     require(mirror.refs[0].action.find("heads/it's") == std::string::npos, "a name with a quote is quoted in " + name);
+  }
+  {
+    // No advice that the service would not follow.
+    auto outside = good;
+    outside.refs[0].ref = "refs/tags/v1";
+    for (const auto state : {MirrorRefState::kTagMovedHere, MirrorRefState::kTagDiffers, MirrorRefState::kGoneThere}) {
+      outside.refs[0].state = state;
+      outside.refs[0].cover = ckgit::MirrorCover::kNowhere;
+      const auto words = ckgit::describeMirror(config, outside).refs[0];
+      require(words.text.find("in no mirrored branch") != std::string::npos && words.action.find("--add-branch") != std::string::npos,
+              "a tag outside the mirror needs a branch first: " + std::string(ckgit::mirrorRefStateName(state)));
+    }
+    outside.left_out = "1 branch or tag";
+    require(ckgit::describeMirror(config, outside).detail.find("1 branch or tag") != std::string::npos, "what is left out is said");
   }
   {
     auto ahead = good;
@@ -1108,8 +1252,11 @@ void testService() {
   // of the one before, which is not the answer to this order.
   auto ordered = status;
   using ckgit::MirrorOrderState;
-  require(ckgit::mirrorOrderState(state, "demo", std::string(32, 'c')) == MirrorOrderState::kWaiting, "an order nobody took");
-  ordered.taken_request = std::string(32, 'c');
+  ckgit::MirrorRequest request;
+  ckgit::saveMirrorRequest(state, "demo", request);
+  require(ckgit::mirrorOrderState(state, "demo", request.id) == MirrorOrderState::kWaiting, "an order nobody took");
+  require(ckgit::mirrorOrderState(state, "demo", std::string(32, 'c')) == MirrorOrderState::kReplaced, "an order that another one replaced");
+  ordered.taken_request = request.id;
   require(ckgit::saveMirrorStatus(state, "demo", config.id, ordered), "status saved");
   {
     const auto lock = ckgit::MirrorRunLock::tryAcquire(state, "demo");
@@ -1129,11 +1276,18 @@ void testService() {
   static_cast<void>(parts.jobs[0].run(stop));
   queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
   require(queue.waiting.size() == 1 && queue.waiting[0].payload == "compare", "an old comparison is repeated");
-  config.started = false;
-  ckgit::updateMirror(world.paths(), config);
+  ckgit::saveMirrorRequest(state, "demo", request);
+  auto paused = config;
+  paused.started = false;
+  ckgit::updateMirror(world.paths(), config, paused);
   ckgit::forgetOutboxKey(state, ckgit::kMirrorQueue, "demo");
   static_cast<void>(parts.jobs[0].run(stop));
   require(ckgit::readOutboxStatus(state, ckgit::kMirrorQueue).waiting.empty(), "a mirror that was not started is left alone");
+  require(ckgit::mirrorOrderState(state, "demo", request.id) == MirrorOrderState::kEnded, "nobody waits for the order of a mirror that starts over");
+  ckgit::updateMirror(world.paths(), paused, config);
+  require(ckgit::mirrorOrderState(state, "demo", request.id) == MirrorOrderState::kWaiting, "started again");
+  require(ckgit::removeMirror(world.paths(), "demo") && ckgit::mirrorOrderState(state, "demo", request.id) == MirrorOrderState::kEnded,
+          "nor of one that was removed");
 }
 
 void testDoctorAndDamage() {
@@ -1207,6 +1361,249 @@ void testForecast() {
   require(forecast.pushes.empty(), "nothing more to do");
 }
 
+
+// --- What changes here while a run is under way
+
+void testTagMovedDuringRun() {
+  World world;
+  world.commit("one");
+  world.push({"main"});
+  world.mirror();
+  requireDone(world.run(), "first push");
+  world.work({"checkout", "--quiet", "-b", "private"});
+  const auto secret = world.commit("not for the public");
+  world.work({"tag", "v1"});
+  world.work({"checkout", "--quiet", "main"});
+  const auto two = world.commit("two");
+  world.push({"main", "private", "v1"});
+  world.during("receive-pack", [&] {
+    world.work({"tag", "--force", "v1", "main"});
+    world.push({"v1"});
+  });
+  requireDone(world.settle(), "a tag moved during the push");
+  require(!world.has(world.destination(), secret), "what the tag named before is not published");
+  // The hook tells the service about the push of the tag.
+  requireDone(world.run(false), "the look after it");
+  require(world.there("refs/tags/v1") == two && world.there("refs/heads/main") == two, "what it names now is");
+}
+
+void testTakenBackBeforePush() {
+  World world;
+  const auto one = world.commit("one");
+  world.push({"main"});
+  world.mirror();
+  requireDone(world.run(), "first push");
+  // Taken back while the run asks the destination, before anything is sent.
+  const auto password = world.commit("password inside");
+  world.push({"main"});
+  world.during("upload-pack", [&] {
+    world.work({"reset", "--quiet", "--hard", "HEAD~1"});
+    world.push({"main"});
+  });
+  requireDone(world.settle(), "a branch taken back before the push");
+  require(!world.has(world.destination(), password) && world.there("refs/heads/main") == one, "the commit taken back stays here");
+
+  world.work({"tag", "-a", "-m", "password in the message", "v1"});
+  world.push({"v1"});
+  world.during("upload-pack", [&] { world.push({":refs/tags/v1"}); });
+  requireDone(world.settle(), "a tag taken back before the push");
+  require(world.there("refs/tags/v1").empty(), "the tag taken back stays here");
+  world.push({"v1"});
+  world.during("receive-pack", [&] { world.push({":refs/tags/v1"}); }, false);
+  requireDone(world.settle(), "a tag taken back during the push");
+  require(world.there("refs/tags/v1").empty(), "the transfer of a tag taken back is stopped");
+}
+
+void testSelectionNarrowedDuringRun() {
+  World world;
+  world.commit("one");
+  world.push({"main"});
+  world.work({"checkout", "--quiet", "-b", "other"});
+  const auto other = world.commit("deselected in time");
+  world.push({"other"});
+  ckgit::MirrorConfig config;
+  config.branches = {"main", "other"};
+  config = world.mirror(config);
+  world.during("upload-pack", [&] {
+    auto narrowed = config;
+    narrowed.branches = {"main"};
+    ckgit::updateMirror(world.paths(), config, narrowed);
+  });
+  requireDone(world.settle(), "a branch taken out of the mirror");
+  require(!world.has(world.destination(), other) && !world.there("refs/heads/main").empty(), "only what is still selected is published");
+}
+
+// --- Orders publish nothing that was never selected
+
+void testOrderedTag() {
+  World world;
+  const auto one = world.commit("one");
+  world.work({"tag", "v1"});
+  world.push({"main", "v1"});
+  const auto config = world.mirror();
+  requireDone(world.run(), "first push");
+  world.work({"checkout", "--quiet", "-b", "private"});
+  const auto secret = world.commit("not for the public");
+  world.work({"tag", "--force", "v1"});
+  world.push({"private", "v1"});
+  ckgit::MirrorRequest order;
+  order.replace = ckgit::MirrorRequest::Replace{"refs/tags/v1", one, secret};
+  auto result = world.order(order);
+  requireDone(result, "an order for a tag outside the mirror");
+  require(!world.has(world.destination(), secret) && world.there("refs/tags/v1") == one, "an order does not publish unselected commits");
+  require(result.after.request_note.find("in no mirrored branch") != std::string::npos, "it says why: " + result.after.request_note);
+  // Selecting a branch is what publishes them, and then the order is good.
+  auto wider = config;
+  wider.branches = {"main", "private"};
+  ckgit::updateMirror(world.paths(), config, wider);
+  result = world.order(order);
+  requireDone(result, "the same order with the branch");
+  require(world.there("refs/heads/private") == secret && world.there("refs/tags/v1") == secret && result.after.request_note.empty(), "the tag follows its branch");
+}
+
+// --- Names and answers that do not fit
+
+void testLongNames() {
+  World world;
+  const auto one = world.commit("one");
+  world.push({"main"});
+  ckgit::MirrorConfig config;
+  config.mode = ckgit::MirrorMode::kManual;
+  config.branches = {"main", "release/*"};
+  config = world.mirror(config);
+  const auto& state = world.paths().state_root;
+  const auto approve = [&] {
+    ckgit::MirrorRequest order;
+    order.approved = ckgit::selectedMirrorRefs(world.paths(), config);
+    return order;
+  };
+  requireDone(world.order(approve()), "first push");
+  // Written into the file of packed refs: not every system can have such a
+  // name as a path, but one that can makes it from an ordinary push.
+  world.git({"--git-dir", world.repository("demo").string(), "pack-refs", "--all"});
+  const auto packed = world.repository("demo") / "packed-refs";
+  const auto ordinary = readFile(packed);
+  const std::string longest(ckgit::kMaximumMirrorRefBytes - std::string("refs/tags/").size(), 'y');
+  const auto with_long_names = ordinary + one + " refs/heads/release/" + std::string(1100, 'r') + "\n" + one + " refs/tags/" + longest + "\n" + one +
+                               " refs/tags/z" + std::string(1100, 'z') + "\n";
+  writeFile(packed, with_long_names);
+  const auto two = world.commit("two");
+  world.push({"main"});
+  const auto preview = ckgit::previewMirror(world.paths(), config);
+  require(preview.tags.size() == 1 && preview.left_out.starts_with("2 "), "the preview names what is left out: " + preview.left_out);
+  const auto order = approve();
+  require(order.approved.size() == 2 && order.approved.contains("refs/tags/" + longest), "an order holds every name up to the limit");
+  // A held-back tag of the greatest length is a record that can be read again,
+  // and longer ones are none.
+  auto no_order = world.run();
+  requireDone(no_order, "names that are too long");
+  requireDone(world.run(), "and once more");
+  require(world.state("refs/tags/" + longest) == MirrorRefState::kWaiting && ckgit::loadMirrorStatus(state, "demo").refs.size() == 2, "the others are recorded");
+  require(ckgit::loadMirrorOverview(state, "demo")->detail.find("more than 1024 bytes") != std::string::npos, "somebody is told");
+
+  // More than the records can hold: a definite problem, and the records of
+  // before stay.
+  std::string many = ordinary;
+  for (int index = 10000; index < 30000; ++index) many += one + " refs/tags/" + std::to_string(index) + std::string(990, 'x') + "\n";
+  writeFile(packed, many);
+  auto result = world.run();
+  require(result.end == MirrorRunEnd::kRetry && result.after.problem == MirrorProblem::kLocal, "too many refs");
+  require(ckgit::loadMirrorOverview(state, "demo")->health == ckgit::MirrorHealth::kRetrying, "are a problem somebody hears of");
+  writeFile(packed, ordinary);
+  requireDone(world.order(approve()), "back to normal");
+  require(world.there("refs/heads/main") == two, "and mirrored");
+
+  // Never written at all: what could not be read again.
+  auto status = ckgit::loadMirrorStatus(state, "demo");
+  status.refs[0].ref = "refs/heads/" + std::string(1100, 'x');
+  require(!refusalOf([&] { static_cast<void>(ckgit::saveMirrorStatus(state, "demo", config.id, status)); }).empty(), "an unreadable status is refused");
+  require(ckgit::loadMirrorStatus(state, "demo").refs.size() == 1, "and the one before it stays");
+}
+
+// The destination cannot take a branch and says so in the words it has for a
+// lost race.
+void testBusyDestination() {
+  World world;
+  world.commit("one");
+  world.push({"main"});
+  const auto config = world.mirror();
+  requireDone(world.run(), "first push");
+  const auto& state = world.paths().state_root;
+  const auto lock = world.destination() / "refs" / "heads" / "main.lock";
+  writeFile(lock, "");
+  const auto two = world.commit("two");
+  world.push({"main"});
+  ckgit::MirrorRequest order;
+  ckgit::saveMirrorRequest(state, "demo", order);
+  auto result = world.run();
+  require(result.end == MirrorRunEnd::kRetry && result.after.problem == MirrorProblem::kBusy &&
+              result.after.problem_detail.find("main") != std::string::npos, "once it is a race: " + result.after.problem_detail);
+  require(ckgit::mirrorOrderState(state, "demo", order.id) == ckgit::MirrorOrderState::kFailed, "whoever waits for the order is told");
+  // A race that ends is forgotten.
+  fs::remove(lock);
+  requireDone(world.run(), "the lock is gone");
+  require(world.there("refs/heads/main") == two && ckgit::mirrorOrderState(state, "demo", order.id) == ckgit::MirrorOrderState::kDone, "pushed");
+
+  writeFile(lock, "");
+  const auto three = world.commit("three");
+  world.push({"main"});
+  int runs = 1;
+  for (result = world.run(); result.end == MirrorRunEnd::kRetry && runs < 20; ++runs) result = world.run();
+  require(result.end == MirrorRunEnd::kDone && runs == 5, "after some runs it is no race: " + std::to_string(runs));
+  const auto* record = result.after.find("refs/heads/main");
+  require(record->state == MirrorRefState::kRefused && !record->detail.empty(), "but a refusal with its reason");
+  require(ckgit::mirrorTrouble(ckgit::describeMirror(config, result.after), 0).has_value(), "somebody hears of it");
+  fs::remove(world.root() / "calls");
+  requireDone(world.run(), "refused");
+  require(readFile(world.root() / "calls").find("receive-pack") == std::string::npos, "nothing is sent any more");
+  fs::remove(lock);
+  requireDone(world.order(), "after the repair");
+  require(world.there("refs/heads/main") == three, "an order tries again");
+}
+
+void testNameTaken() {
+  World world;
+  const auto one = world.commit("one");
+  world.work({"branch", "feature"});
+  world.push({"main", "feature"});
+  ckgit::MirrorConfig config;
+  config.branches = {"main", "feature*"};
+  world.mirror(config);
+  requireDone(world.run(), "first push");
+  world.push({":feature"});
+  world.push({"main:refs/heads/feature/x"});
+  fs::remove(world.root() / "calls");
+  requireDone(world.run(), "a branch whose name is taken by another one");
+  require(world.state("refs/heads/feature/x") == MirrorRefState::kNameTaken && world.state("refs/heads/feature") == MirrorRefState::kGoneHere, "both are told");
+  require(readFile(world.root() / "calls").find("receive-pack") == std::string::npos, "it is not sent in vain");
+  ckgit::MirrorRequest order;
+  order.replace = ckgit::MirrorRequest::Replace{"refs/heads/feature", one, ""};
+  requireDone(world.order(order), "remove the one in the way");
+  require(world.there("refs/heads/feature/x") == one && world.there("refs/heads/feature").empty(), "the other one follows in the same run");
+}
+
+// A push that breaks every time after the destination answered is one problem
+// that goes on, not a new one each time.
+void testLastingProblem() {
+  World world;
+  world.commit("one");
+  world.push({"main"});
+  const auto config = world.mirror();
+  requireDone(world.run(), "first push");
+  world.commit("two");
+  world.push({"main"});
+  writeFile(world.root() / "before", "case \"$*\" in *receive-pack*) echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255;; esac\n");
+  auto status = world.run().after;
+  require(status.problem == MirrorProblem::kNetwork && status.last_check_epoch_seconds != 0, "the push breaks");
+  status.problem_since_epoch_seconds = 1000;
+  require(ckgit::saveMirrorStatus(world.paths().state_root, "demo", config.id, status), "status saved");
+  require(world.run().after.problem_since_epoch_seconds == 1000, "the same problem keeps its beginning");
+  fs::remove(world.root() / "before");
+  const auto recovered = world.run();
+  requireDone(recovered, "the line holds");
+  require(recovered.after.problem_since_epoch_seconds == 0, "it is over");
+}
+
 }  // namespace
 
 void testMirror() {
@@ -1232,4 +1629,12 @@ void testMirror() {
   testEmptyAndDefaultBranch();
   testTwoMirrors();
   testHostileEnvironment();
+  testTagMovedDuringRun();
+  testTakenBackBeforePush();
+  testSelectionNarrowedDuringRun();
+  testOrderedTag();
+  testLongNames();
+  testBusyDestination();
+  testNameTaken();
+  testLastingProblem();
 }

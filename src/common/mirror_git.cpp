@@ -169,6 +169,10 @@ MirrorLocalRefs MirrorGit::refs() {
     std::istringstream in(line);
     for (auto& field : fields) std::getline(in, field, '\t');
     if (!isValidObjectId(fields[1])) throw std::runtime_error("cannot read the refs: unexpected answer of Git");
+    if (fields[0].size() > kMaximumMirrorRefBytes) {
+      refs.too_long.push_back(fields[0]);
+      continue;
+    }
     if (fields[0].starts_with("refs/heads/")) {
       if (fields[2] == "commit") refs.branches.emplace(fields[0], fields[1]);
     } else {
@@ -180,8 +184,9 @@ MirrorLocalRefs MirrorGit::refs() {
     }
   }
   for (const auto& ref : nested) {
-    const auto commit = local({"rev-parse", "--quiet", "--verify", "--end-of-options", ref + "^{commit}"}, 4096);
-    if (commit.exit_code == 0 && isValidObjectId(trimmed(commit.output))) refs.tags[ref].commit = trimmed(commit.output);
+    auto& tag = refs.tags.at(ref);
+    const auto commit = local({"rev-parse", "--quiet", "--verify", "--end-of-options", tag.object + "^{commit}"}, 4096);
+    if (commit.exit_code == 0 && isValidObjectId(trimmed(commit.output))) tag.commit = trimmed(commit.output);
   }
   const auto head = local({"symbolic-ref", "--quiet", "HEAD"}, 4096);
   if (const auto name = trimmed(head.output); head.exit_code == 0 && name.starts_with("refs/heads/"))
@@ -199,23 +204,55 @@ bool MirrorGit::contains(const std::string& newer, const std::string& older) {
   return result.exit_code == 0;
 }
 
-std::optional<std::string> MirrorGit::branchValue(const std::string& ref) {
-  const auto result = local({"rev-parse", "--quiet", "--verify", "--end-of-options", ref}, 4096);
-  const auto value = trimmed(result.output);
-  if (result.exit_code != 0 || !isValidObjectId(value)) return std::nullopt;
-  return value;
+std::map<std::string, std::string> MirrorGit::values() {
+  return listRefs({"refs/heads", "refs/tags"});
 }
 
-std::set<std::string> MirrorGit::tagsIn(const std::vector<std::string>& commits) {
-  std::set<std::string> tags;
+std::map<std::string, std::string> MirrorGit::listRefs(std::vector<std::string> arguments) {
+  arguments.insert(arguments.begin(), {"for-each-ref", "--format=%(refname)%09%(objectname)"});
+  const auto result = local(std::move(arguments), kRefListBytes);
+  if (result.exit_code != 0 || result.timed_out || result.output_truncated) failLocally("cannot read the refs", result);
+  std::map<std::string, std::string> refs;
+  for (const auto& line : linesOf(result.output)) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos || !isValidObjectId(std::string_view(line).substr(tab + 1)))
+      throw std::runtime_error("cannot read the refs: unexpected answer of Git");
+    refs.emplace(line.substr(0, tab), line.substr(tab + 1));
+  }
+  return refs;
+}
+
+bool MirrorGit::stillHolds(const std::vector<MirrorPlannedPush>& pushes) {
+  const auto present = values();
+  return std::all_of(pushes.begin(), pushes.end(), [&](const MirrorPlannedPush& push) {
+    const auto found = present.find(push.ref);
+    if (push.object.empty() || found == present.end()) return push.object.empty() && found == present.end();
+    if (found->second == push.object) return true;
+    // New commits on a branch do not take back the ones being sent.
+    return push.ref.starts_with("refs/heads/") && contains(found->second, push.object);
+  });
+}
+
+std::set<std::string> MirrorGit::tagsIn(const std::map<std::string, MirrorTag>& tags, const std::vector<std::string>& commits) {
+  std::set<std::string> contained;
+  if (tags.empty()) return contained;
+  // Git answers for all tags of the repository at once, but for what they name
+  // now. That counts only for a tag that names the same as in `tags`; one that
+  // changed since is asked for by its commit.
+  const auto present = values();
   for (const auto& commit : commits) {
     // A value mirrored long ago may be gone here after a rewrite.
     if (!hasCommit(commit)) continue;
-    const auto result = local({"for-each-ref", "--merged=" + commit, "--format=%(refname)", "refs/tags"}, kRefListBytes);
-    if (result.exit_code != 0 || result.timed_out || result.output_truncated) failLocally("cannot list the tags", result);
-    for (auto& line : linesOf(result.output)) tags.insert(std::move(line));
+    for (const auto& [ref, object] : listRefs({"--merged=" + commit, "refs/tags"})) {
+      if (const auto tag = tags.find(ref); tag != tags.end() && tag->second.object == object) contained.insert(ref);
+    }
+    for (const auto& [ref, tag] : tags) {
+      if (tag.commit.empty() || contained.contains(ref)) continue;
+      if (const auto now = present.find(ref); now != present.end() && now->second == tag.object) continue;
+      if (hasCommit(tag.commit) && contains(commit, tag.commit)) contained.insert(ref);
+    }
   }
-  return tags;
+  return contained;
 }
 
 std::optional<std::uint64_t> MirrorGit::storedBytes(const std::vector<std::string>& wanted,
@@ -320,7 +357,8 @@ std::map<std::string, std::string> MirrorRemote::refs() {
     const auto tab = line.find('\t');
     if (tab == std::string::npos || !isValidObjectId(std::string_view(line).substr(0, tab))) continue;
     const auto ref = line.substr(tab + 1);
-    if ((ref.starts_with("refs/heads/") || ref.starts_with("refs/tags/")) && !ref.ends_with("^{}") && ref.size() <= 1024)
+    if ((ref.starts_with("refs/heads/") || ref.starts_with("refs/tags/")) && !ref.ends_with("^{}") &&
+        ref.size() <= kMaximumMirrorRefBytes)
       refs.insert_or_assign(ref, line.substr(0, tab));
   }
   return refs;
