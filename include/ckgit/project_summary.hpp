@@ -14,6 +14,7 @@
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_dependency_store.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/mirror_report.hpp"
 
 namespace ckgit {
 
@@ -80,6 +81,8 @@ struct ProjectSummary {
   std::vector<CiDependencyRequest> dependency_requests{};
   std::string dependency_error{};
   bool dependency_requests_truncated = false;
+  // The project's mirror on another server, when it has one.
+  std::optional<MirrorOverview> mirror{};
 };
 
 // Inspects immediate standard bare repositories beneath a validated root. It

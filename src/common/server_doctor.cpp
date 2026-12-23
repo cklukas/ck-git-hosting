@@ -33,7 +33,11 @@
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/mirror.hpp"
+#include "ckgit/mirror_report.hpp"
+#include "ckgit/mirror_service.hpp"
 #include "ckgit/notify.hpp"
+#include "ckgit/outbox.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_settings.hpp"
 #include "ckgit/repository_store.hpp"
@@ -207,6 +211,7 @@ class Doctor {
       guarded("integrity", [this] { checkIntegrity(); });
       guarded("ci.leases", [this] { checkCiLeases(); });
       guarded("ci.runners", [this] { checkCiRunners(); });
+      guarded("mirror", [this] { checkMirrors(); });
     }
     // What follows describes a running server, so it needs its configuration.
     if (config_.has_value()) {
@@ -573,6 +578,26 @@ class Doctor {
     if (!old.empty()) {
       add("ci.runner_versions", DoctorSeverity::Warn,
           "CI runners older than this server (" + buildVersion() + "): " + joined(old), "Update ckgit on these machines.");
+    }
+  }
+
+  void checkMirrors() {
+    const auto mirrors = listMirrors(state_root_);
+    const auto troubles = findMirrorTroubles(state_root_, now_);
+    for (const auto& trouble : troubles) {
+      add("mirror." + trouble.project, DoctorSeverity::Warn, "The mirror of " + trouble.project + " needs attention: " + trouble.text,
+          trouble.action);
+      report_.checks.back().project = trouble.project;
+    }
+    const bool started = std::any_of(mirrors.begin(), mirrors.end(), [this](const auto& project) {
+      const auto mirror = loadMirrorOverview(state_root_, project);
+      return mirror && mirror->health != MirrorHealth::kNotStarted;
+    });
+    if (started && !readOutboxStatus(state_root_, kMirrorQueue).served) {
+      add("mirror", DoctorSeverity::Warn, "ck-outboxd is not running, so no mirror gets what is pushed here.",
+          "Look at `systemctl status ck-outbox` and start it with `sudo systemctl restart ck-outbox`.");
+    } else if (troubles.empty() && !mirrors.empty()) {
+      add("mirror", DoctorSeverity::Ok, std::to_string(mirrors.size()) + " mirrored project(s), none needs attention.");
     }
   }
 

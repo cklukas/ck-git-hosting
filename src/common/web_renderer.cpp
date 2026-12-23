@@ -99,6 +99,12 @@ std::string renderEventList(const ckgit::ProjectSummary& project) {
                             : event.kind == "ci-finished" ? "CI job finished on a remote runner"
                             : event.kind == "ci-requeued" ? "CI job handed back by a remote runner"
                             : event.kind == "default-branch-changed" ? "Default branch changed"
+                            : event.kind == "mirror-added" ? "Mirror added"
+                            : event.kind == "mirror-changed" ? "Mirror changed"
+                            : event.kind == "mirror-removed" ? "Mirror removed"
+                            : event.kind == "mirror-pushed" ? "Pushed to the mirror"
+                            : event.kind == "mirror-failed" ? "Mirror needs attention"
+                            : event.kind == "mirror-recovered" ? "Mirror works again"
                                                                       : ckgit::htmlEscape(event.kind);
     rendered += "<li>" + label + " · <strong>" + ckgit::htmlEscape(event.client_id) + "</strong>";
     const std::string timestamp = formatTimestamp(event.epoch_seconds);
@@ -232,6 +238,7 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
     body += "<section class=\"notice\"><h2>No commits published yet</h2><p>This project exists on the server and is ready for its first commit.</p>"
         "<p>Clone it below, commit your files, then run <code>ckgit publish --yes</code> "
         "from its connected checkout.</p></section>" + renderCloneInfo(project) +
+        (project.mirror ? renderMirrorSection(*project.mirror) : "") +
         "<h2>Checkouts</h2>" + renderCheckoutList(project) + "<h2>Recent events</h2>" + renderEventList(project);
     return pageLayout(project.name, body, &project, &context);
   }
@@ -246,6 +253,7 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
       " objects</dd><dt>Indexed</dt><dd><span title=\"" + htmlEscape(formatUtcTimestamp(project.generated_epoch_seconds)) +
       "\">" + htmlEscape(relativeTime(project.generated_epoch_seconds)) + "</span></dd></dl>";
   body += renderCloneInfo(project);
+  if (project.mirror) body += renderMirrorSection(*project.mirror);
   if (!project.readme_path.empty() && !project.readme_truncated)
     body += renderReadme(project, context.commit_id, project.readme_path, project.readme_content, context.ref);
   else body += "<p class=\"muted\">" + std::string(project.readme_truncated ? "README exceeds the 512 KiB preview limit." : "No README at this revision.") + "</p>";
