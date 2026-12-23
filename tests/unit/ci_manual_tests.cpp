@@ -220,11 +220,13 @@ void testFormsAreUsedOnce() {
   const auto over = server.ask(server.start("refs/heads/main"));
   const auto claim = server.claim("primary", {"anywhere"});
   require(claim && claim->job.job_id == over.result_run_id, "the run is claimed");
-  const auto claims = server.state / "ci/working", kept = server.root / "working";
-  std::filesystem::copy(claims, kept, std::filesystem::copy_options::recursive);
+  for (const char* part : {"working", "leases"})
+    std::filesystem::copy(server.state / "ci" / part, server.root / part, std::filesystem::copy_options::recursive);
   server.finish(*claim);
-  std::filesystem::remove_all(claims);
-  std::filesystem::rename(kept, claims);
+  for (const char* part : {"working", "leases"}) {
+    std::filesystem::remove_all(server.state / "ci" / part);
+    std::filesystem::rename(server.root / part, server.state / "ci" / part);
+  }
   require(ckgit::listCiClaims(server.state).size() == 1, "the claim is still there");
   require(server.ask(server.start("refs/heads/main")).state == CiManualState::kQueued, "a run that is over is no obstacle");
 
