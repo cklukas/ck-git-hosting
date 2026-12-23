@@ -46,6 +46,7 @@
 #include "ckgit/server_doctor.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/text.hpp"
+#include "mirror_command.hpp"
 
 namespace {
 
@@ -92,6 +93,8 @@ void usage(std::ostream& output) {
          << "  ckgit-admin notify test [--target NAME] --config FILE\n"
          << "  ckgit-admin notify status [--json] --config FILE\n"
          << "  ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n"
+         << "  ckgit-admin mirror (add|change|push|overwrite|delete|key|host-key|remove|list|status) [PROJECT] [ARGS]\n"
+         << "                     (--config FILE | --repo-root ROOT --state-root ROOT); ckgit-admin mirror shows all of them\n"
          << "  ckgit-admin ci (enable|disable|status) NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT) [--json]\n"
          << "  ckgit-admin ci log NAME RUN [STEP] [--job JOB] [--follow] (--config FILE | --state-root ROOT)\n"
@@ -1957,6 +1960,9 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 2 && std::string(argv[1]) == "keys") {
       return keysCommand(argc, argv);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "mirror") {
+      return mirrorCommand(argc, argv);
     }
     if (argc >= 2 && std::string(argv[1]) == "ci") {
       return ciCommand(argc, argv);

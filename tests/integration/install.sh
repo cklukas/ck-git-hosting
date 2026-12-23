@@ -96,6 +96,7 @@ grep -q '^ExecCondition=/usr/bin/ck-outboxd check --config /etc/ck-git-hosting/s
 grep -q '^ExecStart=/usr/bin/ck-outboxd serve --config /etc/ck-git-hosting/server.ini$' "$outbox_unit"
 grep -q '^User=ckgit$' "$outbox_unit"
 grep -q '^ReadWritePaths=/var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/runtime$' "$outbox_unit"
+grep -q '^ReadWritePaths=/var/lib/ck-git-hosting/state/projects /var/lib/ck-git-hosting/state/events$' "$outbox_unit"
 grep -q '^IPAddressDeny=any$' "$unit" || fail "the dashboard daemon may reach other machines"
 
 # WP10: the deploy timer is staged, disabled by default -- never in the
@@ -130,6 +131,8 @@ has_mode "$staging/var/lib/ck-git-hosting/ci-cache" 0700 || fail "CI cache root 
 has_mode "$staging/var/lib/ck-git-hosting/state/runtime" 0700 || fail "runtime status dir must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/state/outbox" 0700 || fail "outbox must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/state/secrets" 0700 || fail "secrets directory must be mode 0700"
+has_mode "$staging/var/lib/ck-git-hosting/state/projects" 0700 || fail "project records must be mode 0700"
+has_mode "$staging/var/lib/ck-git-hosting/state/events" 0700 || fail "event log directory must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/pages" 0700 || fail "pages root must be mode 0700"
 has_mode "$staging/srv/ck-git-hosting/repos" 0750 || fail "repository root must be mode 0750"
 has_mode "$server_ini" 0640 || fail "server.ini must be mode 0640"

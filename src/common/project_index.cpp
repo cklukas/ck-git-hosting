@@ -915,6 +915,7 @@ class ProjectIndex::Impl {
         found->second.dependency_requests_truncated = updated.dependency_requests_truncated;
         found->second.dependency_error = std::move(updated.dependency_error);
         found->second.releases = std::move(updated.releases);
+        found->second.mirror = std::move(updated.mirror);
         found->second.index_error.clear();
       } else {
         found->second.index_error = std::move(error);
@@ -1163,6 +1164,7 @@ class ProjectIndex::Impl {
         summary.dependency_error = "Dependency review records are unavailable or invalid.";
       }
       summary.releases = loadReleases(*state_root_, summary.name);
+      summary.mirror = loadMirrorOverview(*state_root_, summary.name);
     }
   }
 
@@ -1287,6 +1289,7 @@ class ProjectIndex::Impl {
         summary.dependency_requests_truncated = found->second.dependency_requests_truncated;
         summary.dependency_error = found->second.dependency_error;
         summary.releases = found->second.releases;
+        summary.mirror = found->second.mirror;
       }
     }
     records_[name] = std::move(summary);

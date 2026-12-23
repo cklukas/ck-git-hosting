@@ -33,6 +33,7 @@ nav:
       - docs/operations/01-installation.md
       - docs/operations/02-packages-and-releases.md
       - docs/operations/manage-projects.md
+      - docs/operations/mirror-to-github.md
       - docs/operations/03-backup-and-recovery.md
       - docs/operations/messages.md
       - docs/operations/05-releases-and-deploy.md

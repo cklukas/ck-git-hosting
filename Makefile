@@ -89,7 +89,7 @@ $(BUILD_DIR_ABS)/obj/src/archive/tar.o: CPPFLAGS += $(ARCHIVE_CPPFLAGS)
 
 
 CLIENT_SOURCES := src/client/main.cpp
-ADMIN_SOURCES := src/admin/main.cpp
+ADMIN_SOURCES := $(sort $(wildcard src/admin/*.cpp))
 DISPATCHER_SOURCES := src/ssh-dispatcher/main.cpp
 RECEIVE_HOOK_SOURCES := src/receive-hook/main.cpp
 SERVER_SOURCES := src/server/main.cpp

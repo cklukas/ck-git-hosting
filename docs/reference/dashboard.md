@@ -17,7 +17,8 @@ takes two lines: its name and CI result, and its last commit.
 Each overview shows the last commit and author, repository size, dated branch
 and tag lists (with **Compare** links against the default branch), ref archive
 download links, a repository search box, checkout registrations, recent events,
-and the default branch's README. The in-memory index supplies the table and
+the state of the project's [mirror](../operations/mirror-to-github.md) when it
+has one, and the default branch's README. The in-memory index supplies the table and
 default overview without spawning Git during a request. Computed summaries and
 cached READMEs are also persisted atomically under
 `<state_root>/projects/<name>/index.ini` (and `readme.md`), so a cold daemon

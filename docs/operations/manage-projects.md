@@ -40,6 +40,12 @@ and refresh the dashboard (`ckgit-admin` through the configured control
 socket). Branches, commits, and checkouts are not changed, and the change starts
 no CI run: the next push to the new default branch builds and publishes it.
 
+## Mirror a project to another server
+
+A project can be copied to GitHub or another Git server after every push, or
+only when you order it. This is off unless you set it up for that project; see
+[Mirror a project to GitHub](mirror-to-github.md).
+
 ## Checkout registration and metadata
 
 `ckgit register` records the current paired checkout in the private local

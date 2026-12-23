@@ -15,6 +15,8 @@
 #include <utility>
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/mirror.hpp"
+#include "ckgit/mirror_service.hpp"
 #include "ckgit/notify.hpp"
 #include "ckgit/outbox.hpp"
 #include "ckgit/runtime_status.hpp"
@@ -53,6 +55,15 @@ ckgit::OutboxParts configuredParts(const ckgit::ServerConfig& config, const std:
     return ckgit::runServerDoctor(options);
   };
   ckgit::addNotifyParts(parts, messages);
+  // Last: when the service runs for any other reason, it also serves mirrors
+  // that are added later.
+  if (!parts.empty() || !ckgit::listMirrors(*config.state_root).empty()) {
+    ckgit::MirrorServiceOptions mirrors;
+    mirrors.repo_root = config.repo_root;
+    mirrors.state_root = *config.state_root;
+    if (!config.control_socket.empty()) mirrors.control_socket = config.control_socket;
+    ckgit::addMirrorParts(parts, mirrors);
+  }
   return parts;
 }
 

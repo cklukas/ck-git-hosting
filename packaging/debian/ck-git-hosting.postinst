@@ -38,9 +38,11 @@ prepare_files() {
   # Each daemon records its running version here at startup. Pre-create it so
   # ck-pagesd, whose sandbox grants write to only this one directory, can too.
   install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
-  # The outbox is all ck-outboxd may write; secrets holds the credentials it
-  # uses, below the state root because that is what CI builds cannot see.
-  install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/secrets
+  # What ck-outboxd may write: its queues, the records of the mirrors and the
+  # event log. secrets holds the credentials it uses, below the state root
+  # because that is what CI builds cannot see.
+  install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/secrets \
+    /var/lib/ck-git-hosting/state/projects /var/lib/ck-git-hosting/state/events
   # dpkg does not bring back a configuration file the administrator deleted.
   if [ -e /etc/ck-git-hosting/server.ini ]; then
     chown root:ckgit /etc/ck-git-hosting/server.ini

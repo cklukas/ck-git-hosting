@@ -83,7 +83,7 @@ test -x /usr/lib/ck-git-hosting/hooks/post-receive
 [ "$(owner_and_mode /etc/ck-git-hosting/server.ini)" = 'root:ckgit 640' ] || fail "server.ini has the wrong owner or mode"
 [ "$(owner_and_mode /etc/ck-git-hosting/authorized_keys)" = 'root:root 644' ] || fail "authorized_keys has the wrong owner or mode"
 [ "$(owner_and_mode /srv/ck-git-hosting/repos)" = 'ckgit:ckgit 750' ] || fail "the repository root has the wrong owner or mode"
-for directory in state state/runtime state/outbox state/secrets ci-build ci-cache pages; do
+for directory in state state/runtime state/outbox state/secrets state/projects state/events ci-build ci-cache pages; do
   [ "$(owner_and_mode "/var/lib/ck-git-hosting/$directory")" = 'ckgit:ckgit 700' ] || fail "$directory has the wrong owner or mode"
 done
 [ "$(owner_and_mode /var/lib/ck-git-runner/ci-build)" = 'ckgit-runner:ckgit-runner 700' ] || fail "the runner's build root has the wrong owner or mode"
