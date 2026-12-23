@@ -1233,6 +1233,7 @@ void testDashboard();
 void testBulkPublishDiscovery();
 void testCliHelp();
 void testClientManagement();
+void testCheckoutReports();
 void testSetupConfig();
 void testYamlSubset();
 void testCiWorkflow();
@@ -1282,6 +1283,7 @@ int main(int argc, char** argv) {
     testBulkPublishDiscovery();
     testCliHelp();
     testClientManagement();
+    testCheckoutReports();
     testSetupConfig();
     testYamlSubset();
     testCiWorkflow();

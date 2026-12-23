@@ -299,36 +299,41 @@ case "$registered_output" in
     ;;
 esac
 
-# Managed status is one table row per project and a summary line: in sync,
-# unpublished (local-only refs), or marked ! when it needs attention (exit 3);
+# Managed status is one table row per project and a summary line. What a sync
+# uploads is unpublished and normal; a row marked ! needs attention (exit 3).
 # --verbose keeps the detailed blocks.
 managed_status() {
   PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" status --config "$test_root/rootless.ini" "$@"
 }
 table_output=$(managed_status) || { echo "status of two synced projects needed attention" >&2; exit 1; }
 case "$table_output" in
-  *"Scope: 2 managed project(s)"*PROJECT*STATE*REFS*CHECKOUT*"✓ in sync"*"✓ in sync"*"2 checkout(s): 2 in sync, 0 need attention") ;;
+  *"Scope: 2 managed project(s)"*PROJECT*STATE*DETAILS*CHECKOUT*"✓ in sync"*"✓ in sync"*"2 checkout(s): 2 in sync, 0 need attention") ;;
   *) echo "managed status did not print the table: $table_output" >&2; exit 1 ;;
 esac
 git -C "$test_root/work" tag status-local-only
-git -C "$test_root/publish-work" commit -q --allow-empty -m status-differs
-set +e
-table_output=$(managed_status); table_status=$?
-set -e
-[ "$table_status" -eq 3 ] || { echo "a differing project did not return exit 3: $table_status" >&2; exit 1; }
-printf '%s\n' "$table_output" | grep -q "↑ unpublished .*local-only.*$test_root/work\$" ||
+git -C "$test_root/publish-work" commit -q --allow-empty -m status-ahead
+table_output=$(managed_status) || { echo "commits a sync uploads needed attention" >&2; exit 1; }
+printf '%s\n' "$table_output" | grep -q "↑ unpublished .*1 tag only here.*$test_root/work\$" ||
   { echo "a local-only tag was not shown as unpublished: $table_output" >&2; exit 1; }
-printf '%s\n' "$table_output" | grep -q "! differs .*1 mismatched.*$test_root/publish-work\$" ||
-  { echo "a diverged branch was not marked: $table_output" >&2; exit 1; }
+printf '%s\n' "$table_output" | grep -q "↑ unpublished .*main 1 ahead.*$test_root/publish-work\$" ||
+  { echo "a branch that is ahead was not shown as unpublished: $table_output" >&2; exit 1; }
 case "$table_output" in
-  *"2 checkout(s): 0 in sync, 1 unpublished, 1 need attention (!)"*) ;;
+  *"2 checkout(s): 0 in sync, 2 unpublished, 0 need attention"*) ;;
   *) echo "managed status summary is wrong: $table_output" >&2; exit 1 ;;
 esac
+printf 'not committed\n' >"$test_root/publish-work/uncommitted.txt"
 set +e
+table_output=$(managed_status); table_status=$?
 verbose_output=$(managed_status --verbose)
 set -e
+rm "$test_root/publish-work/uncommitted.txt"
+[ "$table_status" -eq 3 ] || { echo "uncommitted work did not return exit 3: $table_status" >&2; exit 1; }
+case "$table_output" in
+  *"! uncommitted"*"1 untracked, main 1 ahead"*"2 checkout(s): 0 in sync, 1 unpublished, 1 need attention (!)"*) ;;
+  *) echo "uncommitted work was not marked: $table_output" >&2; exit 1 ;;
+esac
 case "$verbose_output" in
-  *"Main checkout on this device:"*"paired remote:"*"1 mismatched"*) ;;
+  *"Main checkout on this device:"*"paired remote:"*"1 mismatched"*"working tree: 1 untracked"*"branch main: 1 ahead"*) ;;
   *) echo "status --verbose did not print the detailed blocks: $verbose_output" >&2; exit 1 ;;
 esac
 git -C "$test_root/work" tag -d status-local-only >/dev/null
@@ -352,7 +357,7 @@ fi
 scoped_preview=$(PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" publish \
   --config "$test_root/client.ini" --name scoped "$test_root/scoped")
 case "$scoped_preview" in
-  *'new on server: 2 (refs/heads/experiment, refs/tags/v1)'*'to update (differing tips; permission checked by Git preflight): 0'*'already up to date: 1'*) ;;
+  *'new on server: 2 (refs/heads/experiment, refs/tags/v1)'*'to update: 0'*'already up to date: 1'*) ;;
   *)
     echo "publish preview did not list the unpublished branch and tag: $scoped_preview" >&2
     exit 1
@@ -366,7 +371,7 @@ git -C "$test_root/scoped" commit -q --allow-empty -m newer
 update_output=$(PATH="$test_root/test-bin:$PATH" TEST_ROOT="$test_root" "$CKGIT" publish \
   --config "$test_root/client.ini" --name scoped --yes "$test_root/scoped")
 case "$update_output" in
-  *'to update (differing tips; permission checked by Git preflight): 1 (refs/heads/main)'*'Git preflight: ref updates permitted without force'*'Published scoped'*) ;;
+  *'to update: 1 (refs/heads/main)'*'Git preflight: ref updates permitted without force'*'Published scoped'*) ;;
   *)
     echo "publish did not update the branch that moved: $update_output" >&2
     exit 1
@@ -515,12 +520,13 @@ case "$default_list" in
 esac
 
 # Per-client lock: a second mutating sync for the same configuration fails fast.
-# Read-only previews deliberately do not create or acquire this lock.
+# Read-only previews deliberately do not create or acquire this lock. The first
+# connection of the stub below is slow, and the lock is held by then.
 mkdir "$test_root/slow-bin"
 printf '%s\n' \
   '#!/bin/sh' \
   'for argument do request=$argument; done' \
-  'case "$request" in *register*) echo "$$" >"$TEST_ROOT/slow-ssh.pid"; : >"$TEST_ROOT/lock-marker"; sleep "${SLOW_SSH_SECONDS:-3}" ;; esac' \
+  'if [ ! -e "$TEST_ROOT/lock-marker" ]; then echo "$$" >"$TEST_ROOT/slow-ssh.pid"; : >"$TEST_ROOT/lock-marker"; sleep "${SLOW_SSH_SECONDS:-3}"; fi' \
   'SSH_ORIGINAL_COMMAND="$request" exec "$CK_GIT_SHELL" --client-id mac-studio --repo-root "$TEST_ROOT" --control-socket "$TEST_ROOT/control.sock" --state-root "$TEST_ROOT/state"' \
   >"$test_root/slow-bin/ssh"
 chmod 0700 "$test_root/slow-bin/ssh"
@@ -531,7 +537,7 @@ attempt=0
 while [ ! -e "$test_root/lock-marker" ]; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 20 ]; then
-    echo "background sync never reached its registration step" >&2
+    echo "background sync never contacted the server" >&2
     exit 1
   fi
   sleep 1
@@ -560,7 +566,7 @@ attempt=0
 while [ ! -e "$test_root/lock-marker" ]; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 20 ]; then
-    echo "interrupt fixture never reached its registration step" >&2
+    echo "interrupt fixture never contacted the server" >&2
     exit 1
   fi
   sleep 1

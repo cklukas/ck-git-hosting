@@ -156,6 +156,8 @@ contains "$output" "$test_root/bin/git"
 contains "$output" "OK   SSH executable: $test_root/bin/ssh"
 contains "$output" 'OK   Git server: restricted SSH control answered on ckgit@fixture (server 0.1.0+fixture)'
 contains "$output" 'OK   Dashboard: HTTP answered through admin@fixture on server port 8422'
+# A server of another release is worth knowing about, and is not a failure.
+contains "$output" 'NOTE Versions:'
 contains "$output" 'All checks passed'
 if kill -0 "$(cat "$test_root/tunnel.pid")" 2>/dev/null; then fail 'doctor left its tunnel running'; fi
 grep -Fq 'StrictHostKeyChecking=yes' "$test_root/ssh.log"
@@ -209,6 +211,8 @@ capture doctor --json
 contains "$output" '"schema_version":1'
 contains "$output" '"ok":true'
 contains "$output" '"checks":['
+contains "$output" '"server_version":"0.1.0+fixture"'
+contains "$output" '"version_note":"'
 "$REAL_GIT" init -q "$test_root/portable-repo"
 mkdir "$test_root/portable-repo/.ckgit"
 printf 'version: 1\njobs:\n  - name: build\n    steps:\n      - run: [git, --version]\n' > "$test_root/portable-repo/.ckgit/ci.yml"
