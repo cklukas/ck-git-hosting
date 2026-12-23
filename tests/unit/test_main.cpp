@@ -14,6 +14,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -684,6 +685,16 @@ void testProcessTimeoutKillsTree() {
       {"sh", "-c", "echo out; echo '(expected stderr line from testProcessTimeoutKillsTree)' >&2"}, options);
   expect(split.exit_code == 0 && split.output == "out\n",
          "inherit_stderr captures standard output only");
+  ckgit::ProcessOptions leader;
+  leader.timeout = std::chrono::seconds(20);
+  leader.end_with_leader = true;
+  const auto begun = std::chrono::steady_clock::now();
+  const auto left = ckgit::runProcess({"sh", "-c", "sleep 30 & sleep 31 >/dev/null 2>&1 & echo $!; exit 3"}, leader);
+  expect(left.exit_code == 3 && !left.timed_out && std::chrono::steady_clock::now() - begun < std::chrono::seconds(10),
+         "end_with_leader does not wait for what the process left running");
+  const auto alive = [&] { return ckgit::runProcess({"sh", "-c", "kill -0 " + left.output}).exit_code == 0; };
+  for (int tick = 0; tick < 50 && alive(); ++tick) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  expect(!left.output.empty() && !alive(), "end_with_leader ends what the process left running");
 }
 
 void testSshCommandGrammar() {
