@@ -199,7 +199,7 @@ void walkTree(const fs::path& root, const std::string& base, bool hidden, const 
       continue;
     }
     if (!entry.is_regular_file(ignored)) continue;
-    found(pathToUtf8(entry.path().lexically_relative(root)));
+    found(docs::treePath(entry.path(), root));
   }
   if (error) treeError("cannot read " + pathToUtf8(start) + ": " + error.message());
 }

@@ -115,7 +115,7 @@ std::set<std::string> filesOfOlderVersion(const fs::path& site) {
       continue;
     }
     if (!entry.is_regular_file(ignored)) continue;
-    const auto path = pathToUtf8(entry.path().lexically_relative(site));
+    const auto path = docs::treePath(entry.path(), site);
     const auto directory = std::string(directoryOf(path));
     if (directory.ends_with("_ckdocs-mermaid") && name.size() == 68 && name.ends_with(".svg")) files.insert(path);
     if (!name.ends_with(".html")) continue;
@@ -192,7 +192,8 @@ fs::path resolvedOutput(const fs::path& out) {
   std::error_code error;
   auto path = fs::absolute(out).lexically_normal();
   if (path.filename().empty()) path = path.parent_path();
-  if (fs::is_symlink(statusOf(path))) {
+  // Not a directory itself: a link, or what Windows calls a junction.
+  if (const auto status = statusOf(path); fs::exists(status) && !fs::is_directory(status)) {
     const auto target = fs::canonical(path, error);
     if (!error) return target;
   }
@@ -294,6 +295,7 @@ DocsOutput::DocsOutput(const fs::path& out, bool clean) : out_(resolvedOutput(ou
   std::vector<fs::path> missing;
   for (auto parent = out_.parent_path(); !parent.empty() && !fs::exists(statusOf(parent)); parent = parent.parent_path()) {
     missing.push_back(parent);
+    if (parent == parent.parent_path()) break;  // a drive that is not there
   }
   try {
     for (auto parent = missing.rbegin(); parent != missing.rend(); ++parent) {
@@ -507,13 +509,15 @@ void settleDocsOutput(const fs::path& out_path) {
       continue;
     }
     // Versions without the lock left `<out>.tmp-XXXXXX`, unmarked and for
-    // the owner alone, and `<out>.tmp-XXXXXX.old`. They may still be at work.
+    // the owner alone (which Windows does not say, but its names are longer),
+    // and `<out>.tmp-XXXXXX.old`. They may still be at work.
     const auto written = fs::last_write_time(directory, error);
     if (error || fs::file_time_type::clock::now() - written < std::chrono::minutes(10)) continue;
     if (name.ends_with(".old") && isTemporaryOf(std::string_view(name).substr(0, name.size() - 4), out_name)) {
       settlePrevious(directory);
     } else if (isTemporaryOf(name, out_name) && !fs::exists(statusOf(directory / kDocsSiteMarker)) &&
-               (statusOf(directory).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none) {
+               (name.size() == out_name.size() + kTemporaryInfix.size() + kWindowsSuffixBytes ||
+                (statusOf(directory).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none)) {
       const auto files = filesOfOlderVersion(directory);
       if (!files.empty()) removeSite(directory, {files.begin(), files.end()});
     }

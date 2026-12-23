@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,6 +40,13 @@ inline std::string_view basenameOf(std::string_view path) {
 inline std::string_view stemOf(std::string_view base) {
   const auto dot = base.rfind('.');
   return dot == std::string_view::npos || dot == 0 ? base : base.substr(0, dot);
+}
+
+// The name of a file below `root` as a site uses it: with `/` between the
+// directories, also where the system writes a backslash there.
+inline std::string treePath(const std::filesystem::path& file, const std::filesystem::path& root) {
+  const auto bytes = file.lexically_relative(root).generic_u8string();
+  return std::string(bytes.begin(), bytes.end());
 }
 
 // The components, empty ones left out.

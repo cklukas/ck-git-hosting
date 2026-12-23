@@ -342,6 +342,10 @@ if(BUILD_TESTING)
       -File "${CMAKE_SOURCE_DIR}/tests/integration/docs_site.ps1"
       -Ckdocs "$<TARGET_FILE:ckdocs>" -TestRoot "${CMAKE_BINARY_DIR}/test-tmp")
     set_tests_properties(docs-windows PROPERTIES TIMEOUT 90)
+    add_test(NAME docs-windows-files COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+      -File "${CMAKE_SOURCE_DIR}/tests/integration/docs_files.ps1"
+      -Ckdocs "$<TARGET_FILE:ckdocs>" -TestRoot "${CMAKE_BINARY_DIR}/test-tmp")
+    set_tests_properties(docs-windows-files PROPERTIES TIMEOUT 180)
   endif()
 endif()
 

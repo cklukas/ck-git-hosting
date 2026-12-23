@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "ckgit/docs_files.hpp"
+#include "ckgit/docs_paths.hpp"
 #include "ckgit/docs_site.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/http_request.hpp"
@@ -157,7 +158,7 @@ std::map<std::string, std::string> snapshotSite(const fs::path& site) {
   std::error_code error;
   fs::recursive_directory_iterator walk(site, fs::directory_options::skip_permission_denied, error);
   for (; !error && walk != fs::recursive_directory_iterator(); walk.increment(error)) {
-    const auto relative = ckgit::pathToUtf8(walk->path().lexically_relative(site));
+    const auto relative = ckgit::docs::treePath(walk->path(), site);
     // What the site does not serve did not change it: the marker, the `.git`
     // of a checkout it was built into.
     if (walk->path().filename().string().starts_with(".")) {
@@ -269,7 +270,7 @@ class Server {
         !net::nonblocking(listener_, true)) {
       const int code = net::error();
       net::close(listener_);
-      throw std::runtime_error("could not listen on 127.0.0.1:" + std::to_string(port) + ": " + std::generic_category().message(code) +
+      throw std::runtime_error("could not listen on 127.0.0.1:" + std::to_string(port) + ": " + std::system_category().message(code) +
                                " (choose another one with --port)");
     }
     port_ = port;
