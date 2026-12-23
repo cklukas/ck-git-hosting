@@ -214,6 +214,20 @@ void testFormsAreUsedOnce() {
   ckgit::requestCiCancel(server.state, "demo", first.result_run_id);
   require(server.ask(server.start("refs/heads/main")).state == CiManualState::kQueued, "a cancelled run is no obstacle");
 
+  // Nor does a run that is over, in the moment before its runner gives up the
+  // claim: that moment is restored here.
+  server.finishJobs();
+  const auto over = server.ask(server.start("refs/heads/main"));
+  const auto claim = server.claim("primary", {"anywhere"});
+  require(claim && claim->job.job_id == over.result_run_id, "the run is claimed");
+  const auto claims = server.state / "ci/working", kept = server.root / "working";
+  std::filesystem::copy(claims, kept, std::filesystem::copy_options::recursive);
+  server.finish(*claim);
+  std::filesystem::remove_all(claims);
+  std::filesystem::rename(kept, claims);
+  require(ckgit::listCiClaims(server.state).size() == 1, "the claim is still there");
+  require(server.ask(server.start("refs/heads/main")).state == CiManualState::kQueued, "a run that is over is no obstacle");
+
   // Forms do not live for ever, and only our own keys are accepted.
   const std::uint64_t now = 1800000000;
   require(ckgit::ciManualKeyProblem(ckgit::newCiManualKey(), static_cast<std::uint64_t>(std::time(nullptr))).empty(),

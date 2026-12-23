@@ -548,6 +548,9 @@ std::string activeCiRunFor(const std::filesystem::path& state_root, std::string_
     if (job.project_name != project_name || job.ref != plan.ref || job.commit_id != plan.commit_id) continue;
     const std::string& run = runOf(job);
     if (!seen.insert(run).second || isCiCancelRequested(state_root, project_name, run)) continue;
+    // A runner stores the result of a run before it gives up its claim.
+    const auto record = loadCiRun(state_root, project_name, run);
+    if (record && !ciRunStatusIsActive(record->status)) continue;
     // A run that repeats a single job does not do the work of a whole workflow.
     if (!job.parent_run_id.empty() || plan.distributed) {
       const auto own = loadCiWorkflowJobs(state_root, project_name, run);

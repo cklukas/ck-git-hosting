@@ -299,7 +299,8 @@ job_form=$(form "/project/demo/ci/$third/rerun" job=after)
 press "/project/demo/ci/$third/rerun" "$job_form"
 fourth=$(landed)
 finished "$fourth" success
-[ "$(grep -l "^parent_run_id=$fourth" "$state"/ci/runs/demo/*/run.ini | wc -l | tr -d ' ')" = 1 ] || fail "more than one job ran"
+grep -l "^parent_run_id=$fourth" "$state"/ci/runs/demo/*/run.ini > "$test_root/children" || true
+[ "$(wc -l < "$test_root/children" | tr -d ' ')" = 1 ] || { ls "$state/ci/runs/demo" >&2; cat "$test_root/children" "$state/ci/runs/demo/$fourth/run.ini" "$test_root/runner.log" >&2; fail "one job was asked for, but not one ran"; }
 
 # --- A run that is under way ------------------------------------------------
 stop_runner
