@@ -28,6 +28,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <set>
+#include <sstream>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
@@ -62,12 +64,16 @@ struct StepFixture {
     std::ofstream(root / "state/ci/secret") << "secret";
     std::ofstream(root / "build/other-run/secret") << "secret";
     std::ofstream(root / "key") << "secret";
+    std::filesystem::create_directory(root / "tools");
+    std::ofstream(root / "tools/version") << "tools";
     std::filesystem::create_directory_symlink("state", root / "state-link");
     sandbox.workspace = root / "build/run";
     sandbox.private_tmp = root / "build/run.private/tmp";
     sandbox.private_var_tmp = root / "build/run.private/var-tmp";
     sandbox.caches = {{root / "cache/kept", "kept"}};
-    // The state directory only by the symbolic link that leads to it.
+    // All of this directory is shown except for the service's places in it;
+    // the state directory is known only by the symbolic link that leads to it.
+    sandbox.visible = {root};
     sandbox.hidden = {root / "build", root / "cache", root / "state-link", root / "key", root / "absent"};
   }
   ~StepFixture() { ckgit::removeCiTree(root); }
@@ -320,6 +326,7 @@ int hostileStep(const std::string& root, pid_t outside, const std::string& socke
     }
   };
   nothingVisible("from the start");
+  expect(readFile(root + "/tools/version") == "tools", "what is not hidden beside it is missing");
   const std::string own = "/mnt/hostile";
   ::mkdir(own.c_str(), 0700);
 
@@ -336,8 +343,7 @@ int hostileStep(const std::string& root, pid_t outside, const std::string& socke
       expect(::mount(cover.c_str(), own.c_str(), nullptr, MS_MOVE, nullptr) != 0, who + " moved " + cover);
       nothingVisible("after " + who + " tried to move " + cover);
     }
-    // A bind of the parent directory without the covers on it would show what
-    // is beneath them; with them it is allowed and shows the covers again.
+    // Neither a bind of the parent directory nor one of the root shows more.
     for (const unsigned long recursive : {0UL, static_cast<unsigned long>(MS_REC)}) {
       for (const std::string& source : {root, std::string("/")}) {
         if (::mount(source.c_str(), own.c_str(), nullptr, MS_BIND | recursive, nullptr) != 0) continue;
@@ -346,7 +352,6 @@ int hostileStep(const std::string& root, pid_t outside, const std::string& socke
         std::string text;
         expect(!(in >> text), who + " read the state through a bind of " + source);
         expect(entriesOf(prefix + "/build").empty(), who + " listed the build root through a bind of " + source);
-        expect(::umount2((prefix + "/state").c_str(), MNT_DETACH) != 0, who + " uncovered the state in a bind of " + source);
         ::umount2(own.c_str(), MNT_DETACH);
       }
     }
@@ -355,7 +360,7 @@ int hostileStep(const std::string& root, pid_t outside, const std::string& socke
   if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) attack("a nested namespace");
 
   // Processes outside: their roots, directories, descriptors, memory, and
-  // namespaces would all lead around the covers.
+  // namespaces would all lead around the step's own root.
   for (const auto& name : entriesOf("/proc")) {
     if (name.find_first_not_of("0123456789") != std::string::npos) continue;
     const pid_t pid = static_cast<pid_t>(std::strtol(name.c_str(), nullptr, 10));
@@ -450,6 +455,159 @@ void testHostileStep() {
   ::close(listener);
 }
 
+// The things a step can find when it goes through everything it sees. In the
+// sandbox the service's account is mapped to 0 and nobody else is, so all that
+// belongs to the service carries that number. (Installed software may belong to
+// whoever runs this test.)
+struct Found {
+  std::vector<std::string> service_owned;
+  std::vector<std::string> writable;
+  std::set<std::string> top;
+};
+
+void lookAround(const std::string& directory, dev_t own_file_system, Found& found, int depth = 0) {
+  DIR* stream = ::opendir(directory.c_str());
+  if (stream == nullptr) return;
+  std::vector<std::string> below;
+  while (const dirent* entry = ::readdir(stream)) {
+    const std::string name = entry->d_name;
+    if (name == "." || name == "..") continue;
+    const std::string path = (directory == "/" ? "" : directory) + "/" + name;
+    if (depth == 0) {
+      found.top.insert(name);
+      if (name == "mnt" || name == "tmp" || name == "run" || name == "proc" || name == "dev" || name == "sys") continue;
+    }
+    if (path == "/var/tmp") continue;
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) continue;
+    // The sandbox's own root, on a file system of its own, is the step's.
+    const bool software = !path.starts_with("/etc") && !path.starts_with("/var");
+    if (info.st_uid == 0 && info.st_dev != own_file_system && !software) found.service_owned.push_back(path);
+    if (!S_ISLNK(info.st_mode) && ::access(path.c_str(), W_OK) == 0) found.writable.push_back(path);
+    if (S_ISDIR(info.st_mode)) below.push_back(path);
+  }
+  ::closedir(stream);
+  for (const auto& path : below) lookAround(path, own_file_system, found, depth + 1);
+}
+
+int curiousStep() {
+  Found found;
+  struct stat root {};
+  ::stat("/", &root);
+  lookAround("/", root.st_dev, found);
+  for (const auto& path : found.service_owned) std::cout << "SERVICE " << path << "\n";
+  for (const auto& path : found.writable) std::cout << "WRITABLE " << path << "\n";
+  std::cout << "TOP";
+  for (const auto& name : found.top) std::cout << " " << name;
+  std::cout << "\n";
+  return 0;
+}
+
+// A step that looks at everything it can reach finds the host's software, and
+// nothing that belongs to the service: not by a name the sandbox was told, and
+// not what nobody told it about. It finds nothing it could change either.
+void testCuriousStep() {
+  StepFixture fixture;
+  std::filesystem::copy_file(std::filesystem::canonical("/proc/self/exe"), fixture.root / "build/run/probe");
+  auto sandbox = fixture.sandbox;
+  sandbox.visible.clear();
+  for (Mode mode : modes(fixture)) {
+    if (!mode.sandboxed) continue;
+    auto command = commandIn(fixture, mode, "");
+    command.sandbox = sandbox;
+    command.timeout_seconds = 300;
+    command.argv = {"/mnt/probe", "--ci-curious-step"};
+    const Ran ran = run(command);
+    require(ran.outcome.exit_code == 0 && ran.output.starts_with("TOP "),
+            "a step finds nothing of the service's and nothing to change " + mode.name + ": " + ran.outcome.spawn_detail +
+                ran.output.substr(0, 4000));
+    std::istringstream top(ran.output.substr(4));
+    for (std::string name; top >> name;) {
+      for (const char* data : {"home", "root", "srv", "media", "boot", "lost+found"}) {
+        require(name != data, "a step sees /" + name + " " + mode.name);
+      }
+      require(name != std::next(fixture.root.begin())->string(), "a step sees where the service lives " + mode.name);
+    }
+  }
+}
+
+// The service makes something while a step runs, at a place that did not exist
+// when it started (a backup disk's first use, a key), and replaces a file.
+void testHiddenPathMadeLater() {
+  StepFixture fixture;
+  const auto& root = fixture.root;
+  std::filesystem::create_directories(root / "srv/disk");
+  std::ofstream(root / "srv/note") << "shown";
+  std::filesystem::create_directory_symlink(root / "srv/disk/not-yet", root / "backup-link");
+  auto sandbox = fixture.sandbox;
+  sandbox.hidden.insert(sandbox.hidden.end(), {root / "srv/disk/backups/copy", root / "backup-link/deep"});
+  for (Mode mode : modes(fixture)) {
+    if (!mode.sandboxed) continue;
+    auto command = commandIn(fixture, mode,
+                             "cat $ROOT/srv/note; : >/mnt/src/ready\n"
+                             "n=0; while [ ! -e /mnt/src/made ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done\n"
+                             "for made in absent key srv/disk/backups srv/disk/backups/copy/secret srv/disk/not-yet backup-link/deep; do\n"
+                             "  if [ -e $ROOT/$made ] || cat $ROOT/$made 2>/dev/null; then echo \"sees $made\"; fi\n"
+                             "done\n");
+    command.sandbox = sandbox;
+    ckgit::CiStepHooks hooks;
+    bool made = false;
+    hooks.tick = [&] {
+      if (made || !std::filesystem::exists(root / "build/run/src/ready")) return;
+      made = true;
+      std::filesystem::create_directories(root / "srv/disk/backups/copy");
+      std::filesystem::create_directories(root / "srv/disk/not-yet/deep");
+      std::ofstream(root / "srv/disk/backups/copy/secret") << "secret";
+      std::ofstream(root / "absent") << "secret";
+      std::ofstream(root / "key.new") << "new secret";
+      std::filesystem::rename(root / "key.new", root / "key");
+      std::ofstream(root / "build/run/src/made") << "yes";
+    };
+    const Ran ran = run(command, hooks);
+    require(made && ran.outcome.exit_code == 0 && ran.output == "shown",
+            "what the service makes while a step runs stays hidden " + mode.name + ": " + ran.outcome.spawn_detail + ran.output);
+    for (const char* path : {"absent", "srv/disk/backups", "srv/disk/not-yet", "build/run/src/ready", "build/run/src/made"}) {
+      std::filesystem::remove_all(root / path);
+    }
+  }
+}
+
+// A directory named to be seen is seen, also below a hidden one and by way of a
+// symbolic link, and what is hidden in it is not.
+void testVisiblePaths() {
+  StepFixture fixture;
+  const auto& root = fixture.root;
+  std::filesystem::create_directories(root / "home/tools/bin");
+  std::filesystem::create_directories(root / "home/.ssh");
+  std::filesystem::create_directories(root / "disk/sdk/private");
+  std::ofstream(root / "home/tools/bin/tool") << "tool";
+  std::ofstream(root / "home/.ssh/key") << "secret";
+  std::ofstream(root / "disk/sdk/version") << "sdk";
+  std::ofstream(root / "disk/sdk/private/key") << "secret";
+  std::ofstream(root / "disk/other") << "other";
+  std::filesystem::create_directory_symlink("disk/sdk", root / "sdk");
+  auto sandbox = fixture.sandbox;
+  sandbox.visible = {root / "home/tools", root / "sdk", root / "nowhere"};
+  sandbox.hidden = {root / "home", root / "disk/sdk/private"};
+  for (Mode mode : modes(fixture)) {
+    if (!mode.sandboxed) continue;
+    auto command = commandIn(fixture, mode,
+                             "cat $ROOT/home/tools/bin/tool $ROOT/sdk/version; echo\n"
+                             "ls $ROOT $ROOT/home $ROOT/disk $ROOT/disk/sdk | sort -u | tr '\\n' ' '\n"
+                             "for d in $ROOT $ROOT/home $ROOT/home/tools $ROOT/sdk /usr /etc /var/lib /; do\n"
+                             "  if ( : >$d/planted ) 2>/dev/null; then echo \"wrote $d\"; fi\n"
+                             "done\n");
+    command.sandbox = sandbox;
+    const Ran ran = run(command);
+    std::string listed = ran.output;
+    for (std::string at; (at = root.string()).size() != 0 && listed.find(at) != std::string::npos;) listed.erase(listed.find(at), at.size());
+    require(ran.outcome.exit_code == 0 && listed.starts_with("toolsdk\n") && listed.find("other") == std::string::npos &&
+                listed.find("private") == std::string::npos && listed.find("ssh") == std::string::npos &&
+                listed.find("state") == std::string::npos && listed.find("wrote") == std::string::npos,
+            "named directories, and only they, are shown " + mode.name + ": " + ran.outcome.spawn_detail + ran.output);
+  }
+}
+
 // What the sandbox must still let a step do.
 void testSandboxedStepStillWorks() {
   const StepFixture fixture;
@@ -527,6 +685,7 @@ void testStepThatEndsItsSupervisor() {
 
 int runCiHostileStep(int argc, char** argv) {
 #if defined(__linux__)
+  if (argc == 2) return curiousStep();
   if (argc != 7) return 2;
   return hostileStep(argv[2], static_cast<pid_t>(std::strtol(argv[3], nullptr, 10)), argv[4], std::string(argv[5]) == "1",
                      std::string(argv[6]) == "1");
@@ -543,6 +702,9 @@ void testCiStep() {
   testRemoveCiTree();
 #if defined(__linux__)
   testSandboxedStepStillWorks();
+  testCuriousStep();
+  testHiddenPathMadeLater();
+  testVisiblePaths();
   testHostileStep();
   testStepThatEndsItsSupervisor();
 #endif

@@ -597,6 +597,35 @@ void testServerConfig() {
       try { ckgit::loadServerConfig(labels_path); } catch (const std::exception&) { rejected = true; }
       expect(rejected, "ci_runner_labels rejects " + bad);
     }
+    // ci_host_paths: what build steps may read besides the installed software.
+    const auto shared_path = directory / "shared.ini";
+    const auto loadShared = [&](const std::string& lines) {
+      {
+        std::ofstream f(shared_path);
+        f << "schema_version=1\nrepo_root=/srv/repos\ncontrol_socket=/run/control.sock\nstate_root=/data/state\n" << lines;
+      }
+      return ckgit::loadServerConfig(shared_path);
+    };
+    const auto shared = loadShared("ci_host_paths=/srv/sdk/,/home/tools,/data\n");
+    expect(shared.ci_host_paths == std::vector<std::filesystem::path>{"/srv/sdk", "/home/tools", "/data"} &&
+               ckgit::renderServerConfig(shared).find("ci_host_paths=/srv/sdk,/home/tools,/data\n") != std::string::npos,
+           "ci_host_paths round-trips");
+    for (const std::string bad : {"", "/", "tools", "/srv/../root", "/srv/sdk,", "/srv//sdk", "/tmp/x", "/run", "/proc/self", "/mnt/a", "/dev",
+                                  "/srv/repos", "/srv/repos/demo.git", "/data/state/secrets"}) {
+      bool rejected = false;
+      try { loadShared("ci_host_paths=" + bad + "\n"); } catch (const std::exception&) { rejected = true; }
+      expect(rejected, "ci_host_paths rejects '" + bad + "'");
+    }
+    // Every path the file names is one no build step may see.
+    const auto places = loadShared(
+        "hook_directory=/usr/lib/hooks\nci_build_root=/data/build\nci_cache_root=/data/cache\npages_root=/data/pages\n"
+        "backup_root=/backup/nightly\nbackup_copy_to=/backup/second\nbackup_copy_key=/etc/keys/backup\n");
+    expect(places.paths == std::vector<std::filesystem::path>{"/srv/repos", "/run/control.sock", "/data/state", "/usr/lib/hooks",
+                                                              "/data/build", "/data/cache", "/data/pages", "/backup/nightly",
+                                                              "/backup/second", "/etc/keys/backup"},
+           "the configuration remembers every place of the server");
+    expect(loadShared("backup_root=/backup/nightly\nbackup_copy_to=backup@nas:/volume/ckgit\n").paths.back() == "/backup/nightly",
+           "a directory on another machine is no place of this one");
     for (const auto* target : {"ckgit@rpi4", "git_user@git-server", "git.user@git.example.test", "ckgit@192.0.2.1"}) {
       expect(ckgit::isValidSshCloneTarget(target), "safe SSH aliases, DNS names, and IPv4 targets are accepted");
     }
@@ -1312,7 +1341,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "--loopback-probe") {
     return runLoopbackProbe();
   }
-  if (argc > 1 && std::string(argv[1]) == "--ci-hostile-step") return runCiHostileStep(argc, argv);
+  if (argc > 1 && (std::string(argv[1]) == "--ci-hostile-step" || std::string(argv[1]) == "--ci-curious-step")) return runCiHostileStep(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "--ci-step-only") {
     try { testCiStep(); testCiSchedule(); testCiJobPolicy(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

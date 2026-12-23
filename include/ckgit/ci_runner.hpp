@@ -71,9 +71,12 @@ struct CiRunnerOptions {
   // that names what is missing. The serving daemon sets it unless
   // ci_allow_degraded accepts such runs.
   bool require_sandbox = false;
-  // More host paths a step must never see, besides the state root, Pages, the
-  // repositories and the build and cache roots (the daemon's control socket).
+  // More places of the service a step must never see, besides the account's
+  // home, the state root, Pages, the repositories and the build and cache
+  // roots: whatever else the configuration names.
   std::vector<std::filesystem::path> hidden_paths;
+  // Directories of the host a step may read besides its installed software.
+  std::vector<std::filesystem::path> visible_paths;
 
   // Extra environment exported to every step, as KEY=VALUE. Used to expose the
   // sibling checkouts (e.g. CWORKS_CKVISION_DIR) a suite build needs. Values
@@ -293,10 +296,11 @@ struct CiExecutionOptions {
   std::size_t artifact_max_bytes = static_cast<std::size_t>(256) << 20;
   std::filesystem::path cache_root;
   std::vector<std::string> extra_env;
-  // Absolute paths of the service tree a step must never see (masked with an
-  // empty tmpfs inside its mount namespace); the build root and the cache root
-  // are always added.
+  // The service's places on this host, which a step must never see; the
+  // account's home, the build root and the cache root are always added. See
+  // CiStepSandbox.
   std::vector<std::filesystem::path> hidden_paths;
+  std::vector<std::filesystem::path> visible_paths;  // see CiRunnerOptions
 };
 
 // Executes a prepared job: checkout, sisters, caches, steps in the sandbox,

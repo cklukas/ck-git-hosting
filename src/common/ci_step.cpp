@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iterator>
 #include <net/if.h>
+#include <sstream>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -153,13 +154,14 @@ enum StartStage : int {
   kStageNamespaces,
   kStageIdMap,
   kStagePrivateMounts,
+  kStageHost,
+  kStageReadOnly,
   kStageWorkspace,
   kStageCache,
   kStagePrivateDirectory,
   kStageRuntimeDirectory,
   kStageDevices,
-  kStageControlGroups,
-  kStageCover,
+  kStageRoot,
   kStagePidInit,
   kStageProc,
   kStageStepNamespaces,
@@ -179,8 +181,9 @@ const char* stageName(int stage) {
     case kStagePrivateDirectory: return "binding the job's temporary directories";
     case kStageRuntimeDirectory: return "replacing /run";
     case kStageDevices: return "giving the step its own terminals and shared memory";
-    case kStageControlGroups: return "making the control groups read-only";
-    case kStageCover: return "masking the service tree";
+    case kStageHost: return "showing the host's software";
+    case kStageReadOnly: return "making the host read-only";
+    case kStageRoot: return "entering the step's root directory";
     case kStagePidInit: return "starting the PID namespace's first process";
     case kStageProc: return "mounting the step's /proc";
     case kStageStepNamespaces: return "creating the step namespaces";
@@ -311,53 +314,173 @@ bool isWithin(const std::filesystem::path& path, const std::filesystem::path& ro
   return true;
 }
 
-// Binds the directory behind an O_PATH descriptor. Going through the
-// descriptor keeps a source usable after an earlier mount covered its path.
-bool bindDescriptor(const Descriptor& source, const char* target) {
+// Binds the directory behind an O_PATH descriptor, which leads to it whatever
+// has been mounted over its path since.
+bool bindDescriptor(const Descriptor& source, const std::string& target) {
   const std::string path = "/proc/self/fd/" + std::to_string(source.get());
-  return ::mount(path.c_str(), target, nullptr, MS_BIND | MS_REC, nullptr) == 0;
+  return ::mount(path.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) == 0;
 }
 
-// Replaces /run with an empty one. The host's holds the sockets through which
-// the account's other processes can be asked to act outside the sandbox: the
-// user and system D-Bus, the systemd user manager, container engines, the
-// ck-git control socket. Kept are its top-level symbolic links (they carry no
-// access of their own, and some distributions keep their tool paths there) and
-// the resolver configuration, when /etc/resolv.conf points into it.
-bool replaceRuntimeDirectory(const std::filesystem::path& run) {
-  std::vector<std::pair<std::string, std::string>> links;
-  std::error_code error;
-  for (std::filesystem::directory_iterator entry(run, error), end; !error && entry != end; entry.increment(error)) {
-    std::error_code link_error;
-    if (!entry->is_symlink(link_error)) continue;
-    const auto target = std::filesystem::read_symlink(entry->path(), link_error);
-    if (!link_error) links.emplace_back(entry->path().string(), target.string());
-  }
-  const auto resolver = std::filesystem::canonical("/etc/resolv.conf", error);
-  std::string resolver_text;
-  const bool keep_resolver = !error && isWithin(resolver, run);
-  if (keep_resolver) {
-    std::ifstream in(resolver, std::ios::binary);
-    resolver_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  }
-  if (::mount("tmpfs", run.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
-  for (const auto& [name, target] : links) static_cast<void>(::symlink(target.c_str(), name.c_str()));
-  const std::string lock = (run / "lock").string();
-  if (::mkdir(lock.c_str(), 01777) == 0) ::chmod(lock.c_str(), 01777);
-  if (keep_resolver) {
-    std::filesystem::create_directories(resolver.parent_path(), error);
-    std::ofstream(resolver, std::ios::binary) << resolver_text;
-  }
-  return true;
+// The host's installed software, with the configuration and the data it reads.
+// These are the parts of the host a step sees; a program works wherever its
+// package put it. Everything else -- home directories, /srv, /media, logs,
+// backups, whatever other directories there are at the top -- a step sees only
+// when CiStepSandbox::visible names it.
+constexpr const char* kHostSoftware[] = {"/bin", "/sbin", "/usr", "/lib", "/lib32", "/lib64", "/libo32", "/libx32",
+                                         "/etc", "/opt", "/nix", "/gnu", "/snap", "/var/cache", "/var/lib", "/sys"};
+// What the machine configures and keeps for its programs is root's. An entry
+// here that is the runner's own account's belongs to the service.
+constexpr const char* kHostData[] = {"/etc", "/var/cache", "/var/lib"};
+// Directories the sandbox makes itself; the host's are never shown.
+constexpr const char* kOwnDirectories[] = {kCiSandboxRoot, "/tmp", "/var/tmp", "/run", "/proc", "/dev"};
+
+bool isOwnDirectory(const std::filesystem::path& path) {
+  return std::any_of(std::begin(kOwnDirectories), std::end(kOwnDirectories),
+                     [&path](const char* own) { return isWithin(path, own); });
 }
 
-// The account may own part of the control group tree (a systemd user session
-// does), where one write moves or kills processes outside the step. Steps only
-// ever need to read it, for the limits they run under.
-bool protectControlGroups() {
-  constexpr const char* kTree = "/sys/fs/cgroup";
-  struct statvfs info {};
-  if (!isDirectory(kTree) || ::statvfs(kTree, &info) != 0) return true;
+// Where a path of the host really is: symbolic links followed as far as there
+// is something, the rest as it is written, for what may be made there later.
+// The links on the way are added to `links`.
+std::filesystem::path resolvePath(const std::filesystem::path& path, std::vector<std::filesystem::path>* links = nullptr) {
+  std::filesystem::path real = "/";
+  std::vector<std::filesystem::path> rest(path.begin(), path.end());
+  std::reverse(rest.begin(), rest.end());
+  for (int followed = 0; !rest.empty();) {
+    const auto part = rest.back();
+    rest.pop_back();
+    if (part.empty() || part == "/" || part == ".") continue;
+    if (part == "..") {
+      real = real.parent_path();
+      continue;
+    }
+    std::error_code error;
+    const auto target = std::filesystem::read_symlink(real / part, error);
+    if (error || ++followed > 40) {
+      real /= part;
+      continue;
+    }
+    if (links != nullptr) links->push_back(real / part);
+    if (target.is_absolute()) real = "/";
+    const std::vector<std::filesystem::path> parts(target.begin(), target.end());
+    rest.insert(rest.end(), parts.rbegin(), parts.rend());
+  }
+  return real;
+}
+
+// Builds what a step sees of the host at `root`, an empty file system of the
+// sandbox's own: what is to be visible is bound into it, and a directory with
+// something hidden in it is made anew, with everything else it holds. The
+// hidden is thus not covered but absent, and there is nothing underneath. A
+// path that does not exist yet stays absent as well when the service makes it
+// while the step runs, because the directory it would appear in is not the
+// host's.
+class HostView {
+ public:
+  HostView(std::string root, const CiStepSandbox& sandbox, bool own_uid, bool own_gid) : root_(std::move(root)) {
+    for (const char* path : kOwnDirectories) hidden_.insert(resolvePath(path).string());
+    for (const char* path : kOwnDirectories) hidden_.insert(path);
+    for (const auto& path : sandbox.hidden) {
+      if (!path.empty()) hidden_.insert(resolvePath(path).string());
+    }
+    for (const char* data : kHostData) {
+      std::error_code error;
+      const auto directory = resolvePath(data);
+      for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+        struct stat info {};
+        if (::lstat(entry->path().c_str(), &info) != 0) continue;
+        // In the namespace the account is mapped to 0, and nobody else is.
+        if ((own_uid && info.st_uid == 0) || (own_gid && info.st_gid == 0)) hidden_.insert(entry->path().string());
+      }
+    }
+    for (const char* path : kHostSoftware) visible_.insert(resolvePath(path, &links_));
+    for (const auto& path : sandbox.visible) visible_.insert(resolvePath(path, &links_));
+    // The old names of directories below /run, but not a real one there, which
+    // holds the same sockets.
+    for (const char* path : {"/var/run", "/var/lock"}) {
+      std::error_code error;
+      if (std::filesystem::is_symlink(path, error)) links_.emplace_back(path);
+    }
+  }
+
+  // False, with errno, when something that must be there could not be shown.
+  bool build() {
+    for (const auto& path : visible_) {  // a directory before everything in it
+      struct stat info {};
+      if (hidden_.count(path.string()) != 0 || isOwnDirectory(path) || ::stat(path.c_str(), &info) != 0 || contains(path)) continue;
+      if (!makeDirectory(path.parent_path()) || !show(path)) return false;
+    }
+    for (const auto& link : links_) {
+      if (!contains(link) && (!makeDirectory(link.parent_path()) || !show(link))) return false;
+    }
+    for (const char* path : kOwnDirectories) {
+      if (!makeDirectory(path)) return false;
+    }
+    return true;
+  }
+
+  bool contains(const std::filesystem::path& path) const {
+    struct stat info {};
+    return ::lstat((root_ + path.string()).c_str(), &info) == 0;
+  }
+
+  // Only ever makes one in the sandbox's own file system: a directory of the
+  // host that is shown whole has everything it has there.
+  bool makeDirectory(const std::filesystem::path& path) const {
+    std::string made = root_;
+    for (const auto& part : path.relative_path()) {
+      made += "/" + part.string();
+      if (::mkdir(made.c_str(), 0755) == 0) ::chmod(made.c_str(), 0755);
+      else if (errno != EEXIST) return false;
+    }
+    return true;
+  }
+
+ private:
+  bool show(const std::filesystem::path& path) const {
+    const std::string target = root_ + path.string();
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) return false;
+    if (S_ISLNK(info.st_mode)) {
+      std::error_code error;
+      const auto leads = std::filesystem::read_symlink(path, error);
+      return !error && ::symlink(leads.c_str(), target.c_str()) == 0;
+    }
+    if (S_ISREG(info.st_mode)) {
+      return Descriptor(::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) && bind(path, target);
+    }
+    if (!S_ISDIR(info.st_mode)) return true;  // sockets and devices are no software
+    if (!makeDirectory(path)) return false;
+    if (!hidesWithin(path)) return bind(path, target);
+    std::error_code error;
+    for (std::filesystem::directory_iterator entry(path, error), end; !error && entry != end; entry.increment(error)) {
+      if (hidden_.count(entry->path().string()) != 0 || show(entry->path())) continue;
+      // Replaced or removed since it was listed, or out of the account's reach.
+      static_cast<void>(::remove((root_ + entry->path().string()).c_str()));
+    }
+    return true;
+  }
+
+  static bool bind(const std::filesystem::path& path, const std::string& target) {
+    return ::mount(path.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) == 0;
+  }
+
+  bool hidesWithin(const std::filesystem::path& directory) const {
+    const std::string prefix = directory == "/" ? "/" : directory.string() + "/";
+    const auto next = hidden_.lower_bound(prefix);
+    return next != hidden_.end() && next->compare(0, prefix.size(), prefix) == 0;
+  }
+
+  std::string root_;
+  std::set<std::string> hidden_;
+  std::set<std::filesystem::path> visible_;
+  std::vector<std::filesystem::path> links_;
+};
+
+// Makes every mount at and below `root` read-only: whatever the account may
+// write on the host -- a control group, a tool's directory, a configuration
+// another program reads later -- a step only reads.
+bool makeReadOnly(const std::string& root) {
 #if defined(SYS_mount_setattr)
   struct {
     std::uint64_t attr_set;
@@ -365,55 +488,80 @@ bool protectControlGroups() {
     std::uint64_t propagation;
     std::uint64_t userns_fd;
   } attributes{0x1 /* MOUNT_ATTR_RDONLY */, 0, 0, 0};
-  if (::syscall(SYS_mount_setattr, AT_FDCWD, kTree, 0x8000U /* AT_RECURSIVE */, &attributes, sizeof(attributes)) == 0) {
+  if (::syscall(SYS_mount_setattr, AT_FDCWD, root.c_str(), 0x8000U /* AT_RECURSIVE */, &attributes, sizeof(attributes)) == 0) {
     return true;
   }
 #endif
-  if ((info.f_flag & ST_RDONLY) != 0) return true;
-  unsigned long keep = 0;
-  if ((info.f_flag & ST_NOSUID) != 0) keep |= MS_NOSUID;
-  if ((info.f_flag & ST_NODEV) != 0) keep |= MS_NODEV;
-  if ((info.f_flag & ST_NOEXEC) != 0) keep |= MS_NOEXEC;
-  if ((info.f_flag & ST_NOATIME) != 0) keep |= MS_NOATIME;
-  if ((info.f_flag & ST_NODIRATIME) != 0) keep |= MS_NODIRATIME;
-  if ((info.f_flag & ST_RELATIME) != 0) keep |= MS_RELATIME;
-  return ::mount(kTree, kTree, nullptr, MS_BIND, nullptr) == 0 &&
-         ::mount(nullptr, kTree, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY | keep, nullptr) == 0;
+  // Before Linux 5.12 one by one, each with the options it has.
+  std::ifstream mounts("/proc/self/mountinfo");
+  for (std::string line; std::getline(mounts, line);) {
+    std::istringstream fields(line);
+    std::string skipped, escaped, options;
+    fields >> skipped >> skipped >> skipped >> skipped >> escaped >> options;
+    std::string point;  // white space and backslashes are written as \ooo
+    for (std::size_t at = 0; at < escaped.size(); ++at) {
+      if (escaped[at] == '\\' && at + 3 < escaped.size()) {
+        point.push_back(static_cast<char>((escaped[at + 1] - '0') * 64 + (escaped[at + 2] - '0') * 8 + (escaped[at + 3] - '0')));
+        at += 3;
+      } else {
+        point.push_back(escaped[at]);
+      }
+    }
+    if (point != root && point.compare(0, root.size() + 1, root + "/") != 0) continue;
+    unsigned long keep = 0;
+    std::istringstream names(options);
+    for (std::string name; std::getline(names, name, ',');) {
+      if (name == "nosuid") keep |= MS_NOSUID;
+      else if (name == "nodev") keep |= MS_NODEV;
+      else if (name == "noexec") keep |= MS_NOEXEC;
+      else if (name == "noatime") keep |= MS_NOATIME;
+      else if (name == "nodiratime") keep |= MS_NODIRATIME;
+      else if (name == "relatime") keep |= MS_RELATIME;
+    }
+    if (::mount(nullptr, point.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY | keep, nullptr) != 0 &&
+        errno != EACCES && errno != ENOENT) {  // a mount the account cannot reach the step cannot reach either
+      return false;
+    }
+  }
+  return mounts.eof();
 }
 
-// The hidden paths as they really are, without those another cover or a
-// replaced directory already hides. Resolving matters: covering a symbolic link
-// would leave its target readable under its own name.
-int resolveHidden(const std::vector<std::filesystem::path>& hidden, const std::vector<std::filesystem::path>& replaced,
-                  std::vector<std::filesystem::path>& covers) {
-  std::vector<std::filesystem::path> real;
-  for (const auto& path : hidden) {
-    if (path.empty()) continue;
-    std::error_code error;
-    const auto resolved = std::filesystem::canonical(path, error);
-    if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory) continue;
-    // Out of reach here is out of the step's reach: it has the same identity.
-    if (error == std::errc::permission_denied) continue;
-    if (error) return error.value();
-    if (resolved == "/") return EINVAL;
-    real.push_back(resolved);
+// The step's own /run, empty at first. The host's holds the sockets through
+// which the account's other processes can be asked to act outside the sandbox:
+// the user and system D-Bus, the systemd user manager, container engines, the
+// ck-git control socket. Kept are its top-level symbolic links (they carry no
+// access of their own, and some distributions keep their tool paths there) and
+// the resolver configuration, when /etc/resolv.conf points into it.
+bool makeRuntimeDirectory(const std::string& root, const std::filesystem::path& resolver, const std::string& resolver_text) {
+  std::vector<std::pair<std::string, std::string>> links;
+  std::error_code error;
+  for (std::filesystem::directory_iterator entry("/run", error), end; !error && entry != end; entry.increment(error)) {
+    std::error_code link_error;
+    if (!entry->is_symlink(link_error)) continue;
+    const auto target = std::filesystem::read_symlink(entry->path(), link_error);
+    if (!link_error) links.emplace_back(entry->path().filename().string(), target.string());
   }
-  std::sort(real.begin(), real.end());  // a directory before everything beneath it
-  for (const auto& path : real) {
-    const auto hides = [&path](const std::filesystem::path& root) { return isWithin(path, root); };
-    if (std::any_of(replaced.begin(), replaced.end(), hides) || std::any_of(covers.begin(), covers.end(), hides)) continue;
-    covers.push_back(path);
+  const std::string run = root + "/run";
+  if (::mount("tmpfs", run.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
+  for (const auto& [name, target] : links) static_cast<void>(::symlink(target.c_str(), (run + "/" + name).c_str()));
+  const std::string lock = run + "/lock";
+  if (::mkdir(lock.c_str(), 01777) == 0) ::chmod(lock.c_str(), 01777);
+  if (isWithin(resolver, "/run")) {
+    const std::filesystem::path copy = root + resolver.string();
+    std::filesystem::create_directories(copy.parent_path(), error);
+    std::ofstream(copy, std::ios::binary) << resolver_text;
   }
-  return 0;
+  return true;
 }
 
 // Arranges the whole mount tree the step will see, in the supervisor's own
-// mount namespace. Returns the stage that failed (errno set) or kStageNone.
-int arrangeMounts(const CiStepSandbox& sandbox) {
+// mount namespace, and makes it the root directory. `uid` and `gid` are the
+// account's outside. Returns the stage that failed (errno set) or kStageNone.
+int arrangeMounts(const CiStepSandbox& sandbox, uid_t uid, gid_t gid) {
   // Keep our mount changes from propagating back to the host namespace.
   if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return kStagePrivateMounts;
 
-  // Open every source before the first mount can cover it.
+  // Open the job's directories before the first mount can cover them.
   constexpr int kSourceFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
   Descriptor workspace, private_tmp, private_var_tmp;
   if (!sandbox.workspace.empty()) {
@@ -431,68 +579,75 @@ int arrangeMounts(const CiStepSandbox& sandbox) {
     if (!cache) return kStageCache;
     caches.emplace_back(std::move(cache), name);
   }
-
-  std::error_code error;
-  std::vector<std::filesystem::path> replaced;
-  const auto runtime = std::filesystem::canonical("/run", error);
-  const bool replace_runtime = !error;
-  if (workspace) replaced.emplace_back(kCiSandboxRoot);
-  if (replace_runtime) replaced.push_back(runtime);
-  if (private_tmp) {
-    for (const char* directory : {"/tmp", "/var/tmp"}) {
-      const auto real = std::filesystem::canonical(directory, error);
-      if (!error) replaced.push_back(real);
-    }
-  }
-  std::vector<std::filesystem::path> hidden = sandbox.hidden;
-  // An old layout with a real /var/run directory keeps the same sockets there,
-  // and message queues outlive the step that made them.
-  hidden.emplace_back("/var/run");
-  hidden.emplace_back("/dev/mqueue");
-  std::vector<std::filesystem::path> covers;
-  if (const int failed = resolveHidden(hidden, replaced, covers); failed != 0) {
-    errno = failed;
-    return kStageCover;
+  // The name servers are the host's business to say and the step's to know,
+  // wherever /etc/resolv.conf leads.
+  const auto resolver = resolvePath("/etc/resolv.conf");
+  std::string resolver_text;
+  if (std::ifstream in(resolver, std::ios::binary); in) {
+    resolver_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
 
+  // The new root is put together at a directory every host has. What is there
+  // on the host is not shown anyway: a step finds its workspace there.
+  const std::string root = kCiSandboxRoot;
+  if (::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=4m") != 0) return kStageHost;
+  HostView view(root, sandbox, uid != 0, gid != 0);
+  if (!view.build()) return kStageHost;
+  if (!resolver_text.empty() && !isOwnDirectory(resolver) && !view.contains(resolver)) {
+    if (!view.makeDirectory(resolver.parent_path())) return kStageHost;
+    std::ofstream(root + resolver.string(), std::ios::binary) << resolver_text;
+  }
+  if (!makeReadOnly(root)) return kStageReadOnly;
+
+  // From here on what a step may write, and what is its own.
   if (workspace) {
-    if (!bindDescriptor(workspace, kCiSandboxRoot)) return kStageWorkspace;
+    const std::string target = root + kCiSandboxRoot;
+    if (!bindDescriptor(workspace, target)) return kStageWorkspace;
     if (!caches.empty()) {
       // The mount points live on a tmpfs of their own rather than in the
       // workspace, which an earlier step could have rearranged.
-      const std::string root = std::string(kCiSandboxRoot) + "/.cache";
-      if (::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") != 0) return kStageCache;
+      const std::string shelf = target + "/.cache";
+      if (::mount("tmpfs", shelf.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") != 0) return kStageCache;
       for (const auto& [source, name] : caches) {
-        const std::string target = root + "/" + name;
-        if (::mkdir(target.c_str(), 0755) != 0 || !bindDescriptor(source, target.c_str())) return kStageCache;
+        const std::string place = shelf + "/" + name;
+        if (::mkdir(place.c_str(), 0755) != 0 || !bindDescriptor(source, place)) return kStageCache;
       }
     }
   }
-  if (private_tmp) {
-    if (::access("/tmp", F_OK) == 0 && !bindDescriptor(private_tmp, "/tmp")) return kStagePrivateDirectory;
-    if (::access("/var/tmp", F_OK) == 0 && !bindDescriptor(private_var_tmp, "/var/tmp")) return kStagePrivateDirectory;
+  for (const auto& [source, name] : {std::pair<const Descriptor&, const char*>{private_tmp, "/tmp"},
+                                     std::pair<const Descriptor&, const char*>{private_var_tmp, "/var/tmp"}}) {
+    const std::string target = root + name;
+    if (source ? !bindDescriptor(source, target)
+               : ::mount("tmpfs", target.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
+      return kStagePrivateDirectory;
+    }
   }
-  if (replace_runtime && !replaceRuntimeDirectory(runtime)) return kStageRuntimeDirectory;
+  if (!makeRuntimeDirectory(root, resolver, resolver_text)) return kStageRuntimeDirectory;
+  for (const char* directory : {"/proc", "/dev"}) {
+    if (::mount(directory, (root + directory).c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) return kStageDevices;
+  }
   // The host's terminals and shared-memory objects of this account are not the
-  // step's business either.
-  if (isDirectory("/dev/pts") &&
-      ::mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") != 0) {
+  // step's business, and message queues outlive the step that made them.
+  if (isDirectory("/dev/pts") && ::mount("devpts", (root + "/dev/pts").c_str(), "devpts", MS_NOSUID | MS_NOEXEC,
+                                         "newinstance,ptmxmode=0666,mode=0620") != 0) {
     return kStageDevices;
   }
   if (isDirectory("/dev/shm") &&
-      ::mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
+      ::mount("tmpfs", (root + "/dev/shm").c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0) {
     return kStageDevices;
   }
-  if (!protectControlGroups()) return kStageControlGroups;
-  for (const auto& path : covers) {
-    struct stat info {};
-    if (::lstat(path.c_str(), &info) != 0) return kStageCover;
-    const bool covered =
-        S_ISDIR(info.st_mode)
-            ? ::mount("tmpfs", path.c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY,
-                      "mode=0700,size=65536") == 0
-            : ::mount("/dev/null", path.c_str(), nullptr, MS_BIND, nullptr) == 0;
-    if (!covered) return kStageCover;
+  if (isDirectory("/dev/mqueue") &&
+      ::mount("tmpfs", (root + "/dev/mqueue").c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY,
+              "mode=0700,size=64k") != 0) {
+    return kStageDevices;
+  }
+
+  // The new root takes the place of the host's, which is then gone from this
+  // namespace: with "." for both, the old one lies on top of the new one until
+  // it is detached (pivot_root(2)).
+  if (::chdir(root.c_str()) != 0 || ::syscall(SYS_pivot_root, ".", ".") != 0 || ::umount2(".", MNT_DETACH) != 0 ||
+      ::chdir("/") != 0) {
+    return kStageRoot;
   }
   return kStageNone;
 }
@@ -550,12 +705,18 @@ int enterStepNamespaces(bool allow_network, bool& loopback) {
 [[noreturn]] void verifySandbox(const CiStepSandbox& sandbox, bool pid_namespace) {
   if (::getuid() != 0) ::_exit(2);
   if (!sandbox.workspace.empty() && ::access(kCiSandboxRoot, R_OK | W_OK | X_OK) != 0) ::_exit(3);
+  struct stat root {};
+  struct statvfs options {};
+  if (::stat("/", &root) != 0 || ::statvfs("/", &options) != 0 || (options.f_flag & ST_RDONLY) == 0) ::_exit(4);
   for (const auto& path : sandbox.hidden) {
+    // Absent, or a directory made only for something `visible` names in it.
     struct stat info {};
-    if (path.empty() || ::stat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) continue;
-    std::error_code error;
-    if (!std::filesystem::is_empty(path, error) || error) ::_exit(4);
-    if (::umount2(path.c_str(), MNT_DETACH) == 0) ::_exit(5);  // the cover must be locked
+    const auto real = resolvePath(path);
+    if (path.empty() || isOwnDirectory(real) || ::stat(real.c_str(), &info) != 0) continue;
+    if (!S_ISDIR(info.st_mode) || info.st_dev != root.st_dev) ::_exit(4);
+  }
+  for (const char* path : kHostSoftware) {
+    if (::statvfs(path, &options) == 0 && (options.f_flag & ST_RDONLY) == 0) ::_exit(4);
   }
   if (::umount2("/run", MNT_DETACH) == 0) ::_exit(5);
   if (pid_namespace) {
@@ -732,7 +893,7 @@ class Supervisor {
       failStart(report_fd, kStageNamespaces, errno);
     }
     if (!mapRoot(uid, gid)) failStart(report_fd, kStageIdMap, errno);
-    if (const int stage = arrangeMounts(*command.sandbox); stage != kStageNone) failStart(report_fd, stage, errno);
+    if (const int stage = arrangeMounts(*command.sandbox, uid, gid); stage != kStageNone) failStart(report_fd, stage, errno);
   }
   if (pid_namespace) {
     const pid_t init = ::fork();
@@ -1103,6 +1264,13 @@ class StepTree {
 #endif
 
 }  // namespace
+
+std::filesystem::path ciPrivateDirectory(const std::filesystem::path& file) {
+  const auto parent = file.parent_path();
+  const bool of_the_system = std::distance(parent.begin(), parent.end()) <= 2 || *std::next(parent.begin()) == "usr" ||
+                             parent == "/var/lib" || parent == "/var/cache";
+  return of_the_system ? file : parent;
+}
 
 CiStepIsolation probeCiStepIsolation(const CiStepSandbox& sandbox) {
   CiStepIsolation isolation;

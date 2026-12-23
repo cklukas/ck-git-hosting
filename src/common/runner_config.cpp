@@ -154,6 +154,14 @@ RunnerConfig loadRunnerConfig(const std::filesystem::path& path) {
 #ifdef _WIN32
       if (config.allow_degraded) configError(path, number, "Windows jobs require isolation");
 #endif
+    } else if (key == "ci_host_paths") {
+#if defined(_WIN32) || defined(__APPLE__)
+      configError(path, number, "ci_host_paths is for Linux runners; other systems have settings of their own for tools");
+#else
+      auto directories = parseCiHostPaths(value);
+      if (!directories.has_value()) configError(path, number, std::string("ci_host_paths ") + kCiHostPathsRule);
+      config.host_paths = std::move(*directories);
+#endif
     } else {
       configError(path, number, "unknown field");
     }
@@ -204,6 +212,7 @@ std::string renderRunnerConfig(const RunnerConfig& config) {
   if (!config.allow_network) out += "ci_allow_network=false\n";
   if (config.timeout_seconds) out += "ci_timeout_seconds=" + std::to_string(*config.timeout_seconds) + "\n";
   if (config.allow_degraded) out += "ci_allow_degraded=true\n";
+  if (!config.host_paths.empty()) out += "ci_host_paths=" + formatCiHostPaths(config.host_paths) + "\n";
   if (config.windows_backend != "lpac") out += "ci_windows_backend=" + config.windows_backend + "\n";
   if (config.windows_vm_profile) out += "ci_windows_vm_profile=" + pathText(*config.windows_vm_profile) + "\n";
   if (config.toolchain_root) out += "ci_toolchain_root=" + pathText(*config.toolchain_root) + "\n";

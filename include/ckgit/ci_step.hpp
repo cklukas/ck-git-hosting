@@ -31,7 +31,15 @@ inline constexpr const char* kCiSandboxRoot = "/mnt";
 // process ended. Processes that no longer hold the output get no such time.
 inline constexpr std::chrono::milliseconds kCiStepOutputGrace{2000};
 
-// What the sandbox shows and hides. Every path is a physical host path.
+// What the sandbox shows of the host. Every path is a physical host path.
+//
+// A step runs under the service's own account, so whatever that account may
+// read or write it could too. The rule is therefore the other way round: a
+// step has a root directory of its own, and in it, read-only, the host's
+// installed software (/usr, /etc, /opt, /var/lib and the like, see ci_step.cpp),
+// what `visible` names, and nothing else. What is `hidden` is left out even
+// there. Of a visible and a hidden directory of which one lies in the other,
+// the inner one decides about itself.
 //
 // The step runs in two nested pairs of user and mount namespaces. The outer
 // pair belongs to the runner's supervisor, which arranges every mount below;
@@ -47,17 +55,23 @@ struct CiStepSandbox {
   // Persistent caches: the real directory, and the name under
   // kCiSandboxRoot/.cache where the step sees it.
   std::vector<std::pair<std::filesystem::path, std::string>> caches;
-  // Covered with an empty read-only tmpfs (a directory) or /dev/null (anything
-  // else), after resolving symbolic links. A path that does not exist, and one
-  // already behind another cover, is skipped.
+  // The service's own places, wherever they are. A path that does not exist
+  // stays absent for the step too when it is made while the step runs.
   std::vector<std::filesystem::path> hidden;
+  // Directories of the host a step may read besides the installed software.
+  std::vector<std::filesystem::path> visible;
   bool allow_network = false;
 };
+
+// What to hide so that a file of the service (a key, a configuration, a socket)
+// is hidden together with what is kept beside it: its directory, unless that is
+// one of the system's own (/etc, /usr/local/etc), then only the file.
+std::filesystem::path ciPrivateDirectory(const std::filesystem::path& file);
 
 // What this host lets the sandbox do, found out by building a complete one in
 // a short-lived child.
 struct CiStepIsolation {
-  bool sandbox = false;        // namespaces, workspace, private directories and covers all work
+  bool sandbox = false;        // namespaces, workspace, private directories and the view of the host all work
   bool pid_namespace = false;  // a PID namespace with a /proc of its own works too
   bool loopback = false;       // the isolated network namespace has a working loopback
   std::string failure;         // the step that failed when `sandbox` is false

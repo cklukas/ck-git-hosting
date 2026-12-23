@@ -1709,6 +1709,16 @@ void testRunnerConfig() {
   require(rejected(base + "name=x\nname=y\n"), "a duplicate key is refused");
   require(rejected("schema_version=1\nserver=ckgit@rpi4\nname=x\n"), "the build root is required");
   require(rejected(base + "name=x\nclaim_wait_seconds=500\n"), "a long poll over the bound is refused");
+#if defined(_WIN32) || defined(__APPLE__)
+  require(rejected(base + "name=x\nci_host_paths=/srv/sdk\n"), "a setting that has no meaning on this system is refused");
+#else
+  write(base + "name=x\nci_host_paths=/srv/sdk,/opt/tools\n");
+  const auto shared = ckgit::loadRunnerConfig(file);
+  require(shared.host_paths == std::vector<std::filesystem::path>{"/srv/sdk", "/opt/tools"} &&
+              ckgit::renderRunnerConfig(shared).find("ci_host_paths=/srv/sdk,/opt/tools\n") != std::string::npos,
+          "the directories a step may read besides the installed software");
+  require(rejected(base + "name=x\nci_host_paths=/srv/../root\n"), "and only plain absolute ones");
+#endif
   const auto native = base + "name=x\nci_allow_network=false\nci_macos_native_socket=/var/run/ckgit-native-x.sock\n";
   write(native);
   const auto native_config = ckgit::loadRunnerConfig(file);

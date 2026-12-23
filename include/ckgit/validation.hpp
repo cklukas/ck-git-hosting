@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,14 @@ bool isValidCiLabel(std::string_view label);
 // when any part is invalid.
 std::optional<std::vector<std::string>> parseCiLabelList(std::string_view text);
 std::string formatCiLabelList(const std::vector<std::string>& labels);
+// The `ci_host_paths` of a Linux runner: comma-separated absolute directories
+// of the host that its sandboxed steps may read. std::nullopt when one of them
+// is not absolute, is the whole host, or lies where a step has a directory of
+// its own (kCiHostPathsRule says so to people).
+inline constexpr const char* kCiHostPathsRule =
+    "must be comma-separated absolute directories, none of them / or below /mnt, /tmp, /var/tmp, /run, /proc or /dev";
+std::optional<std::vector<std::filesystem::path>> parseCiHostPaths(std::string_view text);
+std::string formatCiHostPaths(const std::vector<std::filesystem::path>& paths);
 // Whether a runner with `labels` (plus its `name`) may run a job that asks
 // for `runs_on`: every requested label must be among them. Runners registered
 // with the windows or macos-vm label (or the macos-vm name) require an
