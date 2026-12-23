@@ -16,5 +16,8 @@ inline constexpr std::string_view kInstalledControlSocket{"/run/ck-git-hosting/c
 inline constexpr std::string_view kInstalledStateRoot{"/var/lib/ck-git-hosting/state"};
 inline constexpr std::string_view kInstalledHookDirectory{"/usr/lib/ck-git-hosting/hooks"};
 inline constexpr std::string_view kInstalledServerConfig{"/etc/ck-git-hosting/server.ini"};
+// The file the packaged sshd drop-in names for the ckgit account; the
+// account's own ~/.ssh is never read.
+inline constexpr std::string_view kInstalledAuthorizedKeys{"/etc/ck-git-hosting/authorized_keys"};
 
 }  // namespace ckgit

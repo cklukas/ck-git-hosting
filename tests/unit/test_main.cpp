@@ -1217,6 +1217,7 @@ int runLoopbackProbe() {
 
 }  // namespace
 
+void testAuthorizedKeyInstallation();
 void testProjectIndex();
 void testRouterMarkdown();
 void testMarkdownExtensions();
@@ -1306,6 +1307,7 @@ int main(int argc, char** argv) {
     testClientState();
     testServerConfig();
     testAuthorizedKeys();
+    testAuthorizedKeyInstallation();
     testProcessTimeoutKillsTree();
     testRuntimeStatus();
     testSshCommandGrammar();

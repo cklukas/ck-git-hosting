@@ -447,7 +447,17 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
   }
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot read authorized_keys file: " + path.string());
+  std::ostringstream content;
+  content << in.rdbuf();
+  return inspectAuthorizedKeys(content.str(), expected_repo_root, expected_state_root, expected_control_socket);
+}
 
+std::vector<AuthorizedKeyEntry> inspectAuthorizedKeys(
+    const std::string& content,
+    const std::optional<fs::path>& expected_repo_root,
+    const std::optional<fs::path>& expected_state_root,
+    const std::optional<fs::path>& expected_control_socket) {
+  std::istringstream in(content);
   std::vector<AuthorizedKeyEntry> entries;
   std::size_t line_no = 0;
   for (std::string line; std::getline(in, line);) {
@@ -486,6 +496,7 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
     std::string key_blob, comment;
     ks >> entry.key_type >> key_blob;
     std::getline(ks >> std::ws, comment);
+    entry.key_data = key_blob;
     if (!key_blob.empty()) {
       entry.key_fingerprint = "sha256:" + sha256Hex(key_blob).substr(0, 16);
     }
@@ -550,6 +561,19 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
             !entry.control_socket.empty() && entry.control_socket != expected_control_socket->string()) {
           entry.warnings.push_back("control_socket mismatch (" + entry.control_socket + " vs " + expected_control_socket->string() + ")");
         }
+      }
+    }
+    // sshd obeys the first line of a key and never reaches a second one, and a
+    // client ID shared by two keys makes their events indistinguishable.
+    for (const auto& earlier : entries) {
+      if (!entry.key_data.empty() && earlier.key_data == entry.key_data) {
+        entry.warnings.push_back("Same key as line " + std::to_string(earlier.line_number) +
+                                 "; sshd uses only the first line of a key.");
+      }
+      if (entry.role != "unrestricted" && earlier.role != "unrestricted" && !entry.client_id.empty() &&
+          earlier.client_id == entry.client_id) {
+        entry.warnings.push_back("Client ID '" + entry.client_id + "' is also used on line " +
+                                 std::to_string(earlier.line_number) + ".");
       }
     }
     entries.push_back(std::move(entry));

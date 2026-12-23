@@ -47,6 +47,7 @@ struct AuthorizedKeyEntry {
   std::string client_id;
   std::string role;       // "device", "runner", or "unrestricted"
   std::string key_type;
+  std::string key_data;  // the key itself, base64 as in the file
   std::string key_fingerprint;
   std::string shell_path;
   std::string repo_root;
@@ -57,6 +58,13 @@ struct AuthorizedKeyEntry {
 
 std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
     const std::filesystem::path& path,
+    const std::optional<std::filesystem::path>& expected_repo_root = std::nullopt,
+    const std::optional<std::filesystem::path>& expected_state_root = std::nullopt,
+    const std::optional<std::filesystem::path>& expected_control_socket = std::nullopt);
+
+// The same for a file's content that is already in memory.
+std::vector<AuthorizedKeyEntry> inspectAuthorizedKeys(
+    const std::string& content,
     const std::optional<std::filesystem::path>& expected_repo_root = std::nullopt,
     const std::optional<std::filesystem::path>& expected_state_root = std::nullopt,
     const std::optional<std::filesystem::path>& expected_control_socket = std::nullopt);
