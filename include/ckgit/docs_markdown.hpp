@@ -22,7 +22,7 @@ namespace ckgit {
 std::string docsMarkdownPage(std::string_view html, const std::function<std::string(const std::string& href)>& link);
 
 // Text and a link target with the characters Markdown would interpret escaped.
-std::string docsMarkdownText(std::string_view text);
+std::string docsMarkdownText(std::string_view text, bool in_cell = false);
 std::string docsMarkdownDestination(std::string_view href);
 
 }  // namespace ckgit

@@ -35,15 +35,15 @@ immutable snapshot. Files, breadcrumbs, section navigation, and pagination keep
 the selected revision; Permalink pins it, and Latest default branch explicitly
 returns to the default revision. Calendar branch/tag choices preserve the month.
 
-READMEs render a built-in Markdown subset in the overview and in directories.
+READMEs render as Markdown in the overview and in directories.
 Other Markdown files also open rendered, with a Source mode and heading links.
 GitHub-flavoured tables, alerts (`> [!NOTE]`), task lists, and strikethrough
 render as on GitHub, and YAML front matter is kept out of the rendered view.
 Raw HTML is escaped except for a short attribute-free allow-list (`<kbd>`,
 `<sub>`, `<sup>`, `<mark>`, `<ins>`, `<small>`, `<br>`, `<wbr>`, and
-`<details>`/`<summary>` disclosures; see
-[ckdocs Markdown](../ckdocs/markdown.md)), comments outside code are hidden, and relative document
-links retain the selected branch or tag. Directory links also work without a
+`<details>`/`<summary>` disclosures) and `<img>` with a source, a text and a
+size (see [ckdocs Markdown](../ckdocs/markdown.md)), comments outside code are
+hidden, and relative document links retain the selected branch or tag. Directory links also work without a
 trailing slash. Images, including SVG, load through an immutable protected raw
 route. Source views have line numbers, highlighted line links, optional
 wrapping, **Blame** (`/project/<id>/blame/<ref>:<path>`) and **History**

@@ -1223,6 +1223,8 @@ void testMarkdownExtensions();
 void testHighlight();
 void testMath();
 void testMarkdownFeatures();
+void testMarkdownSyntax();
+void testMarkdownPages();
 void testEmoji();
 void testDocsI18n();
 void testDocsSite();
@@ -1274,8 +1276,8 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--docs-only") {
     bool failed = false;
-    for (const auto suite : {testDocsI18n, testDocsSite, testDocsFeatures, testDocsFiles, testDocsMarkdownVersion, testDocsOutput,
-                             testDocsSearch, testDocsLinks, testDocsPages}) {
+    for (const auto suite : {testMarkdownFeatures, testMarkdownSyntax, testMarkdownPages, testDocsI18n, testDocsSite, testDocsFeatures,
+                             testDocsFiles, testDocsMarkdownVersion, testDocsOutput, testDocsSearch, testDocsLinks, testDocsPages}) {
       try { suite(); }
       catch (const std::exception& error) { std::cerr << error.what() << '\n'; failed = true; }
     }
@@ -1288,6 +1290,8 @@ int main(int argc, char** argv) {
     testHighlight();
     testMath();
     testMarkdownFeatures();
+    testMarkdownSyntax();
+    testMarkdownPages();
     testEmoji();
     testDocsI18n();
     testDocsSite();

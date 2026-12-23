@@ -45,7 +45,7 @@ void testEveryConstruct() {
   const std::string source =
       "# One\n\nText with **bold**, *soft*, ~~gone~~, `code`, a [link](a.html), ![pic](p.png), <kbd>K</kbd>, a<wbr>b, a<br>b and $x^2$.[^n]\n\n"
       "[^n]: The note.\n\n> quote\n\n> [!WARNING]\n> careful\n\n- [x] done\n- [ ] open\n\n3. three\n4. four\n\n"
-      "| a | b |\n|---|--:|\n| 1<wbr>2 | `x|y` |\n\nTerm\n: Meaning\n\n---\n\n"
+      "| a | b |\n|---|--:|\n| 1<wbr>2 | `x\\|y` |\n\nTerm\n: Meaning\n\n---\n\n"
       "```cpp {1} title=\"t.cpp\" :line-numbers\nint x;\n```\n\n"
       "::: details More\nhidden\n:::\n\n::: danger\nhot\n:::\n\n::: code-group\n\n```sh [one]\na\n```\n\n```sh [two]\nb\n```\n\n:::\n\n"
       "::: tabs\n== First\n1\n== Second\n2\n:::\n\n$$\ny\n$$\n\n<details>\n<summary>S</summary>\n\nbody\n\n</details>\n";
@@ -57,7 +57,8 @@ void testEveryConstruct() {
     require(contains(text, expected), std::string("the page keeps '") + expected + "': " + text);
   }
   require(contains(text, "careful\n\n- [x]") && contains(text, "open\n\n3. three"), "a list does not run into what stands before it: " + text);
-  require(again("- a\n  - b\n    3. c\n- d\n") == "- a\n  - b\n\n    3. c\n- d\n", "lists inside lists: " + again("- a\n  - b\n    3. c\n- d\n"));
+  const std::string lists = "- a\n  - b\n\n    3. c\n- d\n";
+  require(again(lists) == lists, "lists inside lists: " + again(lists));
 }
 
 void testSizes() {

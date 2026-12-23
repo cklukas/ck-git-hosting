@@ -68,10 +68,10 @@ Element parseFragment(std::string_view html) {
 
 }  // namespace
 
-std::string docsMarkdownText(std::string_view text) {
+std::string docsMarkdownText(std::string_view text, bool in_cell) {
   std::string out;
   for (const char byte : text) {
-    if (std::string_view("\\`*_[]<>|#!&~").find(byte) != std::string_view::npos) out += '\\';
+    if (std::string_view("\\`*_[]<>|#!&~").find(byte) != std::string_view::npos && !(in_cell && byte == '|')) out += '\\';
     out += byte;
   }
   return out;
@@ -126,6 +126,7 @@ std::string docsMarkdownPage(std::string_view html, const std::function<std::str
     for (const char byte : text) { run = byte == '`' ? run + 1 : 0; longest = std::max(longest, run); }
     return std::string(std::max(minimum, longest + 1), '`');
   };
+  bool in_cell = false;  // of a table, which escapes the pipes of all it holds
   const std::function<std::string(const Element&)> render = [&](const Element& element) -> std::string {
     if (element.tag.empty() && !element.text.empty()) {
       std::string text = unescapeHtml(element.text), collapsed;
@@ -134,7 +135,7 @@ std::string docsMarkdownPage(std::string_view html, const std::function<std::str
           if (collapsed.empty() || collapsed.back() != ' ') collapsed += ' ';
         } else collapsed += static_cast<char>(byte);
       }
-      return docsMarkdownText(collapsed);
+      return docsMarkdownText(collapsed, in_cell);
     }
     const auto& tag = element.tag;
     if (tag == "math") {
@@ -208,7 +209,7 @@ std::string docsMarkdownPage(std::string_view html, const std::function<std::str
       return fence + (pad ? " " : "") + text + (pad ? " " : "") + fence;
     }
     if (tag == "img") {
-      return "![" + docsMarkdownText(htmlAttribute(element.opening, "alt")) + "](<" +
+      return "![" + docsMarkdownText(htmlAttribute(element.opening, "alt"), in_cell) + "](<" +
              docsMarkdownDestination(htmlAttribute(element.opening, "src")) + ">)";
     }
     if (tag == "input") return element.opening.find(" checked") != std::string_view::npos ? "[x]" : "[ ]";  // the text brings its own space
@@ -240,12 +241,16 @@ std::string docsMarkdownPage(std::string_view html, const std::function<std::str
         out += '|';
         for (const auto& cell : rows[row]->children) {
           if (cell.tag != "th" && cell.tag != "td") continue;
+          in_cell = true;
           std::string text = trimText(render(cell));
+          in_cell = false;
           std::replace(text.begin(), text.end(), '\n', ' ');
-          // Pipes inside code spans still need escaping in a GFM table.
+          // A row is split at every pipe without a backslash right before it,
+          // in code too, and that backslash is taken away; so each pipe gets
+          // one, whatever already is before it.
           out += ' ';
           for (std::size_t at = 0; at < text.size(); ++at) {
-            if (text[at] == '|' && (at == 0 || text[at - 1] != '\\')) out += '\\';
+            if (text[at] == '|') out += '\\';
             out += text[at];
           }
           out += " |";

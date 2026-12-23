@@ -54,8 +54,10 @@ using MarkdownIncludeReader =
     std::function<std::optional<MarkdownInclude>(std::string_view target, bool markdown, std::size_t line)>;
 
 // Receives a problem the renderer found and rendered around instead of
-// stopping: a formula that does not parse, an unknown emoji-like container,
-// an include region that does not exist. `line` is 1-based (0 when unknown).
+// stopping: a formula that does not parse, an unknown container, a link that
+// is refused and so stays text, a comment or a code block that is never
+// closed, an include region that does not exist. `line` is 1-based (0 when
+// unknown).
 using MarkdownReporter = std::function<void(const std::string& message, std::size_t line)>;
 
 // Words the renderer writes itself, so a page in another language can carry
@@ -88,13 +90,15 @@ struct LinkContext {
   // commit_id so all images belong to the snapshot read for this page.
   std::string ref{};
   // When set, every relative target reaches it instead of the dashboard
-  // rules: not an absolute http(s)/mailto URL, not a pure `#fragment`, only
-  // after the usual sanitisation (no control bytes, backslashes, `//` or
-  // `?`), percent-decoded, with its fragment removed. The answer is the final
-  // href/src as it should appear (the renderer appends the fragment and
-  // HTML-escapes the attribute), or nullopt to leave the link as text — the
-  // same outcome an invalid target has. `image` says whether the target is
-  // an image source. `project` and `commit_id` may then be empty.
+  // rules: not one with a scheme, not a pure `#fragment`, only after the
+  // usual sanitisation (no control bytes, no backslashes, no leading `//`),
+  // percent-decoded, without its query and its fragment. The answer is the
+  // final href/src as it should appear (the renderer appends the query and
+  // the fragment and HTML-escapes the attribute), or nullopt to leave the
+  // link as text — the same outcome a refused target has, which goes to the
+  // `reporter`; the resolver reports its own refusals. `image` says whether
+  // the target is an image source. `project` and `commit_id` may then be
+  // empty.
   MarkdownLinkResolver resolver{};
   // The source line the rendered text starts on, for the resolver's `line`:
   // a document rendered without its front matter starts further down.
@@ -121,10 +125,11 @@ struct MarkdownHeading {
   std::string text;
 };
 
-// A bounded CommonMark subset with the extensions documentation relies on:
+// CommonMark within bounds (docs/ckdocs/markdown.md lists the differences),
+// with the extensions documentation relies on:
 //
-// - GitHub's: pipe tables, `~~strikethrough~~`, task-list items (`- [ ]`,
-//   `- [x]`), footnotes (`[^label]` and `[^label]: text`), alerts (a
+// - GitHub's: pipe tables, `~~strikethrough~~`, bare web and e-mail
+//   addresses as links, task-list items (`- [ ]`, `- [x]`), footnotes (`[^label]` and `[^label]: text`), alerts (a
 //   blockquote whose first line is exactly `[!NOTE]`, `[!TIP]`,
 //   `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`) and math (`$…$`, `$$…$$`,
 //   and ```` ```math ```` fences, rendered to MathML).
@@ -142,8 +147,11 @@ struct MarkdownHeading {
 //   its `#region`, or `#L10-L20`) as a code block, and
 //   `<!--@include: path-->` splices in another Markdown file (optionally a
 //   `#region` or `{from,to}` line range), up to 4 levels deep.
+// - Images with a size and a caption: `![alt](path){width=300 caption="…"}`.
 //
-// Raw HTML is escaped apart from a few attribute-free tags; relative links
+// Raw HTML is escaped apart from comments, which are left out, a few tags
+// without attributes, and `<img>`, of which only the source, the alternative
+// text, the title and the size are taken; relative links
 // resolve inside the repository and images use the immutable raw route.
 // Exceeding a size or work bound throws std::length_error; no partial page is
 // returned. Deeper nesting becomes escaped text rather than further recursion.
@@ -153,6 +161,12 @@ struct MarkdownHeading {
 std::string renderMarkdown(std::string_view source, const LinkContext& context,
                            std::vector<MarkdownHeading>* outline = nullptr,
                            const MarkdownCodeRenderer& code_renderer = {});
+
+// The plain text of a document's title: its first level-1 heading, `# Title`
+// or a line underlined with `=`, that is not inside a quote, a list, a
+// container or an HTML comment. Empty when it has none. Included files are not
+// read. The same bounds as renderMarkdown.
+std::string markdownTitle(std::string_view source);
 
 // YAML front matter: bounds on the block at the start of a file.
 inline constexpr std::size_t kMaximumFrontMatterLines = 512;        // lines between the fences

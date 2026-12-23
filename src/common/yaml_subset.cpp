@@ -510,7 +510,7 @@ YamlNode parseYamlSubset(std::string_view content, const YamlDialect& dialect) {
   if (!isValidUtf8(content)) {
     throw std::runtime_error(std::string(dialect.prefix) + ": the file is not valid UTF-8");
   }
-  Parser parser(dialect, splitLines(dialect, content));
+  Parser parser(dialect, splitLines(dialect, withoutByteOrderMark(content)));
   return parser.parseDocument();
 }
 

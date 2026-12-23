@@ -117,7 +117,9 @@ void testTitles() {
            {"~~~~\n# a\n~~~\n# b\n~~~~\n\n# After tildes\n", "After tildes"},
            {"    # indented code\n\n# Real\n", "Real"},
            {"<!--\n# hidden\n-->\n\n# Shown\n", "Shown"},
-           {"# With `code` and *stress* & more\n", "With code and stress & more"},
+           {"Underlined\n==========\n\n# Second\n", "Underlined"},
+           {"> # Quoted\n\n# Said\n", "Said"},
+           {"# With `code`, *stress* &amp; more\n", "With code, stress & more"},
            {"---\ntitle: Given\n---\n\n# Written\n", "Given"}}) {
     const auto found = titleOf(content);
     require(found == title, "the title of\n" + content + "is '" + title + "', not '" + found + "'");

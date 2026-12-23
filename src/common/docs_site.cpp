@@ -660,21 +660,15 @@ bool hasPartialComponent(std::string_view path) {
 
 // ---- page metadata ---------------------------------------------------------
 
-// The text of the body's first level-1 heading, as an outline entry has it:
-// of the parsed document, so that neither a `#` line in a code block nor one
-// in a comment is taken for a title. A body past the renderer's bounds has
-// none here; rendering the page says what is wrong with it.
+// The text of the body's first level-1 heading, as an outline entry would
+// have it. A body past the renderer's bounds has none here; rendering the page
+// says what is wrong with it.
 std::string firstHeading(std::string_view body) {
-  LinkContext context;
-  context.resolver = [](std::string_view target, bool, std::size_t) { return std::optional<std::string>(target); };
-  std::vector<MarkdownHeading> outline;
   try {
-    static_cast<void>(renderMarkdown(body, context, &outline));
+    return markdownTitle(body);
   } catch (const std::length_error&) {
     return {};
   }
-  const auto title = std::find_if(outline.begin(), outline.end(), [](const MarkdownHeading& heading) { return heading.level == 1; });
-  return title == outline.end() ? std::string() : title->text;
 }
 
 struct OrderKey {
