@@ -199,23 +199,45 @@ std::string buildTransferSshCommand() {
   return command;
 }
 
+// False only when there is certainly no such process on this device.
+bool processMayRun(const std::string& number) {
+  unsigned long process = 0;
+  const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), process);
+  if (error != std::errc{} || end != number.data() + number.size() || process == 0 || process > 0x7fffffff) {
+    return true;
+  }
+#ifdef _WIN32
+  const auto handle = OpenProcess(SYNCHRONIZE, FALSE, process);
+  if (handle == nullptr) return GetLastError() != ERROR_INVALID_PARAMETER;
+  const bool running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+  CloseHandle(handle);
+  return running;
+#else
+  return kill(static_cast<pid_t>(process), 0) == 0 || errno != ESRCH;
+#endif
+}
+
 // A private file that lives as long as one Git command reads it, for lists that
-// a command line cannot hold.
+// a command line cannot hold. It is named after this process, so that the next
+// transfer can remove what an interrupted one left behind.
 class TransferInput {
  public:
   TransferInput(const ckgit::ClientConfig& config, const std::string& content) {
     std::error_code error;
-    // A run that was killed leaves its file behind; no transfer takes a day.
     for (std::filesystem::directory_iterator entry(config.config_directory, error), end; !error && entry != end;
          entry.increment(error)) {
-      if (ckgit::pathToUtf8(entry->path().filename()).rfind(kPrefix, 0) != 0) continue;
+      const auto name = ckgit::pathToUtf8(entry->path().filename());
       std::error_code ignored;
-      const auto written = std::filesystem::last_write_time(entry->path(), ignored);
-      if (!ignored && std::filesystem::file_time_type::clock::now() - written > std::chrono::hours(24)) {
+      if (name.rfind(kPrefix, 0) == 0 && !processMayRun(name.substr(kPrefix.size()))) {
         std::filesystem::remove(entry->path(), ignored);
       }
     }
-    path_ = std::filesystem::absolute(config.config_directory / (kPrefix + std::to_string(std::random_device{}())));
+#ifdef _WIN32
+    const auto process = std::to_string(GetCurrentProcessId());
+#else
+    const auto process = std::to_string(getpid());
+#endif
+    path_ = std::filesystem::absolute(config.config_directory / (kPrefix + process));
     std::ofstream output(path_, std::ios::binary | std::ios::trunc);
     output << content;
     output.close();

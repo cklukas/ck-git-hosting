@@ -417,6 +417,8 @@ void testManyRefs(const Fixture& fixture, const std::filesystem::path& first, co
           "the upload changed the repository's configuration");
   fixture.requireTidy("one");
 
+  // Far above the number of any process.
+  writeFile(fixture.home("two") / "transfer-refs-2147483647", "left behind by an interrupted run\n");
   fixture.client("two", {"fetch", "--project", "alpha"});
   require(refLines(second, {"refs/remotes/ckgit/many"}).second == wanted.second - 1, "not every branch was downloaded");
   fixture.requireTidy("two");
