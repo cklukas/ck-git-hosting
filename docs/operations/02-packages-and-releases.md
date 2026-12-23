@@ -7,11 +7,11 @@ description: Which packages are built where, installing on Linux, macOS and Wind
 
 | Artifact | Built by | Target |
 |---|---|---|
-| `ck-git-hosting_V_arm64.deb`, `ck-git-hosting_V_amd64.deb` | `packaging/build-deb.sh` in a Debian 13 container | Debian 13 servers, including Raspberry Pi 4/5 on arm64 |
-| `ckgit_V_arm64.deb`, `ckgit_V_amd64.deb` | same | Debian 13 clients |
+| `ck-git-hosting_V_arm64.deb`, `ck-git-hosting_V_amd64.deb` | `packaging/build-deb.sh` in a Debian 12 container | servers with Debian 12, Ubuntu 24.04, or newer, including Raspberry Pi 4/5 on arm64 |
+| `ckgit_V_arm64.deb`, `ckgit_V_amd64.deb` | same | clients with the same systems |
 | `ckdocs_V_arm64.deb`, `ckdocs_V_amd64.deb` | same | the documentation-site generator, standalone (no file overlap with the other two, so it installs anywhere independently) |
 | `ck-git-runner_V_arm64.deb`, `ck-git-runner_V_amd64.deb` | same | a [remote CI runner](ci-remote-runners.md) for another machine (its own binary path, account and unit; no file overlap with the server package) |
-| `ck-git-hosting-V-linux-{arm64,amd64}.tar.gz` | `packaging/build-tarball.sh` | other systemd distributions with glibc 2.41 or newer; carries `bin/ckdocs` too |
+| `ck-git-hosting-V-linux-{arm64,amd64}.tar.gz` | `packaging/build-tarball.sh` | other systemd distributions with glibc 2.36 and GCC 12's libstdc++ or newer; carries `bin/ckdocs` too |
 | `ckgit-V-macos-{arm64,x86_64}.tar.gz` | same, `--client-only` | macOS clients; carries `bin/ckdocs` too |
 | `ckgit-V-windows-x64.zip` | CMake/CPack in the Windows workflow | portable Windows 11 x64 client, ckdocs and remote CI runner |
 | `ckgit-V-windows-x64-setup.exe` | `packaging/windows/ckgit.iss` with Inno Setup 6 | Windows client plus ckdocs; current-user or all-users installation |
@@ -82,25 +82,32 @@ those labels change.
 
 ## Debian and Raspberry Pi
 
-```text
-sudo apt install ./ck-git-hosting_0.1.0_arm64.deb
-sudo ckgit-admin authorized-key --client-id mac-studio --public-key mac-studio.pub \
-  | sudo tee -a /etc/ck-git-hosting/authorized_keys
+```sh
+sudo apt install ./ck-git-hosting_<version>_<arch>.deb
+sudo ckgit-admin authorized-key --client-id mac-studio --public-key mac-studio.pub --install
 ```
+
+The packages name the C and C++ libraries they were built against and are built
+on Debian 12, the oldest supported system, so they install there and on
+everything newer. On an older system `apt` and `dpkg` refuse them before
+touching an installed version.
 
 The package installs the same tree as `packaging/install.sh`, with two
 package-specific choices: the units live in `/usr/lib/systemd/system`, and
 `authorized_keys` is created by the maintainer script rather than shipped, so
 neither an upgrade nor a purge touches device keys by accident.
-`server.ini` and the sshd drop-in are conffiles. `apt remove` keeps
-configuration, state, repositories, and the account; `apt purge` removes
-configuration and state and still keeps every bare repository and the
-account, printing what was left behind.
+`server.ini`, the sshd drop-in, and the example in `deploy.d` are conffiles.
+Installing a newer package updates the server and restarts its services; one you
+disabled stays disabled. `apt remove` keeps configuration, state, repositories,
+and the account; `apt purge` removes configuration and state and still keeps
+every bare repository and the account, printing what was left behind. The
+`runner.ini` of a `ck-git-runner` package on the same machine stays.
 
 The maintainer scripts skip `systemctl` when systemd is not running and skip
 the sshd reload when `sshd` is absent, which is how the container test runs.
 If `sshd -t` rejects the drop-in, it is renamed to `.disabled` and sshd is not
-reloaded.
+reloaded; if sshd rejects its configuration without the drop-in too, nothing is
+renamed and the package says so.
 
 Build packages locally on a Debian host:
 
@@ -108,6 +115,10 @@ Build packages locally on a Debian host:
 make BUILD_ROOT=/tmp/ck BUILD_DIR=/tmp/ck/build all check
 sh packaging/build-deb.sh --build-dir /tmp/ck/build --output /tmp/ck/dist
 ```
+
+`dpkg-shlibdeps` (package `dpkg-dev`) reads the library versions from the built
+programs, so a package built on your system installs on that release and newer
+ones.
 
 `--stage-only` writes the four package roots (`ck-git-hosting`, `ckgit`,
 `ck-git-runner`, and `ckdocs`) without `dpkg-deb`, which the test suite uses on
@@ -142,7 +153,7 @@ sudo sh packaging/install.sh --build-dir . --dry-run
 sudo sh packaging/install.sh --build-dir . --yes
 ```
 
-The archive is built against Debian 13's glibc. Older distributions build
+The archive is built against Debian 12's glibc. Older distributions build
 from source with Make, a C++20 compiler, and CMake 3.24+ (for the bundled
 `libarchive` build and the pinned `ckplots` library; a release's source
 archive carries both, a Git checkout fetches `ckplots`, see

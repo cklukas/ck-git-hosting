@@ -105,14 +105,12 @@ grep -q '^OnBootSec=5min$' "$deploy_timer"
 grep -q '^OnUnitActiveSec=10min$' "$deploy_timer"
 grep -q '^Persistent=false$' "$deploy_timer"
 grep -q '^WantedBy=timers.target$' "$deploy_timer"
-# Excludes printf/echo lines so the installer's own opt-in message (which
-# names "systemctl enable --now ck-git-hosting-deploy.timer" as text for the
-# administrator to read, not a command the script runs) does not trip this.
-if grep -v 'printf\|echo' "$packaging/install.sh" | grep -Eq 'enable.*ck-git-hosting-deploy'; then
-  fail "install.sh must never auto-enable ck-git-hosting-deploy"
-fi
-grep -q 'enable --now ck-git-hosting.service' "$packaging/install.sh" ||
-  fail "sanity check: the other units should still be auto-enabled by install.sh"
+# Everything both the installer and the package enable is in their one list of
+# services.
+for enabling in "$packaging/install.sh" "$packaging/debian/ck-git-hosting.postinst"; do
+  grep -q "^services='ck-git-hosting.service ck-ci-runner.service ck-pages.service'$" "$enabling" ||
+    fail "$enabling: the list of enabled services has changed; review it for an accidental deploy-unit addition"
+done
 grep -q 'ck-git-hosting-deploy.timer' "$packaging/install.sh" ||
   fail "install.sh's final message should name the explicit opt-in"
 grep -q '^Match User ckgit$' "$dropin"
@@ -122,10 +120,6 @@ has_mode "$staging/var/lib/ck-git-hosting/state" 0700 || fail "state root must b
 has_mode "$staging/var/lib/ck-git-hosting/ci-build" 0700 || fail "CI build root must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/ci-cache" 0700 || fail "CI cache root must be mode 0700"
 has_mode "$staging/var/lib/ck-git-hosting/state/runtime" 0700 || fail "runtime status dir must be mode 0700"
-grep -q 'chown ckgit:ckgit .*/var/lib/ck-git-hosting/ci-cache' "$packaging/build-deb.sh" ||
-  fail "build-deb.sh postinst does not chown ci-cache to ckgit:ckgit"
-grep -q 'chmod 0700 .*/var/lib/ck-git-hosting/ci-cache' "$packaging/build-deb.sh" ||
-  fail "build-deb.sh postinst does not chmod 0700 ci-cache"
 has_mode "$staging/var/lib/ck-git-hosting/pages" 0700 || fail "pages root must be mode 0700"
 has_mode "$staging/srv/ck-git-hosting/repos" 0750 || fail "repository root must be mode 0750"
 has_mode "$server_ini" 0640 || fail "server.ini must be mode 0640"
@@ -148,6 +142,25 @@ sh "$packaging/install.sh" --build-dir "$CKGIT_BUILD_DIR" --staging "$staging" -
 grep -q '= keep existing .*server.ini' "$test_root/reinstall.out"
 grep -q '# customized by the administrator' "$server_ini"
 grep -q 'placeholder' "$authorized_keys"
+
+# An update that cannot be completed leaves the installed files as they are.
+# Root ignores the permission that makes it fail here; as root,
+# tests/packages/installer_cycle.sh covers this and the services.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir "$test_root/newer" "$test_root/newer/bin" "$test_root/newer/hooks"
+  for program in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd; do
+    printf 'newer\n' >"$test_root/newer/bin/$program"
+  done
+  printf 'newer\n' >"$test_root/newer/hooks/post-receive"
+  chmod 0000 "$test_root/newer/hooks/post-receive"
+  if sh "$packaging/install.sh" --build-dir "$test_root/newer" --staging "$staging" --yes >"$test_root/failed.out" 2>&1; then
+    fail "an update that cannot read one of its files succeeded"
+  fi
+  grep -q 'before any installed file was replaced' "$test_root/failed.out" || fail "the failed update does not say what it left"
+  cmp "$CKGIT_BUILD_DIR/bin/ck-git-hostingd" "$staging/usr/bin/ck-git-hostingd" || fail "a failed update replaced a program"
+  leftovers=$(find "$staging" -name '*.ck-new' -o -name '*.ck-old')
+  [ -z "$leftovers" ] || fail "a failed update left temporary files behind: $leftovers"
+fi
 
 # Configuration file and explicit path options are mutually exclusive.
 set +e
@@ -215,6 +228,34 @@ if "$CKGIT_ADMIN" authorized-key --client-id mac-studio --public-key "$test_root
   fail "path with whitespace was embedded in a forced command"
 fi
 
+# --install puts the line where the installed sshd drop-in says sshd looks, with
+# the paths of the server's own configuration, and never twice.
+"$CKGIT_ADMIN" authorized-key --client-id mac-studio --public-key "$test_root/device.pub" --install \
+  --config "$server_ini" --authorized-keys "$authorized_keys" >"$test_root/paired.out"
+grep -q "Device 'mac-studio' is now registered on line 2 of $authorized_keys" "$test_root/paired.out" ||
+  fail "unexpected answer: $(cat "$test_root/paired.out")"
+[ "$(sed -n 2p "$authorized_keys")" = "$expected" ] || fail "the installed line differs from the printed one"
+[ "$staging$(sed -n 's/^ *AuthorizedKeysFile //p' "$dropin")" = "$authorized_keys" ] || fail "the key is not where sshd looks"
+"$CKGIT_ADMIN" authorized-key --client-id mac-studio --public-key "$test_root/device.pub" --install \
+  --config "$server_ini" --authorized-keys "$authorized_keys" | grep -q 'was already registered' || fail "repeating is not harmless"
+if "$CKGIT_ADMIN" authorized-key --client-id other --public-key "$test_root/device.pub" --install \
+  --config "$server_ini" --authorized-keys "$authorized_keys" 2>"$test_root/refused.out"; then
+  fail "one key was registered for two devices"
+fi
+grep -q 'already registered on line 2' "$test_root/refused.out" || fail "unexpected refusal: $(cat "$test_root/refused.out")"
+[ "$(grep -c ck-git-shell "$authorized_keys")" -eq 1 ] || fail "a refused registration changed the file"
+"$CKGIT_ADMIN" keys audit --authorized-keys "$authorized_keys" --config "$server_ini" >"$test_root/audit.out" 2>&1 || true
+grep -q mac-studio "$test_root/audit.out" || fail "the audit does not list the installed key"
+# --config serves the printed line too; explicit paths win over it.
+printf 'schema_version=1\nrepo_root=/data/repos\ncontrol_socket=/run/other.sock\nstate_root=/data/state\n' >"$test_root/other.ini"
+"$CKGIT_ADMIN" authorized-key --client-id mac-studio --public-key "$test_root/device.pub" --config "$test_root/other.ini" \
+  --state-root /data/state2 | grep -q -- '--repo-root /data/repos --control-socket /run/other.sock --state-root /data/state2"' ||
+  fail "authorized-key ignores its --config"
+printf 'schema_version=1\nrepo_root=/data/repos\ncontrol_socket=/run/other.sock\n' >"$test_root/other.ini"
+if "$CKGIT_ADMIN" authorized-key --client-id mac-studio --public-key "$test_root/device.pub" --config "$test_root/other.ini" >/dev/null 2>&1; then
+  fail "a line without a state root was made up from a configuration that has none"
+fi
+
 # Package staging mirrors the script installation with the two documented
 # differences, and the release archive is a valid --build-dir.
 sh "$packaging/build-deb.sh" --build-dir "$CKGIT_BUILD_DIR" --output "$test_root/deb" --arch arm64 --stage-only >/dev/null
@@ -249,15 +290,6 @@ grep -q '^KillMode=mixed$' "$runner_pkg/usr/lib/systemd/system/ck-git-runner.ser
   fail "the runner package overlaps the server package"
 grep -q 'useradd --system --user-group --home-dir /var/lib/ck-git-runner' "$runner_pkg/DEBIAN/postinst" ||
   fail "the runner package does not create its account"
-# The enable loop reads systemctl enable "$unit" for whatever it iterates,
-# so the real risk is the deploy unit joining that iterated list, not the
-# literal text "enable" beside its name.
-grep -q '^      for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service; do$' \
-  "$test_root/deb/ck-git-hosting/DEBIAN/postinst" ||
-  fail "postinst's enable loop has changed shape; review it for an accidental deploy-unit addition"
-if grep 'for unit in' "$test_root/deb/ck-git-hosting/DEBIAN/postinst" | grep -q 'ck-git-hosting-deploy'; then
-  fail "postinst must never auto-enable the deploy service or timer"
-fi
 grep -q 'disable --now ck-git-hosting-deploy.timer' "$test_root/deb/ck-git-hosting/DEBIAN/prerm" ||
   fail "prerm must disable the deploy timer on removal"
 [ ! -e "$test_root/deb/ck-git-hosting/etc/systemd" ] || fail "package must not ship the unit under /etc"
@@ -278,11 +310,21 @@ if command -v dpkg >/dev/null 2>&1; then
 fi
 grep -q '^Architecture: arm64$' "$test_root/deb/ck-git-hosting/DEBIAN/control"
 grep -q '^/etc/ck-git-hosting/server.ini$' "$test_root/deb/ck-git-hosting/DEBIAN/conffiles"
-grep -q '^/etc/ssh/sshd_config.d/ck-git-hosting.conf$' "$test_root/deb/ck-git-hosting/DEBIAN/conffiles"
-[ -x "$test_root/deb/ck-git-hosting/DEBIAN/postinst" ] || fail "postinst must be executable"
-sh -n "$test_root/deb/ck-git-hosting/DEBIAN/postinst"
-sh -n "$test_root/deb/ck-git-hosting/DEBIAN/prerm"
-sh -n "$test_root/deb/ck-git-hosting/DEBIAN/postrm"
+# Every file below /etc is the administrator's to change, so all are conffiles.
+(cd "$test_root/deb/ck-git-hosting" && find etc -type f | sed 's|^|/|' | LC_ALL=C sort) >"$test_root/etc-files"
+LC_ALL=C sort "$test_root/deb/ck-git-hosting/DEBIAN/conffiles" | cmp - "$test_root/etc-files" ||
+  fail "the package's conffiles are not exactly its files below /etc"
+for package_name in ck-git-hosting ck-git-runner; do
+  for script in postinst prerm postrm; do
+    [ -x "$test_root/deb/$package_name/DEBIAN/$script" ] || fail "$package_name: $script must be executable"
+    sh -n "$test_root/deb/$package_name/DEBIAN/$script"
+  done
+done
+# An empty line would end the control paragraph and lose the fields after it.
+for control in "$test_root"/deb/*/DEBIAN/control; do
+  if grep -q '^$' "$control"; then fail "$control has an empty line"; fi
+  grep -q '^Description: ' "$control" || fail "$control has no description"
+done
 [ -x "$test_root/deb/ckgit/usr/bin/ckgit" ] || fail "staged client package lacks ckgit"
 grep -q '^Package: ckgit$' "$test_root/deb/ckgit/DEBIAN/control"
 [ -f "$test_root/deb/ckgit/usr/share/doc/ckgit/copyright" ] || fail "client package lacks a copyright file"

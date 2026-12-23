@@ -575,8 +575,12 @@ fi
 settle
 
 if healthy; then
-  cp "$deb" "$prev"
-  printf '%s\n' "$tag" >"$deploy_dir/deployed-tag"
+  # The rollback target of the next deployment: replaced in one step, so an
+  # interruption never leaves half a package in its place.
+  cp "$deb" "$prev.new"
+  mv "$prev.new" "$prev"
+  printf '%s\n' "$tag" >"$deploy_dir/deployed-tag.new"
+  mv "$deploy_dir/deployed-tag.new" "$deploy_dir/deployed-tag"
   extra=''
   [ -n "$http_port" ] && extra=', dashboard 200'
   log "deployed $tag OK (services active$extra, every daemon reports +g$short)"

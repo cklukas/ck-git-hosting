@@ -1,0 +1,121 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Maintainer script of the ck-git-hosting package; packaging/build-deb.sh
+# copies it into the package unchanged.
+set -e
+
+# Enabled on the first installation; afterwards the administrator's own
+# `systemctl disable` is kept.  The deploy timer is deliberately not here: it
+# is an explicit opt-in.
+services='ck-git-hosting.service ck-ci-runner.service ck-pages.service'
+dropin=/etc/ssh/sshd_config.d/ck-git-hosting.conf
+authorized_keys=/etc/ck-git-hosting/authorized_keys
+
+note() {
+  echo "ck-git-hosting: $1" >&2
+}
+
+# Up to 1.1.6 every upgrade enabled all services again and recorded nothing,
+# and disabled a good sshd drop-in where /run/sshd did not exist.
+from_unrecorded_version() {
+  [ "$1" = configure ] && [ -n "$2" ] && dpkg --compare-versions "$2" le 1.1.6
+}
+
+prepare_files() {
+  if ! getent passwd ckgit >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir /var/lib/ck-git-hosting --no-create-home \
+      --shell /bin/sh --comment 'ck-git-hosting service' ckgit
+  fi
+  chown ckgit:ckgit /srv/ck-git-hosting/repos /var/lib/ck-git-hosting /var/lib/ck-git-hosting/state \
+    /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/ci-cache /var/lib/ck-git-hosting/pages
+  chmod 0750 /srv/ck-git-hosting/repos /var/lib/ck-git-hosting
+  chmod 0700 /var/lib/ck-git-hosting/state /var/lib/ck-git-hosting/ci-build /var/lib/ck-git-hosting/ci-cache \
+    /var/lib/ck-git-hosting/pages
+  # Each daemon records its running version here at startup. Pre-create it so
+  # ck-pagesd, whose sandbox grants write to only this one directory, can too.
+  install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
+  # dpkg does not bring back a configuration file the administrator deleted.
+  if [ -e /etc/ck-git-hosting/server.ini ]; then
+    chown root:ckgit /etc/ck-git-hosting/server.ini
+    chmod 0640 /etc/ck-git-hosting/server.ini
+  fi
+  if [ ! -e "$authorized_keys" ]; then
+    install -m 0644 -o root -g root /dev/null "$authorized_keys"
+  fi
+}
+
+enable_services() {
+  for unit in $services; do
+    if from_unrecorded_version "$@" && [ "$(systemctl is-enabled "$unit" 2>/dev/null)" = disabled ]; then
+      deb-systemd-helper update-state "$unit" >/dev/null || true
+    elif deb-systemd-helper --quiet was-enabled "$unit"; then
+      deb-systemd-helper enable "$unit" >/dev/null || true
+    else
+      deb-systemd-helper update-state "$unit" >/dev/null || true
+    fi
+    if [ -f "/etc/systemd/system/$unit" ] && [ ! -L "/etc/systemd/system/$unit" ]; then
+      note "/etc/systemd/system/$unit replaces the packaged unit; remove it if it came from packaging/install.sh"
+    fi
+  done
+  [ -d /run/systemd/system ] || return 0
+  systemctl --system daemon-reload >/dev/null || true
+  # One at a time: a service that fails to start must not keep the others down.
+  for unit in $services; do
+    deb-systemd-invoke restart "$unit" >/dev/null || note "$unit did not start; see: systemctl status $unit"
+  done
+}
+
+# sshd -t also fails when its run-time directory is missing, which is normal
+# in a container and where sshd is started by a socket.
+sshd_accepts_configuration() {
+  [ -d /run/sshd ] || install -d -m 0755 -o root -g root /run/sshd
+  sshd -t
+}
+
+configure_sshd() {
+  command -v sshd >/dev/null 2>&1 || return 0
+  if from_unrecorded_version "$@" && [ ! -e "$dropin" ] && [ -e "$dropin.disabled" ]; then
+    mv "$dropin.disabled" "$dropin"
+  fi
+  [ -e "$dropin" ] || return 0
+  if ! sshd_accepts_configuration; then
+    mv "$dropin" "$dropin.disabled"
+    if sshd_accepts_configuration 2>/dev/null; then
+      note "sshd rejected $dropin; it was renamed to .disabled, and no device can connect until that is solved"
+    else
+      mv "$dropin.disabled" "$dropin"
+      note "sshd rejects its configuration (see above), with or without $dropin; repair it and reload sshd"
+    fi
+    return 0
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl reload ssh.service >/dev/null 2>&1 || systemctl reload sshd.service >/dev/null 2>&1 || true
+  fi
+  if ! sshd -T -C user=ckgit,host=localhost,addr=127.0.0.1 2>/dev/null |
+    grep -qix "authorizedkeysfile $authorized_keys"; then
+    note "sshd does not read $authorized_keys for the ckgit account, so no device can connect."
+    note "Check that /etc/ssh/sshd_config contains: Include /etc/ssh/sshd_config.d/*.conf"
+  fi
+}
+
+case "$1" in
+  configure)
+    prepare_files
+    enable_services "$@"
+    configure_sshd "$@"
+    if [ ! -s "$authorized_keys" ]; then
+      echo "ck-git-hosting: pair a device with: sudo ckgit-admin authorized-key --client-id ID --public-key KEY.pub --install"
+    fi
+    if [ -z "$2" ]; then
+      echo "ck-git-hosting: automatic deployment is installed but disabled; enable it only for a project"
+      echo "ck-git-hosting: whose pushers you would already trust with root: systemctl enable --now ck-git-hosting-deploy.timer"
+    fi
+    ;;
+  abort-upgrade|abort-remove|abort-deconfigure)
+    # prerm stopped the services before something else failed.
+    enable_services "$@"
+    ;;
+esac
+exit 0

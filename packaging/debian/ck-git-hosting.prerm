@@ -1,0 +1,16 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Maintainer script of the ck-git-hosting package; packaging/build-deb.sh
+# copies it into the package unchanged.
+set -e
+
+# An upgrade leaves the services running; postinst restarts them.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  # The administrator's opt-in to automatic deployment ends with the package.
+  # Only the timer can be enabled, not the service it starts.
+  systemctl disable --now ck-git-hosting-deploy.timer >/dev/null 2>&1 || true
+  deb-systemd-invoke stop ck-pages.service ck-ci-runner.service ck-git-hosting.service >/dev/null || true
+fi
+exit 0

@@ -16,6 +16,7 @@ usage() {
   cat <<'USAGE'
 Usage: build-tarball.sh --build-dir DIR --output DIR --platform NAME [--version V] [--client-only]
 
+  --version V      release version; defaults to the VERSION file
   --platform NAME  archive suffix such as linux-arm64, linux-amd64, macos-arm64
   --client-only    package only bin/ckgit and bin/ckdocs (for macOS and other client hosts)
 USAGE
@@ -63,7 +64,11 @@ if [ "$client_only" -eq 1 ]; then
 else
   name="ck-git-hosting-$version-$platform"
 fi
+# Neither the umask nor the account of whoever builds belongs in the archive.
+umask 022
 stage="$output/$name"
+trap 'rm -rf "$stage" "$output/$name.tar.gz.new"' EXIT
+trap 'exit 1' HUP INT TERM
 rm -rf "$stage"
 install -d -m 0755 "$stage/bin" "$stage/docs/operations"
 [ -f "$build_dir/bin/ckgit" ] || fail "missing $build_dir/bin/ckgit"
@@ -97,7 +102,14 @@ install -m 0644 "$source_root/VERSION" "$stage/VERSION"
 for document in "$source_root"/docs/operations/*.md; do
   install -m 0644 "$document" "$stage/docs/operations/$(basename "$document")"
 done
-mkdir -p "$output"
-(cd "$output" && tar -czf "$name.tar.gz" "$name")
-rm -rf "$stage"
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  set -- --owner=root:0 --group=root:0 --sort=name
+else
+  # bsdtar, on a Mac: without extended attributes, which would be unpacked as
+  # stray ._ files elsewhere.
+  set -- --uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata
+fi
+# Under its final name only once it is complete.
+(cd "$output" && tar "$@" -czf "$name.tar.gz.new" "$name")
+mv "$output/$name.tar.gz.new" "$output/$name.tar.gz"
 printf 'Built %s\n' "$output/$name.tar.gz"
