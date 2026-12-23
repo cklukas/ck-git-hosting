@@ -104,6 +104,8 @@ COMMON_SOURCES := \
 	src/common/http_router.cpp \
 	src/common/emoji.cpp \
 	src/common/markdown.cpp \
+	src/common/html_entities.cpp \
+	src/common/unicode_text.cpp \
 	src/common/math.cpp \
 	src/common/macos_native.cpp \
 	src/common/macos_sdk_guard.cpp \

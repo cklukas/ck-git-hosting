@@ -65,7 +65,8 @@ set(PORTABLE_SOURCES
   src/common/docs_i18n.cpp src/common/emoji.cpp src/common/hash.cpp
   src/common/tree_file.cpp src/common/temp_directory.cpp src/common/site_file.cpp
   src/common/highlight.cpp src/common/http_request.cpp src/common/http_router.cpp
-  src/common/markdown.cpp src/common/math.cpp src/common/ref_status.cpp
+  src/common/markdown.cpp
+  src/common/html_entities.cpp src/common/unicode_text.cpp src/common/math.cpp src/common/ref_status.cpp
   src/common/remote_url.cpp src/common/ssh_command.cpp src/common/text.cpp
   src/common/validation.cpp src/common/windows_command_line.cpp src/common/yaml_subset.cpp)
 add_library(ckgit_portable STATIC ${PORTABLE_SOURCES})
