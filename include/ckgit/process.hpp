@@ -68,6 +68,11 @@ struct ProcessOptions {
   // is ended then, rather than waited for because it still holds the output.
   // Sandboxed jobs always end so.
   bool end_with_leader{false};
+  // What the program prints goes to the null device, for a program whose output
+  // may not or need not be seen. Nothing then depends on who holds the output:
+  // the result is due when the started process has ended. On POSIX what it left
+  // running lives on; on Windows it ends with the job object, as always.
+  bool discard_output{false};
 };
 
 // Executes an argument vector directly, without a shell.  Output is combined
@@ -77,6 +82,11 @@ struct ProcessOptions {
 // wait on a terminal prompt. A timeout kills the
 // whole process tree (a Windows Job Object, or a POSIX process group) so
 // nothing keeps running or keeps the caller waiting afterwards.
+// The program gets no descriptor or handle of this process but its standard
+// input, output and error, whatever other threads have open at that moment; the
+// same holds for spawnAttachedProcess, ManagedProcess and ProcessStream below.
+// (A C library that cannot close the others, such as musl or glibc before 2.34,
+// passes on those that are not marked close-on-exec.)
 ProcessResult runProcess(const std::vector<std::string>& arguments, const ProcessOptions& options);
 
 // Because captured children live in their own session, a signal that ends

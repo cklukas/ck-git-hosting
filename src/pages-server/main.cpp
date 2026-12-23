@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/descriptors.hpp"
 #include "ckgit/http_connection.hpp"
 #include "ckgit/http_guard.hpp"
 #include "ckgit/http_request.hpp"
@@ -399,7 +400,7 @@ int serve(const std::filesystem::path& config_path) {
     ckgit::recordRuntimeComponent(*config.state_root, "ck-pagesd", ckgit::buildVersion());
   }
 
-  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  const int listener = ckgit::openSocket(AF_INET, SOCK_STREAM);
   if (listener < 0) {
     std::cerr << "ck-pagesd: could not create the listening socket\n";
     return 1;

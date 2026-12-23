@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ckgit/http_connection.hpp"
+#include "ckgit/descriptors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,11 +30,8 @@ constexpr int kSendFlags = 0;  // the servers ignore SIGPIPE
 }  // namespace
 
 int acceptHttpClient(int listener) {
-  const int client = ::accept(listener, nullptr, nullptr);
-  if (client >= 0) {
-    static_cast<void>(::fcntl(client, F_SETFD, FD_CLOEXEC));
-    return client;
-  }
+  const int client = acceptConnection(listener);
+  if (client >= 0) return client;
   const int error = errno;
   if (error == EBADF || error == EINVAL || error == ENOTSOCK || error == EFAULT) {
     throw std::runtime_error("the listening socket failed: " + std::string(std::strerror(error)));

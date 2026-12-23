@@ -146,6 +146,12 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
   Handle read, write;
   if (!CreatePipe(&read.value, &write.value, &security, 0)) fail("create process pipe");
   if (!SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0)) fail("protect process pipe");
+  if (options.discard_output) {
+    // The pipe then ends at once: nobody else has its writing end.
+    write.close();
+    write.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+    if (write.value == INVALID_HANDLE_VALUE) fail("open the null device");
+  }
   Handle input(CreateFileW(options.input_file ? options.input_file->c_str() : L"NUL", GENERIC_READ,
                            options.input_file ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE,
                            &security, OPEN_EXISTING, options.input_file ? FILE_FLAG_OPEN_REPARSE_POINT : 0, nullptr));

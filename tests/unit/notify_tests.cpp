@@ -707,6 +707,32 @@ void testSecretsStayOutOfArguments() {
           "it learns the rest from its input");
 }
 
+// The message has arrived when curl has ended well. That something else still
+// has its output open must not look like a missing answer, because then the
+// message would be sent again.
+void testOutputHeldOpen() {
+  Fixture fixture;
+  ckgit::StopSignal stop;
+  ckgit::NotifySendOptions options;
+  options.state_root = fixture.state;
+  options.time_limit = std::chrono::seconds(1);
+  options.curl = fixture.script("curl", "cat >/dev/null\nsleep 30 &\nprintf '200 '\n").string();
+  auto outcome = ckgit::sendNotifyMessage(webTarget("https://hooks.example/"), sample(), options, stop);
+  require(outcome.end == OutboxEnd::kDone, "curl ended with an answer: " + outcome.reason);
+
+  options.time_limit = std::chrono::seconds(4);
+  ckgit::NotifyTarget target;
+  target.name = "desk";
+  target.type = ckgit::NotifyTargetType::kCommand;
+  target.command = {fixture.script("tell", "{ sleep 6; echo done >'" + (fixture.root / "delivered").string() + "'; } &\n").string()};
+  outcome = ckgit::sendNotifyMessage(target, sample(), options, stop);
+  require(outcome.end == OutboxEnd::kDone, "a program that goes on in the background has succeeded: " + outcome.reason);
+  for (int count = 0; count < 3000 && !fs::exists(fixture.root / "delivered"); ++count) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  require(fs::exists(fixture.root / "delivered"), "what it left running may finish");
+}
+
 void testProgramDelivery() {
   Fixture fixture;
   ckgit::StopSignal stop;
@@ -1260,6 +1286,7 @@ void testNotify() {
   testPrivateAddresses();
   testWebDelivery();
   testSecretsStayOutOfArguments();
+  testOutputHeldOpen();
   testProgramDelivery();
   testCiObservation();
   testCiHealth();

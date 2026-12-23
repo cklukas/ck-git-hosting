@@ -25,12 +25,76 @@
 #include <tlhelp32.h>
 #include <io.h>
 #include <fcntl.h>
+#else
+#include "ckgit/descriptors.hpp"
+#include <cerrno>
+#include <netinet/in.h>
+#include <sys/wait.h>
 #endif
 
 namespace {
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
+#ifndef _WIN32
+bool closesOnExec(int fd) { return (::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0; }
+
+void testDescriptors(const std::string& self) {
+  int ends[2] = {-1, -1};
+  char byte = 0;
+  require(ckgit::openPipe(ends) && closesOnExec(ends[0]) && closesOnExec(ends[1]), "a pipe closes on exec");
+  require(::write(ends[1], "p", 1) == 1 && ::read(ends[0], &byte, 1) == 1 && byte == 'p', "the second end is written to");
+  for (const int fd : ends) ::close(fd);
+  require(ckgit::openSocketPair(ends) && closesOnExec(ends[0]) && closesOnExec(ends[1]), "a socket pair closes on exec");
+  for (const int fd : ends) ::close(fd);
+
+  const int listener = ckgit::openSocket(AF_INET, SOCK_STREAM);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof(address);
+  require(closesOnExec(listener) && ::bind(listener, reinterpret_cast<sockaddr*>(&address), size) == 0 && ::listen(listener, 1) == 0 &&
+              ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0,
+          "a socket closes on exec");
+  const int client = ckgit::openSocket(AF_INET, SOCK_STREAM);
+  require(::connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0, "connect to the fixture");
+  const int accepted = ckgit::acceptConnection(listener);
+  require(accepted >= 0 && closesOnExec(accepted), "an accepted connection closes on exec");
+  for (const int fd : {accepted, client, listener}) ::close(fd);
+  errno = 0;
+  require(ckgit::acceptConnection(-1) == -1 && errno == EBADF && ckgit::openSocket(-1, SOCK_STREAM) == -1, "a failure keeps its reason");
+
+  // Open and not marked, as a library or a std::ifstream in another thread
+  // leaves it.
+#if defined(__GLIBC__)
+#if !__GLIBC_PREREQ(2, 34)
+  return;
+#endif
+#elif !defined(__APPLE__)
+  return;
+#endif
+  const int unmarked = ::open("/dev/null", O_RDONLY);
+  require(unmarked > 2 && !closesOnExec(unmarked), "open an unmarked descriptor");
+  const auto captured = ckgit::runProcess({self, "descriptors"}, kHangGuard);
+  require(captured.exit_code == 0, captured.output.c_str());
+  const std::string message = "gets only its standard descriptors";
+  const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
+  {
+    ckgit::ProcessStream stream({self, "descriptors"});
+    ckgit::ManagedProcess background({self, "descriptors"});
+    while ((!stream.poll() || !background.poll()) && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(stream.poll() == 0, ("a stream process " + message).c_str());
+    require(background.poll() == 0, ("a background process " + message).c_str());
+  }
+  int status = -1;
+  const pid_t attached = ckgit::spawnAttachedProcess({self, "descriptors"});
+  while (::waitpid(attached, &status, 0) < 0 && errno == EINTR) {}
+  require(WIFEXITED(status) && WEXITSTATUS(status) == 0, ("an attached process " + message).c_str());
+  ::close(unmarked);
+}
+#endif
+
 int run(const std::vector<std::string>& args) {
   if (args.size() > 1) {
 #ifdef _WIN32
@@ -216,6 +280,14 @@ int run(const std::vector<std::string>& args) {
     if (args[1] == "large") { std::cout << std::string(1024 * 1024, 'x'); return 0; }
     if (args[1] == "sleep") { std::this_thread::sleep_for(std::chrono::seconds(10)); return 0; }
     if (args[1] == "exit") return 37;
+#ifndef _WIN32
+    if (args[1] == "descriptors") {
+      std::string more;
+      for (int fd = 3; fd < 1024; ++fd) if (::fcntl(fd, F_GETFD) >= 0) more += " " + std::to_string(fd);
+      if (!more.empty()) std::cerr << "started with more than its standard descriptors:" << more << "\n";
+      return more.empty() ? 0 : 1;
+    }
+#endif
 #ifdef _WIN32
     if (args[1] == "tree") {
       const auto child = ckgit::spawnAttachedProcess({args[0], "sleep"});
@@ -579,6 +651,17 @@ int run(const std::vector<std::string>& args) {
       require(refused, "non-regular or relative process input refused");
     }
     {
+      ckgit::ProcessOptions discarding;
+      discarding.timeout = kHangGuard;
+      discarding.discard_output = true;
+      auto discarded = ckgit::runProcess({args[0], "large"}, discarding);
+      require(discarded.exit_code == 0 && discarded.output.empty() && !discarded.output_truncated, "discarded output goes nowhere");
+      require(ckgit::runProcess({args[0], "exit"}, discarding).exit_code == 37, "the exit status counts without any output");
+      discarding.timeout = std::chrono::milliseconds(200);
+      discarded = ckgit::runProcess({args[0], "sleep"}, discarding);
+      require(discarded.timed_out && !discarded.cancelled, "the time limit holds without any output");
+    }
+    {
       ckgit::ProcessStream stream({args[0], "input"});
       std::size_t sent = 0;
       std::string received;
@@ -710,6 +793,9 @@ int run(const std::vector<std::string>& args) {
   const auto event_status = WaitForSingleObject(event, 0);
   CloseHandle(event);
   require(result.exit_code == 0 && event_status == WAIT_TIMEOUT, "unlisted handle not inherited");
+#endif
+#ifndef _WIN32
+  testDescriptors(args[0]);
 #endif
   bool rejected = false;
   try { ckgit::runProcess({}); } catch (const std::invalid_argument&) { rejected = true; }

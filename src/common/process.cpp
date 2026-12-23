@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ckgit/process.hpp"
+#include "ckgit/descriptors.hpp"
 #include "process_tools_internal.hpp"
 #include "ckgit/path_utf8.hpp"
 
@@ -82,6 +83,24 @@ void sleepBriefly() {
   timespec pause{};
   pause.tv_nsec = 20 * 1000 * 1000;
   nanosleep(&pause, nullptr);
+}
+
+// A program gets the standard input, output and error its actions name and no
+// other descriptor of this process, whoever opened it: another thread a moment
+// ago, a library, or a std::ifstream, which marks nothing close-on-exec. The
+// last of the actions, together with these attributes. Where the system has
+// neither, the marks have to do (descriptors.hpp).
+#ifdef __APPLE__
+constexpr short kOnlyWhatIsGiven = POSIX_SPAWN_CLOEXEC_DEFAULT;
+#else
+constexpr short kOnlyWhatIsGiven = 0;
+#endif
+void closeEverythingElse([[maybe_unused]] posix_spawn_file_actions_t& actions) {
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 34)
+  posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
+#endif
+#endif
 }
 
 }  // namespace
@@ -177,20 +196,11 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   }
 
   int pipe_fds[2] = {-1, -1};
-#ifdef __linux__
-  const int pipe_result = pipe2(pipe_fds, O_CLOEXEC);
-#else
-  const int pipe_result = pipe(pipe_fds);
-#endif
-  if (pipe_result != 0) {
+  if (!options.discard_output && !openPipe(pipe_fds)) {
     throw std::runtime_error("could not create process output pipe: " +
                              std::string(std::strerror(errno)));
   }
 
-#ifndef __linux__
-  fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
-  fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
-#endif
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   if (input.fd >= 0) {
@@ -199,26 +209,25 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   } else {
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   }
-  posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
-  if (!options.inherit_stderr) {
-    posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDERR_FILENO);
+  if (options.discard_output) {
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   } else {
-    posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDERR_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
   }
-  posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
-  posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+  posix_spawn_file_actions_adddup2(&actions, options.inherit_stderr ? STDERR_FILENO : STDOUT_FILENO, STDERR_FILENO);
+  if (!options.discard_output) {
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+  }
+  closeEverythingElse(actions);
 
   posix_spawnattr_t attributes;
   posix_spawnattr_init(&attributes);
 #ifdef POSIX_SPAWN_SETSID
-#ifdef __APPLE__
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
-#else
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
-#endif
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | kOnlyWhatIsGiven);
 #else
   posix_spawnattr_setpgroup(&attributes, 0);
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | kOnlyWhatIsGiven);
 #endif
 
   std::vector<char*> argv;
@@ -234,9 +243,9 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
                    options.environment.empty() ? environ : environment_pointers.data());
   posix_spawn_file_actions_destroy(&actions);
   posix_spawnattr_destroy(&attributes);
-  close(pipe_fds[1]);
+  if (pipe_fds[1] >= 0) close(pipe_fds[1]);
   if (spawn_result != 0) {
-    close(pipe_fds[0]);
+    if (pipe_fds[0] >= 0) close(pipe_fds[0]);
     throw std::runtime_error("could not start " + arguments.front() + ": " +
                              std::string(std::strerror(spawn_result)));
   }
@@ -244,7 +253,7 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
 
   ProcessResult result;
   const auto deadline = std::chrono::steady_clock::now() + options.timeout;
-  bool pipe_open = true;
+  bool pipe_open = !options.discard_output;
   bool child_reaped = false;
   int child_status = 0;
   std::optional<std::chrono::steady_clock::time_point> last_read;  // with end_with_leader
@@ -257,7 +266,7 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   try {
     while (pipe_open || !child_reaped) {
       const auto now = std::chrono::steady_clock::now();
-      if (last_read && now >= *last_read) {
+      if (last_read && pipe_open && now >= *last_read) {
         // Something that left the session still holds the pipe.
         close(pipe_fds[0]);
         pipe_open = false;
@@ -427,8 +436,18 @@ int spawnAttachedProcess(const std::vector<std::string>& requested) {
     argv.push_back(const_cast<char*>(argument.c_str()));
   }
   argv.push_back(nullptr);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+    if (fcntl(fd, F_GETFD) >= 0) posix_spawn_file_actions_adddup2(&actions, fd, fd);
+  closeEverythingElse(actions);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  posix_spawnattr_setflags(&attributes, kOnlyWhatIsGiven);
   pid_t child = 0;
-  const int spawn_result = posix_spawnp(&child, argv[0], nullptr, nullptr, argv.data(), environ);
+  const int spawn_result = posix_spawnp(&child, argv[0], &actions, &attributes, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  posix_spawnattr_destroy(&attributes);
   if (spawn_result != 0) {
     throw std::runtime_error("could not start " + arguments.front() + ": " +
                              std::string(std::strerror(spawn_result)));
@@ -470,10 +489,7 @@ ProcessStream::ProcessStream(const std::vector<std::string>& requested) : state_
     int in[2]{-1, -1}, out[2]{-1, -1};
     ~Pipes() { for (const auto fd : {in[0], in[1], out[0], out[1]}) if (fd >= 0) close(fd); }
   } pipes;
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pipes.in) || pipe(pipes.out))
-    throw std::runtime_error("cannot create stream pipes");
-  for (const auto fd : {pipes.in[0], pipes.in[1], pipes.out[0], pipes.out[1]})
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cannot protect stream pipes");
+  if (!openSocketPair(pipes.in) || !openPipe(pipes.out)) throw std::runtime_error("cannot create stream pipes");
   for (const auto fd : {pipes.in[0], pipes.out[0]})
     if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) throw std::runtime_error("cannot configure stream pipes");
 #ifdef __APPLE__
@@ -488,17 +504,14 @@ ProcessStream::ProcessStream(const std::vector<std::string>& requested) : state_
   posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDERR_FILENO);
   for (const auto fd : {pipes.in[0], pipes.in[1], pipes.out[0], pipes.out[1]})
     if (fd > STDERR_FILENO) posix_spawn_file_actions_addclose(&actions, fd);
+  closeEverythingElse(actions);
   posix_spawnattr_t attributes;
   posix_spawnattr_init(&attributes);
 #ifdef POSIX_SPAWN_SETSID
-#ifdef __APPLE__
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
-#else
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
-#endif
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | kOnlyWhatIsGiven);
 #else
   posix_spawnattr_setpgroup(&attributes, 0);
-  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | kOnlyWhatIsGiven);
 #endif
   pid_t child = -1;
   const int result = posix_spawnp(&child, argv[0], &actions, &attributes, argv.data(), environ);

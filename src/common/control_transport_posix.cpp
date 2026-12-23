@@ -1,6 +1,7 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "ckgit/control_rpc.hpp"
+#include "ckgit/descriptors.hpp"
 #include "ckgit/validation.hpp"
 #include <algorithm>
 #include <array>
@@ -83,14 +84,14 @@ bool forwardControlRpc(const std::filesystem::path& socket_path,
     throw std::invalid_argument("invalid control socket path");
   }
 
-  const int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int descriptor = openSocket(AF_UNIX, SOCK_STREAM);
   if (descriptor < 0) {
     throw std::runtime_error("could not create control socket: " +
                              std::string(std::strerror(errno)));
   }
   bool closed = false;
   try {
-    if (fcntl(descriptor, F_SETFL, O_NONBLOCK) != 0 || fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0) {
+    if (fcntl(descriptor, F_SETFL, O_NONBLOCK) != 0) {
       throw std::runtime_error("could not configure control socket");
     }
 #ifdef SO_NOSIGPIPE
