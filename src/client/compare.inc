@@ -225,6 +225,8 @@ std::string describeRef(const ComparedRef& ref) {
     case RefState::kDiverged:
       return "diverged (" + std::to_string(ref.ahead) + " here, " + std::to_string(ref.behind) + " on the server)";
     case RefState::kServerNewer:
+      // Nothing of the server's branch was ever here to compare with.
+      if (ref.never_fetched) return "differs from the server; ckgit fetch shows by how much";
       return "server has newer commits" +
              (ref.ahead != 0 ? ", " + std::to_string(ref.ahead) + " only here" : std::string{});
     case RefState::kLocalOnly: return "only here";

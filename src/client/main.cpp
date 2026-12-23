@@ -1018,8 +1018,8 @@ std::set<std::string> fetchPublishedProjects(const ckgit::ClientConfig& config);
 
 // How to go on when a project of that name is already on the server.
 std::string existingProjectText(const ckgit::ClientConfig& config, const std::string& project) {
-  return project + " already exists on " + config.server + ". If this folder is a copy of it, pair them with ckgit link " +
-         project + "; to publish it as a new project choose another name with ckgit publish --name NAME";
+  return project + " already exists on " + config.server + ". Pair a copy of that project with ckgit link " + project +
+         "; a new project needs another name, for example ckgit publish --name NAME";
 }
 
 // Creates an empty project, or throws the reason. An older server reports a

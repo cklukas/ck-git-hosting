@@ -209,8 +209,10 @@ void uploadSync(SyncItem* item, const ckgit::ClientConfig& config, const ServerS
     return;
   }
   // The record names the source of what the server is about to receive, so it
-  // comes first; without it nothing is uploaded.
-  if (!recordCheckout(audit, config, item->name, server, options.replace_checkout, after, &reason)) {
+  // comes first; without it nothing is uploaded. It counts the upload as still
+  // missing, which stays true if the upload fails or is interrupted.
+  const auto before = workReport(audit, left_behind + item->plan.new_refs.size() + item->plan.updated_refs.size());
+  if (!recordCheckout(audit, config, item->name, server, options.replace_checkout, before, &reason)) {
     fail("checkout registration failed; no refs were pushed: " + reason);
     return;
   }
@@ -219,13 +221,10 @@ void uploadSync(SyncItem* item, const ckgit::ClientConfig& config, const ServerS
   if (result.exit_code != 0 || result.timed_out) {
     fail("upload failed (" + describeProcessFailure(result, kTransferTimeout) + "); no force push was attempted");
     noteFailedTransfer(config);
-    if (server.accepts_reports && ServerAttempt::knownFailure() == nullptr) {
-      static_cast<void>(recordCheckout(audit, config, item->name, server, false,
-                                       workReport(audit, left_behind + item->plan.new_refs.size() + item->plan.updated_refs.size()),
-                                       &reason));
-    }
     return;
   }
+  // Should this fail, the next sync sees the difference and tries again.
+  if (server.accepts_reports) static_cast<void>(recordCheckout(audit, config, item->name, server, false, after, &reason));
   std::cout << "Synced " << ckgit::pathToUtf8(item->path) << ": uploaded " << describeUpload(item->plan, options.verbose)
             << "\n";
   for (const auto& warning : submoduleWarnings(config, audit)) std::cout << "  submodule " << warning << "\n";
@@ -387,7 +386,7 @@ int syncCommand(const std::vector<std::string>& arguments) {
   // Then preview or upload, over one connection when several will be needed.
   std::size_t connections = 0;
   for (const auto& item : items) {
-    if (item.problem.empty() && !item.plan.nothingToPush()) connections += options.dry_run ? 1 : 2;
+    if (item.problem.empty() && !item.plan.nothingToPush()) connections += options.dry_run ? 1 : 3;
   }
   const SharedConnection connection(config, connections);
   std::size_t succeeded = 0;

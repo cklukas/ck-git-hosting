@@ -123,6 +123,9 @@ class SharedConnection {
     if (socket.native().size() + 18 > 103) return;
     path_ = ckgit::pathToUtf8(socket);
     server_ = config.server;
+    std::error_code error;
+    // Only a crash can have left one of this process's number behind.
+    std::filesystem::remove(socket, error);
     // The connection stays in the background, detached from our pipes because
     // it logs to a file, and ends itself soon after its last use even if this
     // process is killed before it can close it.
@@ -131,7 +134,6 @@ class SharedConnection {
          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=yes",
          "-o", "ControlPersist=20", "-o", "ControlPath=" + escapedPath(), "-E", "/dev/null", server_, "ckgit-rpc 1 ping"},
         std::chrono::seconds(20), 4096);
-    std::error_code error;
     opened_ = std::filesystem::is_socket(std::filesystem::symlink_status(socket, error));
     if (opened_ && opened.exit_code == 0 && !opened.timed_out) active_ = this;
 #else
@@ -148,6 +150,8 @@ class SharedConnection {
     } catch (const std::exception&) {
       // It ends by itself.
     }
+    std::error_code error;
+    std::filesystem::remove(ckgit::pathFromUtf8(path_), error);
   }
   SharedConnection(const SharedConnection&) = delete;
   SharedConnection& operator=(const SharedConnection&) = delete;

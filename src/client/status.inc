@@ -26,6 +26,7 @@ struct PairedStatus {
   ckgit::CheckoutWork work;
   bool work_truncated{false};
   std::string problem;  // why the refs could not be compared
+  bool unreachable{false};  // because the server could not be reached at all
   bool attention{false};
 };
 
@@ -106,6 +107,7 @@ PairedStatus collectPairedStatus(const ckgit::RepositoryAudit& audit, const ckgi
   } catch (const std::exception& error) {
     status.state = PairedStatus::State::kProblem;
     status.problem = error.what();
+    status.unreachable = dynamic_cast<const ServerUnreachableError*>(&error) != nullptr;
     status.attention = true;
   }
   return status;
@@ -129,7 +131,16 @@ std::string summarizeDifferences(const PairedStatus& status) {
       return;
     }
     for (const auto* ref : found) {
-      add(state == RefState::kTagDiffers ? "tag " + ref->shortName() + " differs" : ref->shortName() + " " + describeRef(*ref));
+      if (state == RefState::kTagDiffers) {
+        add("tag " + ref->shortName() + " differs");
+      } else if (state == RefState::kServerNewer) {
+        add(ref->shortName() +
+            (ref->never_fetched ? " differs from the server, not fetched yet"
+                                : " has newer commits on the server" +
+                                      (decision ? " and " + std::to_string(ref->ahead) + " only here" : std::string{})));
+      } else {
+        add(ref->shortName() + " " + describeRef(*ref));
+      }
     }
   };
   named(RefState::kDiverged, true, "branches diverged");
@@ -215,7 +226,9 @@ StatusTableRow statusTableRow(const PairedStatus& status, const std::string& fal
   }
   row.details = summarizeDifferences(status);
   if (status.state == PairedStatus::State::kUnpaired || status.state == PairedStatus::State::kProblem) {
-    row.details = status.problem + (row.details.empty() ? "" : "; " + row.details);
+    // The reason was printed once above the table; it is the same for all.
+    row.details = (status.unreachable ? "server not reachable" : status.problem) +
+                  (row.details.empty() ? "" : "; " + row.details);
   }
   if (row.details.empty()) row.details = "-";
   return row;
@@ -416,8 +429,8 @@ int statusCommand(const std::vector<std::string>& arguments) {
     if (!paths.empty()) {
       try {
         server = fetchServerState(config);
-      } catch (const std::exception&) {
-        // Each checkout below reports why its refs could not be compared.
+      } catch (const std::exception& error) {
+        if (!json) std::cerr << "ckgit: warning: " << error.what() << "\n";
       }
     }
   }

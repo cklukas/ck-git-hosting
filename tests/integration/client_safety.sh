@@ -330,6 +330,29 @@ rm "$test_root/stall" "$test_root/stalled"
 expect 0 two update
 [ "$(ref "$b" main)" = "$(ref "$hosted" refs/heads/main)" ] || fail 'the update after an interruption failed'
 
+# An interrupted upload is not reported to the server as done.
+commit "$b" upload.txt 'interrupted upload'
+: >"$test_root/stall"
+CKGIT_TEST_CLIENT_ID=device-two "$CKGIT" sync --config "$test_root/two/client.ini" >/dev/null 2>&1 &
+interrupted=$!
+attempt=0
+while [ ! -f "$test_root/stalled" ]; do
+  attempt=$((attempt + 1))
+  [ "$attempt" -lt 200 ] || fail 'the upload did not start'
+  sleep .1
+done
+kill -INT "$interrupted" 2>/dev/null || :
+kill -TERM "$interrupted" 2>/dev/null || :
+wait "$interrupted" 2>/dev/null && fail 'an interrupted sync reported success' || :
+rm "$test_root/stall" "$test_root/stalled"
+CKGIT_TEST_CLIENT_ID=device-two ssh fixture 'ckgit-rpc 1 checkout-refs' >"$test_root/report"
+contains "$(sed -n 2p "$test_root/report")" ' c0.u0.s0.l1.d0.o0 '
+expect 0 two sync
+[ "$(ref "$b" main)" = "$(ref "$hosted" refs/heads/main)" ] || fail 'the sync after an interruption failed'
+CKGIT_TEST_CLIENT_ID=device-two ssh fixture 'ckgit-rpc 1 checkout-refs' >"$test_root/report"
+contains "$(sed -n 2p "$test_root/report")" ' c0.u0.s0.l0.d0.o0 '
+expect 0 one update
+
 # --- a branch rewritten on the server -----------------------------------------
 
 old=$(ref "$hosted" refs/heads/quiet)
@@ -368,7 +391,7 @@ if command -v nc >/dev/null 2>&1; then
   : >"$test_root/multiplex"
   for name in alpha beta gamma; do commit "$test_root/two/w/$name" shared.txt "$name again"; done
   expect 0 two sync
-  [ "$(sort "$test_root/connections" | uniq -c | tr -s ' \n' ' ')" = ' 1 closed 1 direct 1 opened 6 shared ' ] ||
+  [ "$(sort "$test_root/connections" | uniq -c | tr -s ' \n' ' ')" = ' 1 closed 1 direct 1 opened 9 shared ' ] ||
     fail "three uploads did not share a connection: $(cat "$test_root/connections")"
   [ "$(tail -n 1 "$test_root/connections")" = closed ] || fail 'the shared connection was not closed'
   [ -z "$(find "$test_root/two" -name '.ssh-*')" ] || fail 'the shared connection left its socket behind'
