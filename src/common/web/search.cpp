@@ -124,7 +124,7 @@ DashboardResponse renderSiteSearch(const Route& route, const std::vector<Project
       (searched == 1 ? " project" : " projects") + " searched" + (route.exact_case ? ", matching case" : "") + ".</p>";
   if (!skipped.empty()) {
     body += "<p class=\"notice\">Not searched, because the search is limited to " + std::to_string(limit.count() / 1000) + " seconds and " +
-        std::to_string(kMaximumSiteSearchLines) + " lines, or because the project could not be read: " + projectNames(skipped) + ".</p>";
+        std::to_string(kMaximumSiteSearchLines) + " lines, or because the project is still being indexed or could not be read: " + projectNames(skipped) + ".</p>";
   }
   if (!partly.empty()) body += "<p class=\"notice\">Searched only in part, for lack of time: " + projectNames(partly) + ".</p>";
   response.body = pageLayout("Search all projects", body + (found.empty() ? "<p class=\"muted\">No matching text lines found.</p>" : found));

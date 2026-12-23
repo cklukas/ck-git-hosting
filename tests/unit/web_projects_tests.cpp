@@ -76,6 +76,19 @@ void testFilter() {
   require(lists(ckgit::renderProjectTable(many, false, {"19999", false}), "project-19999"), "the filter reaches the rest");
 }
 
+void testIndexing() {
+  ckgit::ProjectSummary project;
+  project.name = "fresh";
+  project.indexing = true;
+  const auto table = ckgit::renderProjectTable({project});
+  const auto page = ckgit::renderProjectDetail(project);
+  require(table.find("Indexing…") != std::string::npos && table.find(">missing<") == std::string::npos,
+          "a project that is still being read misses nothing");
+  require(page.find("Indexing this project") != std::string::npos && page.find("missing") == std::string::npos &&
+              page.find("years ago") == std::string::npos && page.find("ckgit clone fresh") != std::string::npos,
+          "its page says so and shows no made-up facts");
+}
+
 void testFailing() {
   using Status = ckgit::CiRunStatus;
   require(!ckgit::ciFailing({}), "no run is no failure");
@@ -151,6 +164,7 @@ void testIndexHealth() {
 
 void testWebProjects() {
   testFilter();
+  testIndexing();
   testFailing();
   testSiteSearch();
   testIndexHealth();

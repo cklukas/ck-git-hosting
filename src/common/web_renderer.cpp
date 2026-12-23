@@ -234,8 +234,9 @@ std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool
     }
     rows += "<tr><td class=\"project-name\"><a href=\"/project/" + htmlEscape(project.name) + "\">" +
             htmlEscape(project.name) + "</a></td><td class=\"project-default " +
-            (project.valid_head ? "ok\">" : "warn\">") +
-            htmlEscape(project.default_branch.empty() ? "missing" : project.default_branch) + "</td><td class=\"project-branches\">" +
+            (project.valid_head || project.indexing ? "ok\">" : "warn\">") +
+            htmlEscape(!project.default_branch.empty() ? project.default_branch : project.indexing ? "…" : "missing") +
+            "</td><td class=\"project-branches\">" +
             "<a href=\"/project/" + htmlEscape(project.name) + "#branches\">" + std::to_string(project.branch_count) + "</a>" +
             "</td><td class=\"project-tags\"><a href=\"/project/" + htmlEscape(project.name) + "#tags\">" + std::to_string(project.tag_count) + "</a>" +
             "</td><td class=\"project-last-commit\">" +
@@ -284,16 +285,21 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
             "\">Download .tar.gz</a>" +
         (project.valid_head && !project.default_branch.empty() && context.ref != "heads/" + project.default_branch ?
             " · <a href=\"" + htmlEscape(sourceUrl(project.name, "overview", "heads/" + project.default_branch)) + "\">Latest default branch</a>" : "") + "</p>";
-  if (project.indexing) body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>";
+  if (project.indexing) {
+    // Nothing is known yet: zeros and "missing" would only look like a loss.
+    body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>" + renderCloneInfo(project) +
+        "<h2>Checkouts</h2>" + renderCheckoutList(project) + "<h2>Recent events</h2>" + renderEventList(project);
+    return pageLayout(project.name, body, &project, &context);
+  }
   if (!project.index_error.empty()) body += "<p class=\"notice\">Index temporarily unavailable. " + htmlEscape(project.index_error) + " Reload to retry.</p>";
-  if (!project.indexing && project.index_error.empty() && project.branch_count == 0 && project.tag_count == 0 && !project.valid_head) {
+  if (project.index_error.empty() && project.branch_count == 0 && project.tag_count == 0 && !project.valid_head) {
     body += "<section class=\"notice\"><h2>No commits published yet</h2><p>This project exists on the server and is ready for its first commit.</p>"
         "<p>Clone it below, commit your files, then run <code>ckgit publish --yes</code> "
         "from its connected checkout.</p></section>" + renderCloneInfo(project) +
         "<h2>Checkouts</h2>" + renderCheckoutList(project) + "<h2>Recent events</h2>" + renderEventList(project);
     return pageLayout(project.name, body, &project, &context);
   }
-  if (!project.valid_head && !project.indexing && project.index_error.empty())
+  if (!project.valid_head && project.index_error.empty())
     body += "<p class=\"notice\">The default branch is unavailable. Choose an existing branch or tag above to browse its files and history.</p>";
   body += "<dl><dt>Default branch</dt><dd class=\"" + std::string(project.valid_head ? "ok\">" : "warn\">") +
       htmlEscape(project.default_branch.empty() ? "missing" : project.default_branch) +
