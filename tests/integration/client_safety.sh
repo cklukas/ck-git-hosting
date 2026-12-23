@@ -495,7 +495,9 @@ expect 0 one sync
 expect 0 two fetch --project alpha
 [ "$(git -C "$b" for-each-ref refs/remotes/ckgit/many | wc -l)" -eq 600 ] || fail 'not all branches were downloaded'
 [ "$(git -C "$b" tag -l 'many-*' | wc -l)" -eq 600 ] || fail 'not all tags were downloaded'
-[ ! -e "$test_root/two/transfer-refs" ] || fail 'the list of refs was left behind'
+for left in "$test_root"/one/transfer-refs* "$test_root"/two/transfer-refs*; do
+  [ ! -e "$left" ] || fail 'a list of refs was left behind'
+done
 
 # --- questions and notices on a terminal --------------------------------------
 

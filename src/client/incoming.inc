@@ -260,35 +260,6 @@ void printTransfer(const IncomingPlan& plan, bool verbose, bool dry_run) {
   }
 }
 
-// A private file that lives as long as one Git command reads it. Its fixed
-// name is safe because downloads hold the operation lock, and means that an
-// interrupted run leaves at most one behind, which the next run replaces.
-class TransferInput {
- public:
-  TransferInput(const ckgit::ClientConfig& config, const std::string& content)
-      : path_(config.config_directory / "transfer-refs") {
-    std::error_code error;
-    std::filesystem::remove(path_, error);
-    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
-    output << content;
-    output.close();
-    if (!output) {
-      std::filesystem::remove(path_, error);
-      throw std::runtime_error("could not write " + ckgit::pathToUtf8(path_));
-    }
-  }
-  ~TransferInput() {
-    std::error_code error;
-    std::filesystem::remove(path_, error);
-  }
-  TransferInput(const TransferInput&) = delete;
-  TransferInput& operator=(const TransferInput&) = delete;
-  const std::filesystem::path& path() const { return path_; }
-
- private:
-  std::filesystem::path path_;
-};
-
 // Fetches exactly the given refs. Remote-tracking branches follow the server
 // wherever it went; a tag is only ever created. Explicit URL and destination
 // refspecs avoid remote.<name>.fetch and remote-specific pruning settings, and
@@ -309,7 +280,7 @@ void fetchRefs(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& c
   }
   const TransferInput input(config, refspecs);
   auto options = transferOptions(audit.ssh_command_configured);
-  options.input_file = std::filesystem::absolute(input.path());
+  options.input_file = input.path();
   const auto result = ckgit::runProcess(command, options);
   if (result.exit_code != 0 || result.timed_out) {
     noteFailedTransfer(config);

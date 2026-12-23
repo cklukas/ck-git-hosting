@@ -265,7 +265,7 @@ void printStatusTable(const std::vector<StatusTableRow>& rows) {
     if (row.attention) ++attention;
     else ++states[row.kind];
   }
-  const bool color = isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr;
+  const bool color = isatty(STDOUT_FILENO) != 0 && !getEnvUtf8("NO_COLOR").has_value();
   std::cout << paddedTo("PROJECT", name_width) << paddedTo("STATE", state_width) << paddedTo("DETAILS", details_width)
             << "CHECKOUT\n";
   for (const auto& row : rows) {

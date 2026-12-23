@@ -55,9 +55,13 @@ std::optional<ProcessOptions> selectedProcessOptions(const std::vector<std::stri
   if (active_tools && !active_tools->ssh.empty() && !arguments.empty() &&
       (namedTool(arguments.front(), "git") || (!active_tools->git.empty() && arguments.front() == active_tools->git))) {
     auto options = requested;
-    // A caller that composed its own command (from the same selection) keeps it.
-    options.environment.try_emplace("GIT_SSH_COMMAND", gitShellQuote(active_tools->ssh) +
-        " -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6");
+    // The selected program overrides every other choice. A command that already
+    // runs it stays as it is: its caller gave it options of its own.
+    const auto selected = gitShellQuote(active_tools->ssh) + " ";
+    auto& command = options.environment["GIT_SSH_COMMAND"];
+    if (!command.has_value() || command->rfind(selected, 0) != 0) {
+      command = selected + "-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6";
+    }
     options.environment["GIT_SSH_VARIANT"] = "ssh";
     options.environment["GIT_SSH"] = std::nullopt;
     return options;

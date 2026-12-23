@@ -36,6 +36,7 @@
 #include "ckgit/path_utf8.hpp"
 #include "ckgit/directory_identity.hpp"
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
 #else
@@ -273,43 +274,62 @@ UploadPlan planUpload(const RefComparison& comparison, const PushScope& scope = 
 
 // The Git push for a plan: the planned refs and no others, no force marker, no
 // deletion, no mirror. It is atomic, so a tag and the branch it belongs to
-// arrive together or not at all.
-std::vector<std::string> pushCommand(const std::filesystem::path& repository, const std::string& remote_name,
-                                     bool dry_run, const UploadPlan& plan) {
-  std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(repository), "push", "--porcelain", "--atomic"};
-  if (dry_run) {
-    command.push_back("--dry-run");
-  } else if (isatty(STDERR_FILENO) != 0) {
-    command.push_back("--progress");
-  }
-  command.push_back(remote_name);
-  // A long command line is refused by the system (Windows allows 32767
-  // characters), and Git reads no refspecs for a push from elsewhere. Many
-  // refs of one kind are therefore named by a pattern minus the exceptions,
-  // which are the few that are behind, held back, or left out.
-  constexpr std::size_t kNamedRefs = 100;
-  for (const char* prefix : {"refs/heads/", "refs/tags/"}) {
-    std::vector<std::string> selected;
-    std::vector<std::string> excluded;
-    const auto collect = [&](const std::vector<std::string>& names, std::vector<std::string>* into) {
-      for (const auto& name : names) {
-        if (name.rfind(prefix, 0) == 0) into->push_back(name);
+// arrive together or not at all. The object must outlive the Git process.
+class PushCommand {
+ public:
+  PushCommand(const ckgit::ClientConfig& config, const std::filesystem::path& repository, const std::string& project,
+              bool dry_run, const UploadPlan& plan) {
+    // A system refuses a command line that is too long; Windows allows 32767
+    // characters for everything. Git reads the refs to push from nowhere else
+    // but its configuration, so a long list becomes a remote that exists only
+    // in a private file and only for this one command.
+    constexpr std::size_t kNamedCharacters = 16000;
+    std::vector<std::string> refspecs;
+    std::size_t characters = 0;
+    for (const auto* group : {&plan.new_refs, &plan.updated_refs}) {
+      for (const auto& name : *group) {
+        refspecs.push_back(name + ":" + name);
+        characters += refspecs.back().size() + 1;
       }
-    };
-    collect(plan.new_refs, &selected);
-    collect(plan.updated_refs, &selected);
-    collect(plan.behind, &excluded);
-    collect(plan.left_out, &excluded);
-    for (const auto& ref : plan.held) collect({ref.name}, &excluded);
-    if (selected.size() <= kNamedRefs || excluded.size() > 2 * selected.size()) {
-      for (const auto& name : selected) command.push_back(name + ":" + name);
-      continue;
     }
-    command.push_back(std::string(prefix) + "*:" + prefix + "*");
-    for (const auto& name : excluded) command.push_back("^" + name);
+    arguments_ = {"git", "-C", ckgit::pathToUtf8(repository)};
+    std::string remote = config.remote_name;
+    if (characters > kNamedCharacters) {
+      remote = "ckgit-upload-" + std::to_string(std::random_device{}());
+      std::string section = "[remote \"" + remote + "\"]\n\turl = " +
+                            configValue(ckgit::hostedRepositoryUrl(config.server, project)) + "\n\tfetch = " +
+                            configValue("+refs/heads/*:refs/remotes/" + config.remote_name + "/*") + "\n";
+      for (const auto& refspec : refspecs) section += "\tpush = " + configValue(refspec) + "\n";
+      refspecs.clear();
+      refs_.emplace(config, section);
+      const auto file = refs_->path().generic_u8string();
+      arguments_.insert(arguments_.end(), {"-c", "include.path=" + std::string(file.begin(), file.end())});
+    }
+    // push.followTags would add tags that the plan left out.
+    arguments_.insert(arguments_.end(), {"push", "--porcelain", "--atomic", "--no-follow-tags"});
+    if (dry_run) {
+      arguments_.push_back("--dry-run");
+    } else if (isatty(STDERR_FILENO) != 0) {
+      arguments_.push_back("--progress");
+    }
+    arguments_.push_back(remote);
+    arguments_.insert(arguments_.end(), refspecs.begin(), refspecs.end());
   }
-  return command;
-}
+  const std::vector<std::string>& arguments() const { return arguments_; }
+
+ private:
+  static std::string configValue(const std::string& value) {
+    std::string quoted = "\"";
+    for (const char character : value) {
+      if (character == '"' || character == '\\') quoted += '\\';
+      quoted += character;
+    }
+    return quoted + "\"";
+  }
+
+  std::optional<TransferInput> refs_;
+  std::vector<std::string> arguments_;
+};
 
 // What to do about a branch or tag no command settles by itself.
 std::string adviceFor(const ComparedRef& ref, const std::string& remote_name) {
@@ -1170,7 +1190,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
   } else if (plan.nothingToPush()) {
     std::cout << "  Git preflight: not needed; there is nothing to upload.\n";
   } else {
-    const auto preflight = ckgit::runProcess(pushCommand(audit.path, config.remote_name, true, plan),
+    const auto preflight = ckgit::runProcess(PushCommand(config, audit.path, project, true, plan).arguments(),
                                              serverGitOptions(audit.ssh_command_configured));
     if (preflight.exit_code != 0 || preflight.timed_out || preflight.output_truncated) {
       std::cerr << "ckgit: Git preflight rejected this plan; no refs changed ("
@@ -1225,7 +1245,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     std::cout << "Everything in scope is already published; refreshing the registration only.\n";
   } else {
     std::cout << "Pushing " << describeUpload(plan, options.verbose) << " to " << remote_url << " ...\n" << std::flush;
-    const auto push_result = ckgit::runProcess(pushCommand(audit.path, config.remote_name, false, plan),
+    const auto push_result = ckgit::runProcess(PushCommand(config, audit.path, project, false, plan).arguments(),
                                                transferOptions(audit.ssh_command_configured));
     if (push_result.exit_code != 0 || push_result.timed_out) {
       std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": non-destructive publish push failed ("
@@ -2926,6 +2946,13 @@ int main(int argc, char* argv[]) {
       raw_arguments.emplace_back(argv[index]);
 #endif
     }
+#ifdef _WIN32
+    // Shells read these answers, and a carriage return is part of a word to
+    // the one that comes with Git for Windows.
+    if (!raw_arguments.empty() && (raw_arguments.front() == "completion" || raw_arguments.front() == "__complete")) {
+      static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
+    }
+#endif
     const auto invocation = ckgit::prepareClientInvocation(raw_arguments);
     if (invocation.exit_code.has_value()) {
       std::cout << invocation.standard_output;

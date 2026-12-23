@@ -199,6 +199,44 @@ std::string buildTransferSshCommand() {
   return command;
 }
 
+// A private file that lives as long as one Git command reads it, for lists that
+// a command line cannot hold.
+class TransferInput {
+ public:
+  TransferInput(const ckgit::ClientConfig& config, const std::string& content) {
+    std::error_code error;
+    // A run that was killed leaves its file behind; no transfer takes a day.
+    for (std::filesystem::directory_iterator entry(config.config_directory, error), end; !error && entry != end;
+         entry.increment(error)) {
+      if (ckgit::pathToUtf8(entry->path().filename()).rfind(kPrefix, 0) != 0) continue;
+      std::error_code ignored;
+      const auto written = std::filesystem::last_write_time(entry->path(), ignored);
+      if (!ignored && std::filesystem::file_time_type::clock::now() - written > std::chrono::hours(24)) {
+        std::filesystem::remove(entry->path(), ignored);
+      }
+    }
+    path_ = std::filesystem::absolute(config.config_directory / (kPrefix + std::to_string(std::random_device{}())));
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output << content;
+    output.close();
+    if (!output) {
+      std::filesystem::remove(path_, error);
+      throw std::runtime_error("could not write " + ckgit::pathToUtf8(path_));
+    }
+  }
+  ~TransferInput() {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+  }
+  TransferInput(const TransferInput&) = delete;
+  TransferInput& operator=(const TransferInput&) = delete;
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  static inline const std::string kPrefix = "transfer-refs-";
+  std::filesystem::path path_;
+};
+
 // Options for a Git command that talks to the server. `ssh_configured` says
 // that the user chose core.sshCommand, which then stays in charge, as does an
 // SSH command from the environment.

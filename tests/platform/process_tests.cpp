@@ -90,6 +90,8 @@ int run(const std::vector<std::string>& args) {
     if (args[1] == "-o") {
       if (args.back().find("git-upload-pack") != std::string::npos) {
         std::cerr << "selected SSH transport reached\n";
+        for (const auto& argument : args)
+          if (argument == "OwnOption=yes") std::cerr << "with the option of its caller\n";
         return 1;
       }
 #ifdef _WIN32
@@ -353,6 +355,18 @@ int run(const std::vector<std::string>& args) {
           "ls-remote", "ssh://fixture.invalid/repository.git"}, options);
       require(result.exit_code != 0 && result.output.find("selected SSH transport reached") != std::string::npos,
           "real Git invokes selected SSH with literal Unicode, spaces and apostrophe, overriding other selections");
+      std::string quoted;
+      for (const char character : resolved) {
+        if (character == '\'') quoted += "'\\''";
+#ifdef _WIN32
+        else if (character == '\\') quoted += '/';
+#endif
+        else quoted += character;
+      }
+      options.environment["GIT_SSH_COMMAND"] = "'" + quoted + "' -o OwnOption=yes";
+      const auto composed = ckgit::runProcess({"git", "ls-remote", "ssh://fixture.invalid/repository.git"}, options);
+      require(composed.output.find("with the option of its caller") != std::string::npos,
+          "a command that already runs the selected SSH keeps its options");
     }
     for (const auto& invalid : {std::string{}, std::string("bad\0name", 8),
                                ckgit::pathToUtf8(root / "missing.exe")}) {
