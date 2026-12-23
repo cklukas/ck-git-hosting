@@ -175,8 +175,15 @@ tar -tf "$test_root/build.tar" | grep -q 'out/artifact.txt' || fail "downloaded 
 # whether or not they exist when it starts. Everything it must not find is
 # called ck-secret here, and lies beneath a directory the administrator shows to
 # the steps, so that only the server's own knowledge of its places hides it.
+# (Inside another step, or in a temporary directory, there is no such place: a
+# step always has its own /mnt and /tmp.)
 if [ "$(uname -s)" = "Linux" ]; then
   host="$test_root/host"
+  shown="ci_host_paths=$host"
+  tools='tools 7'
+  case "$host" in
+    /mnt/*|/tmp/*|/var/tmp/*|/run/*) shown='# no ci_host_paths'; tools='no tools' ;;
+  esac
   mkdir -p "$host/tools" "$host/etc" "$host/keys" "$host/home/.ssh" "$host/second" "$host/repos" "$host/build"
   mkdir -m 700 "$host/state"
   echo 7 > "$host/tools/version"
@@ -188,7 +195,8 @@ repo_root=$host/repos
 control_socket=$test_root/look.sock
 state_root=$host/state
 ci_build_root=$host/build
-ci_host_paths=$host
+ci_cache_root=$host/cache
+$shown
 backup_root=$host/backup
 backup_copy_to=$host/second
 backup_copy_key=$host/keys/backup
@@ -199,14 +207,15 @@ INI
 host=$1
 echo "looking around"
 waited=0
-until [ -e "$host/tools/go" ]; do
+until [ -e "$CKGIT_CACHE_SIGNALS/go" ]; do
   waited=$((waited + 1)); [ "$waited" -lt 600 ] || { echo "never told to go on"; exit 1; }
   sleep .2
 done
-echo "tools $(cat "$host/tools/version")"
+if [ -e "$host/tools" ]; then echo "tools $(cat "$host/tools/version")"; else echo "no tools"; fi
 find / -name 'ck-secret*' 2>/dev/null | sed 's/^/found /'
-for place in etc keys home second repos state build backup; do
+for place in etc keys home second repos state build cache backup; do
   [ ! -e "$host/$place" ] || echo "found $host/$place"
+  case "$host" in /mnt/*|/tmp/*|/var/tmp/*|/run/*) continue ;; esac  # the step's own
   if mkdir -p "$host/$place" 2>/dev/null; then echo "made $host/$place"; fi
 done
 [ ! -e "$HOME/ck-secret" ] || echo "found its home"
@@ -216,6 +225,7 @@ echo "looked around"
 LOOK
   cat > "$test_root/look/.ckgit/ci.yml" <<YML
 version: 1
+cache: [signals]
 jobs:
   - name: look
     steps:
@@ -241,11 +251,11 @@ YML
   if kill -0 "$runner_pid" 2>/dev/null; then
     # The first backup is made while the step runs.
     mkdir -m 700 "$host/backup"; echo secret > "$host/backup/ck-secret"
-    touch "$host/tools/go"
+    touch "$host/cache/look/signals/go"
     wait "$runner_pid" || { cat "$test_root/look.out" >&2; fail "serve (look) failed"; }
     looked=$(cat "$host"/state/ci/runs/look/*/steps/0.log)
     [ "$looked" = "looking around
-tools 7
+$tools
 looked around" ] || { echo "$looked" >&2; fail "a build step sees or writes what is not its own"; }
   else
     echo "note: no Linux namespaces here; what a step sees was not tested"

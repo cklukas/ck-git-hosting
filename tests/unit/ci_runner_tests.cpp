@@ -254,7 +254,9 @@ void testLoopbackInsideSandbox() {
       "      - run: [\"" +
       self + "\", \"--loopback-probe\"]\n");
   ckgit::CiSandboxReport sandbox;
-  const ckgit::CiRunRecord record = ckgit::runCiWorkflow(fixture.options(id), &sandbox);
+  auto options = fixture.options(id);
+  options.visible_paths = {std::filesystem::path(self).parent_path()};
+  const ckgit::CiRunRecord record = ckgit::runCiWorkflow(options, &sandbox);
   // Some hosted kernels permit the namespace but deny bringing lo up inside
   // it. That platform constraint is reported by the runner; the isolated
   // loopback behavior is exercised only where the capability exists.
