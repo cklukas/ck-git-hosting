@@ -145,11 +145,25 @@ command=/usr/local/bin/tell-me
 argument=--loud
 ```
 
-It runs as the service account, without a shell, in a service that can write
-nowhere but to its own queue and a private `/tmp`. It has 30 seconds and reports
-success with exit status 0. What it prints is thrown away. Every user of the
-server can see the arguments of a running program, so a password does not
-belong into an `argument` but into a file that only `ckgit` can read.
+It runs as the service account, without a shell. It has 30 seconds and reports
+success with exit status 0; what it leaves running in the background is not
+waited for. What it prints is thrown away. Every user of the server can see the
+arguments of a running program, so a password does not belong into an `argument`
+but into a file that only `ckgit` can read.
+
+The program has the rights of the service. It can write to a private `/tmp`,
+which is emptied when the service stops, and to the records the service keeps
+below `/var/lib/ck-git-hosting/state`: its queues (`outbox`), the settings and
+the state of the mirrors (`projects`), the event log (`events`) and the version
+that runs (`runtime`). Everything else is read-only for it, the repositories
+too. Leave those records alone, and use only a program that you trust with them.
+One that has to remember something needs a directory of its own that belongs to
+`ckgit`; allow it with `sudo systemctl edit ck-outbox`:
+
+```ini
+[Service]
+ReadWritePaths=/var/lib/tell-me
+```
 
 **Anything else on the web**: `type=json` sends the same JSON with `POST` to
 `url`; `token=...` becomes the header `Authorization: Bearer ...`.
