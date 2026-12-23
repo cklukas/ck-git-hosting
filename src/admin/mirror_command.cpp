@@ -431,35 +431,37 @@ int change(const Options& options) {
 // Waits until the service has finished an order, showing its progress.
 int waitForOrder(const Options& options, const std::string& project, const std::string& order) {
   using Clock = std::chrono::steady_clock;
+  using State = ckgit::MirrorOrderState;
+  const auto& state_root = options.paths.state_root;
   const auto begin = Clock::now();
-  const auto began_epoch = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
   std::string shown;
   bool told = false;
   for (;;) {
-    const auto status = ckgit::loadMirrorStatus(options.paths.state_root, project);
-    if (status.done_request == order) {
-      const auto mirror = ckgit::loadMirrorOverview(options.paths.state_root, project);
+    const auto state = ckgit::mirrorOrderState(state_root, project, order);
+    if (state == State::kDone) {
+      const auto mirror = ckgit::loadMirrorOverview(state_root, project);
       if (!mirror) throw std::runtime_error("the mirror was removed meanwhile");
       std::cout << ckgit::renderMirrorStatusText(*mirror);
-      return ckgit::mirrorTrouble(*mirror, began_epoch) || !status.request_note.empty() ? 1 : 0;
+      const auto now = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+      return ckgit::mirrorTrouble(*mirror, now) || !ckgit::loadMirrorStatus(state_root, project).request_note.empty() ? 1 : 0;
     }
-    if (status.taken_request == order && status.problem != ckgit::MirrorProblem::kNone && status.last_run_epoch_seconds >= began_epoch) {
-      std::cout << "The first attempt failed: " << status.problem_detail
+    if (state == State::kFailed) {
+      std::cout << "The first attempt failed: " << ckgit::loadMirrorStatus(state_root, project).problem_detail
                 << "\nThe order stays, and the service tries again by itself. Look at it with\n  ckgit-admin mirror status " << project << "\n";
       return 1;
     }
-    if (status.taken_request != order && Clock::now() - begin > std::chrono::seconds(2) &&
-        !ckgit::readOutboxStatus(options.paths.state_root, ckgit::kMirrorQueue).served) {
+    if (Clock::now() - begin > std::chrono::seconds(2) && !ckgit::readOutboxStatus(state_root, ckgit::kMirrorQueue).served &&
+        !ckgit::MirrorRunLock::isHeld(state_root, project)) {
       std::cout << "The order is recorded, but the service that carries it out is not running. Start it with\n"
                    "  sudo systemctl restart ck-outbox.service\n"
                    "It begins with the order then.\n";
       return 1;
     }
-    if (status.taken_request != order && !told && Clock::now() - begin > std::chrono::seconds(5)) {
+    if (state == State::kWaiting && !told && Clock::now() - begin > std::chrono::seconds(5)) {
       std::cerr << "Another mirror is being pushed; the order waits for its turn. Interrupting this command does not cancel it.\n";
       told = true;
     }
-    const auto progress = ckgit::readMirrorProgress(options.paths.state_root, project);
+    const auto progress = ckgit::readMirrorProgress(state_root, project);
     if (!progress.empty() && progress != shown) {
       if (shown.empty()) std::cerr << "Interrupting this command does not stop the push; the service continues it.\n";
       std::cerr << "  " << progress << "\n";

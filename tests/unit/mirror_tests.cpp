@@ -887,8 +887,18 @@ void testStore() {
   require(!ckgit::removeMirror(world.paths(), "demo") && ckgit::listMirrors(state).empty(), "gone");
   require(world.run().end == MirrorRunEnd::kGone, "no mirror, no run");
 
-  // Removing the project removes the key as well.
+  // A repository renamed by hand does not take its mirror along, and what is
+  // left under the old name pushes nothing.
   world.mirror();
+  world.commit("two");
+  world.push({"main"});
+  fs::rename(world.repository("demo"), world.repository("renamed"));
+  require(world.run(true, "renamed").end == MirrorRunEnd::kGone, "the new name has no mirror");
+  require(world.run().after.problem != MirrorProblem::kNone, "the old name says that its repository is missing");
+  fs::rename(world.repository("renamed"), world.repository("demo"));
+  requireDone(world.run(), "back under its name");
+
+  // Removing the project removes the key as well.
   require(fs::exists(key), "a new mirror");
   static_cast<void>(ckgit::removeProject(world.paths().repo_root, state, "demo"));
   require(!fs::exists(key) && ckgit::listMirrors(state).empty(), "a removed project leaves no key behind");
@@ -1093,6 +1103,22 @@ void testService() {
   queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
   const auto status = ckgit::loadMirrorStatus(state, "demo");
   require(status.problem == MirrorProblem::kNetwork && queue.waiting.size() == 1 && queue.waiting[0].attempts == 1, "an unreachable host is tried again");
+
+  // Somebody waits for an order. The run that took it still shows the failure
+  // of the one before, which is not the answer to this order.
+  auto ordered = status;
+  using ckgit::MirrorOrderState;
+  require(ckgit::mirrorOrderState(state, "demo", std::string(32, 'c')) == MirrorOrderState::kWaiting, "an order nobody took");
+  ordered.taken_request = std::string(32, 'c');
+  require(ckgit::saveMirrorStatus(state, "demo", config.id, ordered), "status saved");
+  {
+    const auto lock = ckgit::MirrorRunLock::tryAcquire(state, "demo");
+    require(ckgit::mirrorOrderState(state, "demo", ordered.taken_request) == MirrorOrderState::kRunning, "an order that is being carried out");
+  }
+  require(ckgit::mirrorOrderState(state, "demo", ordered.taken_request) == MirrorOrderState::kFailed, "an attempt that failed");
+  ordered.done_request = ordered.taken_request;
+  require(ckgit::saveMirrorStatus(state, "demo", config.id, ordered), "status saved");
+  require(ckgit::mirrorOrderState(state, "demo", ordered.taken_request) == MirrorOrderState::kDone, "an order that was carried out");
 
   // The daily comparison finds a mirror that nobody told it about.
   ckgit::forgetOutboxKey(state, ckgit::kMirrorQueue, "demo");

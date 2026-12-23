@@ -67,6 +67,15 @@ MirrorOverview describeMirror(const MirrorConfig& config, const MirrorStatus& st
 // records do not throw: they are a state of the mirror like any other.
 std::optional<MirrorOverview> loadMirrorOverview(const std::filesystem::path& state_root, std::string_view project);
 
+// How far the service is with an order.
+enum class MirrorOrderState {
+  kWaiting,  // not begun
+  kRunning,  // begun, no attempt has ended yet
+  kFailed,   // an attempt ended with a passing problem; the service tries again
+  kDone      // carried out, or ended for good; the status says which
+};
+MirrorOrderState mirrorOrderState(const std::filesystem::path& state_root, std::string_view project, std::string_view order);
+
 std::string renderMirrorListText(const std::vector<MirrorOverview>& mirrors);
 std::string renderMirrorStatusText(const MirrorOverview& mirror);
 std::string renderMirrorsJson(const std::vector<MirrorOverview>& mirrors);

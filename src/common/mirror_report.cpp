@@ -296,6 +296,19 @@ std::optional<MirrorOverview> loadMirrorOverview(const std::filesystem::path& st
   }
 }
 
+MirrorOrderState mirrorOrderState(const std::filesystem::path& state_root, std::string_view project, std::string_view order) {
+  auto status = loadMirrorStatus(state_root, project);
+  if (status.done_request == order) return MirrorOrderState::kDone;
+  if (status.taken_request != order) return MirrorOrderState::kWaiting;
+  // The run that took the order still shows the problem of the one before it.
+  // It writes its own before it lets go of the lock, so only what is read
+  // after that counts.
+  if (MirrorRunLock::isHeld(state_root, project)) return MirrorOrderState::kRunning;
+  status = loadMirrorStatus(state_root, project);
+  if (status.done_request == order) return MirrorOrderState::kDone;
+  return status.problem == MirrorProblem::kNone ? MirrorOrderState::kRunning : MirrorOrderState::kFailed;
+}
+
 std::string renderMirrorListText(const std::vector<MirrorOverview>& mirrors) {
   if (mirrors.empty()) return "No project is mirrored.\n";
   std::string out;
