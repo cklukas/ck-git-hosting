@@ -63,6 +63,39 @@ MARKDOWN
   while [ "$count" -lt 160 ]; do printf 'Filler words go on and on here. '; count=$((count + 1)); done
   printf '\n'
 } >"$docs/long.md"
+# Every way of writing that puts words on a page.
+printf 'png' >"$docs/plot.png"
+cat >"$docs/syntax.md" <<'MARKDOWN'
+Underlined *chapter*
+over two lines
+====================
+
+Bare https://example.test/bareaddress?query=term and mail@postoffice.test.
+
+Underlined&nbsp;section &copy; Fr&eacute;d&eacute;ric
+------------------------------------------------------
+
+![Alternative words](plot.png "Tooltip"){width=300 caption="Captioned *figure* text &amp; more"}
+
+<img src="plot.png" alt="Tagged picture" width="40"> A [reference link][label], [label][] and a note.[^n]
+
+| Column | `piped\|cell` |
+|---|---|
+| Value | [inside](long.md) |
+
+> [!TIP]
+> Alerted reader
+
+::: details Folded title
+- [x] Ticked entry
+:::
+
+Defined term
+: Its meaning, 𠀋𠀍𠀋 and 𐌰𐌱𐌲 beyond the basic plane.
+
+[label]: phrase.md "A title"
+[^n]: Footnoted remark.
+MARKDOWN
 number=1
 while [ "$number" -le 60 ]; do
   printf '# Page %s\n\nA common word.\n' "$number" >"$docs/page-$number.md"
