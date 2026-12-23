@@ -101,7 +101,7 @@ const std::map<std::string, std::set<std::string>>& allowedOptions() {
 Options parseOptions(int argc, char* argv[], const std::string& action) {
   Options options;
   const auto& allowed = allowedOptions().at(action);
-  bool positional_only = false;
+  bool positional_only = false, with_tags = false, without_tags = false;
   for (int index = 3; index < argc; ++index) {
     const std::string argument = argv[index];
     if (positional_only || argument.empty() || argument.front() != '-') {
@@ -119,11 +119,8 @@ Options parseOptions(int argc, char* argv[], const std::string& action) {
     if (argument == "--json") { options.json = true; continue; }
     if (argument == "--new") { options.new_key = true; continue; }
     if (argument == "--no-wait") { options.wait = false; continue; }
-    if (argument == "--tags" || argument == "--no-tags") {
-      if (options.tags && *options.tags != (argument == "--tags")) throw UsageError("--tags and --no-tags exclude each other");
-      options.tags = argument == "--tags";
-      continue;
-    }
+    if (argument == "--tags") { with_tags = true; continue; }
+    if (argument == "--no-tags") { without_tags = true; continue; }
     if (index + 1 == argc) throw UsageError(argument + " requires a value");
     const std::string value = argv[++index];
     if (argument == "--config") options.config_file = value;
@@ -141,6 +138,8 @@ Options parseOptions(int argc, char* argv[], const std::string& action) {
       if (!options.mode) throw UsageError("--mode is push or manual, not " + value);
     }
   }
+  if (with_tags && without_tags) throw UsageError("--tags and --no-tags exclude each other");
+  if (with_tags || without_tags) options.tags = with_tags;
   if (options.config_file) {
     if (!options.paths.repo_root.empty() || !options.paths.state_root.empty())
       throw UsageError("--config cannot be combined with --repo-root or --state-root");
