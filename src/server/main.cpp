@@ -400,10 +400,10 @@ std::uint64_t currentEpochSeconds() {
 // it last reported, and each project's branches and tags. A project whose refs
 // do not fit the reply, or that would take the daemon's one control thread too
 // long, is marked "-" for the client to ask with `refs`.
+constexpr std::chrono::seconds kCheckoutRefsBudget{5};
 std::string checkoutRefsResponse(const std::filesystem::path& root, const std::filesystem::path& state_root,
                                  std::string_view client_id) {
-  constexpr std::chrono::seconds kBudget{5};
-  const auto deadline = std::chrono::steady_clock::now() + kBudget;
+  const auto deadline = std::chrono::steady_clock::now() + kCheckoutRefsBudget;
   const auto checkouts = ckgit::loadClientCheckouts(state_root, client_id);
   std::string response = "ok " + std::to_string(currentEpochSeconds()) + " " + ckgit::buildVersion() + " " +
                          std::to_string(checkouts.size()) + "\n";
@@ -865,20 +865,10 @@ using Deadline = std::chrono::steady_clock::time_point;
 
 // Workers that long answers of one kind may hold, so that they cannot starve
 // the dashboard. Taking one more than `maximum` is answered with 503.
-class WorkerSlot {
- public:
-  WorkerSlot(std::atomic<int>& active, int maximum, const char* busy) : active_(active) {
-    if (active_.fetch_add(1) >= maximum) {
-      active_.fetch_sub(1);
-      throw ckgit::WebError(503, busy);
-    }
+struct WorkerSlot : ckgit::HttpWorkerSlot {
+  WorkerSlot(std::atomic<int>& active, int maximum, const char* busy) : HttpWorkerSlot(active, maximum) {
+    if (!taken()) throw ckgit::WebError(503, busy);
   }
-  ~WorkerSlot() { active_.fetch_sub(1); }
-  WorkerSlot(const WorkerSlot&) = delete;
-  WorkerSlot& operator=(const WorkerSlot&) = delete;
-
- private:
-  std::atomic<int>& active_;
 };
 
 // Artifacts, release assets, archives and large raw files.
@@ -1224,20 +1214,23 @@ struct HttpService {
   std::mutex health_mutex{};
   bool control_works{false};
   std::chrono::steady_clock::time_point control_checked{};
+  std::atomic<bool> failed{false};  // the listening socket is gone
 };
 
 // The answer for monitoring: the two parts that can fail while pages are still
 // served. It names nothing that is stored here. The control socket is asked as
 // a client would ask it, at most every few seconds however often this is
-// requested.
+// requested. The one control thread may be busy with a request for many
+// projects (checkoutRefsResponse) for some seconds, which is no failure.
 ckgit::DashboardResponse healthResponse(HttpService& service) {
+  constexpr std::chrono::seconds kPingLimit{kCheckoutRefsBudget + std::chrono::seconds(5)};
   bool control_works;
   {
     std::lock_guard lock(service.health_mutex);
     const auto now = std::chrono::steady_clock::now();
     if (service.control_checked.time_since_epoch().count() == 0 || now - service.control_checked >= std::chrono::seconds(5)) {
       try {
-        service.control_works = ckgit::forwardControlRpc(service.options.control_socket, "healthz", "ping", {}, nullptr, std::chrono::seconds(3));
+        service.control_works = ckgit::forwardControlRpc(service.options.control_socket, "healthz", "ping", {}, nullptr, kPingLimit);
       } catch (const std::exception&) {
         service.control_works = false;
       }
@@ -1300,6 +1293,7 @@ ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route&
       if (!service.index.cancelCiRun(route.project, route.run_id)) {
         throw ckgit::WebError(409, "CI run could not be cancelled.");
       }
+      recordStateEvent(service.root, service.state_root, "ci-cancel-requested", route.project, ckgit::kCiDashboardClient);
       service.index.refreshMetadata(route.project);
     }
     response.location = "/project/" + route.project + "/ci/" + route.run_id;
@@ -1611,6 +1605,7 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
         if (!download) throw ckgit::WebError(404, "Release asset was not found.");
         response.etag = storedFileTag(*download);
         response.raw = true;
+        response.mutable_raw = true;  // building the tag again replaces the file under the same address
         response.content_type = "application/x-tar";
         response.filename = route.path + ".tar";
       } else if (route.kind == ckgit::RouteKind::kCiLog) {
@@ -1684,6 +1679,10 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
           throw ckgit::WebError(503, "The destination could not be prepared. Try again shortly.");
         }
       }
+      if (download && ckgit::httpEtagMatches(parsed->if_none_match, response.etag)) {
+        response.status = 304;
+        download.reset();
+      }
       if (!is_head && response.status == 200 && (download || response.body.size() > ckgit::kHttpLargeAnswerBytes)) {
         slot.emplace();
       }
@@ -1735,27 +1734,39 @@ void serveHttp(int listener, HttpService& service) {
   while (!stop_requested) {
     pollfd pending{listener, POLLIN, 0};
     if (poll(&pending, 1, 250) <= 0) continue;
-    const int client = accept(listener, nullptr, nullptr);
+    int client = -1;
+    try {
+      client = ckgit::acceptHttpClient(listener);
+    } catch (const std::exception& error) {
+      // Without the dashboard the service is only half there: end it, so that
+      // the service manager starts it again.
+      std::cerr << "ck-git-hostingd: " + std::string(error.what()) + "\n" << std::flush;
+      service.failed = true;
+      stop_requested = true;
+      break;
+    }
     if (client < 0) continue;
-    fcntl(client, F_SETFD, FD_CLOEXEC);
+    bool full;
     {
       std::lock_guard lock(mutex);
-      if (queue.size() >= kMaximumQueuedHttpClients) {
-        // Say so instead of dropping the connection. Nothing may wait here: the
-        // answer fits into the empty send buffer, and what the client has sent
-        // so far is discarded so that closing does not take the answer along.
-        constexpr std::string_view busy =
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n"
-            "Retry-After: 10\r\nConnection: close\r\nContent-Length: 47\r\n\r\nThe server is busy. Try again in a few moments.";
-        std::array<char, 4096> discarded{};
-        fcntl(client, F_SETFL, O_NONBLOCK);
-        static_cast<void>(send(client, busy.data(), busy.size(), MSG_NOSIGNAL));
-        shutdown(client, SHUT_WR);
-        while (recv(client, discarded.data(), discarded.size(), 0) > 0) {}
-        close(client);
-        continue;
-      }
-      queue.push_back({client, std::chrono::steady_clock::now() + std::chrono::seconds(30)});
+      full = queue.size() >= kMaximumQueuedHttpClients;
+      if (!full) queue.push_back({client, std::chrono::steady_clock::now() + std::chrono::seconds(30)});
+    }
+    if (full) {
+      // Say so instead of dropping the connection. Nothing may wait here: the
+      // answer fits into the empty send buffer, and what the client has sent
+      // so far is discarded so that closing does not take the answer along.
+      // That is a request header; a client that goes on sending is cut off.
+      constexpr std::string_view busy =
+          "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n"
+          "Retry-After: 10\r\nConnection: close\r\nContent-Length: 47\r\n\r\nThe server is busy. Try again in a few moments.";
+      std::array<char, 4096> discarded{};
+      fcntl(client, F_SETFL, O_NONBLOCK);
+      static_cast<void>(send(client, busy.data(), busy.size(), MSG_NOSIGNAL));
+      shutdown(client, SHUT_WR);
+      for (int reads = 0; reads < 16 && recv(client, discarded.data(), discarded.size(), 0) > 0; ++reads) {}
+      close(client);
+      continue;
     }
     ready.notify_one();
   }
@@ -1792,15 +1803,16 @@ int serve(const Options& options) {
   while (!stop_requested) {
     pollfd ready{listener, POLLIN, 0};
     if (poll(&ready, 1, 250) <= 0) continue;
-    const int client = accept(listener, nullptr, nullptr);
-    if (client < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      close(listener);
-      throw std::runtime_error("could not accept control connection");
+    int client = -1;
+    try {
+      client = ckgit::acceptHttpClient(listener);
+    } catch (const std::exception& error) {
+      std::cerr << "ck-git-hostingd: control socket: " + std::string(error.what()) + "\n" << std::flush;
+      http_service.failed = true;
+      stop_requested = true;
+      break;
     }
-    fcntl(client, F_SETFD, FD_CLOEXEC);
+    if (client < 0) continue;
     try {
       setSocketTimeouts(client);
       if (!sameUserPeer(client)) {
@@ -1829,7 +1841,7 @@ int serve(const Options& options) {
   if (http_thread.joinable()) {
     http_thread.join();
   }
-  return 0;
+  return http_service.failed ? 1 : 0;
 }
 
 }  // namespace

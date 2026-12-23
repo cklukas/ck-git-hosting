@@ -40,7 +40,7 @@ pages: { path: public }
 jobs:
   - name: site
     steps:
-      - run: mkdir -p public/sub public/_ckdocs-mermaid && printf hello-pages > public/index.html && printf 'custom-missing-page' > public/404.html && printf body-css > public/style.css && printf sub-page > public/sub/index.html && printf '<svg/>' > public/_ckdocs-mermaid/deadbeef.svg && printf pngdata > 'public/photo (1).PNG' && printf cafe > 'public/café.html'
+      - run: mkdir -p public/sub public/_ckdocs-mermaid public/assets public/_ckdocs-search/0123abcd && printf hello-pages > public/index.html && printf 'custom-missing-page' > public/404.html && printf body-css > public/style.css && printf sub-page > public/sub/index.html && printf '<svg/>' > public/_ckdocs-mermaid/deadbeef.svg && printf '<svg/>' > public/assets/diagram-overview.svg && printf '[]' > public/_ckdocs-search/0123abcd/t0.js && printf '[]' > public/_ckdocs-search/index.js && dd if=/dev/zero of=public/large.bin bs=1048576 count=24 2>/dev/null && printf pngdata > 'public/photo (1).PNG' && printf cafe > 'public/café.html'
 YML
 git -C "$work" add -A
 git -C "$work" -c user.email=t@example.invalid -c user.name=Test commit -q -m site
@@ -110,6 +110,13 @@ grep -q "cafe" "$test_root/utf8.html" || fail "lowercase hex UTF-8 body wrong"
 # WEB-04: ckdocs Mermaid SVGs get immutable cache control.
 curl --path-as-is --max-time 60 --silent -D "$test_root/svg.hdr" -o /dev/null "$base/demo/_ckdocs-mermaid/deadbeef.svg" || fail "curl svg"
 grep -iq '^Cache-Control: public, max-age=31536000, immutable' "$test_root/svg.hdr" || { cat "$test_root/svg.hdr"; fail "mermaid SVG missing immutable cache header"; }
+# Only names that ckdocs derives from the content: every other file can change under its name.
+for expected in 'public, max-age=31536000, immutable|_ckdocs-search/0123abcd/t0.js' 'no-cache|_ckdocs-search/index.js' \
+  'no-cache|assets/diagram-overview.svg' 'no-cache|style.css'; do
+  curl --path-as-is --max-time 60 --silent -D "$test_root/cache.hdr" -o /dev/null "$base/demo/${expected#*|}" || fail "curl ${expected#*|}"
+  tr -d '\r' <"$test_root/cache.hdr" | grep -Fixq "Cache-Control: ${expected%%|*}" ||
+    { cat "$test_root/cache.hdr"; fail "wrong cache rule for ${expected#*|}"; }
+done
 
 # WEB-07: RFC 9110 weak ETag 304, Allow on 405, and HTTP/1.0 support.
 etag=$(awk -F': ' 'tolower($1)=="etag"{gsub(/\r/,"",$2); print $2}' "$test_root/svg.hdr")
@@ -206,6 +213,38 @@ r3 = exchange(
 assert r3.startswith(b"HTTP/1.1 400 "), f"expected 400 on bodyful POST, got {r3!r}"
 assert b"\r\nConnection: close\r\n" in r3, f"400 missing Connection: close: {r3!r}"
 assert r3.count(b"HTTP/1.1 ") == 1, f"trailing bytes parsed after 400: {r3!r}"
+
+# 4. Slow readers of large files hold some workers, never all: small files are served meanwhile.
+import time
+
+def start(path: str) -> tuple:
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+    s.settimeout(30)
+    s.connect(("127.0.0.1", port))
+    s.sendall(f"GET /demo/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        head += s.recv(1024)
+    return s, head
+
+readers = [start("large.bin") for _ in range(20)]
+codes = [head.split()[1] for _, head in readers]
+assert codes.count(b"200") == 8 and codes.count(b"503") == 12, f"downloads at once: {codes}"
+assert b"\r\nRetry-After: 10\r\n" in next(head for _, head in readers if b" 503 " in head), "503 without Retry-After"
+s, head = start("style.css")
+assert head.startswith(b"HTTP/1.1 200 "), f"a small file has to wait: {head!r}"
+s.close()
+for s, _ in readers:
+    s.close()
+for attempt in range(100):
+    s, head = start("large.bin")
+    s.close()
+    if head.startswith(b"HTTP/1.1 200 "):
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError("downloads that ended still count")
 PY
 fi
 

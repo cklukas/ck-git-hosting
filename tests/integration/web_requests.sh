@@ -188,6 +188,8 @@ expect 303 "the form of our own page" "$run_page/cancel" -d "token=$token" -H "$
 grep -qi "^Location: /project/demo/ci/$run_id" "$test_root/headers" || fail "the action does not lead back to the run"
 # No runner has it, so it ends at once instead of waiting for one to see a marker.
 grep -q '^status=cancelled' "$state/ci/runs/demo/$run_id/run.ini" || fail "the accepted request did not cancel the run"
+expect 200 "the project page" "$base/project/demo"
+grep -q 'CI cancel requested · <strong>dashboard</strong>' "$test_root/body" || fail "the cancellation left no event"
 
 # --- Downloads --------------------------------------------------------------
 for project in large broken-first broken-last; do

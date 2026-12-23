@@ -320,8 +320,12 @@ CiManualSubmission submitCiManualRequest(const std::filesystem::path& state_root
   std::size_t open = 0;
   for (const auto& other : requestNames(directory)) {
     if (!other.ends_with(kSuffix)) continue;
-    const auto stored = loadRequest(directory, other);
-    if (stored && ciManualRequestIsOpen(*stored) && stored->project_name == request.project_name) ++open;
+    try {
+      const auto stored = loadRequest(directory, other);
+      if (stored && ciManualRequestIsOpen(*stored) && stored->project_name == request.project_name) ++open;
+    } catch (const std::exception&) {
+      // A damaged file is no open request, and no reason to refuse this one.
+    }
   }
   if (open >= kMaximumOpenCiManualRequests)
     return {std::nullopt, std::to_string(open) + " requests for this project are still waiting for the CI service. "
@@ -733,10 +737,14 @@ void CiManualService::run() {
   // for those without, and for answers that have to be forgotten.
   constexpr auto kWatchedRescan = std::chrono::seconds(300);
   constexpr auto kUnwatchedRescan = std::chrono::seconds(1);
+  // After a failure, whatever arrives has to wait: the pass itself writes into
+  // the directory it watches, so on a full disk it would wake itself for ever.
+  constexpr auto kAfterFailure = std::chrono::seconds(5);
   DirectoryWatch watch;
   bool watched = false;
   std::string last_failure;
   while (!stop_) {
+    bool failing = false;
     try {
       // The directory first: what arrives during the pass wakes the next one.
       if (!watched) {
@@ -748,10 +756,12 @@ void CiManualService::run() {
     } catch (const std::exception& error) {
       if (last_failure != error.what()) failed_(error.what());
       last_failure = error.what();
+      failing = true;
     }
-    const auto due = std::chrono::steady_clock::now() +
-                     (watched ? std::chrono::duration_cast<std::chrono::milliseconds>(kWatchedRescan) : kUnwatchedRescan);
-    while (!stop_ && std::chrono::steady_clock::now() < due && !watch.wait(kStopCheck)) {
+    const std::chrono::milliseconds pause = failing ? kAfterFailure : watched ? kWatchedRescan : kUnwatchedRescan;
+    const auto due = std::chrono::steady_clock::now() + pause;
+    while (!stop_ && std::chrono::steady_clock::now() < due) {
+      if (watch.wait(kStopCheck) && !failing) break;
     }
   }
 }

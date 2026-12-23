@@ -7,6 +7,9 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -24,6 +27,24 @@ constexpr int kSendFlags = MSG_NOSIGNAL;
 constexpr int kSendFlags = 0;  // the servers ignore SIGPIPE
 #endif
 }  // namespace
+
+int acceptHttpClient(int listener) {
+  const int client = ::accept(listener, nullptr, nullptr);
+  if (client >= 0) {
+    static_cast<void>(::fcntl(client, F_SETFD, FD_CLOEXEC));
+    return client;
+  }
+  const int error = errno;
+  if (error == EBADF || error == EINVAL || error == ENOTSOCK || error == EFAULT) {
+    throw std::runtime_error("the listening socket failed: " + std::string(std::strerror(error)));
+  }
+  // The waiting client keeps the socket readable, so without a pause a full
+  // descriptor table would keep a processor busy.
+  if (error != EINTR && error != ECONNABORTED && error != EAGAIN && error != EWOULDBLOCK) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return -1;
+}
 
 std::chrono::seconds httpAnswerLimit(std::uint64_t bytes) {
   if (bytes > kHttpLargeAnswerBytes) return kHttpDownloadLimit;

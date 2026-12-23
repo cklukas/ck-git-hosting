@@ -26,6 +26,31 @@ inline constexpr std::chrono::hours kHttpDownloadLimit{4};
 // now and then.
 std::chrono::seconds httpAnswerLimit(std::uint64_t bytes);
 
+// Takes the next client of a listening socket that poll() reported. -1 when
+// there is none after all: it has gone again, or the system is short of
+// descriptors or memory. That passes, so the call only waits a moment and the
+// server goes on. Throws when the socket itself can no longer be used.
+int acceptHttpClient(int listener);
+
+// One of the workers that long answers of one kind may hold, so that slow
+// readers of large files cannot keep a server from answering everybody else.
+class HttpWorkerSlot {
+ public:
+  HttpWorkerSlot(std::atomic<int>& active, int maximum) : active_(active), taken_(active.fetch_add(1) < maximum) {
+    if (!taken_) active_.fetch_sub(1);
+  }
+  ~HttpWorkerSlot() {
+    if (taken_) active_.fetch_sub(1);
+  }
+  HttpWorkerSlot(const HttpWorkerSlot&) = delete;
+  HttpWorkerSlot& operator=(const HttpWorkerSlot&) = delete;
+  bool taken() const { return taken_; }
+
+ private:
+  std::atomic<int>& active_;
+  const bool taken_;
+};
+
 class HttpConnection {
  public:
   using Clock = std::chrono::steady_clock;

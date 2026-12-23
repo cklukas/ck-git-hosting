@@ -448,13 +448,13 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
            // measured against the box's own scroll position, not the window's.
            "function atBottom(){return x.scrollTop+x.clientHeight>=x.scrollHeight-24;}"
            "function stop(m){if(e){e.close();e=null;}b.textContent='Resume';if(m)n.textContent=m;}"
-           "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';x.textContent='';e=new EventSource(u);"
-           "e.onopen=function(){n.textContent='Following live\\u2026';};"
+           "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';var first=true;e=new EventSource(u);"
+           "e.onopen=function(){if(first){x.textContent='';first=false;}n.textContent='Following live\\u2026';};"
            "e.onmessage=function(ev){var s=atBottom();x.appendChild(document.createTextNode(ev.data+'\\n'));"
            "if(x.childNodes.length>20000)x.removeChild(x.firstChild);if(s)x.scrollTop=x.scrollHeight;};"
            "e.addEventListener('done',function(){n.textContent='Step finished \\u2014 reloading\\u2026';"
            "if(e){e.close();e=null;}setTimeout(function(){location.reload();},600);});"
-           "e.onerror=function(){if(e&&e.readyState===2){stop('Connection closed.');}else{n.textContent='Reconnecting\\u2026';}};}"
+           "e.onerror=function(){if(e&&e.readyState===2){stop('Not connected: too many live logs are open, or the server is restarting. Reload the page for newer output.');}else{n.textContent='Reconnecting\\u2026';}};}"
            "b.addEventListener('click',function(){e?stop('Paused.'):start();});"
            "start();"
            "})();";
@@ -508,12 +508,12 @@ std::string renderCiLogView(const ProjectSummary& project, const std::string& ru
          "function stop(m){if(e){e.close();e=null;}b.textContent='Follow live';if(m)n.textContent=m;}"
          // Clear the static snapshot once when following begins; a later reconnect
          // resumes from Last-Event-ID and appends, so it must not clear.
-         "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';x.textContent='';e=new EventSource(u);"
-         "e.onopen=function(){n.textContent='Following live\\u2026';};"
+         "function start(){b.textContent='Stop';n.textContent='Connecting\\u2026';var first=true;e=new EventSource(u);"
+         "e.onopen=function(){if(first){x.textContent='';first=false;}n.textContent='Following live\\u2026';};"
          "e.onmessage=function(ev){var s=atBottom();x.appendChild(document.createTextNode(ev.data+'\\n'));"
          "if(x.childNodes.length>20000)x.removeChild(x.firstChild);if(s)x.scrollTop=x.scrollHeight;};"
          "e.addEventListener('done',function(){stop('Run finished.');});"
-         "e.onerror=function(){if(e&&e.readyState===2){stop('Connection closed.');}else{n.textContent='Reconnecting\\u2026';}};}"
+         "e.onerror=function(){if(e&&e.readyState===2){stop('Not connected: too many live logs are open, or the server is restarting. Reload the page for newer output.');}else{n.textContent='Reconnecting\\u2026';}};}"
          "b.addEventListener('click',function(){e?stop(''):start();});"
          "})();";
   out += "</script>";
@@ -528,8 +528,8 @@ std::string renderReleases(const ProjectSummary& project) {
            "<code>artifacts:</code> bundle to publish one; it is kept until the tag is deleted.</p>";
   }
   for (const CiReleaseRecord& release : project.releases) {
-    out += "<section class=\"release\"><h2><a href=\"/project/" + htmlEscape(project.name) + "/tree/tags/" +
-           htmlEscape(release.tag) + "\">" + htmlEscape(release.tag) + "</a></h2>";
+    out += "<section class=\"release\"><h2><a href=\"" +
+           htmlEscape(sourceUrl(project.name, "tree", "tags/" + release.tag)) + "\">" + htmlEscape(release.tag) + "</a></h2>";
     out += "<p class=\"muted\"><a href=\"/project/" + htmlEscape(project.name) + "/commit/" +
            htmlEscape(release.commit_id) + "\"><code>" + htmlEscape(shortId(release.commit_id)) + "</code></a>";
     if (release.created_epoch_seconds != 0) {

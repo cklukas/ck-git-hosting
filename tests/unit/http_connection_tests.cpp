@@ -3,11 +3,14 @@
 // How long an answer may take, bodies of unknown length, and partial answers.
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -198,9 +201,58 @@ void testIfRange() {
   }
 }
 
+// A server goes on when one client could not be taken.
+void testAccept() {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof(address);
+  const int waiting = ::socket(AF_INET, SOCK_STREAM, 0);
+  require(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && ::listen(listener, 4) == 0 &&
+              ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0 &&
+              ::connect(waiting, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "a client waits");
+  const int next = ::dup(listener);  // the number the next descriptor will have
+  ::close(next);
+  rlimit limit{};
+  require(::getrlimit(RLIMIT_NOFILE, &limit) == 0, "getrlimit");
+  const rlimit full{static_cast<rlim_t>(next), limit.rlim_max};
+  require(::setrlimit(RLIMIT_NOFILE, &full) == 0, "setrlimit");
+  const auto started = Clock::now();
+  const int refused = ckgit::acceptHttpClient(listener);
+  const auto took = Clock::now() - started;
+  require(::setrlimit(RLIMIT_NOFILE, &limit) == 0, "setrlimit back");
+  require(refused == -1 && took >= 50ms, "without a free descriptor the server pauses and goes on");
+  // Linux keeps the client that found no descriptor, macOS has dropped it.
+  const int another = ::socket(AF_INET, SOCK_STREAM, 0);
+  require(::connect(another, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "the next client");
+  const int client = ckgit::acceptHttpClient(listener);
+  require(client >= 0 && (::fcntl(client, F_GETFD) & FD_CLOEXEC) != 0, "and takes the client once there is one");
+  ::close(client);
+  ::close(another);
+  ::close(waiting);
+  ::close(listener);
+  bool failed = false;
+  try {
+    static_cast<void>(ckgit::acceptHttpClient(listener));
+  } catch (const std::runtime_error&) {
+    failed = true;
+  }
+  require(failed, "a socket that is gone is an error, not a reason to try for ever");
+
+  std::atomic<int> running{0};
+  {
+    const ckgit::HttpWorkerSlot first(running, 1);
+    const ckgit::HttpWorkerSlot second(running, 1);
+    require(first.taken() && !second.taken() && running == 1, "a slot more than there are");
+  }
+  require(running == 0 && ckgit::HttpWorkerSlot(running, 1).taken(), "slots are given back");
+}
+
 }  // namespace
 
 void testHttpConnection() {
+  testAccept();
   testTime();
   testStreamedBody();
   testIfRange();
