@@ -234,6 +234,34 @@ void reportOnce(const std::string& problem) {
   if (reported.size() < 1000 && reported.insert(problem).second) std::cerr << "ci store: " << problem << "\n";
 }
 
+// Removes a directory whose files mean something together: a run, a release,
+// all runs of a project. It first gets a name nobody looks for. A removal that
+// is interrupted then leaves something to be thrown away, which
+// clearRemovedDirectories() does, and never a part that reads as the whole: a
+// run without its marker of publication, say, is one that still has work to do.
+// Like everything called .staging-, it is not part of the state or a backup.
+constexpr std::string_view kRemovedPrefix = ".staging-removed-";
+bool removeWhole(const std::filesystem::path& directory) {
+  const auto aside = directory.parent_path() / (std::string(kRemovedPrefix) + directory.filename().string());
+  std::error_code error;
+  std::filesystem::remove_all(aside, error);
+  if (::rename(directory.c_str(), aside.c_str()) != 0) return false;
+  // The new name reaches the disk before the first file is gone. If that cannot
+  // be had now, the files are left to a later call.
+  Descriptor parent(::open(directory.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (parent >= 0 && ::fsync(parent) == 0) std::filesystem::remove_all(aside, error);
+  return true;
+}
+
+void clearRemovedDirectories(const std::filesystem::path& parent) {
+  std::error_code error;
+  std::vector<std::filesystem::path> leftovers;
+  for (std::filesystem::directory_iterator entry(parent, error), end; !error && entry != end; entry.increment(error)) {
+    if (entry->path().filename().string().starts_with(kRemovedPrefix)) leftovers.push_back(entry->path());
+  }
+  for (const auto& leftover : leftovers) std::filesystem::remove_all(leftover, error);
+}
+
 // Moves a damaged file out of the way as `<name>.rejected`: kept for
 // inspection, never read again, and so reported exactly once.
 void setAside(int directory, const std::string& name, const std::string& where, const std::string& reason) {
@@ -3327,7 +3355,16 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   }
 
   const std::filesystem::path runs_root = root / "ci" / "runs";
+  // What an interrupted removal left, of projects, runs and releases.
   std::error_code ec;
+  for (const auto& tree : {runs_root, root / "releases"}) {
+    clearRemovedDirectories(tree);
+    for (std::filesystem::directory_iterator entry(tree, ec), end; !ec && entry != end; entry.increment(ec)) {
+      std::error_code entry_ec;
+      if (entry->is_directory(entry_ec) && !entry->is_symlink(entry_ec)) clearRemovedDirectories(entry->path());
+    }
+  }
+  ec.clear();
   if (!std::filesystem::is_directory(runs_root, ec)) return 0;
 
   const auto queueHolds = [&](const std::string& id) {
@@ -3413,13 +3450,10 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
         const bool retain = index++ < options.runs_keep || active_groups.count(group) || release_groups.count(group);
         if (retain) continue;
         for (const auto& id : members) {
-          std::error_code remove_ec;
-          std::filesystem::remove_all(project_entry.path() / id, remove_ec);
-          if (!remove_ec) {
-            std::error_code permit_ec;
-            std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
-            removed_ids.insert(id);
-          }
+          if (!removeWhole(project_entry.path() / id)) continue;
+          std::error_code permit_ec;
+          std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
+          removed_ids.insert(id);
         }
       }
       ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const auto& id) { return removed_ids.count(id); }), ids.end());
@@ -3839,10 +3873,7 @@ bool removeCiReleaseIf(const std::filesystem::path& state_root, std::string_view
     }
     if (!condition(release)) return false;
   }
-  std::error_code error;
-  const auto removed =
-      std::filesystem::remove_all(root / "releases" / std::string(project_name) / std::string(tag), error);
-  return !error && removed != 0;
+  return removeWhole(root / "releases" / std::string(project_name) / std::string(tag));
 }
 
 void removeCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
@@ -3921,9 +3952,9 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
   if (::fsync(leases) != 0 || ::fsync(working) != 0 || ::fsync(spool_fd) != 0)
     fail("could not commit CI queue removal");
   std::error_code error;
-  std::filesystem::remove_all(root / "ci" / "runs" / std::string(project_name), error);
+  removeWhole(root / "ci" / "runs" / std::string(project_name));
   std::filesystem::remove(root / "ci" / "projects" / (std::string(project_name) + ".ini"), error);
-  std::filesystem::remove_all(root / "releases" / std::string(project_name), error);
+  removeWhole(root / "releases" / std::string(project_name));
   // Remove any per-project CI dependency review records under lock.
   bool deps_missing = false;
   Descriptor deps(openDirAt(ci_fd, "dependencies", &deps_missing));
@@ -4108,8 +4139,7 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
           const auto run_dir = proj_runs / id;
           const std::uint64_t bytes = treeSize(run_dir);
           if (!options.dry_run) {
-            std::error_code rm_ec;
-            std::filesystem::remove_all(run_dir, rm_ec);
+            if (!removeWhole(run_dir)) continue;
             std::error_code permit_ec;
             std::filesystem::remove(root / "ci" / "permits" / (id + ".ini"), permit_ec);
           }

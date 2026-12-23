@@ -287,6 +287,65 @@ void testPublicationDoesNotHoldTheQueue() {
         "a published run is not cancelled any more");
 }
 
+// A removal that does not get to its end. Here because one directory cannot be
+// emptied; after a power cut the disk looks the same.
+void testInterruptedRemovalLeavesNoPart() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  const auto stubborn = [&](const fs::path& directory) {
+    fs::create_directories(directory / "stuck");
+    writePrivate(directory / "stuck/file", "x");
+    check(::chmod((directory / "stuck").c_str(), 0500) == 0, "could not protect a directory");
+  };
+  const auto leftoversIn = [](const fs::path& parent) {
+    std::vector<fs::path> left;
+    for (const auto& entry : fs::directory_iterator(parent))
+      if (entry.path().filename().string().starts_with(".staging-")) left.push_back(entry.path());
+    return left;
+  };
+  const auto quiet = [&](const std::string& what) {
+    lab.recover();
+    check(!lab.claim(), what + " starts nothing again");
+    check(fs::is_empty(lab.ci("groups")) && fs::is_empty(lab.ci("spool")), what + " leaves nothing in the queue");
+  };
+  std::vector<std::string> runs;
+  for (int i = 0; i < 3; ++i) {
+    runs.push_back(lab.push(commit));
+    lab.finishAll();
+    check(lab.run(runs.back()).status == CiRunStatus::Success, "a run is published");
+  }
+  ckgit::CiArtifactSweepOptions sweep;
+  sweep.runs_keep = 2;
+  stubborn(lab.runDirectory(runs[0]));
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(!fs::exists(lab.runDirectory(runs[0])), "a run is there as a whole or not at all");
+  const auto left = leftoversIn(lab.ci("runs/demo"));
+  check(left.size() == 1, "what could not be removed has a name nobody looks for");
+  quiet("an interrupted sweep");
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  quiet("the sweep after it");
+
+  stubborn(lab.runDirectory(runs[1]));
+  ckgit::CiPruneOptions prune;
+  prune.keep_runs = 1;
+  ckgit::pruneCiRuns(lab.state, "demo", prune);
+  check(!fs::exists(lab.runDirectory(runs[1])) && fs::exists(lab.runDirectory(runs[2])), "the same for a removal by hand");
+  quiet("an interrupted removal by hand");
+
+  // A project deleted while its workflow waits.
+  const auto waiting = lab.push(commit);
+  stubborn(lab.runDirectory(waiting));
+  ckgit::removeProjectCi(lab.state, "demo");
+  check(!fs::exists(lab.ci("runs/demo")), "a deleted project has no runs");
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  quiet("a deleted project");
+
+  for (const auto& entry : fs::recursive_directory_iterator(lab.ci("runs")))
+    if (entry.path().filename() == "stuck") ::chmod(entry.path().c_str(), 0700);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(leftoversIn(lab.ci("runs")).empty(), "a later sweep removes what was left");
+}
+
 void testCancelEndsWhatNobodyRuns() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -613,6 +672,7 @@ void testCiLifecycle() {
       {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
       {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
       {"testPublicationDoesNotHoldTheQueue", testPublicationDoesNotHoldTheQueue},
+      {"testInterruptedRemovalLeavesNoPart", testInterruptedRemovalLeavesNoPart},
       {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
       {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
       {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},
