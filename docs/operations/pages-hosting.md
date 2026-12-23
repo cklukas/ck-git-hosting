@@ -19,9 +19,11 @@ jobs:
 
 The site is published from a **successful build of the repository's default
 branch** — feature-branch and tag builds never replace it. Each publish is a new
-versioned copy, and the newest `pages_keep_versions` are kept, so a bad deploy
-can be rolled back by re-running an earlier commit's build. Deleting the project
-removes its sites.
+versioned copy, and the newest `pages_keep_versions` are kept. A build never
+replaces the site of a run that was queued after it, and a repeated run counts
+as old as the one it repeats, so re-running an old build is safe for the live
+site. To take back a bad deploy, revert the commit and push. Deleting the
+project removes its sites.
 
 > [!NOTE]
 > To publish from another branch, make it the default branch with

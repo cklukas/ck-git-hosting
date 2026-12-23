@@ -46,7 +46,7 @@ ckgit ci status [--project NAME | --all [--enabled]] [--json]
 ckgit ci list [--project NAME] [--limit N] [--json]
 ckgit ci show RUN [--project NAME] [--job NAME] [--json]
 ckgit ci log RUN [STEP] [--project NAME] [--job NAME] [--follow]
-ckgit ci watch [RUN] [--project NAME] [--interval SECONDS]
+ckgit ci watch [RUN] [--project NAME] [--job NAME] [--interval SECONDS]
 ckgit ci artifacts RUN [--project NAME] [--job NAME] [--json]
 ckgit ci download RUN NAME [--project NAME] [--job NAME] [--into DIR]
 ckgit ci cancel RUN [--project NAME] [--dry-run] [--yes]
@@ -67,10 +67,10 @@ ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--j
 ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
 ckgit-admin ci runs NAME --config SERVER-CONFIG [--json]
-ckgit-admin ci log NAME RUN [STEP] [--follow] --config SERVER-CONFIG
+ckgit-admin ci log NAME RUN [STEP] [--job JOB] [--follow] --config SERVER-CONFIG
 ckgit-admin ci cancel NAME RUN --config SERVER-CONFIG
 ckgit-admin ci trigger NAME [--ref REF] --config SERVER-CONFIG
-ckgit-admin ci rerun NAME RUN [--job JOB] --config SERVER-CONFIG
+ckgit-admin ci rerun NAME RUN [--job JOB | --failed] --config SERVER-CONFIG
 ckgit-admin ci prune [PROJECT | --all] [--keep-runs N] [--keep-days D] [--artifacts-only] [--dry-run] [--yes] --config SERVER-CONFIG
 ckgit-admin ci dependencies request|check|register|list|approve|reject|revoke PROJECT [ARGS] --config SERVER-CONFIG
 ckgit-admin runner add NAME --public-key FILE --config SERVER-CONFIG [--shell PATH] [--labels LABEL[,LABEL...]]

@@ -121,7 +121,7 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
       }
     } else if (key == "ci_timeout_seconds" || key == "ci_poll_seconds" || key == "ci_max_log_bytes" ||
                key == "ci_rescan_seconds" || key == "ci_lease_seconds" || key == "ci_max_attempts" ||
-               key == "ci_claim_delay_ms") {
+               key == "ci_claim_delay_ms" || key == "ci_queue_timeout_seconds") {
       unsigned long long number = 0;
       const auto [end, parse_error] = std::from_chars(value.data(), value.data() + value.size(), number);
       if (value.empty() || parse_error != std::errc{} || end != value.data() + value.size()) {
@@ -142,6 +142,11 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
       } else if (key == "ci_claim_delay_ms") {
         if (number > 60000) configError(path, line_number, "ci_claim_delay_ms must be 0 to 60000");
         config.ci_claim_delay_ms = static_cast<unsigned>(number);
+      } else if (key == "ci_queue_timeout_seconds") {
+        if (number != 0 && (number < 60 || number > 2592000)) {
+          configError(path, line_number, "ci_queue_timeout_seconds must be 0 (off) or 60 to 2592000");
+        }
+        config.ci_queue_timeout_seconds = static_cast<unsigned>(number);
       } else if (key == "ci_max_attempts") {
         if (number < 1 || number > 10) configError(path, line_number, "ci_max_attempts must be 1 to 10");
         config.ci_max_attempts = static_cast<unsigned>(number);
@@ -286,6 +291,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.ci_claim_delay_ms.has_value()) {
     rendered += "ci_claim_delay_ms=" + std::to_string(*config.ci_claim_delay_ms) + "\n";
+  }
+  if (config.ci_queue_timeout_seconds.has_value()) {
+    rendered += "ci_queue_timeout_seconds=" + std::to_string(*config.ci_queue_timeout_seconds) + "\n";
   }
   if (!config.ci_runner_labels.empty()) {
     rendered += "ci_runner_labels=" + formatCiLabelList(config.ci_runner_labels) + "\n";

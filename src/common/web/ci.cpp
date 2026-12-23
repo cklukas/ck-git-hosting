@@ -32,6 +32,31 @@ std::string statusBadge(const std::string& project, const CiRunRecord& run, cons
          std::string(display.icon) + "</span> " + std::string(display.name) + "</a>";
 }
 
+std::string runUrl(const std::string& project, const std::string& run_id) {
+  return "/project/" + htmlEscape(project) + "/ci/" + htmlEscape(run_id);
+}
+
+std::string stepLabel(const std::string& name, std::size_t index) {
+  return name.empty() ? "step " + std::to_string(index) : name;
+}
+
+std::string stepOutcome(bool timed_out, int exit_code) {
+  return timed_out ? std::string("timeout") : "exit " + std::to_string(exit_code);
+}
+
+// The jobs of a workflow run in one line, each with its state and a link.
+std::string jobList(const std::string& project, const std::vector<CiWorkflowJobSummary>& jobs) {
+  std::string out;
+  for (const auto& job : jobs) {
+    if (!out.empty()) out += " \xc2\xb7 ";
+    out += "<span class=\"ci-job\"><span class=\"ci-icon\" aria-hidden=\"true\">" +
+           std::string(ciRunStatusIcon(job.status)) + "</span> <a href=\"" + runUrl(project, job.run_id) + "\">" +
+           htmlEscape(job.name) + "</a> <span class=\"muted\">(" + std::string(ciRunStatusName(job.status)) +
+           ")</span></span>";
+  }
+  return out;
+}
+
 // The completed step's own glyph, from its exit disposition.
 std::string_view stepIcon(const CiStepResult& step) {
   if (step.timed_out) return ciRunStatusIcon(CiRunStatus::Timeout);
@@ -48,13 +73,15 @@ std::string runnerNote(const CiRunRecord& run) {
   return note.empty() ? note : "<span class=\"muted\">" + note + "</span>";
 }
 
-std::string renderCiRuns(const ProjectSummary& project) {
-  std::string out = "<h1>Continuous integration</h1><p class=\"muted\"><a href=\"/ci/runners\">Runners</a></p>";
-  out += "<section><h2>Dependency requests</h2>"
+namespace {
+
+// Dependency lists waiting for or given approval. Nothing at all without any.
+std::string renderDependencyRequests(const ProjectSummary& project) {
+  if (project.dependency_error.empty() && project.dependency_requests.empty()) return {};
+  std::string out = "<section><h2>Dependency requests</h2>"
          "<p class=\"muted\">Review status only. Approval does not yet provision tools or enforce CI access. "
          "Dependency decisions are made through the administrator CLI.</p>";
   if (!project.dependency_error.empty()) out += "<p class=\"notice\">" + htmlEscape(project.dependency_error) + "</p>";
-  else if (project.dependency_requests.empty()) out += "<p>No dependency requests recorded.</p>";
   for (std::size_t i = 0; i < std::min<std::size_t>(project.dependency_requests.size(), 16); ++i) {
     const auto& request = project.dependency_requests[i];
     out += "<h3>Lock <code>" + htmlEscape(request.lock.sha256) + "</code></h3><p>" +
@@ -71,7 +98,7 @@ std::string renderCiRuns(const ProjectSummary& project) {
     out += "<ul>";
     for (const auto& input : request.lock.inputs)
       out += "<li>" + htmlEscape(input.path) + " <code>" + htmlEscape(input.sha256) + "</code></li>";
-    out += "</ul><table><thead><tr><th>Package</th><th>Version</th><th>Registry</th>"
+    out += "</ul><div class=\"ci-dependencies\"><table><thead><tr><th>Package</th><th>Version</th><th>Registry</th>"
            "<th>Content SHA-256</th><th>Recipe SHA-256</th><th>Kind</th><th>Requires</th>"
            "<th>Review</th></tr></thead><tbody>";
     for (std::size_t j = 0; j < std::min<std::size_t>(request.lock.packages.size(), 128); ++j) {
@@ -86,75 +113,144 @@ std::string renderCiRuns(const ProjectSummary& project) {
              (package.direct ? "direct" : "transitive") + "</td><td>" + htmlEscape(needs) + "</td><td>" +
              htmlEscape(status) + "</td></tr>";
     }
-    out += "</tbody></table>";
+    out += "</tbody></table></div>";
     if (request.lock.packages.size() > 128) out += "<p>Additional packages are available in the administrator CLI.</p>";
   }
   if (project.dependency_requests_truncated || project.dependency_requests.size() > 16)
     out += "<p>Additional requests are available in the administrator CLI.</p>";
-  out += "<h3>Available dependencies</h3><p>Provisioned dependency inventory is not available yet.</p></section>";
-  if (project.ci_runs.empty()) {
-    return out +
-           "<p class=\"empty\">No CI runs recorded yet. A push to a CI-enabled branch queues a run "
-           "of the repository's <code>.ckgit/ci.yml</code>.</p>";
-  }
-  out += "<table class=\"ci-runs\"><thead><tr><th>Status</th><th>Ref</th><th>Commit</th><th>When</th>"
-         "<th>Steps</th></tr></thead><tbody>";
-  for (const CiRunRecord& run : project.ci_runs) {
-    const CiRunDisplay display = ciRunDisplay(run);
-    out += "<tr><td>" + statusBadge(project.name, run, display) + runnerNote(run) + "</td>";
-    out += "<td>" + htmlEscape(branchLabel(run.ref)) + "</td>";
-    out += "<td><a href=\"/project/" + htmlEscape(project.name) + "/commit/" + htmlEscape(run.commit_id) +
-           "\"><code>" + htmlEscape(shortId(run.commit_id)) + "</code></a></td>";
-    const std::string timing = ciRunTiming(display);
-    const std::string when = run.started_epoch_seconds
-        ? "<span title=\"" + htmlEscape(formatUtcTimestamp(run.started_epoch_seconds)) + "\">" +
-              htmlEscape(relativeTime(run.started_epoch_seconds)) + "</span>" +
-              (timing.empty() ? std::string() : " · " + htmlEscape(timing))
-        : std::string("&mdash;");
-    out += "<td>" + when + "</td><td>";
+  return out + "</section>";
+}
+
+// What a run's jobs or steps came to, or, before there are any, why.
+std::string runProgress(const ProjectSummary& project, const CiRunRecord& run, const CiRunRow& row) {
+  std::string out;
+  if (!row.jobs.empty()) {
+    out = jobList(project.name, row.jobs);
+  } else {
     for (std::size_t index = 0; index < run.steps.size(); ++index) {
-      if (index > 0) out += " \xe2\x86\x92 ";  // → between steps
       const CiStepResult& step = run.steps[index];
-      const std::string label = step.name.empty() ? ("step " + std::to_string(index)) : step.name;
-      const std::string url = "/project/" + project.name + "/ci/" + run.run_id + "/" +
-                              std::to_string(index) + ".log";
-      const std::string state = step.timed_out ? "timeout" : ("exit " + std::to_string(step.exit_code));
-      out += "<a href=\"" + htmlEscape(url) + "\">" + htmlEscape(label) + "</a> (" + htmlEscape(state) +
+      if (index > 0) out += " \xe2\x86\x92 ";  // an arrow between steps
+      out += "<a href=\"" + runUrl(project.name, run.run_id) + "/" + std::to_string(index) + ".log\">" +
+             htmlEscape(stepLabel(step.name, index)) + "</a> (" + stepOutcome(step.timed_out, step.exit_code) +
              (step.output_truncated ? ", log truncated" : "") + ")";
     }
-    out += "</td></tr>";
-    // The per-run detail line is intentionally omitted here: the status and
-    // step columns already convey it for runs that ran steps, and the reason a
-    // step-less run was skipped or errored is shown on the run's own page.
-    if (!run.artifacts.empty()) {
-      out += "<tr class=\"ci-artifacts\"><td colspan=\"5\"><span class=\"muted\">Artifacts:</span> ";
-      for (const CiArtifactRecord& artifact : run.artifacts) {
-        if (!artifact.note.empty()) {
-          out += htmlEscape(artifact.name) + " (" + htmlEscape(artifact.note) + ") ";
-          continue;
-        }
-        const std::string url =
-            "/project/" + project.name + "/ci/" + run.run_id + "/artifacts/" + artifact.name;
-        out += "<a href=\"" + htmlEscape(url) + "\">" + htmlEscape(artifact.name) + ".tar</a> (" +
-               htmlEscape(formatBytes(artifact.bytes));
-        if (artifact.expires_epoch_seconds == 0) {
-          out += ", kept";
-        } else {
-          out += ", expires " + htmlEscape(formatUtcTimestamp(artifact.expires_epoch_seconds));
-        }
-        out += ") ";
-      }
-      out += "</td></tr>";
-    }
   }
-  out += "</tbody></table>";
+  const std::string& note = !row.waiting.empty() ? row.waiting : out.empty() ? run.detail : std::string();
+  if (!note.empty()) out += (out.empty() ? "" : "<br>") + ("<span class=\"muted\">" + htmlEscape(note) + "</span>");
   return out;
 }
 
-std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& run,
-                              const std::optional<std::string>& live_log, std::size_t live_step,
-                              const std::string& nonce, const std::vector<CiWorkflowJobSummary>& jobs,
-                              bool cancel_requested) {
+std::string runArtifacts(const ProjectSummary& project, const CiRunRecord& run) {
+  std::string out;
+  for (const CiArtifactRecord& artifact : run.artifacts) {
+    if (!out.empty()) out += " \xc2\xb7 ";
+    if (!artifact.note.empty()) {
+      out += htmlEscape(artifact.name) + " (" + htmlEscape(artifact.note) + ")";
+      continue;
+    }
+    out += "<a href=\"" + runUrl(project.name, run.run_id) + "/artifacts/" + htmlEscape(artifact.name) + "\">" +
+           htmlEscape(artifact.name) + ".tar</a> (" + htmlEscape(formatBytes(artifact.bytes)) +
+           (artifact.expires_epoch_seconds == 0
+                ? std::string(", kept")
+                : ", expires " + htmlEscape(formatUtcTimestamp(artifact.expires_epoch_seconds))) +
+           ")";
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string renderCiRuns(const ProjectSummary& project, const std::map<std::string, CiRunRow>& rows) {
+  std::string out = "<h1>Continuous integration</h1><p class=\"muted\"><a href=\"/ci/runners\">Runners</a></p>";
+  if (project.ci_runs.empty()) {
+    return out +
+           "<p class=\"empty\">No CI runs recorded yet. A push to a CI-enabled branch queues a run "
+           "of the repository's <code>.ckgit/ci.yml</code>.</p>" + renderDependencyRequests(project);
+  }
+  // On a narrow screen every run becomes a card (see .ci-runs in the
+  // stylesheet), so each run is one row that holds all of its parts.
+  out += "<table class=\"ci-runs\"><thead><tr><th>Status</th><th>Ref</th><th>Commit</th><th>When</th>"
+         "<th>Jobs and steps</th></tr></thead><tbody>";
+  for (const CiRunRecord& run : project.ci_runs) {
+    const CiRunDisplay display = ciRunDisplay(run);
+    const auto found = rows.find(run.run_id);
+    const CiRunRow row = found == rows.end() ? CiRunRow{} : found->second;
+    out += "<tr><td class=\"ci-run-status\">" + statusBadge(project.name, run, display) + runnerNote(run) + "</td>";
+    out += "<td class=\"ci-run-ref\">" + htmlEscape(branchLabel(run.ref)) + "</td>";
+    out += "<td class=\"ci-run-commit\"><a href=\"/project/" + htmlEscape(project.name) + "/commit/" +
+           htmlEscape(run.commit_id) + "\"><code>" + htmlEscape(shortId(run.commit_id)) + "</code></a></td>";
+    // A run that has not started shows since when it is queued.
+    const bool started = run.started_epoch_seconds != 0;
+    const std::uint64_t since = started ? run.started_epoch_seconds : run.queued_epoch_seconds;
+    const std::string timing = ciRunTiming(display);
+    out += "<td class=\"ci-run-when\">";
+    if (since == 0) {
+      out += "&mdash;";
+    } else {
+      out += std::string(started ? "" : "queued ") + "<span title=\"" + htmlEscape(formatUtcTimestamp(since)) + "\">" +
+             htmlEscape(relativeTime(since)) + "</span>" + (timing.empty() ? "" : " \xc2\xb7 " + htmlEscape(timing));
+    }
+    out += "</td><td class=\"ci-run-parts\">" + runProgress(project, run, row);
+    if (!run.artifacts.empty())
+      out += "<div class=\"ci-artifacts\"><span class=\"muted\">Artifacts:</span> " + runArtifacts(project, run) + "</div>";
+    out += "</td></tr>";
+  }
+  return out + "</tbody></table>" + renderDependencyRequests(project);
+}
+
+namespace {
+
+// The failed jobs of a run, each with its failed step and the end of its log.
+std::string renderFailures(const ProjectSummary& project, const std::vector<CiFailure>& failures) {
+  constexpr std::size_t kShown = 4;
+  std::string out;
+  for (std::size_t i = 0; i < failures.size() && i < kShown; ++i) {
+    const CiFailure& failure = failures[i];
+    const std::string url = runUrl(project.name, failure.run_id);
+    std::string subject = "This run";
+    if (!failure.job.empty())
+      subject = "Job <a href=\"" + url + "\">" + htmlEscape(failure.job) + "</a>";
+    out += "<section class=\"ci-fault\"><h2>" + subject;
+    if (failure.step) {
+      const std::string log = url + "/" + std::to_string(*failure.step) + ".log";
+      out += (failure.timed_out ? " timed out in step " : " failed in step ") + ("<a href=\"" + log + "\">") +
+             htmlEscape(stepLabel(failure.step_name, *failure.step)) + "</a></h2><p class=\"muted\">" +
+             stepOutcome(failure.timed_out, failure.exit_code) +
+             (failure.log_tail.empty() ? std::string(" \xc2\xb7 the step wrote no output")
+              : failure.log_complete   ? std::string(" \xc2\xb7 its output:")
+                                       : " \xc2\xb7 the end of its output; <a href=\"" + log + "\">open the full log</a>") +
+             "</p>";
+      if (!failure.log_tail.empty())
+        out += "<div class=\"ci-fault-log\"><pre class=\"ci-log\">" + escapePre(failure.log_tail) + "</pre></div>";
+    } else {
+      // It broke down outside of its steps: the detail is all there is.
+      out += std::string(failure.status == CiRunStatus::Timeout ? " timed out" : " could not be completed") + "</h2><p>" +
+             htmlEscape(failure.detail.empty() ? std::string("no reason was recorded") : failure.detail) + "</p>";
+    }
+    out += "</section>";
+  }
+  if (failures.size() > kShown)
+    out += "<p class=\"muted\">" + std::to_string(failures.size() - kShown) +
+           " more failed jobs are listed below.</p>";
+  return out;
+}
+
+// What a job waits for, or where it runs or ran.
+std::string jobPlace(const CiWorkflowJobSummary& job, const std::vector<CiJobWait>& waits) {
+  if (!job.placement.runner.empty() && job.status != CiRunStatus::Pending) return htmlEscape(job.placement.runner);
+  if (!ciRunStatusIsActive(job.status)) return "not started";
+  for (const auto& wait : waits) {
+    if (wait.run_id == job.run_id) return htmlEscape(describeCiWait(wait.reasons));
+  }
+  return "waiting for a runner";
+}
+
+}  // namespace
+
+std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& run, const CiRunPage& page) {
+  const auto& jobs = page.jobs;
+  const auto& live_log = page.live_log;
+  const std::size_t live_step = page.live_step;
   const CiRunDisplay display = ciRunDisplay(run);
   const std::string project_url = "/project/" + htmlEscape(project.name);
   std::string out = "<p><a href=\"" + project_url + "/ci\">\xe2\x86\x90 Back to CI</a></p>";
@@ -162,9 +258,19 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
          "</span> <span class=\"ci-status ci-" + std::string(display.name) + "\">" + std::string(display.name) +
          "</span></h1>";
 
+  if (!run.parent_run_id.empty()) {
+    out += "<p>Job <strong>" + htmlEscape(run.workflow_job) + "</strong> of <a href=\"" + project_url +
+           "/ci/" + htmlEscape(run.parent_run_id) + "\">run " + htmlEscape(run.parent_run_id) + "</a></p>";
+  }
+  out += renderFailures(project, page.failures);
+
   out += "<dl class=\"ci-run-meta\"><dt>Ref</dt><dd>" + htmlEscape(branchLabel(run.ref)) + "</dd>";
   out += "<dt>Commit</dt><dd><a href=\"" + project_url + "/commit/" + htmlEscape(run.commit_id) + "\"><code>" +
          htmlEscape(shortId(run.commit_id)) + "</code></a></dd>";
+  if (run.queued_epoch_seconds != 0 && run.started_epoch_seconds == 0) {
+    out += "<dt>Queued</dt><dd><span title=\"" + htmlEscape(formatUtcTimestamp(run.queued_epoch_seconds)) + "\">" +
+           htmlEscape(relativeTime(run.queued_epoch_seconds)) + "</span></dd>";
+  }
   if (run.started_epoch_seconds) {
     out += "<dt>Started</dt><dd><span title=\"" + htmlEscape(formatUtcTimestamp(run.started_epoch_seconds)) +
            "\">" + htmlEscape(relativeTime(run.started_epoch_seconds)) + "</span></dd>";
@@ -172,6 +278,9 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
   const std::string timing = ciRunTiming(display);
   if (!timing.empty()) {
     out += "<dt>" + std::string(display.active ? "Elapsed" : "Duration") + "</dt><dd>" + htmlEscape(timing) + "</dd>";
+  }
+  if (const std::string waited = ciRunWaitTiming(display); !waited.empty()) {
+    out += "<dt>Waited</dt><dd>" + htmlEscape(waited) + "</dd>";
   }
   if (!run.runner.empty()) {
     out += "<dt>Runner</dt><dd><a href=\"/ci/runners\">" + htmlEscape(run.runner) + "</a>" +
@@ -193,22 +302,49 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
         "; timeout: " + (execution.timeout_seconds ? std::to_string(execution.timeout_seconds) + "s" : "not configured") + "</dd>";
   }
   if (!run.detail.empty()) out += "<dt>Detail</dt><dd>" + htmlEscape(run.detail) + "</dd>";
+  if (!page.info.rerun_of.empty()) {
+    out += "<dt>Repeats</dt><dd><a href=\"" + runUrl(project.name, page.info.rerun_of) + "\">run " +
+           htmlEscape(page.info.rerun_of) + "</a></dd>";
+  }
+  if (std::string others; !page.info.linked.empty()) {
+    for (const auto& other : page.info.linked) {
+      if (other.run_id == page.info.rerun_of) continue;
+      others += (others.empty() ? "" : "<br>") + ("<a href=\"" + runUrl(project.name, other.run_id) + "\">run ") +
+                htmlEscape(other.run_id) + "</a> <span class=\"muted\">(" + std::string(ciRunStatusName(other.status)) +
+                ")</span>";
+    }
+    if (!others.empty())
+      out += std::string("<dt>") + (page.info.rerun_of.empty() ? "Repeated by" : "Other repetitions") + "</dt><dd>" +
+             others + "</dd>";
+  }
   out += "</dl>";
 
   // Cancel affordances, mirrored across channels: a loopback POST button and the
   // equivalent client command (which drops the same cancel marker through the
   // restricted SSH control channel).
-  // The marker is honored by the runner even before it claims the job (see
-  // runCiWorkflow), so this same button also cancels a run still Pending.
-  if (display.active) {
-    if (cancel_requested) {
+  // A run that is over but could not be published yet can be cancelled, too:
+  // later runs of its branch wait for it.
+  if (display.active || page.info.publication) {
+    if (page.cancel_requested) {
       out += "<p class=\"notice\">Cancellation requested \xe2\x80\x94 waiting for the runner to stop.</p>";
-    } else if (display.name == "pending") {
-      out += "<p class=\"notice\">Queued \xe2\x80\x94 waiting for a runner.</p>";
+    } else if (page.info.publication) {
+      const auto& publication = *page.info.publication;
+      out += "<p class=\"notice\">The jobs are over, and the results are being published.";
+      if (publication.attempts != 0) {
+        out += " Attempt " + std::to_string(publication.attempts) + " of " +
+               std::to_string(kMaximumCiPublicationAttempts) + " failed: " + htmlEscape(publication.error) +
+               ". The next one follows at " + htmlEscape(formatUtcTimestamp(publication.next_epoch_seconds)) + ".";
+      }
+      out += "</p>";
+    } else if (jobs.empty() && display.name == "pending") {
+      const auto& waits = page.info.waits;
+      out += "<p class=\"notice\">Queued: " +
+             htmlEscape(waits.empty() ? std::string("waiting for a runner") : describeCiWait(waits.front().reasons)) +
+             ".</p>";
     }
     out += "<div class=\"ci-cancel\">" + actionForm("/project/" + project.name + "/ci/" + run.run_id + "/cancel",
         std::string("<button type=\"submit\" class=\"ci-cancel-button\"") +
-        (cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") + "</button>");
+        (page.cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") + "</button>");
     out += "<details class=\"ci-cancel-cli\"><summary>Cancel from the command line</summary><pre><code>"
            "ckgit ci cancel " + htmlEscape(run.run_id) + " --project " + htmlEscape(project.name) +
            "</code></pre></details></div>";
@@ -217,21 +353,16 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
            "The recorded status settles at the next runner sweep.</p>";
   }
 
-  if (!run.parent_run_id.empty()) {
-    out += "<p>Job <strong>" + htmlEscape(run.workflow_job) + "</strong> of <a href=\"" + project_url +
-           "/ci/" + htmlEscape(run.parent_run_id) + "\">workflow " + htmlEscape(run.parent_run_id) + "</a></p>";
-  }
   if (!jobs.empty()) {
-    out += "<h2>Jobs</h2><table><thead><tr><th>Job</th><th>Status</th><th>Requested labels</th>"
+    out += "<h2>Jobs</h2><table class=\"ci-jobs\"><thead><tr><th>Job</th><th>Status</th><th>Requested labels</th>"
            "<th>Runner</th><th>Attempt</th></tr></thead><tbody>";
     for (const auto& job : jobs) {
       out += "<tr><td><a href=\"" + project_url + "/ci/" + htmlEscape(job.run_id) + "\">" + htmlEscape(job.name) +
              "</a>" + (job.optional ? std::string(" <span class=\"muted\">(optional)</span>") : std::string()) +
-             "</td><td>" + htmlEscape(ciRunStatusName(job.status)) + "</td><td>" +
+             "</td><td class=\"ci-job\"><span class=\"ci-icon\" aria-hidden=\"true\">" + std::string(ciRunStatusIcon(job.status)) +
+             "</span> " + std::string(ciRunStatusName(job.status)) + "</td><td>" +
              htmlEscape(formatCiLabelList(job.runs_on)) + "</td><td>" +
-             (!job.placement.runner.empty()          ? htmlEscape(job.placement.runner)
-              : ciRunStatusIsActive(job.status) ? std::string("Waiting for matching labels")
-                                                : std::string("Not started")) +
+             jobPlace(job, page.info.waits) +
              "</td><td>" + std::to_string(job.placement.attempt) + "</td></tr>";
     }
     out += "</tbody></table>";
@@ -287,7 +418,7 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
     // since this script's whole premise is that scripting is enabled), it
     // reloads once when the step's "done" event arrives, so the Steps list
     // and overall status catch up without a recurring whole-page reload.
-    out += "<script nonce=\"" + nonce + "\">";
+    out += "<script nonce=\"" + page.nonce + "\">";
     out += "(function(){"
            "var b=document.getElementById('ci-live-btn'),"
            "n=document.getElementById('ci-live-note'),"

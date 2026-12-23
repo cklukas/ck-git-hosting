@@ -53,6 +53,10 @@ or invalid workflow uses the default policy; its own run still reports the norma
 skipped/error result. At most one run per project and branch executes at a time,
 even with cancellation disabled.
 
+A run started by `on.schedule` or by hand is a run of its branch like any other:
+a push to that branch supersedes it, too. Where a nightly build has to come to
+its end whatever is pushed meanwhile, set `auto_cancel: false`.
+
 ## Syntax
 
 The format is a small, strict, hand-rolled subset of YAML — not a full YAML
@@ -406,9 +410,11 @@ sisters:
 - `mode: archive` removes `.git` after the checkout: the plain tree earlier
   runners produced, for a build that packs the whole checkout and must not
   include `.git`.
-- Sisters are resolved to one commit when the server prepares the job, so
-  every attempt of a run — on whichever runner — builds against the same
-  sister source.
+- Sisters are resolved to one commit each when the run is queued. All jobs of
+  the run, and every later attempt of each — on whichever runner — build
+  against the same sister source, whatever is pushed to the sister meanwhile.
+  Repeating only some jobs of a run keeps its sister commits; repeating the
+  whole run resolves them anew.
 - No hooks, submodules, or user or system Git configuration take part in a
   checkout.
 
@@ -432,14 +438,19 @@ behaves differently depending on what triggered the run:
 | Where it lands | the run's own artifact store, alongside its logs | the project's durable release store, under the pushed tag |
 | Expiry | `retention_days` (the workflow's value, or the server default; always capped to the server's maximum) | never — a release asset has no expiry at all |
 | Removed by | the periodic retention sweep (age, per-project or global byte budget, or run-count pruning) | only an explicit tag deletion, or removing the project |
-| A failed run | nothing is packed | **the entire release for that tag is removed** — a failed tag build publishes nothing, even if an earlier attempt at the same tag once succeeded |
+| A failed run | nothing is packed | publishes nothing. A release the same tag already has stays as it is, so a failed or cancelled repetition never takes a good release away. Only when the tag was moved to another commit is the release of the old commit removed: it is no longer what the tag names |
 
 A tag build additionally writes a release record (the tag, its commit, when
 it was created, and the annotated tag's message as release notes — empty
 for a lightweight tag) alongside the asset. Both a normal CI run record
 (with its logs) *and* the separate durable release record exist for a
-successful tag push; they are not the same thing and are not stored in the
-same place.
+successful tag push; they are not the same thing. On disk the bytes of a bundle
+exist once: the run and the release share one file for as long as both keep it,
+and pruning the run leaves the release whole.
+
+A release is published in one step, with all of its assets, and only while the
+tag still names the commit the run built. A run that was overtaken by a moved
+or deleted tag succeeds without a release and says so in its detail.
 
 **Pages.** A `pages: { path: ... }` block publishes only when **all** of
 these hold for a given run: every job's every step succeeded; the build was
@@ -454,6 +465,10 @@ reports whatever the steps themselves produced. If the site directory
 Pages size or file-count cap), the run's outcome is overwritten to `error`
 even though every step passed — a build that silently kept the previous
 live site is worse than a failed run, so that failure is never hidden.
+A run never replaces the site of a run that was queued after it. A repeated run
+counts as old as the one it repeats: running last month's build again does not
+put last month's site online. To go back to an older site, revert the commit
+and push.
 The default branch is read from the hosted repository's `HEAD` when the run
 starts; change it with `ckgit default-branch BRANCH`.
 

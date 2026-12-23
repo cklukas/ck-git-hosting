@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "ckgit/ci_health.hpp"
 #include "ckgit/ci_store.hpp"
 
 namespace ckgit {
@@ -52,6 +53,20 @@ struct CiRunReport {
 // the existing ci-run wire format for older clients.
 std::string formatCiExecutionControlResponse(const CiRunRecord& run);
 std::optional<CiExecutionReport> parseCiExecutionControlResponse(std::string_view response);
+
+// `ci-run-info` and `ci-status-info`: what `ci-run` and `ci-status` leave out
+// for the runs they report -- when each was queued, how long it stood idle, why
+// it waits, how its publication stands, and what it repeats. Operations of
+// their own, so the older replies stay as they are.
+struct CiInfoReport {
+  std::uint64_t server_epoch_seconds = 0;
+  std::vector<CiRunInfo> runs;
+};
+std::string formatCiInfoControlResponse(const CiInfoReport& report);
+CiInfoReport parseCiInfoControlResponse(std::string_view response);
+// Adds what an info says about a run to the run's record.
+void applyCiRunInfo(const CiInfoReport& report, CiRunRecord& run);
+const CiRunInfo* findCiRunInfo(const CiInfoReport& report, std::string_view run_id);
 
 // `ci-placement`: the runner that executes (or executed) a run -- "primary"
 // for the server's own, a remote runner's name otherwise, empty while the run

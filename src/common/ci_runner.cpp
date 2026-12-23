@@ -37,6 +37,7 @@
 
 #include "ckgit/archive.hpp"
 #include "ckgit/ci_dependency_commit.hpp"
+#include "ckgit/ci_rerun.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
@@ -1086,16 +1087,20 @@ bool ciSandboxCompiledIn() {
 #endif
 }
 
-CiPreparation prepareCiJob(const std::filesystem::path& repository, const CiJobRequest& job,
-                            bool allow_workflow_parent) {
-  CiPreparation result;
-  CiPreparedJob prepared;
-  prepared.job = job;
-  const auto outcome = [&result](CiRunStatus status, std::string detail) {
+namespace {
+
+// The part of preparing a job that depends on nothing but its commit and ref:
+// the workflow (narrowed to the assigned job) and what the ref publishes.
+// Returns the outcome of a job for which that already decides it.
+std::optional<CiPreparation> readJobDefinition(const std::filesystem::path& repository, const CiJobRequest& job,
+                                               CiPreparedJob& prepared) {
+  const auto outcome = [](CiRunStatus status, std::string detail) {
+    CiPreparation result;
     result.status = status;
     result.detail = std::move(detail);
     return result;
   };
+  prepared.job = job;
   try {
     const std::optional<std::string> text = readWorkflowBlob(repository, job.commit_id);
     if (!text.has_value()) return outcome(CiRunStatus::Skipped, "no .ckgit/ci.yml in this commit");
@@ -1114,82 +1119,122 @@ CiPreparation prepareCiJob(const std::filesystem::path& repository, const CiJobR
   } else if (!job.parent_run_id.empty() || !job.workflow_job.empty()) {
     return outcome(CiRunStatus::Error, "legacy workflow cannot have a child assignment");
   }
+  if (job.ref.rfind("refs/tags/", 0) == 0) {
+    prepared.is_release = true;
+    prepared.release_tag = job.ref.substr(std::string_view("refs/tags/").size());
+  } else {
+    // Only the default branch may replace the live Pages site.
+    const std::optional<std::string> def = defaultBranch(repository);
+    prepared.is_default_branch = def.has_value() && branchOf(job.ref) == *def;
+  }
+  return std::nullopt;
+}
+
+// Resolves every sister the workflow names to one commit.
+std::vector<CiQueuedSister> resolveSisters(const std::filesystem::path& repository, const std::string& project,
+                                           const CiWorkflow& workflow) {
+  std::vector<CiQueuedSister> resolved_sisters;
+  const std::filesystem::path repo_root = repository.parent_path();
+  for (const CiSister& sister : workflow.sisters) {
+    // The project itself is allowed with an explicit ref: another branch's
+    // tree beside the checkout (a docs portal rendering two branches, say).
+    // Without one it would only repeat the checkout.
+    if (sister.name == project && sister.ref.empty()) {
+      throw std::runtime_error("a project can list itself as a sister only with an explicit ref: " + sister.name);
+    }
+    if (sister.name == "src" || sister.name == "home" || sister.name == "tmp") {
+      throw std::runtime_error("reserved sister name: " + sister.name);
+    }
+    const std::filesystem::path sister_repo =
+        sister.name == project ? repository : repo_root / (sister.name + ".git");
+    if (!std::filesystem::is_directory(sister_repo)) {
+      throw std::runtime_error("sister project '" + sister.name + "' is not hosted here");
+    }
+    const std::string spec = sister.ref.empty() ? "HEAD" : sister.ref;
+    ProcessOptions resolve;
+    resolve.timeout = std::chrono::seconds(20);
+    resolve.output_limit = 256;
+    const ProcessResult resolved = runProcess(
+        {"git", "--git-dir", sister_repo.string(), "rev-parse", "--verify", "--end-of-options",
+         spec + "^{commit}"},
+        resolve);
+    if (resolved.timed_out || resolved.exit_code != 0) {
+      throw std::runtime_error("sister project '" + sister.name + "' has no " +
+                               (sister.ref.empty() ? "commits" : "ref '" + sister.ref + "'"));
+    }
+    std::string commit = resolved.output;
+    while (!commit.empty() && (commit.back() == '\n' || commit.back() == '\r')) commit.pop_back();
+    if (!isValidObjectId(commit)) throw std::runtime_error("sister project '" + sister.name + "' did not resolve");
+    resolved_sisters.push_back(CiQueuedSister{sister.name, commit});
+  }
+  return resolved_sisters;
+}
+
+}  // namespace
+
+CiPreparation prepareCiPublication(const std::filesystem::path& repository, const CiJobRequest& job) {
+  CiPreparedJob prepared;
+  if (auto outcome = readJobDefinition(repository, job, prepared)) return *outcome;
+  CiPreparation result;
+  result.prepared = std::move(prepared);
+  return result;
+}
+
+CiPreparation prepareCiJob(const std::filesystem::path& repository, const CiJobRequest& job,
+                            bool allow_workflow_parent) {
+  CiPreparation result;
+  CiPreparedJob prepared;
+  const auto outcome = [&result](CiRunStatus status, std::string detail) {
+    result.status = status;
+    result.detail = std::move(detail);
+    return result;
+  };
+  if (auto decided = readJobDefinition(repository, job, prepared)) return *decided;
   const CiWorkflow& workflow = prepared.workflow;
 
-  // Decide whether this ref triggers the workflow, and whether it is a release.
+  // Decide whether this ref triggers the workflow.
   // Tag pushes match `on.tags`; branch pushes match `on.branches` (supporting
   // glob patterns like `release/*`), or the repository's default branch when
-  // the workflow omits `on:` entirely. Manual workflow_dispatch and admin reruns
+  // the workflow omits `on:` entirely. Manual workflow_dispatch and reruns
   // bypass branch/tag filters when permitted.
   const bool is_dispatch = (job.client_id == "workflow-dispatch" && workflow.workflow_dispatch);
-  const bool is_rerun = (job.client_id == "admin-rerun");
+  const bool is_rerun = (job.client_id == "admin-rerun" || !job.rerun_of.empty());
   const bool is_schedule = (job.client_id == "schedule" && !workflow.schedules.empty());
-  const std::string kTagPrefix = "refs/tags/";
-  if (job.ref.rfind(kTagPrefix, 0) == 0) {
-    const std::string tag = job.ref.substr(kTagPrefix.size());
+  if (prepared.is_release) {
+    const std::string& tag = prepared.release_tag;
     if (!is_dispatch && !is_rerun && !anyTagMatches(tag, workflow.tags))
       return outcome(CiRunStatus::Skipped, "tag " + tag + " is not a trigger");
     if (!isValidReleaseTag(tag)) {
       return outcome(CiRunStatus::Skipped, "tag " + tag + " is not a supported release tag");
     }
-    prepared.is_release = true;
-    prepared.release_tag = tag;
-  } else {
+  } else if (!is_dispatch && !is_rerun && !is_schedule) {
     const std::string branch = branchOf(job.ref);
-    const std::optional<std::string> def = defaultBranch(repository);
-    if (!is_dispatch && !is_rerun && !is_schedule) {
-      if (workflow.triggers_default_branch) {
-        if (def.has_value() && branch != *def) {
-          return outcome(CiRunStatus::Skipped, "branch " + branch + " is not the default branch " + *def);
-        }
-      } else {
-        const bool branch_matched = std::any_of(
-            workflow.branches.begin(), workflow.branches.end(),
-            [&](const std::string& pattern) { return ciPatternMatches(branch, pattern); });
-        if (!branch_matched) {
-          return outcome(CiRunStatus::Skipped, "branch " + branch + " is not a trigger");
-        }
+    if (workflow.triggers_default_branch) {
+      const std::optional<std::string> def = defaultBranch(repository);
+      if (def.has_value() && branch != *def) {
+        return outcome(CiRunStatus::Skipped, "branch " + branch + " is not the default branch " + *def);
+      }
+    } else {
+      const bool branch_matched = std::any_of(
+          workflow.branches.begin(), workflow.branches.end(),
+          [&](const std::string& pattern) { return ciPatternMatches(branch, pattern); });
+      if (!branch_matched) {
+        return outcome(CiRunStatus::Skipped, "branch " + branch + " is not a trigger");
       }
     }
-    // Only the default branch may replace the live Pages site.
-    prepared.is_default_branch = def.has_value() && branch == *def;
   }
 
-  // Resolve every sister to one commit now, on the main host, so each attempt
-  // of this run builds against the same sister source wherever it executes.
+  // Every job and every attempt of a run builds against the same sister
+  // source: the commits resolved when it was queued. A job queued by a version
+  // that did not record them resolves its own.
   try {
-    const std::filesystem::path repo_root = repository.parent_path();
+    if (prepared.job.sisters.empty()) prepared.job.sisters = resolveSisters(repository, job.project_name, workflow);
     for (const CiSister& sister : workflow.sisters) {
-      // The project itself is allowed with an explicit ref: another branch's
-      // tree beside the checkout (a docs portal rendering two branches, say).
-      // Without one it would only repeat the checkout.
-      if (sister.name == job.project_name && sister.ref.empty()) {
-        throw std::runtime_error("a project can list itself as a sister only with an explicit ref: " + sister.name);
-      }
-      if (sister.name == "src" || sister.name == "home" || sister.name == "tmp") {
-        throw std::runtime_error("reserved sister name: " + sister.name);
-      }
-      const std::filesystem::path sister_repo =
-          sister.name == job.project_name ? repository : repo_root / (sister.name + ".git");
-      if (!std::filesystem::is_directory(sister_repo)) {
-        throw std::runtime_error("sister project '" + sister.name + "' is not hosted here");
-      }
-      const std::string spec = sister.ref.empty() ? "HEAD" : sister.ref;
-      ProcessOptions resolve;
-      resolve.timeout = std::chrono::seconds(20);
-      resolve.output_limit = 256;
-      const ProcessResult resolved = runProcess(
-          {"git", "--git-dir", sister_repo.string(), "rev-parse", "--verify", "--end-of-options",
-           spec + "^{commit}"},
-          resolve);
-      if (resolved.timed_out || resolved.exit_code != 0) {
-        throw std::runtime_error("sister project '" + sister.name + "' has no " +
-                                 (sister.ref.empty() ? "commits" : "ref '" + sister.ref + "'"));
-      }
-      std::string commit = resolved.output;
-      while (!commit.empty() && (commit.back() == '\n' || commit.back() == '\r')) commit.pop_back();
-      if (!isValidObjectId(commit)) throw std::runtime_error("sister project '" + sister.name + "' did not resolve");
-      prepared.sisters.push_back(CiResolvedSister{sister.name, commit, sister.checkout});
+      const auto queued = std::find_if(prepared.job.sisters.begin(), prepared.job.sisters.end(),
+                                       [&](const CiQueuedSister& known) { return known.name == sister.name; });
+      if (queued == prepared.job.sisters.end())
+        throw std::runtime_error("no commit was recorded for sister project '" + sister.name + "'");
+      prepared.sisters.push_back(CiResolvedSister{sister.name, queued->commit, sister.checkout});
     }
   } catch (const std::exception& error) {
     return outcome(CiRunStatus::Error, std::string("sisters: ") + error.what());
@@ -1217,7 +1262,10 @@ CiRunRecord recordCiOutcome(const std::filesystem::path& state_root, const CiJob
   record.finished_epoch_seconds = record.started_epoch_seconds;
   record.heartbeat_epoch_seconds = record.started_epoch_seconds;
   record.detail = firstLine(detail);
-  writeCiRunRecord(state_root, record);
+  if (writeCiRunRecord(state_root, record) != CiRecordWrite::kStored) {
+    // The run has its final result, or a later attempt of the job owns it.
+    if (auto known = loadCiRun(state_root, job.project_name, job.job_id)) return *known;
+  }
   try {
     clearCiCancel(state_root, job.project_name, job.job_id);
   } catch (const std::exception&) {
@@ -1368,76 +1416,39 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     return finish(CiRunStatus::Error, std::string("cache: ") + error.what());
   }
 
-  // Materialize cross-job artifacts declared in `needs_artifacts:` (FEAT-08).
-  // Extracts each needed sibling job's artifact tar bundle safely into
-  // scratch/needs/<job_name> and exports CKGIT_NEED_<NAME> and CKGIT_NEEDS_DIR.
+  // Unpack the artifact of each job named by `needs_artifacts:` into
+  // scratch/needs/<job>, exported as CKGIT_NEEDS_DIR and CKGIT_NEED_<JOB>.
   try {
-    bool any_needs_artifacts = false;
+    const std::filesystem::path needs_physical = scratch / "needs";
+    const std::filesystem::path staging = scratch / "needs.tar";
+    std::set<std::string> extracted;
     for (const CiJob& ci_job : workflow.jobs) {
-      if (!ci_job.needs_artifacts.empty()) { any_needs_artifacts = true; break; }
-    }
-    if (any_needs_artifacts) {
-      if (options.state_root.empty() || job.parent_run_id.empty()) {
-        throw std::runtime_error("needs_artifacts requires local primary runner state access and a version-2 parent run");
-      }
-      const std::filesystem::path needs_physical = scratch / "needs";
-      std::error_code ec;
-      std::filesystem::create_directories(needs_physical, ec);
-      if (ec) throw std::runtime_error("could not create needs artifact directory");
-      std::map<std::string, std::string> sibling_by_job;
-      for (const std::string& dep_id : job.needs) {
-        if (const auto dep_rec = loadCiRun(options.state_root, job.project_name, dep_id)) {
-          if (!dep_rec->workflow_job.empty()) sibling_by_job[dep_rec->workflow_job] = dep_id;
+      for (const std::string& needed : ci_job.needs_artifacts) {
+        if (!extracted.insert(needed).second) continue;
+        if (extracted.size() == 1) {
+          std::filesystem::create_directories(needs_physical);
+          run_env.push_back("CKGIT_NEEDS_DIR=" + (visible_root / "needs").string());
         }
-      }
-      if (sibling_by_job.empty()) {
-        for (const auto& child : loadCiRuns(options.state_root, job.project_name, 1024, false)) {
-          if (child.parent_run_id == job.parent_run_id && child.status == CiRunStatus::Success &&
-              !child.workflow_job.empty()) {
-            sibling_by_job[child.workflow_job] = child.run_id;
-          }
+        TarExtractOptions limits;
+        limits.max_archive_bytes = options.artifact_max_bytes;
+        limits.max_bytes = options.artifact_max_bytes * 2;
+        limits.max_file_bytes = options.artifact_max_bytes;
+        extractRegularTreeTar(source.neededArtifact(prepared, needed, staging, checkoutContinue),
+                              needs_physical / needed, limits);
+        std::filesystem::remove(staging);
+        std::string name = "CKGIT_NEED_";
+        for (const char ch : needed) {
+          if (ch >= 'a' && ch <= 'z') name.push_back(static_cast<char>(ch - 'a' + 'A'));
+          else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) name.push_back(ch);
+          else name.push_back('_');
         }
-      }
-      run_env.push_back("CKGIT_NEEDS_DIR=" + (visible_root / "needs").string());
-      std::set<std::string> extracted;
-      for (const CiJob& ci_job : workflow.jobs) {
-        for (const std::string& need_job : ci_job.needs_artifacts) {
-          if (!extracted.insert(need_job).second) continue;
-          const auto found = sibling_by_job.find(need_job);
-          if (found == sibling_by_job.end()) {
-            throw std::runtime_error("missing completed sibling run for needs_artifacts '" + need_job + "'");
-          }
-          const std::filesystem::path art_dir =
-              options.state_root / "ci" / "runs" / job.project_name / found->second / "artifacts";
-          std::filesystem::path tar_file;
-          if (std::filesystem::is_directory(art_dir, ec)) {
-            for (const auto& entry : std::filesystem::directory_iterator(art_dir, ec)) {
-              if (entry.is_regular_file(ec) && entry.path().extension() == ".tar") {
-                tar_file = entry.path();
-                break;
-              }
-            }
-          }
-          if (tar_file.empty()) {
-            throw std::runtime_error("sibling job '" + need_job + "' produced no artifact tarball");
-          }
-          TarExtractOptions ex;
-          ex.max_archive_bytes = options.artifact_max_bytes;
-          ex.max_bytes = options.artifact_max_bytes * 2;
-          ex.max_file_bytes = options.artifact_max_bytes;
-          extractRegularTreeTar(tar_file, needs_physical / need_job, ex);
-          std::string env_name = "CKGIT_NEED_";
-          for (const unsigned char ch : need_job) {
-            if (ch >= 'a' && ch <= 'z') env_name.push_back(static_cast<char>(ch - 'a' + 'A'));
-            else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) env_name.push_back(static_cast<char>(ch));
-            else env_name.push_back('_');
-          }
-          run_env.push_back(env_name + "=" + (visible_root / "needs" / need_job).string());
-        }
+        run_env.push_back(name + "=" + (visible_root / "needs" / needed).string());
       }
     }
   } catch (const std::exception& error) {
     removeScratch();
+    if (sink.leaseLost()) return finish(CiRunStatus::Error, "lease lost");
+    if (sink.cancelRequested()) return finish(CiRunStatus::Cancelled, "cancelled while fetching artifacts");
     return finish(CiRunStatus::Error, std::string("needs_artifacts: ") + error.what());
   }
 
@@ -1647,8 +1658,25 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 
 // --- the primary's direct path ----------------------------------------------
 
-LocalCiSource::LocalCiSource(std::filesystem::path repository, std::string project_name)
-    : repository_(std::move(repository)), project_name_(std::move(project_name)) {}
+LocalCiSource::LocalCiSource(std::filesystem::path repository, std::string project_name,
+                             std::filesystem::path state_root)
+    : repository_(std::move(repository)), project_name_(std::move(project_name)), state_root_(std::move(state_root)) {}
+
+std::filesystem::path LocalCiSource::neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                                    const std::filesystem::path&,
+                                                    const std::function<bool()>& should_continue) {
+  if (state_root_.empty() || prepared.job.parent_run_id.empty())
+    throw std::runtime_error("the artifacts of other jobs are only available to a job of a stored workflow run");
+  for (const auto& artifact : ciNeededArtifacts(state_root_, prepared.job, prepared.workflow)) {
+    if (artifact.job != needed) continue;
+    const auto bundle = state_root_ / "ci" / "runs" / prepared.job.project_name / artifact.run_id / "artifacts" /
+                        (artifact.name + ".tar");
+    const auto checksum = sha256HexOfFile(bundle, [&] { return !should_continue || should_continue(); });
+    if (checksum != artifact.sha256) throw std::runtime_error("the artifact of job '" + needed + "' is damaged");
+    return bundle;
+  }
+  throw std::runtime_error("job '" + needed + "' is not one this job may take artifacts from");
+}
 
 void LocalCiSource::checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) {
   checkout(request, destination, {});
@@ -1681,7 +1709,9 @@ void LocalCiSink::write(const CiRunRecord& record, bool force) {
   CiRunRecord copy = record;
   copy.heartbeat_epoch_seconds = now;
   try {
-    writeCiRunRecord(options_.state_root, copy);
+    // A run that has its final result, or has gone to another attempt, is not
+    // this runner's any more.
+    if (writeCiRunRecord(options_.state_root, copy) != CiRecordWrite::kStored) lease_lost_ = true;
   } catch (const std::exception&) {
     // A dropped heartbeat only delays liveness; the terminal write is authoritative.
   }
@@ -1852,6 +1882,22 @@ CiQueuePolicy ciWorkflowQueuePolicy(const std::filesystem::path& repository, con
   return {};
 }
 
+CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, const CiJobRequest& parent,
+                                    const CiJob& job, std::string id) {
+  CiJobRequest child = parent;
+  child.job_id = std::move(id);
+  child.parent_run_id = parent.job_id;
+  child.workflow_job = job.name;
+  child.runs_on = job.runs_on;
+  child.optional = job.optional;
+  child.needs.clear();
+  child.artifact_sources.clear();
+  child.reused_results.clear();
+  if (!job.dependency_lock.empty())
+    child.dependency_lock_sha256 = readCiDependencyCommitLock(repository, parent.commit_id, job.dependency_lock).lock.sha256;
+  return child;
+}
+
 void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::filesystem::path& repository,
                        CiJobRequest parent) {
   const auto policy = ciWorkflowQueuePolicy(repository, parent.commit_id);
@@ -1865,7 +1911,15 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
     // Preserve legacy handling of invalid definitions: the queued run gets
     // the ordinary error record when prepared by a runner.
   }
-  if (!workflow || workflow->version == 1) { enqueueCiJob(state_root, parent); return; }
+  if (!workflow || workflow->version == 1) {
+    try {
+      if (workflow) parent.sisters = resolveSisters(repository, parent.project_name, *workflow);
+    } catch (const std::exception&) {
+      // Resolved again, and reported, when the job is prepared.
+    }
+    enqueueCiJob(state_root, parent);
+    return;
+  }
   const auto preparation = prepareCiJob(repository, parent, true);
   if (!preparation.prepared) {
     // Keep the normal queue policy (including superseding older branch runs)
@@ -1873,22 +1927,14 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
     enqueueCiJob(state_root, parent);
     return;
   }
+  parent.sisters = preparation.prepared->job.sisters;
   std::map<std::string, std::string> ids;
   for (const auto& job : workflow->jobs) ids.emplace(job.name, generateCiId());
   std::vector<CiJobRequest> children;
   for (const auto& job : workflow->jobs) {
-    auto child = parent;
-    child.job_id = ids.at(job.name);
-    child.parent_run_id = parent.job_id;
-    child.workflow_job = job.name;
-    child.runs_on = job.runs_on;
-    child.optional = job.optional;
-    child.needs.clear();
+    auto child = ciWorkflowChildRequest(repository, parent, job, ids.at(job.name));
     for (const auto& dependency : job.needs) child.needs.push_back(ids.at(dependency));
-    if (!job.dependency_lock.empty()) {
-      const auto committed = readCiDependencyCommitLock(repository, parent.commit_id, job.dependency_lock);
-      child.dependency_lock_sha256 = committed.lock.sha256;
-    }
+    for (const auto& needed : job.needs_artifacts) child.artifact_sources.push_back(CiJobRun{needed, ids.at(needed)});
     children.push_back(std::move(child));
   }
   enqueueCiWorkflowJobs(state_root, parent, children);
@@ -1947,59 +1993,13 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
                             std::string_view run_id,
                             std::string_view job_name,
                             std::string_view client_id) {
-  if (!isValidProjectName(project_name) || !isValidCiId(run_id)) {
-    throw std::invalid_argument("invalid project name or run id");
-  }
-  if (!isValidClientId(client_id)) throw std::invalid_argument("invalid client id");
-  if (!isProjectCiEnabled(state_root, project_name)) {
-    throw std::runtime_error("CI is not enabled for project '" + std::string(project_name) + "'");
-  }
-  const auto prior = loadCiRun(state_root, project_name, run_id);
-  if (!prior.has_value()) {
-    throw std::runtime_error("CI run '" + std::string(run_id) + "' was not found");
-  }
-  if (ciRunStatusIsActive(prior->status)) {
-    throw std::runtime_error("cannot rerun active CI run '" + std::string(run_id) + "'");
-  }
-  CiJobRequest parent;
-  parent.job_id = generateCiId();
-  parent.project_name = std::string(project_name);
-  parent.ref = prior->ref;
-  parent.commit_id = prior->commit_id;
-  parent.client_id = std::string(client_id);
-  parent.queued_epoch_seconds = nowEpoch();
-  parent.auto_cancel = false;
-
-  if (job_name.empty()) {
-    enqueueCiWorkflow(state_root, repository, parent);
-    return parent.job_id;
-  }
-  const auto workflow_text = readWorkflowBlob(repository, prior->commit_id);
-  if (!workflow_text.has_value()) throw std::runtime_error("commit has no .ckgit/ci.yml workflow");
-  const auto workflow = parseCiWorkflow(*workflow_text);
-  if (workflow.version != 2) {
-    throw std::runtime_error("--job rerun requires a version 2 multi-job workflow");
-  }
-  const auto found = std::find_if(workflow.jobs.begin(), workflow.jobs.end(),
-                                  [&](const CiJob& j) { return j.name == job_name; });
-  if (found == workflow.jobs.end()) {
-    throw std::runtime_error("workflow has no job named '" + std::string(job_name) + "'");
-  }
-  CiJobRequest child = parent;
-  child.job_id = generateCiId();
-  child.parent_run_id = parent.job_id;
-  child.workflow_job = found->name;
-  child.runs_on = found->runs_on;
-  // A rerun of one named job is that job's whole run: it decides the run's
-  // status even when the workflow marks it optional, and is never skipped.
-  child.optional = false;
-  child.needs.clear();
-  if (!found->dependency_lock.empty()) {
-    const auto committed = readCiDependencyCommitLock(repository, parent.commit_id, found->dependency_lock);
-    child.dependency_lock_sha256 = committed.lock.sha256;
-  }
-  enqueueCiWorkflowJobs(state_root, parent, {child});
-  return parent.job_id;
+  CiRerunRequest request;
+  request.project_name = std::string(project_name);
+  request.run_id = std::string(run_id);
+  request.scope = job_name.empty() ? CiRerunScope::kRun : CiRerunScope::kJob;
+  request.job_name = std::string(job_name);
+  request.client_id = std::string(client_id);
+  return rerunCi(state_root, repository, request).run_id;
 }
 
 std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
@@ -2073,6 +2073,14 @@ CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandb
   job.parent_run_id = options.parent_run_id;
   job.workflow_job = options.workflow_job;
   job.needs = options.needs;
+  // A claimed job carries what was fixed when it was queued: its sister
+  // commits, the artifacts it takes, the run it repeats.
+  if (!options.run_id.empty() && !options.state_root.empty()) {
+    if (const auto claim = loadCiClaim(options.state_root, options.run_id);
+        claim && claim->job.project_name == job.project_name && claim->job.commit_id == job.commit_id &&
+        claim->job.attempt == job.attempt)
+      job = claim->job;
+  }
 
   // A cancel requested while the job was still queued ends it before anything
   // is read: no workflow, no sandbox probe, no checkout.
@@ -2096,7 +2104,6 @@ CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandb
   execution.keep_scratch = options.keep_scratch;
   execution.artifact_max_bytes = options.artifact_max_bytes;
   execution.cache_root = options.cache_root;
-  execution.state_root = options.state_root;
   execution.extra_env = options.extra_env;
   // The primary's service tree: the private state root (spool, run records,
   // other projects' releases), Pages, and the bare-repository root (every
@@ -2105,7 +2112,7 @@ CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandb
   execution.hidden_paths = {options.state_root, options.pages_root};
   if (!options.repository.empty()) execution.hidden_paths.push_back(options.repository.parent_path());
 
-  LocalCiSource source(options.repository, options.project_name);
+  LocalCiSource source(options.repository, options.project_name, options.state_root);
   LocalCiSink sink(options, *preparation.prepared);
   return executeCiJob(*preparation.prepared, execution, source, sink, sandbox);
 }

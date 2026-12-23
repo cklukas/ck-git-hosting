@@ -1017,12 +1017,12 @@ class ProjectIndex::Impl {
     return ckgit::loadCiRun(*state_root_, project, run_id);
   }
 
-  // Requests cancellation of a run by dropping its marker; the runner acts on
-  // it. Returns false when there is no such run to cancel.
-  bool requestCiCancel(std::string_view project, std::string_view run_id) const {
+  // Cancels a run: what no runner has started ends at once, a runner stops the
+  // rest. Returns false when there is no such run to cancel.
+  bool cancelCiRun(std::string_view project, std::string_view run_id) const {
     if (!state_root_ || !isValidProjectName(project) || !isValidCiId(run_id)) return false;
     try {
-      return ckgit::requestCiCancel(*state_root_, project, run_id);
+      return ckgit::cancelCiRun(*state_root_, project, run_id);
     } catch (const std::exception&) {
       return false;
     }
@@ -1350,8 +1350,8 @@ std::optional<std::string> ProjectIndex::readCiLogChunk(std::string_view project
                                                         std::size_t cap) const {
   return impl_->readCiLogChunk(project, run_id, step, offset, cap);
 }
-bool ProjectIndex::requestCiCancel(std::string_view project, std::string_view run_id) const {
-  return impl_->requestCiCancel(project, run_id);
+bool ProjectIndex::cancelCiRun(std::string_view project, std::string_view run_id) const {
+  return impl_->cancelCiRun(project, run_id);
 }
 std::optional<std::string> ProjectIndex::readCiArtifact(std::string_view project, std::string_view run_id,
                                                         std::string_view artifact_name) const {

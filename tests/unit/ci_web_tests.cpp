@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -207,11 +208,13 @@ void testRunDetailAndDisplay() {
   ckgit::ProjectSummary project;
   project.name = "demo";
   ckgit::setPageActions(std::nullopt);
-  require(ckgit::renderCiRunDetail(project, live, std::nullopt, 0, "").find("method=\"post\"") == std::string::npos,
+  require(ckgit::renderCiRunDetail(project, live).find("method=\"post\"") == std::string::npos,
           "a reader who may not act is offered no cancel form");
   ckgit::setPageActions("form-token");
-  const std::string detail = ckgit::renderCiRunDetail(
-      project, live, std::optional<std::string>("integ-live-output"), 0, "test-nonce");
+  ckgit::CiRunPage live_page;
+  live_page.live_log = "integ-live-output";
+  live_page.nonce = "test-nonce";
+  const std::string detail = ckgit::renderCiRunDetail(project, live, live_page);
   require(detail.find("/project/demo/ci/00000000000000000002-abcdabcd/cancel") != std::string::npos,
           "the live run page posts to the cancel endpoint");
   require(detail.find("method=\"post\"") != std::string::npos, "cancel is a POST form");
@@ -225,7 +228,7 @@ void testRunDetailAndDisplay() {
   require(detail.find("00000000000000000002-abcdabcd/0.stream") != std::string::npos,
           "the follow script targets the running step's SSE endpoint");
 
-  const std::string done_detail = ckgit::renderCiRunDetail(project, done, std::nullopt, 0, "");
+  const std::string done_detail = ckgit::renderCiRunDetail(project, done);
   require(done_detail.find("/cancel") == std::string::npos, "a finished run offers no cancel");
   require(done_detail.find("3:20 min") != std::string::npos, "a finished run shows its total duration");
 }
@@ -249,7 +252,7 @@ void testPendingRunRender() {
   require(list.find("/project/demo/ci/00000000000000000003-abcdabcd") != std::string::npos,
           "the queued job links to its (already existing) run page");
 
-  const std::string detail = ckgit::renderCiRunDetail(project, pending, std::nullopt, 0, "");
+  const std::string detail = ckgit::renderCiRunDetail(project, pending);
   require(detail.find("/project/demo/ci/00000000000000000003-abcdabcd/cancel") != std::string::npos,
           "a queued run can be cancelled the same way a running one can");
   require(detail.find("Queued") != std::string::npos, "a queued run explains that it is waiting for a runner");
@@ -280,24 +283,138 @@ void testDistributedJobDetail() {
   parent.status = ckgit::CiRunStatus::Pending;
   const std::vector<ckgit::CiWorkflowJobSummary> jobs{
     {"windows", "00000000001727000001-abcd1234", ckgit::CiRunStatus::Pending, {"", 2}, {"windows", "x64"}}};
-  auto html = ckgit::renderCiRunDetail(project, parent, "not a parent log", 0, "nonce", jobs);
+  ckgit::CiRunPage page;
+  page.jobs = jobs;
+  page.live_log = "not a parent log";
+  page.nonce = "nonce";
+  auto html = ckgit::renderCiRunDetail(project, parent, page);
   require(html.find("<h2>Jobs</h2>") != std::string::npos && html.find("windows,x64") != std::string::npos &&
-      html.find("Waiting for matching labels") != std::string::npos && html.find("<td>2</td>") != std::string::npos,
+      html.find("waiting for a runner") != std::string::npos && html.find("<td>2</td>") != std::string::npos,
       "workflow displays child placement and attempt");
   require(html.find("<h2>Steps</h2>") == std::string::npos && html.find("not a parent log") == std::string::npos,
       "parent never pretends to execute a step");
-  auto hostile = jobs;
-  hostile[0].name = "<script>";
-  html = ckgit::renderCiRunDetail(project, parent, std::nullopt, 0, "", hostile);
+  ckgit::CiRunPage hostile;
+  hostile.jobs = jobs;
+  hostile.jobs[0].name = "<script>";
+  html = ckgit::renderCiRunDetail(project, parent, hostile);
   require(html.find("&lt;script&gt;") != std::string::npos && html.find("<script>") == std::string::npos,
       "job names are escaped");
   auto child = parent;
   child.run_id = jobs[0].run_id; child.parent_run_id = parent.run_id; child.workflow_job = "windows";
-  html = ckgit::renderCiRunDetail(project, child, std::nullopt, 0, "");
-  require(html.find("workflow " + parent.run_id) != std::string::npos, "child links to its workflow");
+  html = ckgit::renderCiRunDetail(project, child);
+  require(html.find("run " + parent.run_id) != std::string::npos, "child links to its workflow");
+}
+
+ckgit::CiWait waitFor(const std::string& text) {
+  ckgit::CiWait wait;
+  wait.kind = ckgit::CiWaitKind::kNoRunner;
+  wait.text = text;
+  return wait;
+}
+
+void testRunsComeFirst() {
+  ckgit::ProjectSummary project;
+  project.name = "demo";
+  ckgit::CiRunRecord run;
+  run.run_id = "00000000001727000000-abcd1234";
+  run.ref = "refs/heads/main";
+  run.commit_id = std::string(40, 'a');
+  run.status = ckgit::CiRunStatus::Pending;
+  run.queued_epoch_seconds = 1700000000;
+  project.ci_runs.push_back(run);
+  std::map<std::string, ckgit::CiRunRow> rows;
+  rows[run.run_id].jobs = {
+      {"linux", "00000000001727000001-abcd1234", ckgit::CiRunStatus::Success, {"primary", 1}, {}},
+      {"windows", "00000000001727000002-abcd1234", ckgit::CiRunStatus::Pending, {"", 1}, {"windows"}}};
+  rows[run.run_id].waiting = "windows: no registered runner has the labels <windows>";
+  auto html = ckgit::renderCiRuns(project, rows);
+  require(html.find("ependenc") == std::string::npos, "a project without dependency requests does not mention them");
+  require(html.find("/project/demo/ci/00000000001727000002-abcd1234\">windows</a>") != std::string::npos &&
+              html.find("(success)") != std::string::npos,
+          "a workflow's row shows each job with its state");
+  require(html.find("no registered runner has the labels &lt;windows&gt;") != std::string::npos,
+          "a waiting run says why, escaped");
+  require(html.find("queued <span") != std::string::npos, "a run that has not started shows since when it is queued");
+  require(html.find("class=\"ci-run-ref\">main</td>") != std::string::npos, "the branch has a cell that does not break");
+
+  ckgit::CiDependencyRequest request;
+  request.lock.sha256 = std::string(64, 'a');
+  project.dependency_requests.push_back(request);
+  html = ckgit::renderCiRuns(project, rows);
+  require(html.find("<table class=\"ci-runs\">") < html.find("Dependency requests"), "the runs come before them");
+}
+
+void testFailedRunPage() {
+  ckgit::ProjectSummary project;
+  project.name = "demo";
+  ckgit::CiRunRecord run;
+  run.run_id = "00000000001727000000-abcd1234";
+  run.status = ckgit::CiRunStatus::Failure;
+  run.commit_id = std::string(40, 'a');
+  ckgit::CiRunPage page;
+  ckgit::CiFailure failure;
+  failure.run_id = "00000000001727000002-abcd1234";
+  failure.job = "windows";
+  failure.step = 3;
+  failure.step_name = "unit <tests>";
+  failure.exit_code = 9;
+  failure.log_tail = "expected <1>\n";
+  page.failures.push_back(failure);
+  auto html = ckgit::renderCiRunDetail(project, run, page);
+  const auto section = html.find("<section class=\"ci-fault\">");
+  require(section != std::string::npos && section < html.find("<dl class"), "the failure comes first");
+  require(html.find(">windows</a> failed in step <a href=\"/project/demo/ci/00000000001727000002-abcd1234/3.log\">"
+                    "unit &lt;tests&gt;</a>") != std::string::npos,
+          "it names the job and the step");
+  require(html.find("exit 9") != std::string::npos && html.find("expected &lt;1&gt;") != std::string::npos &&
+              html.find("open the full log") != std::string::npos,
+          "it shows the end of the log and links the rest");
+  require(html.find("<script") == std::string::npos, "it needs no script");
+
+  page.failures.front().step.reset();
+  page.failures.front().detail = "could not fetch <sister>";
+  html = ckgit::renderCiRunDetail(project, run, page);
+  require(html.find("could not be completed") != std::string::npos &&
+              html.find("could not fetch &lt;sister&gt;") != std::string::npos,
+          "a job that broke down outside of its steps shows its detail");
+}
+
+void testWaitingAndUnpublishedRunPage() {
+  ckgit::ProjectSummary project;
+  project.name = "demo";
+  ckgit::CiRunRecord run;
+  run.run_id = "00000000001727000000-abcd1234";
+  run.commit_id = std::string(40, 'a');
+  run.status = ckgit::CiRunStatus::Pending;
+  ckgit::CiRunPage page;
+  page.info.waits.push_back({run.run_id, "", 1700000000, {waitFor("no registered runner has the labels gpu")}});
+  auto html = ckgit::renderCiRunDetail(project, run, page);
+  require(html.find("Queued: no registered runner has the labels gpu.") != std::string::npos,
+          "a waiting run says what it waits for");
+
+  run.status = ckgit::CiRunStatus::Success;
+  run.started_epoch_seconds = 1700000000;
+  run.finished_epoch_seconds = 1700000100;
+  page = {};
+  page.info.publication = ckgit::CiPublicationState{};
+  page.info.publication->attempts = 2;
+  page.info.publication->error = "branch <gone>";
+  page.info.publication->next_epoch_seconds = 1700000200;
+  page.info.rerun_of = "00000000001726000000-abcd1234";
+  page.info.linked = {{page.info.rerun_of, ckgit::CiRunStatus::Failure}};
+  html = ckgit::renderCiRunDetail(project, run, page);
+  require(html.find("Attempt 2 of 6 failed: branch &lt;gone&gt;") != std::string::npos,
+          "a run whose results cannot be published says so and why");
+  require(html.find("/cancel\"") != std::string::npos, "and can still be cancelled");
+  require(html.find("<dt>Repeats</dt><dd><a href=\"/project/demo/ci/00000000001726000000-abcd1234\">") !=
+              std::string::npos,
+          "a repeated run links to the original");
 }
 
 void testCiWeb() {
+  testRunsComeFirst();
+  testFailedRunPage();
+  testWaitingAndUnpublishedRunPage();
   ckgit::ProjectSummary dependency_project;
   dependency_project.name = "demo";
   ckgit::CiDependencyRequest dependency_request;

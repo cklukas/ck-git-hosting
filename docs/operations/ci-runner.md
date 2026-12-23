@@ -38,6 +38,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_claim_delay_ms=1000             # leave a new job this long for a free remote runner (0..60000)
 # ci_lease_seconds=90                # a claim lapses without renewal after this long (10..3600)
 # ci_max_attempts=2                  # attempts before a job whose runner keeps getting lost is an error (1..10)
+# ci_queue_timeout_seconds=0         # give up a job no runner could have taken for this long (60..2592000; 0 = never)
 # ci_allow_network=false             # true skips network isolation: the step shares the host's real network
 # ci_allow_degraded=false            # true allows running steps unsandboxed when Linux namespaces are unavailable
 # ci_runner_labels=linux,arm64       # comma-separated labels for the local runner (`runs_on:` matching)
@@ -54,7 +55,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # --- pages hosting (served by ck-pagesd, a separate origin; see the Pages hosting guide) ---
 # pages_root=/var/lib/ck-git-hosting/pages   # where published sites are stored (set by a fresh install)
 # pages_http_port=8421               # ck-pagesd's port (LAN-exposable); then enable ck-pages.service
-# pages_keep_versions=3              # site versions kept for rollback (1..1000)
+# pages_keep_versions=3              # site versions kept (1..1000)
 # pages_public_url=https://pages.example.lan   # exact base URL for site links; overrides the derived one
 # pages_http_hosts=docs.example.org  # further public names ck-pagesd answers to; private names need no entry
 ```
@@ -93,6 +94,45 @@ directory as `attempt-<n>/`), until `ci_max_attempts` is used up and the run is
 recorded as an error. A restarted runner requeues whatever it held before at
 once. Remote runners, which share this queue, are described in
 [Share CI load with remote runners](ci-remote-runners.md).
+
+A job's result is final. Whatever arrives after it -- a last progress report of
+a runner whose job was cancelled meanwhile, a heartbeat of an earlier attempt --
+no longer changes the record.
+
+### Why a run waits
+
+A queued run always says what it waits for, on its page and in `ckgit ci show`,
+`status` and `watch` (and `--json`):
+
+- a job named in `needs:` that has not finished;
+- an earlier run of the same branch or tag that has not ended, or whose results
+  are not published yet;
+- the approval of its dependency list;
+- a runner: which labels it asks for and that no registered runner has them, or
+  which runners have them and that each is offline since when, disabled, or busy.
+
+By default a run waits for its runner as long as it takes. Set
+`ci_queue_timeout_seconds` to end it with an error that names the missing
+runner instead. Only the time in which nothing but an absent runner kept the
+job waiting counts: not the wait for another job, for an earlier run, or for a
+runner that is merely busy. The time a run waited is reported apart from the
+time it ran.
+
+### When results cannot be published
+
+After its last job, a run's artifacts, release and Pages site are stored. When
+that fails -- a full disk, for example -- it is tried again after 10 seconds, 30
+seconds, and then 2, 5 and 10 minutes. The run page and `ckgit ci show` give the
+number of attempts and the reason meanwhile, and later runs of the branch wait.
+After the sixth failure the run ends as an **error** with that reason, and the
+branch goes on. `ckgit ci cancel` (or the run page's button) gives up at once.
+
+### Damaged files
+
+A file below `state/ci` that cannot be read as what it should be is renamed to
+`<name>.rejected`, reported once in the service's log, and left for you to look
+at; all other projects and runs go on. A damaged runner record counts as
+disabled until the runner is registered again.
 
 Jobs that declare `dependency_lock:` in a version-2 workflow remain held in the
 spool until the lock's SHA-256 is approved via `ckgit-admin ci dependencies`
