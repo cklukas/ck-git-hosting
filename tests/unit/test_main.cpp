@@ -1230,6 +1230,7 @@ void testDocsFeatures();
 void testV1Compatibility();
 void testStateDamage();
 void testServerDoctor();
+void testBackups();
 void testDeletion();
 void testDashboard();
 void testBulkPublishDiscovery();
@@ -1265,6 +1266,11 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-dependency-only") {
     try { testCiDependencyLock(); testCiDependencyStore(); testCiDependencyCommit(); testCiProvisionedInventory(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--storage-only") {
+    try { testDeletion(); testStateDamage(); testServerDoctor(); testBackups(); failures += testRecovery(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1320,6 +1326,7 @@ int main(int argc, char** argv) {
     testV1Compatibility();
     testStateDamage();
     testServerDoctor();
+    testBackups();
   } catch (const std::exception& error) {
     ++failures;
     std::cerr << "FAIL: unexpected exception: " << error.what() << "\n";

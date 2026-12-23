@@ -129,7 +129,10 @@ COMMON_SOURCES := \
 	src/common/runtime_status.cpp \
 	src/common/server_config.cpp \
 	src/common/server_doctor.cpp \
+	src/common/backup_copy.cpp \
+	src/common/backup_schedule.cpp \
 	src/common/backup_status.cpp \
+	src/common/integrity_check.cpp \
 	src/common/durable_file.cpp \
 	src/common/repository_settings.cpp \
 	src/common/server_identity.cpp \
@@ -162,7 +165,7 @@ $(BUILD_DIR_ABS)/obj/src/archive/tar.o: CPPFLAGS += $(ARCHIVE_CPPFLAGS)
 
 
 CLIENT_SOURCES := src/client/main.cpp
-ADMIN_SOURCES := src/admin/main.cpp
+ADMIN_SOURCES := src/admin/main.cpp src/admin/maintenance_commands.cpp
 DISPATCHER_SOURCES := src/ssh-dispatcher/main.cpp
 RECEIVE_HOOK_SOURCES := src/receive-hook/main.cpp
 SERVER_SOURCES := src/server/main.cpp
@@ -212,7 +215,7 @@ MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
 # default and x86 does not. ckplots' own CMake build sets the same flag.
 CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
 TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
-TEST_SOURCES += tests/unit/state_damage_tests.cpp tests/unit/server_doctor_tests.cpp
+TEST_SOURCES += tests/unit/state_damage_tests.cpp tests/unit/server_doctor_tests.cpp tests/unit/backup_tests.cpp
 
 CKGIT := $(BUILD_DIR_ABS)/bin/ckgit
 CKGIT_ADMIN := $(BUILD_DIR_ABS)/bin/ckgit-admin
@@ -315,6 +318,7 @@ test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/discovery.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/incoming.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/recovery.sh
+	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/backup.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/dashboard.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_runner.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_remote_runner.sh
