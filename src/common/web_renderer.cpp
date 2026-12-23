@@ -9,6 +9,7 @@
 #include "ckgit/http_router.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/server_identity.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_repository.hpp"
 
@@ -156,7 +157,18 @@ namespace ckgit {
 std::string htmlEscape(std::string_view value) {
   std::string result;
   result.reserve(value.size());
-  for (const unsigned char character : value) {
+  while (!value.empty()) {
+    const auto character = static_cast<unsigned char>(value.front());
+    // Names and messages from Git are bytes. What is no character is shown as
+    // the replacement character, so a page is always valid UTF-8.
+    const std::size_t length = utf8CharacterLength(value);
+    if (length != 1) {
+      if (length == 0) result += "&#xfffd;";
+      else result += value.substr(0, length);
+      value.remove_prefix(length == 0 ? 1 : length);
+      continue;
+    }
+    value.remove_prefix(1);
     switch (character) {
       case '&': result += "&amp;"; break;
       case '<': result += "&lt;"; break;
@@ -197,7 +209,7 @@ std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool
             "</td><td class=\"project-last-commit\">" +
             renderLastCommit(project) + "</td><td class=\"project-ci\">" + renderLastCi(project) +
             "</td><td class=\"project-checkout\">" + renderCheckoutSummary(project) + "</td></tr>";
-    if (html.size() > kMaximumPageBytes) throw WebError(503, "Project table exceeds the output limit.");
+    if (html.size() > kMaximumPageBytes) throw WebError(413, "Project table exceeds the output limit.");
   }
   // Keep the index page live while any project has a run in progress.
   return pageLayout("Projects", html + "</tbody></table></div>", nullptr, nullptr, any_live ? 5u : 0u);
@@ -213,10 +225,7 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
   if (project.branch_count || project.tag_count || !context.commit_id.empty()) {
     body += "<div class=\"toolbar\">" + refPicker(project, context.ref, "overview");
     if (!context.ref.empty()) {
-      body += "<form class=\"search-form\" method=\"GET\" action=\"/project/" + htmlEscape(project.name) +
-              "/search\"><input type=\"hidden\" name=\"ref\" value=\"" + htmlEscape(context.ref) +
-              "\"><input type=\"search\" name=\"q\" placeholder=\"Search repository…\" aria-label=\"Search repository\" maxlength=\"256\" required>"
-              "<button type=\"submit\">Search</button></form>";
+      body += renderSearchForm(project.name, context.ref);
     }
     body += "</div>";
   }
@@ -258,6 +267,11 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
     for (const auto& ref : project.refs) if (ref.is_tag == tags) {
       found = true;
       const std::string full_ref = (tags ? "tags/" : "heads/") + ref.name;
+      if (!ref.is_commit) {
+        body += "<li>" + htmlEscape(ref.name) + " <span class=\"muted\">" +
+            (ref.epoch_seconds ? formatUtcTimestamp(ref.epoch_seconds) + " · " : "") + "marks a file or folder, not a commit</span></li>";
+        continue;
+      }
       body += "<li><a href=\"" + htmlEscape(sourceUrl(project.name, "tree", full_ref)) + "\">" + htmlEscape(ref.name) +
           "</a> <span class=\"muted\">" + formatUtcTimestamp(ref.epoch_seconds) + "</span>";
       if (!compare_base.empty() && full_ref != compare_base) {

@@ -105,6 +105,9 @@ std::string formatBytes(std::uint64_t bytes);
 std::string escapePre(std::string_view value);
 std::string sourceUrl(const std::string& project, const std::string& kind,
                       const std::string& ref, const std::string& path = {});
+// The search box of one revision; `query` fills in what was searched for.
+std::string renderSearchForm(const std::string& project, const std::string& ref, const std::string& query = {},
+                             bool exact_case = false);
 std::string refPicker(const ProjectSummary& project, const std::string& selected,
                       const std::string& kind, const std::string& path = {}, int year = 0, int month = 0);
 std::string refLabel(const std::string& ref);

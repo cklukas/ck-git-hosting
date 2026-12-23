@@ -28,6 +28,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
                                    const std::filesystem::path& repository,
                                    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25),
                                    std::string_view if_none_match = {});
+// The page for a failure outside any project, such as an unknown address.
+DashboardResponse renderError(int status, const std::string& message);
 DashboardResponse renderDashboardError(const Route& route, const ProjectSummary& project,
                                         int status, const std::string& message);
 std::vector<std::string> renderGraphRows(const std::vector<WebCommit>& commits);

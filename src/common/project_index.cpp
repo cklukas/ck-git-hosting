@@ -13,6 +13,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -36,7 +37,7 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSweepInterval = std::chrono::seconds(60);
 constexpr auto kProjectDeadline = std::chrono::seconds(60);
 constexpr std::size_t kRefOutputLimit = 8 * 1024 * 1024;
-constexpr std::size_t kTreeOutputLimit = 4 * 1024 * 1024;
+constexpr std::size_t kRecordLimit = 64 * 1024;
 constexpr std::size_t kActivityOutputLimit = (kProjectIndexCommitLimit + 1) * 24;
 constexpr std::size_t kCommitListingOutputLimit = (kProjectIndexCommitLimit + 1) * 90;
 // Hooks get prompt service without starving startup or sweep progress when
@@ -177,6 +178,12 @@ class Inspection {
       : repository_(std::move(repository)), deadline_(Clock::now() + kProjectDeadline) {}
 
   ProcessResult git(const std::vector<std::string>& arguments, std::size_t limit) const {
+    ProcessOptions options;
+    options.output_limit = limit;
+    return run(arguments, options);
+  }
+
+  ProcessResult run(const std::vector<std::string>& arguments, ProcessOptions options) const {
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - Clock::now());
     if (remaining.count() <= 0) {
       throw std::runtime_error("project indexing exceeded 60 seconds");
@@ -185,11 +192,31 @@ class Inspection {
                                      repository_.string(), "-c", "log.showSignature=false", "-c",
                                      "core.commitGraph=false"};
     command.insert(command.end(), arguments.begin(), arguments.end());
-    const auto result = runProcess(command, remaining, limit);
+    options.timeout = remaining;
+    const auto result = runProcess(command, options);
     if (result.timed_out) {
       throw std::runtime_error("project indexing exceeded 60 seconds");
     }
     return result;
+  }
+
+  // For listings without a useful bound: hands over one NUL-terminated record
+  // at a time and keeps nothing.
+  void records(const std::vector<std::string>& arguments, const std::function<void(std::string_view)>& record) const {
+    std::string pending;
+    ProcessOptions options;
+    options.output_limit = 0;
+    options.inherit_stderr = true;
+    options.on_output = [&](std::string_view chunk) {
+      for (std::size_t end; (end = chunk.find('\0')) != std::string_view::npos; chunk.remove_prefix(end + 1)) {
+        pending.append(chunk.substr(0, end));
+        record(pending);
+        pending.clear();
+      }
+      if (pending.size() + chunk.size() > kRecordLimit) throw std::runtime_error("project indexing output limit exceeded");
+      pending.append(chunk);
+    };
+    if (run(arguments, options).exit_code != 0) throw std::runtime_error("Git could not inspect repository");
   }
 
   std::string require(std::initializer_list<std::string> arguments, std::size_t limit) const {
@@ -214,7 +241,7 @@ void readRefs(ProjectSummary& summary, const std::string& listing) {
       continue;
     }
     const auto fields = split(line, '\t');
-    if (fields.size() != 4 || !isObjectId(fields[1])) {
+    if (fields.size() != 6 || !isObjectId(fields[1])) {
       throw std::runtime_error("Git returned an invalid ref record");
     }
     ProjectRef ref;
@@ -232,6 +259,10 @@ void readRefs(ProjectSummary& summary, const std::string& listing) {
     // creation (tagger) date is kept distinct from the commit it points at.
     ref.id = isObjectId(fields[2]) ? fields[2] : fields[1];
     ref.epoch_seconds = unsignedNumber(fields[3]);
+    // A tag of a tag may be named here instead of what the inner one points
+    // at; only a file or folder is certain not to be a commit.
+    const auto& type = fields[5].empty() ? fields[4] : fields[5];
+    ref.is_commit = type != "blob" && type != "tree";
     if (ref.is_tag) tags.push_back(std::move(ref));
     else branches.push_back(std::move(ref));
   }
@@ -386,18 +417,17 @@ void readReadme(ProjectSummary& summary, const Inspection& inspection) {
   if (!summary.valid_head) {
     return;
   }
-  const auto output = inspection.require({"ls-tree", "-z", summary.head_id}, kTreeOutputLimit);
   constexpr std::array<std::string_view, 4> candidates{"readme.md", "readme.markdown", "readme", "readme.txt"};
   std::size_t best = candidates.size();
   std::string object_id;
-  for (const auto record : split(output, '\0')) {
+  inspection.records({"ls-tree", "-z", summary.head_id}, [&](std::string_view record) {
     const auto tab = record.find('\t');
     if (tab == record.npos) {
-      continue;
+      return;
     }
     const auto info = split(record.substr(0, tab), ' ');
     if (info.size() != 3 || info[1] != "blob" || info[0] == "120000" || !isObjectId(info[2])) {
-      continue;
+      return;
     }
     const auto name = record.substr(tab + 1);
     std::string lower(name);
@@ -413,7 +443,7 @@ void readReadme(ProjectSummary& summary, const Inspection& inspection) {
       summary.readme_path = name;
       object_id = info[2];
     }
-  }
+  });
   if (!object_id.empty()) {
     const auto content = inspection.git({"cat-file", "blob", object_id}, kProjectIndexReadmeLimit);
     if (content.exit_code != 0) {
@@ -605,7 +635,7 @@ void savePersistedSnapshot(const std::filesystem::path& state_root, const Projec
 
   std::string ini;
   ini.reserve(2048);
-  ini += "schema_version=1\n";
+  ini += "schema_version=2\n";
   ini += "fingerprint=" + std::to_string(summary.fingerprint) + "\n";
   ini += "fs_fingerprint=" + std::to_string(fs_fp) + "\n";
   ini += "generated_epoch_seconds=" + std::to_string(summary.generated_epoch_seconds) + "\n";
@@ -628,7 +658,7 @@ void savePersistedSnapshot(const std::filesystem::path& state_root, const Projec
   ini += std::string("refs_truncated=") + (summary.refs_truncated ? "1\n" : "0\n");
   ini += std::string("history_truncated=") + (summary.history_truncated ? "1\n" : "0\n");
   for (const auto& ref : summary.refs) {
-    ini += std::string("ref=") + (ref.is_tag ? "T\t" : "H\t") + std::to_string(ref.epoch_seconds) + "\t" +
+    ini += std::string("ref=") + (!ref.is_commit ? "O\t" : ref.is_tag ? "T\t" : "H\t") + std::to_string(ref.epoch_seconds) + "\t" +
            ref.id + "\t" + escapeIniValue(ref.name) + "\n";
   }
   for (const auto& [day, count] : summary.activity) {
@@ -647,6 +677,8 @@ void savePersistedSnapshot(const std::filesystem::path& state_root, const Projec
 struct LoadedSnapshot {
   ProjectSummary summary;
   std::uint64_t fs_fingerprint{};
+  // Written by an earlier version: good to show, but read the refs again.
+  bool outdated{false};
 };
 
 std::optional<LoadedSnapshot> loadPersistedSnapshot(const std::filesystem::path& state_root,
@@ -675,7 +707,9 @@ std::optional<LoadedSnapshot> loadPersistedSnapshot(const std::filesystem::path&
     const auto key = line.substr(0, eq);
     const auto val = line.substr(eq + 1);
     if (key == "schema_version") {
-      if (val != "1") return std::nullopt;
+      // Version 1 does not tell a tag on a file from a tag on a commit.
+      if (val != "1" && val != "2") return std::nullopt;
+      loaded.outdated = val == "1";
       has_schema = true;
     } else if (key == "fingerprint") {
       loaded.summary.fingerprint = unsignedNumber(val);
@@ -732,13 +766,14 @@ std::optional<LoadedSnapshot> loadPersistedSnapshot(const std::filesystem::path&
       loaded.summary.history_truncated = (val == "1");
     } else if (key == "ref") {
       const auto fields = split(val, '\t');
-      if (fields.size() != 4 || (fields[0] != "H" && fields[0] != "T") || !isObjectId(fields[2])) {
+      if (fields.size() != 4 || (fields[0] != "H" && fields[0] != "T" && fields[0] != "O") || !isObjectId(fields[2])) {
         return std::nullopt;
       }
       const auto decoded_name = unescapeIniValue(fields[3]);
       if (!decoded_name || decoded_name->empty()) return std::nullopt;
       ProjectRef ref;
-      ref.is_tag = (fields[0] == "T");
+      ref.is_tag = fields[0] != "H";
+      ref.is_commit = fields[0] != "O";
       ref.epoch_seconds = unsignedNumber(fields[1]);
       ref.id = std::string(fields[2]);
       ref.name = *decoded_name;
@@ -781,9 +816,11 @@ class ProjectIndex::Impl {
           } catch (const std::exception&) {
           }
           const auto current_fs_fp = fsRefsFingerprint(root_ / (name + ".git"));
-          fs_fingerprints_[name] = loaded->fs_fingerprint;
+          // A fingerprint of 0 makes the next sweep look at the repository.
+          fs_fingerprints_[name] = loaded->outdated ? 0 : loaded->fs_fingerprint;
+          if (loaded->outdated) loaded->summary.fingerprint = 0;
           records_.emplace(name, std::move(loaded->summary));
-          if (current_fs_fp == 0 || loaded->fs_fingerprint != current_fs_fp) {
+          if (loaded->outdated || current_fs_fp == 0 || loaded->fs_fingerprint != current_fs_fp) {
             pending_.insert(name);
           }
           continue;
@@ -1121,7 +1158,8 @@ class ProjectIndex::Impl {
       } else {
         const Inspection inspection(repository);
         const auto refs = inspection.require(
-            {"for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:unix)",
+            {"for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:unix)"
+                             "%09%(objecttype)%09%(*objecttype)",
              "refs/heads", "refs/tags"}, kRefOutputLimit);
         const auto head = readHead(repository);
         summary.fingerprint = fingerprint(refs, head);

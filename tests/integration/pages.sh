@@ -133,6 +133,18 @@ grep -iq '^Content-Range: bytes 0-4/11' "$test_root/range206.hdr" || { cat "$tes
 grep -iq '^Accept-Ranges: bytes' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "206 missing Accept-Ranges"; }
 [ "$(cat "$test_root/range206.body")" = "hello" ] || fail "206 body wrong: $(cat "$test_root/range206.body")"
 
+# If-Range: a client continues a file only while it is still the same one.
+home_etag=$(tr -d '\r' < "$test_root/range206.hdr" | sed -n 's/^[Ee][Tt]ag: //p')
+[ -n "$home_etag" ] || fail "206 has no ETag"
+for condition in "206 $home_etag" '200 "another"' "200 W/$home_etag" '200 Wed, 23 Dec 2026 10:00:00 GMT'; do
+  code=$(curl --path-as-is --max-time 4 --silent -H 'Range: bytes=6-' -H "If-Range: ${condition#* }" \
+    -o "$test_root/if-range.body" -w '%{http_code}' "$base/demo/")
+  [ "$code" = "${condition%% *}" ] || fail "If-Range $condition returned $code"
+done
+[ "$(cat "$test_root/if-range.body")" = "hello-pages" ] || fail "a changed file was not sent whole"
+code=$(curl --path-as-is --max-time 4 --silent -I -H 'Range: bytes=0-4' -o /dev/null -w '%{http_code}' "$base/demo/")
+[ "$code" = "200" ] || fail "a range was applied to HEAD (got $code)"
+
 curl --path-as-is --max-time 4 --silent -H 'Range: bytes=99-120' -D "$test_root/range416.hdr" -o /dev/null "$base/demo/" || true
 grep -q '^HTTP/1.1 416 Range Not Satisfiable' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "out-of-bounds Range did not return 416"; }
 grep -iq '^Content-Range: bytes \*/11' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "416 Content-Range wrong"; }

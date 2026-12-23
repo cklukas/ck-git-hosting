@@ -52,7 +52,7 @@ std::vector<WebCommit> parseCommits(std::string_view data) {
     if (!isObjectId(fields[0])) throw WebError(503, "Invalid commit data.");
     WebCommit commit;
     commit.id = fields[0]; commit.parents = split(fields[1], ' ');
-    if (commit.parents.size() > kMaximumCommitParents) throw WebError(503, "Commit exceeds the 128-parent viewing limit.");
+    if (commit.parents.size() > kMaximumCommitParents) throw WebError(413, "Commit exceeds the 128-parent viewing limit.");
     for (const auto& parent : commit.parents) if (!isObjectId(parent)) throw WebError(503, "Invalid parent.");
     commit.author = fields[2]; commit.epoch = number(fields[3]); commit.subject = fields[4];
     commit.committer = fields[5]; commit.author_epoch = number(fields[6]); commit.message = fields[7];
@@ -70,6 +70,20 @@ constexpr std::size_t kMaximumRecordBytes = 64 * 1024;
 std::string lower(std::string s) {
   for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
   return s;
+}
+// "<mode> <type> <id>[ <size>]\t<name>", as ls-tree -z prints it.
+TreeEntry parseTreeEntry(std::string_view record, bool with_size) {
+  const auto tab = record.find('\t');
+  const auto fields = split(record.substr(0, tab), ' ');
+  if (tab == std::string_view::npos || fields.size() < (with_size ? 4u : 3u) || fields[0].empty() ||
+      (fields[1] != "tree" && fields[1] != "blob" && fields[1] != "commit") || !isObjectId(fields[2]))
+    throw WebError(503, "Invalid tree entry.");
+  TreeEntry entry;
+  entry.mode = fields[0]; entry.type = fields[1]; entry.id = fields[2];
+  entry.name = record.substr(tab + 1);
+  // The size is right-aligned with spaces, and "-" for folders and submodules.
+  if (with_size && fields.back() != "-") entry.size = static_cast<std::uint64_t>(number(fields.back()));
+  return entry;
 }
 }  // namespace
 
@@ -96,8 +110,9 @@ std::chrono::milliseconds WebRepository::timeLeft() const {
 ProcessResult WebRepository::git(std::vector<std::string> arguments, std::size_t limit,
                                  bool allow_failure, bool allow_truncation) const {
   auto result = runProcess(command(std::move(arguments)), std::min(timeLeft(), kGitTimeLimit), limit);
-  if (result.timed_out || (result.output_truncated && !allow_truncation))
-    throw WebError(503, "Repository data exceeded the time or output limit.");
+  // Time may suffice on the next try; a size limit is met every time.
+  if (result.timed_out) throw WebError(503, "Repository data could not be read within the time limit.");
+  if (result.output_truncated && !allow_truncation) throw WebError(413, "Repository data exceeds the size limit of this view.");
   if (result.exit_code != 0 && !allow_failure) throw WebError(503, "Repository data could not be read.");
   return result;
 }
@@ -145,45 +160,80 @@ ResolvedRef WebRepository::resolve(const std::string& ref) const {
   return {branch.empty() ? tag : branch, (branch.empty() ? "tags/" : "heads/") + ref,
           !branch.empty() && !tag.empty()};
 }
-std::vector<TreeEntry> WebRepository::tree(const std::string& id, const std::string& path) const {
+FolderPage WebRepository::folder(const std::string& id, const std::string& path, std::size_t page_size,
+                                 std::size_t page, const std::string& containing) const {
   if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
-  auto result = git({"ls-tree", "-z", "--long", id + ":" + path}, 4 * 1024 * 1024, true);
-  if (result.exit_code != 0) throw WebError(404, "Directory was not found.");
-  std::vector<TreeEntry> entries;
-  for (const auto& line : split(result.output, '\0')) {
-    auto tab = line.find('\t');
-    if (tab == std::string::npos) throw WebError(503, "Invalid tree data.");
-    TreeEntry entry;
-    std::string size;
-    std::istringstream fields(line.substr(0, tab));
-    fields >> entry.mode >> entry.type >> entry.id >> size;
-    if (!isObjectId(entry.id) || size.empty()) throw WebError(503, "Invalid tree entry.");
-    entry.name = line.substr(tab + 1);
-    entry.size = size == "-" ? 0 : static_cast<std::uint64_t>(number(size));
-    entries.push_back(std::move(entry));
-    if (entries.size() > kMaximumTreeEntries) throw WebError(503, "Directory exceeds the 5000-entry limit.");
-  }
-  std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-    if ((a.type == "tree") != (b.type == "tree")) return a.type == "tree";
-    return a.name < b.name;
+  const std::vector<std::string> list{"ls-tree", "-z", id + ":" + path};
+  // Folders come first, so the place of a file is known only once all folders
+  // are counted. The first pass counts, and keeps the entries as long as they
+  // may all fit on one page; only a larger folder needs the second pass.
+  std::size_t folders = 0, files = 0;
+  std::optional<std::size_t> wanted;
+  bool wanted_is_folder = false;
+  FolderPage result;
+  const auto read = [&](const std::function<void(std::string_view)>& entry) {
+    const auto outcome = walk(list, '\0', [&](std::string_view record) { entry(record); return true; });
+    if (outcome == Walk::kTimedOut) throw WebError(503, "This folder could not be read within the time limit.");
+    if (outcome != Walk::kFinished) throw WebError(404, "Directory was not found.");
+  };
+  const auto isFolder = [](std::string_view record) { return record.starts_with("040000 "); };
+  read([&](std::string_view record) {
+    const bool is_folder = isFolder(record);
+    auto& position = is_folder ? folders : files;
+    if (!containing.empty() && record.ends_with(containing) &&
+        record.substr(0, record.size() - containing.size()).ends_with('\t')) {
+      wanted = position;
+      wanted_is_folder = is_folder;
+    }
+    ++position;
+    if (folders + files <= page_size) result.entries.push_back(parseTreeEntry(record, false));
+    else result.entries.clear();
   });
-  return entries;
+  result.total = folders + files;
+  result.pages = result.total == 0 ? 1 : (result.total + page_size - 1) / page_size;
+  if (!containing.empty()) {
+    if (!wanted) throw WebError(404, "File was not found.");
+    page = (*wanted + (wanted_is_folder ? 0 : folders)) / page_size + 1;
+  }
+  if (page < 1 || page > result.pages)
+    throw WebError(404, "This folder has " + std::to_string(result.pages) + (result.pages == 1 ? " page." : " pages."));
+  result.page = page;
+  if (result.total > page_size) {
+    const std::size_t first = (page - 1) * page_size, end = first + page_size;
+    std::size_t next_folder = 0, next_file = folders;
+    read([&](std::string_view record) {
+      const auto position = isFolder(record) ? next_folder++ : next_file++;
+      if (position >= first && position < end) result.entries.push_back(parseTreeEntry(record, false));
+    });
+  }
+  std::stable_partition(result.entries.begin(), result.entries.end(), [](const auto& entry) { return entry.type == "tree"; });
+  return result;
+}
+std::optional<TreeEntry> WebRepository::readme(const std::string& id, const std::string& path) const {
+  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
+  static constexpr std::string_view names[]{"readme.md", "readme.markdown", "readme", "readme.txt"};
+  std::size_t best = std::size(names);
+  std::string found;
+  const auto outcome = walk({"ls-tree", "-z", id + ":" + path}, '\0', [&](std::string_view record) {
+    const auto tab = record.find('\t');
+    if (tab == std::string_view::npos || record.starts_with("120000 ") || record.substr(0, tab).find(" blob ") == std::string_view::npos)
+      return true;
+    const auto rank = static_cast<std::size_t>(std::find(std::begin(names), std::end(names), lower(std::string(record.substr(tab + 1)))) - std::begin(names));
+    if (rank < best) { best = rank; found = record.substr(tab + 1); }
+    return best != 0;
+  });
+  if (outcome == Walk::kTimedOut) throw WebError(503, "This folder could not be read within the time limit.");
+  if (outcome == Walk::kFailed) throw WebError(404, "Directory was not found.");
+  if (found.empty()) return std::nullopt;
+  return entry(id, path.empty() ? found : path + "/" + found);
 }
 std::vector<TreeEntry> WebRepository::fileTree(const std::string& id) const {
   if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
   const auto result = git({"ls-tree", "-r", "-t", "-z", id}, 4 * 1024 * 1024, false, true);
   if (result.output_truncated) throw TreeLimitError("File tree exceeds the sidebar output limit.");
   std::vector<TreeEntry> entries;
-  for (const auto& line : split(result.output, '\0')) {
-    const auto tab = line.find('\t');
-    if (tab == std::string::npos) throw WebError(503, "Invalid tree data.");
-    TreeEntry entry;
-    std::istringstream fields(line.substr(0, tab));
-    fields >> entry.mode >> entry.type >> entry.id;
-    if (!isObjectId(entry.id) || entry.mode.empty() ||
-        (entry.type != "tree" && entry.type != "blob" && entry.type != "commit"))
-      throw WebError(503, "Invalid tree entry.");
-    entry.name = line.substr(tab + 1);
+  for (const auto& record : split(result.output, '\0')) {
+    auto entry = parseTreeEntry(record, false);
     if (static_cast<std::size_t>(std::count(entry.name.begin(), entry.name.end(), '/')) + 1 > kMaximumTreeDepth)
       throw TreeLimitError("File tree exceeds the 32-level sidebar limit.");
     entries.push_back(std::move(entry));
@@ -192,12 +242,13 @@ std::vector<TreeEntry> WebRepository::fileTree(const std::string& id) const {
   return entries;
 }
 TreeEntry WebRepository::entry(const std::string& id, const std::string& path) const {
-  const auto slash = path.rfind('/');
-  auto entries = tree(id, slash == std::string::npos ? "" : path.substr(0, slash));
-  const auto name = slash == std::string::npos ? path : path.substr(slash + 1);
-  auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.name == name; });
-  if (found == entries.end()) throw WebError(404, "File was not found.");
-  return *found;
+  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
+  auto listing = git({"ls-tree", "-z", "--long", id, "--", path}, kMaximumRecordBytes, true).output;
+  if (!listing.empty() && listing.back() == '\0') listing.pop_back();
+  if (listing.empty() || !listing.ends_with("\t" + path)) throw WebError(404, "File was not found.");
+  auto entry = parseTreeEntry(listing, true);
+  entry.name = path.substr(path.rfind('/') + 1);
+  return entry;
 }
 std::string WebRepository::blob(const TreeEntry& entry, std::size_t limit) const {
   if (entry.type != "blob" || !isObjectId(entry.id)) throw WebError(404, "This entry is not a file.");
@@ -381,7 +432,28 @@ CompareData WebRepository::compare(const std::string& base_ref, const std::strin
   }
   return data;
 }
-SearchResult WebRepository::search(const std::string& id, const std::string& query) const {
+std::string WebRepository::commitByPrefix(const std::string& prefix) const {
+  if (!isShortObjectId(prefix)) throw WebError(404, "Invalid commit.");
+  // Asks for object names only: "rev-parse <prefix>" would prefer a branch or
+  // tag that happens to be called like that.
+  constexpr std::size_t kMaximumCandidates = 16;
+  std::vector<std::string> objects;
+  const auto outcome = walk({"rev-parse", "--disambiguate=" + prefix}, '\n', [&](std::string_view id) {
+    objects.emplace_back(id);
+    return objects.size() <= kMaximumCandidates;
+  });
+  if (outcome == Walk::kTimedOut || outcome == Walk::kFailed) throw WebError(503, "Repository data could not be read.");
+  std::string found;
+  for (const auto& id : objects) {
+    if (objects.size() <= kMaximumCandidates && trim(git({"cat-file", "-t", id}, 4096, true).output) != "commit") continue;
+    if (!found.empty()) throw WebError(404, "More than one commit starts with " + prefix + ". Add more digits.");
+    found = id;
+  }
+  if (found.empty()) throw WebError(404, "No commit starts with " + prefix + ".");
+  return found;
+}
+SearchResult WebRepository::search(const std::string& id, const std::string& query, bool exact_case,
+                                   std::chrono::milliseconds limit) const {
   if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
   if (query.empty() || query.size() > kMaximumSearchQueryBytes) {
     throw WebError(400, "Search query must be between 1 and 256 bytes.");
@@ -389,15 +461,19 @@ SearchResult WebRepository::search(const std::string& id, const std::string& que
   for (const unsigned char c : query) {
     if (c < 0x20 || c == 0x7f) throw WebError(400, "Search query contains invalid control characters.");
   }
-  const auto result = runProcess(command({"grep", "-I", "-n", "-z", "--fixed-strings",
-      "--max-count=20", "-e", query, id, "--"}), std::min(timeLeft(), std::chrono::milliseconds(2000)), 512 * 1024);
-  if (result.timed_out) throw WebError(503, "Repository search exceeded the 2-second time limit.");
-  if (result.exit_code != 0 && result.exit_code != 1) {
+  std::vector<std::string> arguments{"grep", "-I", "-n", "-z", "--fixed-strings", "--max-count=20"};
+  if (!exact_case) arguments.push_back("--ignore-case");
+  arguments.insert(arguments.end(), {"-e", query, id, "--"});
+  // Git prints as it finds, so what a time-out leaves behind is a correct
+  // beginning; only its last line may be cut.
+  const auto result = runProcess(command(std::move(arguments)), std::min(timeLeft(), limit), 512 * 1024);
+  if (!result.timed_out && result.exit_code != 0 && result.exit_code != 1) {
     throw WebError(503, "Repository search could not be completed.");
   }
   SearchResult out;
   out.truncated = result.output_truncated;
-  if (result.exit_code == 1) return out;
+  out.incomplete = result.timed_out;
+  if (!result.timed_out && result.exit_code == 1) return out;
   const std::string prefix = id + ":";
   std::string_view text(result.output);
   std::size_t pos = 0;
@@ -405,7 +481,7 @@ SearchResult WebRepository::search(const std::string& id, const std::string& que
     const auto nl = text.find('\n', pos);
     const std::string_view line = text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
     if (nl == std::string_view::npos) {
-      if (result.output_truncated) break;
+      if (result.output_truncated || result.timed_out) break;
       pos = text.size();
     } else {
       pos = nl + 1;
@@ -497,11 +573,5 @@ std::string rawContentType(const std::string& path) {
 bool isImageType(const std::string& type) { return type.rfind("image/", 0) == 0; }
 bool isTextBlob(const std::string& content) {
   return content.find('\0') == std::string::npos && isValidUtf8(content);
-}
-std::string chooseReadme(const std::vector<TreeEntry>& entries) {
-  for (auto name : {"readme.md", "readme.markdown", "readme", "readme.txt"})
-    for (const auto& entry : entries)
-      if (entry.type == "blob" && entry.mode != "120000" && lower(entry.name) == name) return entry.name;
-  return {};
 }
 }  // namespace ckgit

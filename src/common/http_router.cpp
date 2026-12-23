@@ -137,6 +137,22 @@ bool isObjectId(std::string_view value) {
          });
 }
 
+bool isShortObjectId(std::string_view value) {
+  return value.size() >= 7 && value.size() < 64 && !isObjectId(value) &&
+         std::all_of(value.begin(), value.end(), [](unsigned char byte) {
+           return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+         });
+}
+
+bool isLocalAddress(std::string_view address) {
+  const auto query = address.find('?');
+  return address.size() <= kMaximumRouteBytes &&
+         parseHttpRoute(address.substr(0, query)).kind != RouteKind::kNotFound &&
+         std::all_of(address.begin(), address.end(), [](unsigned char byte) {
+           return byte > 0x20 && byte < 0x7f && byte != '#' && byte != '\\';
+         });
+}
+
 std::string encodePathSegment(std::string_view value) {
   static constexpr char hex[] = "0123456789ABCDEF";
   std::string encoded;
@@ -152,7 +168,7 @@ std::string encodePathSegment(std::string_view value) {
   return encoded;
 }
 
-std::optional<std::string> decodePathSegment(std::string_view value) {
+std::optional<std::string> decodeRepositoryPath(std::string_view value) {
   if (value.size() > kMaximumRouteBytes) return std::nullopt;
   std::string decoded;
   decoded.reserve(value.size());
@@ -164,13 +180,18 @@ std::optional<std::string> decodePathSegment(std::string_view value) {
       const int low = hexDigit(value[position + 2]);
       if (high < 0 || low < 0) return std::nullopt;
       byte = static_cast<unsigned char>((high << 4) | low);
-      if (unreserved(byte)) return std::nullopt;
+      if (byte == 0 || unreserved(byte)) return std::nullopt;
       position += 2;
     } else if (!unreserved(byte)) return std::nullopt;
-    if (byte < 0x20 || byte == 0x7f || byte == '\\') return std::nullopt;
     decoded += static_cast<char>(byte);
   }
-  if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
+  return decoded;
+}
+
+std::optional<std::string> decodePathSegment(std::string_view value) {
+  auto decoded = decodeRepositoryPath(value);
+  if (!decoded || hasControlCharacter(*decoded) || decoded->find('\\') != std::string::npos ||
+      !isValidUtf8(*decoded) || hasC1Control(*decoded)) return std::nullopt;
   return decoded;
 }
 
@@ -293,7 +314,7 @@ Route parseHttpRoute(std::string_view target) {
   const auto operation = target.substr(0, operation_end);
   target.remove_prefix(operation_end + 1);
   if (operation == "commit") {
-    if (!isObjectId(target)) return {};
+    if (!isObjectId(target) && !isShortObjectId(target)) return {};
     route.kind = RouteKind::kCommit;
     route.ref = target;
     return route;
@@ -374,7 +395,7 @@ Route parseHttpRoute(std::string_view target) {
     const auto colon = target.find(':');
     if (colon == std::string_view::npos || target.find(':', colon + 1) != std::string_view::npos) return {};
     const auto ref = decodePathSegment(target.substr(0, colon));
-    const auto path = decodePathSegment(target.substr(colon + 1));
+    const auto path = decodeRepositoryPath(target.substr(colon + 1));
     if (!ref || !validRef(*ref) || !path || !validComponents(*path, operation == "tree")) return {};
     if (operation == "raw" && !isObjectId(*ref)) return {};
     route.kind = operation == "tree" ? RouteKind::kTree :
@@ -413,7 +434,7 @@ Route parseHttpRoute(std::string_view target) {
         return {};
       }
     }
-    const auto path = decodePathSegment(tail);
+    const auto path = decodeRepositoryPath(tail);
     if (!path || !validComponents(*path, true)) return {};
     route.kind = RouteKind::kHistory;
     route.ref = *ref;
@@ -547,6 +568,17 @@ Route parseHttpRoute(std::string_view target) {
   if (!ref || !validRef(*ref)) return {};
   route.ref = *ref;
   return route;
+}
+
+void applyRouteQuery(Route& route, std::string_view query_string) {
+  if (route.kind == RouteKind::kTree) {
+    const auto page = parseQueryParameter(query_string, "page").value_or(std::string());
+    // Seven digits exceed any folder; anything else is not a page number.
+    int number = 0;
+    if (page.size() <= 7 && parseDecimal(page, page.size(), 1, 9999999, number)) route.page = static_cast<std::size_t>(number);
+  } else if (route.kind == RouteKind::kSearch) {
+    route.exact_case = parseQueryParameter(query_string, "case") == "exact";
+  }
 }
 
 }  // namespace ckgit

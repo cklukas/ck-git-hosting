@@ -1237,6 +1237,7 @@ void testDeletion();
 void testDashboard();
 void testHttpConnection();
 void testHttpGuard();
+void testWebBrowse();
 void testWebHistory();
 void testBulkPublishDiscovery();
 void testCliHelp();
@@ -1289,6 +1290,7 @@ int main(int argc, char** argv) {
     testHttpConnection();
     testHttpGuard();
     testDashboard();
+    testWebBrowse();
     testWebHistory();
     testBulkPublishDiscovery();
     testCliHelp();

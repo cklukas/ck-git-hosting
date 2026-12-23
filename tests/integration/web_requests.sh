@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Real requests against the dashboard and the pages server: which host names
-# they answer to, and which requests may change something.
+# they answer to, which requests may change something, and how downloads behave.
 
 set -eu
 . "$(dirname "$0")/stop_process.sh"
@@ -157,5 +157,112 @@ expect 200 "the run page under a public name" "$run_page" -H 'Host: git.example.
 expect 303 "the form of our own page" "$run_page/cancel" -d "token=$token" -H "$own" -H 'Sec-Fetch-Site: same-origin'
 grep -qi "^Location: /project/demo/ci/$run_id" "$test_root/headers" || fail "the action does not lead back to the run"
 [ -n "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "the accepted request did not cancel the run"
+
+# --- Downloads --------------------------------------------------------------
+# More than any memory limit of the daemon, and nothing a filter could shrink.
+mkdir "$test_root/large"
+large() { git -C "$test_root/large" -c user.name=Test -c user.email=test@example.invalid "$@"; }
+git init -q --initial-branch=main "$test_root/large"
+for part in 1 2 3; do dd if=/dev/urandom of="$test_root/large/part$part.bin" bs=1048576 count=24 2>/dev/null; done
+printf 'small\n' > "$test_root/large/zz.txt"
+dd if=/dev/urandom of="$test_root/large/raw.bin" bs=1048576 count=6 2>/dev/null
+large add -A
+large commit -q -m large
+"$CKGIT_ADMIN" create large --repo-root "$repos" >/dev/null
+large push -q "$repos/large.git" main
+# Two more: one whose first file is missing in the store, one whose last is.
+for broken in first last; do
+  "$CKGIT_ADMIN" create "broken-$broken" --repo-root "$repos" >/dev/null
+  large push -q "$repos/broken-$broken.git" main
+done
+drop_object() {
+  object=$(large rev-parse "HEAD:$2")
+  git -C "$repos/$1.git" cat-file -e "$object" || fail "the fixture object is not there"
+  if [ ! -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}" ]; then
+    for pack in "$repos/$1.git"/objects/pack/*.pack; do mv "$pack" "$test_root/tmp/moved.pack"; done
+    rm -f "$repos/$1.git"/objects/pack/*
+    git -C "$repos/$1.git" unpack-objects -q < "$test_root/tmp/moved.pack"
+  fi
+  rm -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}"
+}
+drop_object broken-first part1.bin
+drop_object broken-last zz.txt
+for project in large broken-first broken-last; do
+  attempt=0
+  until [ "$(answer "$base/project/$project")" = 200 ]; do
+    attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || fail "$project was never indexed"
+    sleep .1
+  done
+done
+large_id=$(large rev-parse HEAD)
+archive="$base/project/large/archive/$large_id.tar"
+
+# An archive is passed on while Git writes it: complete, with little memory.
+baseline=$(ps -o rss= -p "$server_pid" | tr -d ' ')
+curl --silent --show-error --fail -D "$test_root/headers" -o "$test_root/large.tar" "$archive" &
+download=$!
+while kill -0 "$download" 2>/dev/null; do
+  rss=$(ps -o rss= -p "$server_pid" | tr -d ' ')
+  [ "$rss" -le $((baseline + 32768)) ] || { kill "$download"; fail "the daemon grew from $baseline to $rss KiB for an archive"; }
+  sleep .05
+done
+wait "$download" || fail "the archive did not arrive"
+grep -qi '^Transfer-Encoding: chunked' "$test_root/headers" || fail "the archive was collected before it was sent"
+mkdir "$test_root/unpacked"
+tar -xf "$test_root/large.tar" -C "$test_root/unpacked"
+diff -r -x .git "$test_root/large" "$test_root/unpacked"/* || fail "the archive differs from the commit"
+expect 200 "an archive for an HTTP/1.0 client" "$archive" --http1.0
+cmp -s "$test_root/body" "$test_root/large.tar" || fail "the HTTP/1.0 archive differs"
+expect 200 "a part of an archive" "$archive" -H 'Range: bytes=0-9'
+expect 200 "the header of an archive" "$archive" -I
+expect 304 "a known archive" "$archive" -H "If-None-Match: W/\"archive-$large_id-tar\""
+
+# A failing Git is never mistaken for a complete file.
+expect 503 "an archive that fails at once" "$base/project/broken-first/archive/heads/main.tar"
+grep -qi '^Retry-After: ' "$test_root/headers" || fail "503 does not say when to come back"
+for version in 1.0 1.1; do
+  if curl "--http$version" --silent -o "$test_root/body" "$base/project/broken-last/archive/heads/main.tar"; then
+    fail "an incomplete archive looks complete over HTTP/$version"
+  fi
+  [ "$(wc -c < "$test_root/body")" -gt 1000000 ] || fail "the archive failed before it was sent"
+done
+
+# Three downloads run at a time, whatever they are; pages stay available.
+git_archives() { ps -A -o args= | grep -c "[g]it-dir $repos/large.git archive" || true; }
+slow=''
+for number in 1 2 3; do
+  curl --silent --limit-rate 200k -o /dev/null "$archive" &
+  slow="$slow $!"
+done
+attempt=0
+until [ "$(git_archives)" = 3 ]; do
+  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "three archives did not start"
+  sleep .1
+done
+expect 503 "a fourth archive" "$archive"
+grep -qi '^Retry-After: ' "$test_root/headers" || fail "a busy server does not say when to come back"
+expect 503 "a large raw file beside them" "$base/project/large/raw/$large_id:raw.bin"
+expect 200 "a small raw file beside them" "$base/project/large/raw/$large_id:zz.txt"
+expect 200 "a page beside them" "$base/project/large"
+# Git ends with its reader, and the place is free again.
+for pid in $slow; do kill "$pid"; wait "$pid" 2>/dev/null || true; done
+attempt=0
+until [ "$(git_archives)" = 0 ]; do
+  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "Git goes on for clients that have left"
+  sleep .1
+done
+expect 200 "an archive after the others have left" "$archive"
+
+# A client continues a file only while it is still the same one.
+raw="$base/project/large/raw/$large_id:raw.bin"
+expect 200 "a raw file" "$raw"
+etag=$(tr -d '\r' < "$test_root/headers" | sed -n 's/^[Ee][Tt]ag: //p')
+[ -n "$etag" ] || fail "a raw file has no entity tag"
+expect 206 "the rest of a raw file" "$raw" -H 'Range: bytes=100-' -H "If-Range: $etag"
+expect 206 "a range without a condition" "$raw" -H 'Range: bytes=100-199'
+expect 200 "the rest of another file" "$raw" -H 'Range: bytes=100-' -H 'If-Range: "another"'
+expect 200 "a weak condition" "$raw" -H 'Range: bytes=100-' -H "If-Range: W/$etag"
+expect 200 "a condition by date" "$raw" -H 'Range: bytes=100-' -H 'If-Range: Wed, 23 Dec 2026 10:00:00 GMT'
+cmp -s "$test_root/body" "$test_root/large/raw.bin" || fail "the raw file differs"
 
 echo "web requests OK"

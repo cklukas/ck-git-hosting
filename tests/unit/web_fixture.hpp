@@ -102,8 +102,10 @@ class Repository {
     return *project;
   }
   ckgit::DashboardResponse page(const ckgit::ProjectSummary& project, const std::string& target) const {
-    const auto route = ckgit::parseHttpRoute(target);
+    const auto query = target.find('?');
+    auto route = ckgit::parseHttpRoute(target.substr(0, query));
     require(route.kind != ckgit::RouteKind::kNotFound, "address is served: " + target);
+    if (query != std::string::npos) ckgit::applyRouteQuery(route, target.substr(query + 1));
     return ckgit::renderDashboard(route, project, path_);
   }
 

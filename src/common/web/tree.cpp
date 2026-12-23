@@ -57,13 +57,33 @@ std::string icon(const std::string& kind) {
   }
   return "<svg class=\"tree-icon icon-" + kind + "\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\">" + shape + "</svg>";
 }
+constexpr std::size_t kMaximumSidebarBytes = 4 * 1024 * 1024;
+constexpr std::size_t kFolderPageEntries = 500;
+constexpr std::size_t kAncestorEntries = 100;
+// The most one row can take: fixed markup with its icon, the escaped name, and
+// two links that repeat the folder's encoded path before the encoded name.
+std::size_t largestRow(const std::string& project, const std::string& ref, const std::string& folder) {
+  constexpr std::size_t name = kMaximumRouteComponentBytes;
+  return 1200 + 6 * name + 2 * (sourceUrl(project, "source", ref, folder).size() + 3 * name);
+}
+std::string folderPager(const std::string& url, const FolderPage& folder) {
+  const auto pageLink = [&](std::size_t page, const char* label) {
+    return "<a href=\"" + htmlEscape(url + (page == 1 ? "" : "?page=" + std::to_string(page))) + "\">" + label + "</a>";
+  };
+  std::string out = "<nav class=\"tree-pager\" aria-label=\"Folder pages\"><span>Page " + std::to_string(folder.page) +
+      " of " + std::to_string(folder.pages) + " · " + std::to_string(folder.total) + " entries</span>";
+  if (folder.page > 1) out += pageLink(1, "First") + pageLink(folder.page - 1, "← Previous");
+  if (folder.page < folder.pages) out += pageLink(folder.page + 1, "Next →") + pageLink(folder.pages, "Last");
+  return out + "</nav>";
+}
 std::string entryLink(const std::string& url, const std::string& name, bool selected) {
   return "<a class=\"tree-label\" href=\"" + htmlEscape(url) + "\"" + (selected ? " aria-current=\"page\"" : "") + ">" + htmlEscape(name) + "</a>";
 }
 std::string renderTree(WebRepository& repository, const ProjectSummary& project,
                           const std::string& commit, const std::string& ref,
-                          const std::string& directory, const std::string& selected, bool partial) {
+                          const std::string& directory, const std::string& selected, std::size_t page, bool partial) {
   std::map<std::string, std::vector<TreeEntry>> children;
+  std::map<std::string, std::string> notes;
   std::set<std::string> loaded{""};
   if (!partial) {
     for (auto entry : repository.fileTree(commit)) {
@@ -71,20 +91,33 @@ std::string renderTree(WebRepository& repository, const ProjectSummary& project,
       children[parent(entry.name)].push_back(std::move(entry));
     }
   } else {
-    // Large repositories retain the old, bounded per-directory browsing path.
-    // Opening any folder loads it and its ancestors on the next page.
+    // Only the folders on the way to the current one are listed: that one in
+    // pages, each above it around the folder that leads down. The page sizes
+    // follow from the longest possible row, so whatever a repository holds the
+    // result fits the sidebar and every entry is on some page.
     std::vector<std::string> ancestors{""};
     for (std::size_t i = 0; i < directory.size(); ++i)
       if (directory[i] == '/') ancestors.push_back(directory.substr(0, i));
     if (!directory.empty()) ancestors.push_back(directory);
-    if (ancestors.size() - 1 > kMaximumTreeDepth) throw TreeLimitError("Tree exceeds the 32-level browsing limit.");
-    std::size_t total = 0;
-    for (const auto& path : ancestors) {
+    const std::size_t row = largestRow(project.name, ref, directory);
+    for (std::size_t level = 0; level < ancestors.size(); ++level) {
+      const auto& path = ancestors[level];
+      const bool current = level + 1 == ancestors.size();
+      const auto& below = current ? selected : ancestors[level + 1];
+      const std::string containing = below == path ? "" : basename(below);
+      const std::size_t size = current
+          ? std::clamp<std::size_t>(kMaximumSidebarBytes * 3 / 4 / row, 1, kFolderPageEntries)
+          : std::clamp<std::size_t>(kMaximumSidebarBytes / 5 / row / (ancestors.size() - 1), 1, kAncestorEntries);
+      auto folder = repository.folder(commit, path, size, page, containing);
       loaded.insert(path);
-      for (auto entry : repository.tree(commit, path)) {
-        entry.name = path.empty() ? entry.name : path + '/' + entry.name;
+      const auto url = sourceUrl(project.name, "tree", ref, path);
+      if (folder.pages > 1) {
+        notes[path] = current ? folderPager(url, folder)
+            : "<p class=\"tree-note\"><a href=\"" + htmlEscape(url) + "\">Show all " + std::to_string(folder.total) + " entries</a></p>";
+      }
+      for (auto& entry : folder.entries) {
+        if (!path.empty()) entry.name = path + '/' + entry.name;
         children[path].push_back(std::move(entry));
-        if (++total > kMaximumTreeEntries) throw TreeLimitError("Expanded tree exceeds the 5000-entry viewing limit.");
       }
     }
   }
@@ -98,35 +131,24 @@ std::string renderTree(WebRepository& repository, const ProjectSummary& project,
   const auto root_url = sourceUrl(project.name, "tree", ref);
   std::string out = "<aside class=\"tree-pane\" aria-label=\"Repository files\"><div class=\"tree-row tree-root" +
       std::string(selected.empty() ? " selected" : "") + "\">" + icon("folder") + entryLink(root_url, project.name, selected.empty()) + "</div>";
-  const auto isBrowsablePath = [](std::string_view p) {
-    if (p.empty() || p.size() > 4096 || p.front() == '/' || p.back() == '/') return false;
-    std::size_t depth = 0;
-    for (std::size_t start = 0; start <= p.size();) {
-      const auto slash = p.find('/', start);
-      const auto seg = p.substr(start, slash == std::string_view::npos ? p.size() - start : slash - start);
-      if (seg.empty() || seg == "." || seg == ".." || seg.size() > 255 || ++depth > kMaximumRoutePathDepth) return false;
-      for (const unsigned char ch : seg) {
-        if (ch < 0x20 || ch == 0x7f || ch == '\\') return false;
-      }
-      if (slash == std::string_view::npos) break;
-      start = slash + 1;
-    }
-    return true;
-  };
   const auto render = [&](auto&& self, const std::string& path) -> void {
+    const auto note = notes.find(path);
+    if (note != notes.end()) out += note->second;
     out += "<ul class=\"tree-list\">";
     for (const auto& entry : children[path]) {
       const bool folder = entry.type == "tree";
       const bool current = entry.name == selected;
       const auto url = sourceUrl(project.name, folder ? "tree" : "blob", ref, entry.name);
-      const bool browsable = entry.type != "commit" && isBrowsablePath(entry.name);
+      // Linked exactly when the address will be served: a name longer than any
+      // file system allows, or a too deep path, stays plain text.
+      const bool browsable = entry.type != "commit" && parseHttpRoute(url).kind != RouteKind::kNotFound;
       const auto label = browsable ? entryLink(url, basename(entry.name), current) : "<span class=\"tree-label\">" + htmlEscape(basename(entry.name)) + "</span>";
       const auto row_class = std::string("tree-row") + (current ? " selected" : "");
       out += "<li class=\"tree-node " + std::string(folder ? "tree-directory" : "tree-leaf") + "\">";
       if (folder) {
         const bool open = directory == entry.name || directory.starts_with(entry.name + '/');
         out += "<details class=\"tree-folder\"" + std::string(open ? " open" : "") + "><summary class=\"" + row_class + "\">" + icon("folder") + label + "</summary>";
-        if (!browsable) out += "<p class=\"tree-note\">Unsupported folder name.</p>";
+        if (!browsable) out += "<p class=\"tree-note\">Too deep or too long to open here; use Git.</p>";
         else if (!loaded.contains(entry.name)) out += "<p class=\"tree-note\"><a href=\"" + htmlEscape(url) + "\">Open folder to load contents</a></p>";
         else if (children[entry.name].empty()) out += "<p class=\"tree-note\">Empty folder</p>";
         else self(self, entry.name);
@@ -135,11 +157,11 @@ std::string renderTree(WebRepository& repository, const ProjectSummary& project,
         out += "<div class=\"" + row_class + "\"><span class=\"tree-spacer\" aria-hidden=\"true\"></span>" + icon(iconKind(entry)) + label;
         if (entry.type == "commit") out += "<span class=\"badge\">submodule " + htmlEscape(entry.id.substr(0, 8)) + "</span>";
         else if (entry.mode == "120000") out += "<span class=\"badge\">symlink</span>";
-        else if (!browsable) out += "<span class=\"badge\">unsupported filename</span>";
+        else if (!browsable) out += "<span class=\"badge\">too deep or too long to open here</span>";
         out += "</div>";
       }
       out += "</li>";
-      if (out.size() > 4 * 1024 * 1024) throw TreeLimitError("File tree exceeds the sidebar viewing limit.");
+      if (out.size() > kMaximumSidebarBytes) throw TreeLimitError("File tree exceeds the sidebar viewing limit.");
     }
     out += "</ul>";
   };
@@ -150,13 +172,16 @@ std::string renderTree(WebRepository& repository, const ProjectSummary& project,
 }  // namespace
 std::string renderFileTree(WebRepository& repository, const ProjectSummary& project,
                           const std::string& commit, const std::string& ref,
-                          const std::string& directory, const std::string& selected) {
-  try {
-    return renderTree(repository, project, commit, ref, directory, selected, false);
-  } catch (const TreeLimitError&) {
-    // Encoded links and row markup can exceed the sidebar budget even when
-    // the raw tree fits. Retry once with only the current path's listings.
-    return renderTree(repository, project, commit, ref, directory, selected, true);
+                          const std::string& directory, const std::string& selected, std::size_t page) {
+  // A page number only exists for a tree that did not fit before.
+  if (page <= 1) {
+    try {
+      return renderTree(repository, project, commit, ref, directory, selected, page, false);
+    } catch (const TreeLimitError&) {
+      // Encoded links and row markup can exceed the sidebar budget even when
+      // the raw tree fits. Only the current path's listings follow then.
+    }
   }
+  return renderTree(repository, project, commit, ref, directory, selected, std::max<std::size_t>(page, 1), true);
 }
 }  // namespace ckgit

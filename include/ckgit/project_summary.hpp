@@ -31,6 +31,9 @@ struct ProjectRef {
   std::string id;
   std::uint64_t epoch_seconds{};
   bool is_tag{false};
+  // False for a tag on a file or folder object: there is no history or commit
+  // to open, so the pages list it without a link.
+  bool is_commit{true};
 };
 
 struct ProjectSummary {
