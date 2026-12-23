@@ -22,6 +22,7 @@
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/integrity_check.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/mirror_service.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/text.hpp"
@@ -246,6 +247,7 @@ int deleteRef(int argc, char* argv[]) {
   const auto deleted = ckgit::deleteHostedRef(config.repo_root, project, ref, now());
   if (release) ckgit::removeCiRelease(*config.state_root, project, name);
   record(config, tag ? "tag-deleted" : "branch-deleted", project);
+  ckgit::noteMirrorWork(*config.state_root, project);
   refresh(config, project);
   std::cout << "Deleted " << name << " (was " << deleted.object << ").\n";
   return 0;
@@ -284,6 +286,7 @@ int restoreRef(int argc, char* argv[]) {
   const auto restored = ckgit::restoreDeletedRef(config.repo_root, project, ref,
                                                  target == nullptr ? std::string{} : (tag ? "refs/tags/" : "refs/heads/") + *target);
   record(config, tag ? "tag-restored" : "branch-restored", project);
+  ckgit::noteMirrorWork(*config.state_root, project);
   refresh(config, project);
   std::cout << "Restored " << restored.ref << " at " << restored.object << ".\n";
   return 0;
