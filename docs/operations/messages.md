@@ -244,8 +244,11 @@ why, and which problems are open. `--json` prints the same for programs.
 A message that cannot be delivered is tried again, first after half a minute,
 then with growing pauses up to an hour, for about three days. What comes up
 meanwhile joins it: when the target is back, it gets one message that says how
-things are. After three days the message is dropped, and the daily reminder
-tells you what still lasts.
+things are. The three days begin again with whatever joins, so a new problem
+never depends on the last few attempts for an old one. When they end without
+success, the message is dropped, and the next daily reminder tells you what
+still lasts. After you corrected `notify.ini`, everything that waits is tried
+again at once.
 
 `ckgit-admin doctor` reports a target that has failed for more than 15 minutes,
 and so do the messages to your other targets. A second target of another kind

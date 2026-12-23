@@ -103,7 +103,8 @@ std::string serializeRecord(const OutboxRecord& record) {
   return "schema_version=1\nid=" + record.id + "\nkey=" + record.key +
          "\ncreated_epoch=" + std::to_string(record.created_epoch_seconds) +
          "\nnext_attempt_epoch=" + std::to_string(record.next_attempt_epoch_seconds) +
-         "\nattempts=" + std::to_string(record.attempts) + "\nattempt_limit=" + std::to_string(record.attempt_limit) +
+         "\nattempts=" + std::to_string(record.attempts) + "\nattempts_before=" + std::to_string(record.attempts_before) +
+         "\nattempt_limit=" + std::to_string(record.attempt_limit) + "\nat_once=" + (record.at_once ? "1" : "0") +
          "\nlast_error_hex=" + hexEncode(record.last_error) + "\npayload_sha256=" + sha256Hex(record.payload) + "\n" +
          record.payload;
 }
@@ -119,10 +120,17 @@ OutboxRecord parseRecord(std::string_view content, std::string_view key) {
   record.created_epoch_seconds = fields.number("created_epoch");
   record.next_attempt_epoch_seconds = fields.number("next_attempt_epoch");
   const std::uint64_t attempts = fields.number("attempts");
+  const std::uint64_t before = fields.number("attempts_before");
   const std::uint64_t limit = fields.number("attempt_limit");
-  if (attempts > 1000000 || limit > 1000000) throw std::runtime_error("its number of attempts is out of range");
+  if (attempts > 1000000 || before > attempts || limit > 1000000) {
+    throw std::runtime_error("its number of attempts is out of range");
+  }
   record.attempts = static_cast<unsigned>(attempts);
+  record.attempts_before = static_cast<unsigned>(before);
   record.attempt_limit = static_cast<unsigned>(limit);
+  const std::uint64_t at_once = fields.number("at_once");
+  if (at_once > 1) throw std::runtime_error("the field at_once is malformed");
+  record.at_once = at_once == 1;
   record.last_error = fields.text("last_error_hex");
   const std::string digest(fields.field("payload_sha256"));
   record.payload = std::string(fields.rest());
@@ -209,10 +217,26 @@ std::optional<OutboxRecord> loadRecord(const PrivateDirectory& directory, std::s
   return std::nullopt;
 }
 
-std::string merged(const OutboxMerge& merge, const std::string& older, const std::string& newer) {
-  std::string payload = merge ? merge(older, newer) : newer;
+// Like loadRecord, but a damaged record stays where it is, for the service to
+// report it: moving that of an attempt under way out of `active` would let the
+// same key be worked on twice.
+std::optional<OutboxRecord> peekRecord(const PrivateDirectory& directory, std::string_view key) {
+  try {
+    if (const auto content = directory.read(fileOfKey(key), kMaximumRecordBytes)) return parseRecord(*content, key);
+  } catch (const std::exception&) {
+    // For the caller there is none.
+  }
+  return std::nullopt;
+}
+
+// Adds newer work to a record. Its attempts are counted from here; work that
+// the record holds already is not new.
+void join(OutboxRecord& record, const OutboxMerge& merge, const std::string& newer) {
+  std::string payload = merge ? merge(record.payload, newer) : newer;
   if (payload.size() > kMaximumOutboxPayloadBytes) throw std::runtime_error("the joined work is too large to queue");
-  return payload;
+  if (payload == record.payload) return;
+  record.payload = std::move(payload);
+  record.attempts_before = record.attempts;
 }
 
 PrivateDirectory openQueue(const std::filesystem::path& state_root, std::string_view queue) {
@@ -262,8 +286,7 @@ std::string enqueueOutbox(const std::filesystem::path& state_root, std::string_v
   const PrivateDirectory set_aside = directory.ensure("set-aside");
   auto record = loadRecord(waiting, key, set_aside);
   if (record) {
-    record->payload = merged(options.merge, record->payload, std::string(payload));
-    if (options.now) record->next_attempt_epoch_seconds = 0;
+    join(*record, options.merge, std::string(payload));
   } else {
     if (waiting.names().size() >= kMaximumOutboxKeys) {
       throw std::runtime_error("the outbox queue " + std::string(queue) + " is full");
@@ -275,6 +298,10 @@ std::string enqueueOutbox(const std::filesystem::path& state_root, std::string_v
     record->created_epoch_seconds = systemClock();
     record->attempt_limit = options.attempt_limit;
   }
+  if (options.now) {
+    record->next_attempt_epoch_seconds = 0;
+    record->at_once = true;
+  }
   waiting.write(fileOfKey(key), serializeRecord(*record));
   return record->id;
 }
@@ -283,14 +310,18 @@ bool hurryOutbox(const std::filesystem::path& state_root, std::string_view queue
   if (!isValidOutboxKey(key)) throw std::invalid_argument("invalid outbox key");
   const PrivateDirectory directory = openQueue(state_root, queue);
   const PrivateLock lock(directory, kLockName);
-  const PrivateDirectory waiting = directory.ensure("waiting");
-  auto record = loadRecord(waiting, key, directory.ensure("set-aside"));
-  if (!record) return false;
-  if (record->next_attempt_epoch_seconds != 0) {
+  bool found = false;
+  for (const char* const state : {"waiting", "active"}) {
+    const PrivateDirectory records = directory.ensure(state);
+    auto record = peekRecord(records, key);
+    if (!record) continue;
+    found = true;
+    if (record->at_once && record->next_attempt_epoch_seconds == 0) continue;
     record->next_attempt_epoch_seconds = 0;
-    waiting.write(fileOfKey(key), serializeRecord(*record));
+    record->at_once = true;
+    records.write(fileOfKey(key), serializeRecord(*record));
   }
-  return true;
+  return found;
 }
 
 void forgetOutboxKey(const std::filesystem::path& state_root, std::string_view queue, std::string_view key) {
@@ -400,7 +431,7 @@ void OutboxWorker::recover() {
     // Counted like a failure: work that ends the service each time must not be
     // tried for ever.
     const std::string reason = "the service stopped before it was finished";
-    putBack(std::move(*record), reason, now);
+    static_cast<void>(putBack(std::move(*record), reason, now));
   }
   sweep(now);
 }
@@ -414,31 +445,38 @@ void OutboxWorker::giveUp(OutboxRecord record, const std::string& reason) {
   noteResult(record, OutboxEnd::kGivenUp, reason, clock_());
 }
 
-// Gives an active record back to `waiting`, or gives it up at its limit.
-void OutboxWorker::putBack(OutboxRecord record, const std::string& reason, std::uint64_t due) {
+// Gives an active record back to `waiting`, or gives it up at its limit: false.
+bool OutboxWorker::putBack(OutboxRecord record, const std::string& reason, std::uint64_t due) {
   const std::string file = fileOfKey(record.key);
+  // What was asked for while the attempt was under way is only on the disk.
+  const auto active = peekRecord(active_, record.key);
+  const bool asked = active && active->at_once;
   const unsigned limit = record.attempt_limit != 0 ? record.attempt_limit : lane_.retry.attempts;
-  if (record.attempts >= limit) {
+  if (!asked && record.attempts - record.attempts_before >= limit) {
     giveUp(std::move(record), reason);
-    return;
+    return false;
   }
   record.last_error = reason;
-  record.next_attempt_epoch_seconds = due;
+  record.next_attempt_epoch_seconds = asked ? 0 : due;
+  record.at_once = asked;
   if (const auto newer = loadRecord(waiting_, record.key, set_aside_)) {
-    std::string payload;
     try {
-      payload = merged(lane_.merge, record.payload, newer->payload);
+      join(record, lane_.merge, newer->payload);
     } catch (const std::exception& error) {
       // Only the newer work can still be done; the older must not block it.
       giveUp(std::move(record), std::string(error.what()));
-      return;
+      return false;
     }
-    record.payload = std::move(payload);
+    if (newer->at_once) {
+      record.next_attempt_epoch_seconds = 0;
+      record.at_once = true;
+    }
   }
   // The waiting record holds both before the active one goes. A crash between
   // the two joins them once more at the next start, which changes nothing.
   waiting_.write(file, serializeRecord(record));
   static_cast<void>(active_.remove(file));
+  return true;
 }
 
 void OutboxWorker::noteResult(const OutboxRecord& record, OutboxEnd end, const std::string& reason,
@@ -480,6 +518,11 @@ std::optional<OutboxRecord> OutboxWorker::claim(std::uint64_t now, std::optional
   const auto busy_names = active_.names();
   const std::set<std::string> busy(busy_names.begin(), busy_names.end());
   std::optional<OutboxRecord> chosen;
+  // Since when a record has been due: at_once and new work have no time of
+  // their own, and must not pass others because of that.
+  const auto since = [](const OutboxRecord& record) {
+    return std::max(record.next_attempt_epoch_seconds, record.created_epoch_seconds);
+  };
   for (const std::string& name : waiting_.names()) {
     const auto key = keyOfFile(name);
     if (!key) {
@@ -499,15 +542,13 @@ std::optional<OutboxRecord> OutboxWorker::claim(std::uint64_t now, std::optional
       continue;
     }
     record->next_attempt_epoch_seconds = due;
-    if (!chosen || std::pair(due, record->created_epoch_seconds) <
-                       std::pair(chosen->next_attempt_epoch_seconds, chosen->created_epoch_seconds)) {
-      chosen = std::move(record);
-    }
+    if (!chosen || since(*record) < since(*chosen)) chosen = std::move(record);
   }
   if (!chosen) return std::nullopt;
   // The attempt is counted before it starts, so one that ends this process is
   // counted too.
   ++chosen->attempts;
+  chosen->at_once = false;  // this is the attempt that was asked for
   const std::string file = fileOfKey(chosen->key);
   waiting_.write(file, serializeRecord(*chosen));
   waiting_.move(file, active_, file);
@@ -528,16 +569,14 @@ void OutboxWorker::finish(const OutboxRecord& claimed, const OutboxOutcome& outc
       return;
     case OutboxEnd::kInterrupted:
       if (record.attempts > 0) --record.attempts;
-      putBack(std::move(record), claimed.last_error, 0);
+      static_cast<void>(putBack(std::move(record), claimed.last_error, 0));
       return;
     case OutboxEnd::kRetry: {
-      const unsigned limit = record.attempt_limit != 0 ? record.attempt_limit : lane_.retry.attempts;
       seconds delay = outboxRetryDelay(lane_.retry, record.attempts);
       if (outcome.retry_after) delay = std::max(delay, std::min(*outcome.retry_after, lane_.retry.maximum_delay));
-      const bool last = record.attempts >= limit;
-      const OutboxRecord attempted = record;
-      putBack(std::move(record), outcome.reason, now + static_cast<std::uint64_t>(delay.count()));
-      if (!last) noteResult(attempted, OutboxEnd::kRetry, outcome.reason, now);
+      if (putBack(std::move(record), outcome.reason, now + static_cast<std::uint64_t>(delay.count()))) {
+        noteResult(claimed, OutboxEnd::kRetry, outcome.reason, now);
+      }
       return;
     }
   }

@@ -7,8 +7,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -18,6 +20,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -142,14 +145,126 @@ void testRetriesAndLimit() {
   }
   std::vector<std::uint64_t> delays;
   for (std::size_t index = 1; index < attempts.size(); ++index) delays.push_back(attempts[index] - attempts[index - 1]);
-  require(delays == std::vector<std::uint64_t>({30, 60, 100, 100}), "the delays double up to the longest one");
+  // The second piece of work joined after the first attempt.
+  require(delays == std::vector<std::uint64_t>({30, 60, 100, 100, 100}), "the delays double up to the longest one");
   const auto status = ckgit::readOutboxStatus(fixture.root, "work");
-  require(status.given_up.size() == 1 && status.given_up[0].attempts == 5 && status.given_up[0].payload == "one two" &&
+  require(status.given_up.size() == 1 && status.given_up[0].attempts == 6 && status.given_up[0].payload == "one two" &&
               status.results[0].last_end == ckgit::OutboxEnd::kGivenUp,
           "at the limit it is given up, and kept with the reason");
   now += ckgit::kOutboxGivenUpSeconds + 7200;
   static_cast<void>(worker.step(stop));
   require(ckgit::readOutboxStatus(fixture.root, "work").given_up.empty(), "what was given up is not kept for ever");
+}
+
+// What joins a record that failed for a long time gets as many attempts as any
+// other work, at the pace the failures so far have led to.
+void testJoiningWorkGetsAllItsAttempts() {
+  Fixture fixture;
+  ckgit::StopSignal stop;
+  std::uint64_t now = 1000000;
+  std::string during;  // joins while the next attempt is under way
+  auto failing = lane([&](const OutboxRecord& record, const ckgit::StopSignal&) {
+    if (!during.empty()) ckgit::enqueueOutbox(fixture.root, "work", record.key, std::exchange(during, {}), {joinWords});
+    return OutboxOutcome::retry("no answer");
+  });
+  failing.retry = {seconds(10), seconds(40), 3};
+  ckgit::OutboxWorker worker(fixture.root, failing, [&] { return now; });
+  const auto waiting = [&] { return ckgit::readOutboxStatus(fixture.root, "work").waiting; };
+  const auto attempt = [&] { now += 40; require(worker.step(stop), "an attempt is due"); };
+  ckgit::enqueueOutbox(fixture.root, "work", "a", "one", {joinWords});
+  attempt();
+  attempt();
+  // The third attempt would have been the last.
+  ckgit::enqueueOutbox(fixture.root, "work", "a", "two", {joinWords});
+  attempt();
+  require(waiting().size() == 1 && waiting()[0].payload == "one two", "newer work is not given up with the older");
+  std::optional<seconds> next;
+  require(!worker.step(stop, &next) && next == seconds(40), "the pauses do not begin again: the other side still fails");
+  attempt();
+  during = "three";
+  attempt();
+  auto left = waiting();
+  require(left.size() == 1 && left[0].payload == "three" && left[0].attempts == 0,
+          "at its limit the older work is given up; what came meanwhile is not");
+  require(ckgit::readOutboxStatus(fixture.root, "work").given_up[0].payload == "one two", "given up and kept");
+  ckgit::forgetOutboxKey(fixture.root, "work", "a");
+
+  ckgit::enqueueOutbox(fixture.root, "work", "b", "one", {joinWords});
+  attempt();
+  during = "two";
+  attempt();
+  for (int count = 0; count < 2; ++count) {
+    attempt();
+    require(waiting().size() == 1, "what joins during an attempt gets all its attempts too");
+    // Asking for the same again is nothing new, and does not keep it for ever.
+    ckgit::enqueueOutbox(fixture.root, "work", "b", "two", {joinWords});
+  }
+  attempt();
+  require(waiting().empty(), "then it is given up");
+}
+
+// Somebody asks for an attempt while one is under way and fails.
+void testAskedForDuringAnAttempt() {
+  Fixture fixture;
+  ckgit::StopSignal stop;
+  std::uint64_t now = 1000000;
+  std::function<void()> during;
+  std::vector<std::string> seen;
+  auto failing = lane([&](const OutboxRecord& record, const ckgit::StopSignal&) {
+    seen.push_back(record.payload);
+    if (during) std::exchange(during, nullptr)();
+    return OutboxOutcome::retry("no answer", seconds(500));
+  });
+  failing.retry = {seconds(30), seconds(1000), 4};
+  ckgit::OutboxWorker worker(fixture.root, failing, [&] { return now; });
+  const auto queue = [&](const std::string& payload, bool at_once) {
+    ckgit::enqueueOutbox(fixture.root, "work", "a", payload, {joinWords, at_once});
+  };
+  std::optional<seconds> next;
+  queue("one", false);
+  during = [&] { queue("two", false); };
+  require(worker.step(stop) && !worker.step(stop, &next) && next == seconds(500),
+          "work that merely came meanwhile waits like the attempt that failed");
+  now += 500;
+  during = [&] { queue("three", true); };
+  require(worker.step(stop) && worker.step(stop, &next), "an order that came meanwhile is carried out at once");
+  require(seen == std::vector<std::string>({"one", "one two", "one two three"}), "together with the rest");
+  require(!worker.step(stop, &next) && next == seconds(500), "once; after that it waits as before");
+
+  now += 500;
+  during = [&] { require(ckgit::hurryOutbox(fixture.root, "work", "a"), "there is work to hurry"); };
+  require(worker.step(stop) && worker.step(stop) && !worker.step(stop), "hurried during an attempt, it gets another one at once");
+  now += 500;
+  during = [&] { ckgit::hurryOutbox(fixture.root, "work", "a"); };
+  require(worker.step(stop) && ckgit::readOutboxStatus(fixture.root, "work").waiting.size() == 1,
+          "even when that attempt was the last one");
+  require(worker.step(stop) && !worker.step(stop) && ckgit::readOutboxStatus(fixture.root, "work").given_up.size() == 1,
+          "and is given up after it");
+}
+
+// Something large sends itself in parts: each part queues the next one.
+void testPartsLetOthersPass() {
+  Fixture fixture;
+  ckgit::StopSignal stop;
+  std::vector<std::string> order;
+  std::time_t due = 0;
+  int parts = 0;
+  auto sending = lane([&](const OutboxRecord& record, const ckgit::StopSignal&) {
+    order.push_back(record.key);
+    if (record.key == "small") return record.attempts == 1 ? OutboxOutcome::retry("no answer") : OutboxOutcome::done();
+    // The first part takes until after the other one is due again.
+    while (std::time(nullptr) <= due) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (++parts < 5) ckgit::enqueueOutbox(fixture.root, "work", "large", "part", {});
+    return OutboxOutcome::done();
+  });
+  sending.retry.first_delay = seconds(1);
+  ckgit::OutboxWorker worker(fixture.root, sending);
+  ckgit::enqueueOutbox(fixture.root, "work", "small", "one");
+  require(worker.step(stop), "the small one fails once");
+  due = static_cast<std::time_t>(ckgit::readOutboxStatus(fixture.root, "work").waiting.at(0).next_attempt_epoch_seconds);
+  ckgit::enqueueOutbox(fixture.root, "work", "large", "part");
+  while (worker.step(stop)) {}
+  require(order.size() == 7 && (order[1] == "small" || order[2] == "small"), "a retry that is due comes before the next part");
 }
 
 void testAskedForDelayAndHurry() {
@@ -167,7 +282,7 @@ void testAskedForDelayAndHurry() {
   require(worker.step(stop) && !worker.step(stop, &next) && next == seconds(1000),
           "a delay the other side asked for is kept");
   require(ckgit::hurryOutbox(fixture.root, "work", "a") && worker.step(stop) && count == 2, "hurried work is due now");
-  require(!ckgit::hurryOutbox(fixture.root, "work", "b"), "only waiting work can be hurried");
+  require(!ckgit::hurryOutbox(fixture.root, "work", "b"), "there must be work to hurry");
   // The clock was wrong, far in the future, when the next attempt was set.
   now = 4000000000;
   require(worker.step(stop), "due by the wrong clock");
@@ -211,6 +326,8 @@ void testExceptionAndOversizedJoin() {
   auto status = ckgit::readOutboxStatus(fixture.root, "work");
   require(status.given_up.size() == 1 && status.waiting.size() == 1 && status.waiting[0].payload[0] == 'y',
           "work that cannot be joined does not block the newer work");
+  require(status.results.size() == 1 && status.results[0].last_end == ckgit::OutboxEnd::kGivenUp && status.results[0].failures == 1,
+          "the attempt is noted once, as what it ended in");
   require(worker.step(stop) && !worker.step(stop), "the newer work is done");
   bool refused = false;
   try { ckgit::enqueueOutbox(fixture.root, "work", "a", std::string(ckgit::kMaximumOutboxPayloadBytes + 1, 'z')); }
@@ -549,7 +666,10 @@ void testSecretFiles() {
 void testOutbox() {
   testDoneAndJoined();
   testRetriesAndLimit();
+  testJoiningWorkGetsAllItsAttempts();
   testAskedForDelayAndHurry();
+  testAskedForDuringAnAttempt();
+  testPartsLetOthersPass();
   testInterruptedAndGivenUp();
   testExceptionAndOversizedJoin();
   testDamagedRecords();

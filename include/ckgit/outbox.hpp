@@ -41,6 +41,10 @@ namespace ckgit {
 // record is in at least one of them, so work is never lost. It can be done a
 // second time when the machine stops between the work and the note that it is
 // done: a handler must tolerate that, and nothing here can avoid it.
+//
+// What is due is done in the order in which it became due, whether it is new,
+// tried again or the next part of something large that queues itself again. So
+// no key can keep the others waiting for longer than one attempt of each.
 
 inline constexpr std::size_t kMaximumOutboxPayloadBytes = 64 * 1024;
 inline constexpr std::size_t kMaximumOutboxKeys = 4096;      // per queue
@@ -62,10 +66,11 @@ using OutboxMerge = std::function<std::string(const std::string& older, const st
 
 struct OutboxEnqueueOptions {
   OutboxMerge merge;
-  // Due now even when an earlier failure of this key made it wait: for work
-  // somebody asks for by hand.
+  // Due now even when an earlier failure of this key made it wait, or when the
+  // attempt under way fails: for work somebody asks for by hand.
   bool now = false;
-  // How often to try; 0 for the limit of the lane.
+  // How often to try; 0 for the limit of the lane. Work that joins a record
+  // keeps the limit of that one.
   unsigned attempt_limit = 0;
 };
 
@@ -75,7 +80,10 @@ struct OutboxEnqueueOptions {
 std::string enqueueOutbox(const std::filesystem::path& state_root, std::string_view queue, std::string_view key,
                           std::string_view payload, const OutboxEnqueueOptions& options = {});
 
-// Makes the waiting record of a key due now; false when none waits.
+// Asks for an attempt now for whatever there is to do for a key: something it
+// failed for was put right. Waiting work becomes due. An attempt under way may
+// still fail for the old reason; it is then followed by one more at once, even
+// if it was the last. False when there is no work for the key.
 bool hurryOutbox(const std::filesystem::path& state_root, std::string_view queue, std::string_view key);
 
 // Forgets everything about a key: for a project that was removed, or a target
@@ -89,7 +97,14 @@ struct OutboxRecord {
   std::uint64_t created_epoch_seconds = 0;
   std::uint64_t next_attempt_epoch_seconds = 0;  // 0: at once; given up: when that was
   unsigned attempts = 0;                         // started so far
+  // How many of these were made before the newest part of the payload joined.
+  // They count for the pauses, because the other side has been failing for that
+  // long, but not for the limit: every piece of work gets all its attempts.
+  unsigned attempts_before = 0;
   unsigned attempt_limit = 0;
+  // Somebody asked for an attempt now: a failure of the one under way does not
+  // make this work wait.
+  bool at_once = false;
   std::string last_error;
 };
 
@@ -196,7 +211,7 @@ class OutboxWorker {
  private:
   std::optional<OutboxRecord> claim(std::uint64_t now, std::optional<std::chrono::seconds>* next);
   void finish(const OutboxRecord& record, const OutboxOutcome& outcome, std::uint64_t now);
-  void putBack(OutboxRecord record, const std::string& reason, std::uint64_t due);
+  bool putBack(OutboxRecord record, const std::string& reason, std::uint64_t due);
   void giveUp(OutboxRecord record, const std::string& reason);
   void noteResult(const OutboxRecord& record, OutboxEnd end, const std::string& reason, std::uint64_t now);
   void recover();
