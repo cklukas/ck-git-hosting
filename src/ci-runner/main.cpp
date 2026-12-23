@@ -12,6 +12,7 @@
 #include <ctime>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -560,6 +561,8 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
               << "); refusing to run jobs without it (set ci_allow_degraded=true to accept that)\n";
     return 1;
   }
+  // A stop does not wait for the end of a long poll.
+  const std::function<bool()> running = [] { return g_stop == 0; };
   bool negotiated = false;
   unsigned failures = 0;
   while (g_stop == 0) {
@@ -570,14 +573,14 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     claim.op = ckgit::CiRunnerOp::kClaim;
     claim.wait_seconds = once ? 0 : config.claim_wait_seconds;
     if (!negotiated) {
-      negotiated = transport.negotiate(ckgit::hexEncode(ckgit::buildVersion()));
+      negotiated = transport.negotiate(ckgit::hexEncode(ckgit::buildVersion()), running);
       if (negotiated) {
         std::cout << "ck-ci-runnerd: connected to " << config.server << " as " << config.name
                   << " (protocol " << transport.protocolVersion() << ")\n";
       }
     }
     const auto answer = negotiated
-        ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60))
+        ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60), running)
         : ckgit::CiRemoteTransport::Result{};
 #ifdef __APPLE__
     // A long poll can outlive a mount change. Refuse execution even if the
@@ -594,6 +597,7 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
         ok = false;
       }
     }
+    if (g_stop != 0 && !job) break;
     if (!ok) {
       negotiated = false;
       // Unreachable main host (or asleep, or rebooting): back off, try again.

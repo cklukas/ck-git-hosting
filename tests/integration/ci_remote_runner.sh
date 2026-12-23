@@ -120,6 +120,22 @@ claim_wait_seconds=1
 ci_allow_degraded=true
 INI
 
+# An idle runner holds one long request open, and a stop does not wait for it.
+sed 's/^claim_wait_seconds=.*/claim_wait_seconds=60/' "$test_root/runner.ini" > "$test_root/idle.ini"
+"$CK_CI_RUNNER" serve --remote --config "$test_root/idle.ini" > "$test_root/runner.log" 2>&1 &
+idle=$!
+tries=0
+until grep -q "connected to" "$test_root/runner.log"; do
+  tries=$((tries + 1)); [ "$tries" -lt 150 ] || { kill -9 "$idle"; fail "the idle runner did not connect"; }
+  sleep 0.2
+done
+sleep 2
+kill -0 "$idle" 2>/dev/null || fail "the idle runner did not stay"
+stopping=$(date +%s)
+kill -TERM "$idle"
+wait "$idle" || fail "the idle runner did not stop cleanly"
+[ $(($(date +%s) - stopping)) -le 5 ] || fail "stopping an idle runner took $(($(date +%s) - stopping)) seconds"
+
 # Queue the job like a push does.
 printf '%s %s refs/heads/main\n' "$(printf '0%.0s' $(seq 1 40))" "$commit" | \
   env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=demo \
