@@ -477,24 +477,24 @@ SearchResult WebRepository::search(const std::string& id, const std::string& que
   const std::string prefix = id + ":";
   std::string_view text(result.output);
   std::size_t pos = 0;
+  // <commit>:<path> NUL <line number> NUL <text> LF. The path comes first and
+  // may itself contain a line break.
   while (pos < text.size()) {
-    const auto nl = text.find('\n', pos);
-    const std::string_view line = text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
-    if (nl == std::string_view::npos) {
-      if (result.output_truncated || result.timed_out) break;
-      pos = text.size();
-    } else {
-      pos = nl + 1;
+    if (!text.substr(pos).starts_with(prefix)) {  // a message of Git about an object
+      const auto next = text.find('\n', pos);
+      if (next == std::string_view::npos) break;
+      pos = next + 1;
+      continue;
     }
-    if (!line.starts_with(prefix)) continue;
-    const std::string_view rest = line.substr(prefix.size());
-    const auto nul1 = rest.find('\0');
-    if (nul1 == std::string_view::npos) continue;
-    const auto nul2 = rest.find('\0', nul1 + 1);
-    if (nul2 == std::string_view::npos) continue;
-    const std::string_view path_sv = rest.substr(0, nul1);
-    const std::string_view num_sv = rest.substr(nul1 + 1, nul2 - nul1 - 1);
-    const std::string_view snippet_sv = rest.substr(nul2 + 1);
+    const auto path_start = pos + prefix.size();
+    const auto path_end = text.find('\0', path_start);
+    const auto number_end = path_end == std::string_view::npos ? path_end : text.find('\0', path_end + 1);
+    const auto line_end = number_end == std::string_view::npos ? number_end : text.find('\n', number_end + 1);
+    if (line_end == std::string_view::npos) break;  // cut by a limit
+    const std::string_view path_sv = text.substr(path_start, path_end - path_start);
+    const std::string_view num_sv = text.substr(path_end + 1, number_end - path_end - 1);
+    const std::string_view snippet_sv = text.substr(number_end + 1, line_end - number_end - 1);
+    pos = line_end + 1;
     std::size_t line_num = 0;
     const auto [nend, nec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), line_num);
     if (nec != std::errc{} || nend != num_sv.data() + num_sv.size()) continue;

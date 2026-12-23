@@ -152,8 +152,8 @@ void testLargeFolder() {
   const auto file = repository.page(project, prefix + "f15432.txt").body;
   const auto around = files(file);
   require(around.contains("f15432.txt") && around.contains("f15433.txt") && around.size() < 1000, "a file is shown among its neighbours");
-  require(repository.page(project, "/project/wide/tree/" + tip + ":big?page=99999").body.find("Page ") != std::string::npos,
-          "a page past the end is the last one");
+  require(statusOf([&] { static_cast<void>(repository.page(project, "/project/wide/tree/" + tip + ":big?page=99999")); }) == 404,
+          "a page past the end");
   const ckgit::WebRepository reader(repository.path());
   require(reader.entry(tip, "big/f20999.txt").size == 2 && reader.entry(tip, "big").type == "tree", "an entry is looked up directly");
   require(statusOf([&] { static_cast<void>(reader.entry(tip, "big/f")); }) == 404, "an entry that is not there");

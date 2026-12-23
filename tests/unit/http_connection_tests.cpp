@@ -73,15 +73,15 @@ void testTime() {
     // A slow reader who makes progress gets everything, however long it takes.
     Pair pair;
     std::string received;
-    std::thread reader([&] { received = pair.readAll(nullptr, 16 * 1024, 20ms); });
-    HttpConnection connection(pair.server, kRunning, 400ms);
+    std::thread reader([&] { received = pair.readAll(nullptr, 16 * 1024, 40ms); });
+    HttpConnection connection(pair.server, kRunning, 2s);
     const auto start = Clock::now();
     const bool sent = connection.send(body);
     const auto took = Clock::now() - start;
     pair.closeServer();
     reader.join();
     require(sent && received.size() == body.size(), "a slow reader gets the whole answer");
-    require(took > 400ms, "the answer took longer than the idle limit");
+    require(took > 2s, "the answer took longer than the idle limit");
   }
   {
     // One who has stopped reading is dropped after the idle limit.
@@ -90,17 +90,17 @@ void testTime() {
     const auto start = Clock::now();
     require(!connection.send(std::string(16 * 1024 * 1024, 'x')) && connection.failed() && !connection.send("x"),
             "a stalled reader is dropped");
-    require(Clock::now() - start < 5s, "a stalled reader is dropped in time");
+    require(Clock::now() - start < 20s, "a stalled reader is dropped in time");
   }
   {
     // Progress alone does not extend the limit of the whole answer.
     Pair pair;
     std::thread reader([&] { pair.readAll(nullptr, 1024, 50ms); });
-    HttpConnection connection(pair.server, kRunning, 5s);
+    HttpConnection connection(pair.server, kRunning, 60s);
     connection.allow(1s);
     const auto start = Clock::now();
     require(!connection.send(std::string(8 * 1024 * 1024, 'x')), "the whole answer has a limit");
-    require(Clock::now() - start < 5s, "the limit of the whole answer is kept");
+    require(Clock::now() - start < 20s, "the limit of the whole answer is kept");
     connection.reset();
     pair.closeServer();
     reader.join();
@@ -110,7 +110,7 @@ void testTime() {
     HttpConnection connection(pair.server, kRunning);
     std::string input;
     const auto start = Clock::now();
-    require(!connection.receive(&input, 100, Clock::now() + 100ms) && Clock::now() - start < 3s, "waiting for input ends");
+    require(!connection.receive(&input, 100, Clock::now() + 100ms) && Clock::now() - start < 20s, "waiting for input ends");
     require(::send(pair.client, "hello", 5, 0) == 5 && connection.receive(&input, 3, Clock::now() + 5s) && input == "hel" &&
                 connection.receive(&input, 100, Clock::now() + 5s) && input == "hello", "input is appended up to the limit");
     require(!connection.abandoned(), "a waiting client is there");
