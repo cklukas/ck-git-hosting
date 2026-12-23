@@ -586,6 +586,8 @@ void testDocsP2Regressions() {
     require(contains(home_md, "a.html.md"), "CKD-11: non-mermaid page still writes .html.md cleanly");
   }
   // CKD-12 & CKD-13: theme CSS/JS invariants.
+  require(contains(ckgit::kDocsStyles, "img:where(:not([height])){height:auto}"),
+          "an image without a height of its own follows its width, by a rule that does not outweigh the header logo's");
   require(contains(ckgit::kDocsUiScript, "document.querySelectorAll('header.site details')"),
           "CKD-12: header popups all participate in Escape and outside-click dismissal");
   require(contains(ckgit::kDocsUiScript, "return !menu.parentElement.closest('details')"),

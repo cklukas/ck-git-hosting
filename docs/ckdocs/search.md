@@ -55,7 +55,7 @@ table of contents, the words in alphabetical order with the places they stand,
 and the text of the pages. Nothing of it is loaded before the search is opened;
 a query then loads the table of contents, the part or two its words are in, and
 the text of the pages it shows. The index of this manual, for example, takes
-about 170 KiB for its 41 pages, and a first search loads about 140 KiB of it,
+about 180 KiB for its 41 pages, and a first search loads about 140 KiB of it,
 most of that the text of the pages it shows (half of it, if the web server
 compresses). There is no limit on the size of
 the site: more pages make more parts, not larger ones.
