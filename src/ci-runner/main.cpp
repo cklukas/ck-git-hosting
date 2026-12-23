@@ -31,6 +31,7 @@
 #include "ckgit/ci_gateway.hpp"
 #include "ckgit/ci_remote.hpp"
 #include "ckgit/ci_runner.hpp"
+#include "ckgit/ci_step.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/cli_help.hpp"
@@ -97,6 +98,18 @@ std::filesystem::path validateVmBuildRoot(const std::filesystem::path& build,
 volatile std::sig_atomic_t g_stop = 0;
 void onStop(int) { g_stop = 1; }
 
+// What hides the daemon's control socket from a step, which runs under the
+// same account and could otherwise give the daemon orders. The directory rather
+// than the socket: a daemon that restarts during a step makes a new socket, and
+// a cover on the old one would go with it. A directory that is not the
+// account's own (/run, say) holds other things, so there only the socket goes.
+std::filesystem::path controlSocketCover(const std::filesystem::path& socket) {
+  if (socket.empty()) return {};
+  struct stat info {};
+  const auto parent = socket.parent_path();
+  return ::stat(parent.c_str(), &info) == 0 && info.st_uid == ::geteuid() ? parent : socket;
+}
+
 int usage(std::ostream& out, int code) {
   out << "usage:\n"
          "  ck-ci-runnerd serve --config FILE [--once]\n"
@@ -137,9 +150,10 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: serve requires ci_build_root in the configuration\n";
     return 2;
   }
-  if (!ckgit::ciSandboxAvailable() && !config.ci_allow_degraded) {
-    std::cerr << "ck-ci-runnerd: unprivileged namespaces are unavailable on this host; refusing to run jobs "
-                 "without the sandbox (set ci_allow_degraded=true in server.ini to accept that)\n";
+  std::string missing;
+  if (!config.ci_allow_degraded && !ckgit::ciSandboxAvailable(&missing)) {
+    std::cerr << "ck-ci-runnerd: the step sandbox is unavailable on this host (" << missing
+              << "); refusing to run jobs without it (set ci_allow_degraded=true in server.ini to accept that)\n";
     return 1;
   }
   const std::filesystem::path state_root = *config.state_root;
@@ -274,7 +288,6 @@ int serve(const std::filesystem::path& config_path, bool once) {
   publication.artifact_max_bytes = config.ci_artifact_max_bytes.value_or(static_cast<unsigned long long>(256) << 20);
   bool warned_degraded = false;
   bool warned_loopback = false;
-  bool warned_unmasked = false;
   while (g_stop == 0) {
     reapLeases(false);
     if (!once) {
@@ -349,6 +362,10 @@ int serve(const std::filesystem::path& config_path, bool once) {
     options.pages_root = config.pages_root.value_or(std::filesystem::path{});
     options.pages_keep_versions = config.pages_keep_versions.value_or(3);
     options.cache_root = config.ci_cache_root.value_or(std::filesystem::path{});
+    options.require_sandbox = !config.ci_allow_degraded;
+    if (const auto socket = controlSocketCover(config.control_socket); !socket.empty()) {
+      options.hidden_paths.push_back(socket);
+    }
     {
       const std::string job_id = job->job_id;
       options.keep_alive = [state_root, job_id, lease_token, lease_seconds]() {
@@ -383,20 +400,14 @@ int serve(const std::filesystem::path& config_path, bool once) {
       ckgit::CiSandboxReport sandbox;
       const ckgit::CiRunRecord record = ckgit::runCiWorkflow(options, &sandbox);
       if (sandbox.probed && !sandbox.namespaces_available && !warned_degraded) {
-        std::cerr << "ck-ci-runnerd: warning: unprivileged namespaces unavailable — steps run "
-                     "without network/mount isolation\n";
+        std::cerr << "ck-ci-runnerd: warning: the step sandbox is unavailable (" << sandbox.failure
+                  << ") — steps run without network/mount isolation\n";
         warned_degraded = true;
       }
       if (sandbox.namespaces_available && !sandbox.loopback_available && !warned_loopback) {
         std::cerr << "ck-ci-runnerd: warning: could not bring up loopback inside the isolated network "
                      "namespace — steps cannot reach 127.0.0.1/::1\n";
         warned_loopback = true;
-      }
-      if (sandbox.namespaces_available && !sandbox.filesystem_masked && !warned_unmasked) {
-        std::cerr << "ck-ci-runnerd: warning: could not mask the service tree inside the mount "
-                     "namespace — steps may be able to read and write the state root, other "
-                     "projects' releases, and other projects' caches directly\n";
-        warned_unmasked = true;
       }
       std::cout << "ck-ci-runnerd: " << job->project_name << " " << record.run_id << " "
                 << (record.status == ckgit::CiRunStatus::Pending ? std::string("handed back")
@@ -426,27 +437,16 @@ int serve(const std::filesystem::path& config_path, bool once) {
   return 0;
 }
 
-// Empties a directory without removing it (the runner's build root), making
-// read-only directories a step left behind writable first. Returns false when
-// something could not be removed.
+// Empties a directory without removing it (the runner's build root). Returns
+// false when something could not be removed.
 bool emptyDirectory(const std::filesystem::path& directory) {
   std::error_code error;
   if (!std::filesystem::exists(directory, error)) return true;
-  for (auto entry = std::filesystem::recursive_directory_iterator(
-           directory, std::filesystem::directory_options::skip_permission_denied, error);
-       !error && entry != std::filesystem::recursive_directory_iterator(); entry.increment(error)) {
-    if (entry->is_directory(error) && !entry->is_symlink(error)) {
-      std::filesystem::permissions(entry->path(), std::filesystem::perms::owner_all,
-                                   std::filesystem::perm_options::add, error);
-    }
-  }
-  bool clean = true;
-  for (const auto& child : std::filesystem::directory_iterator(directory, error)) {
-    std::error_code remove_error;
-    std::filesystem::remove_all(child.path(), remove_error);
-    if (remove_error) clean = false;
-  }
-  return clean && std::filesystem::is_empty(directory, error);
+  std::vector<std::filesystem::path> children;
+  for (const auto& child : std::filesystem::directory_iterator(directory, error)) children.push_back(child.path());
+  bool clean = !error;
+  for (const auto& child : children) clean = ckgit::removeCiTree(child) && clean;
+  return clean;
 }
 
 // A remote runner (see ci_remote.hpp): claims jobs from the main host over
@@ -529,9 +529,10 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: cannot empty the build root " << config.build_root << "\n";
     return 1;
   }
-  if (!config.macos_native_socket && !vm_active && !ckgit::ciSandboxAvailable() && !config.allow_degraded) {
-    std::cerr << "ck-ci-runnerd: unprivileged namespaces are unavailable on this host; refusing to run jobs "
-                 "without the sandbox (set ci_allow_degraded=true to accept that)\n";
+  std::string missing;
+  if (!config.macos_native_socket && !vm_active && !config.allow_degraded && !ckgit::ciSandboxAvailable(&missing)) {
+    std::cerr << "ck-ci-runnerd: the step sandbox is unavailable on this host (" << missing
+              << "); refusing to run jobs without it (set ci_allow_degraded=true to accept that)\n";
     return 1;
   }
   bool negotiated = false;
@@ -599,9 +600,14 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     execution.allow_network = job->policy.allow_network && config.allow_network;
     execution.artifact_max_bytes = static_cast<std::size_t>(job->policy.artifact_max_bytes);
     execution.cache_root = config.cache_root.value_or(std::filesystem::path{});
+    execution.require_sandbox = !config.macos_native_socket && !config.allow_degraded;
     // The runner's own secrets and OpenSSH ControlMaster sockets: a step must
     // never read the SSH key or connect to a multiplexed control socket that
-    // could impersonate this runner.
+    // could impersonate this runner. Without a configured identity ssh takes
+    // the account's own.
+    if (const struct passwd* account = ::getpwuid(::geteuid()); account != nullptr && account->pw_dir != nullptr) {
+      execution.hidden_paths.push_back(std::filesystem::path(account->pw_dir) / ".ssh");
+    }
     if (config.identity.has_value()) execution.hidden_paths.push_back(config.identity->parent_path());
     if (config.known_hosts.has_value()) execution.hidden_paths.push_back(config.known_hosts->parent_path());
     execution.hidden_paths.push_back(ckgit::ciRemoteSshControlDirectory(config.build_root));
@@ -973,21 +979,14 @@ int main(int argc, char** argv) {
     if (!sandbox.probed) {
       // The run ended before anything executed (skipped or cancelled).
     } else if (!sandbox.namespaces_available) {
-      std::cerr << "ck-ci-runnerd: warning: unprivileged namespaces unavailable — steps ran without "
-                   "network/mount isolation"
-                << (ckgit::ciSandboxCompiledIn() ? " (kernel setting?)" : " (not a Linux host)") << "\n";
+      std::cerr << "ck-ci-runnerd: warning: the step sandbox is unavailable (" << sandbox.failure
+                << ") — steps ran without network/mount isolation\n";
     } else if (!sandbox.network_isolated) {
       std::cerr << "ck-ci-runnerd: note: network access was enabled for this run\n";
     } else if (!sandbox.loopback_available) {
       std::cerr << "ck-ci-runnerd: warning: could not bring up loopback inside the isolated network "
                    "namespace — steps could not reach 127.0.0.1/::1\n";
     }
-    if (sandbox.namespaces_available && !sandbox.filesystem_masked) {
-      std::cerr << "ck-ci-runnerd: warning: could not mask the service tree inside the mount "
-                   "namespace — steps may have been able to read and write the state root, other "
-                   "projects' releases, and other projects' caches directly\n";
-    }
-
     std::cout << "run " << record.run_id << ": " << ckgit::ciRunStatusName(record.status);
     if (!record.detail.empty()) std::cout << " (" << record.detail << ")";
     std::cout << "\n";

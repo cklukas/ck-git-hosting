@@ -16,28 +16,16 @@
 #include <functional>
 #include <iostream>
 #include <optional>
-#include <poll.h>
-#include <signal.h>
 #include <stdexcept>
 #include <string>
-#include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-
-#if defined(__linux__)
-#include <net/if.h>
-#include <sched.h>
-#include <sys/ioctl.h>
-#include <sys/mount.h>
-#include <sys/prctl.h>
-#include <sys/socket.h>
-#endif
 
 #include "ckgit/archive.hpp"
 #include "ckgit/ci_dependency_commit.hpp"
 #include "ckgit/ci_results.hpp"
+#include "ckgit/ci_step.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
 #include "ckgit/hash.hpp"
@@ -45,44 +33,16 @@
 #include "ckgit/process.hpp"
 #include "ckgit/validation.hpp"
 
-extern char** environ;
-
 namespace ckgit {
 namespace {
 
-// When the Linux sandbox is active, the per-run scratch tree is bind-mounted
-// here, so every step runs under one fixed path no matter where the scratch
-// physically lives (a workstation temp dir, a Pi's build root, a CI prefix).
-// A build and everything it renders — a checkout at /mnt/src, a tool's TMPDIR
-// at /mnt/tmp, a sister at /mnt/<name> — then look identical on every run,
-// which keeps generated output such as documentation screenshots reproducible
-// without pinning the physical scratch location or its length. /mnt is the
-// FHS temporary-mount directory and always exists on the target.
-const std::filesystem::path kSandboxRoot = "/mnt";
-
-// D6/WP3: what enterSandbox exposes and hides inside a step's mount
-// namespace, beyond the scratch-at-kSandboxRoot bind it always does. Computed
-// once per run (not per step, though it is applied fresh in every step's own
-// namespace), so a step cannot see or write the CI spool, other projects'
-// releases, Pages, other projects' caches, or the bare repositories directly
-// — the point of D6: with only the scratch bind, none of that was actually
-// true, since a step could still reach every one of those by absolute path.
-struct SandboxMounts {
-  // Real host path -> path relative to the scratch root where enterSandbox
-  // must bind it before the scratch itself is bound to kSandboxRoot, so a
-  // persistent cache still appears at the same fixed path
-  // (kSandboxRoot/.cache/<name>) on every run regardless of where it
-  // physically lives. Only persistent (cache_root-backed) caches need an
-  // entry here: an ephemeral cache already lives inside the scratch tree and
-  // is carried across by the scratch bind alone.
-  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> cache_binds;
-  // Absolute host paths to cover with an empty, private tmpfs after the
-  // scratch (and cache) binds are established. Order does not matter to the
-  // caller; enterSandbox covers the longest paths first so a root nested
-  // beneath another configured root is masked before its parent, and a path
-  // that does not exist is silently skipped.
-  std::vector<std::filesystem::path> hide;
-};
+// When the Linux sandbox is active, every step sees the per-run scratch tree at
+// kCiSandboxRoot, no matter where it physically lives (a workstation temp dir, a
+// Pi's build root, a CI prefix). A build and everything it renders -- a checkout
+// at /mnt/src, a tool's TMPDIR at /mnt/tmp, a sister at /mnt/<name> -- then look
+// identical on every run, which keeps generated output such as documentation
+// screenshots reproducible without pinning the scratch location or its length.
+const std::filesystem::path kSandboxRoot = kCiSandboxRoot;
 
 std::uint64_t nowEpoch() {
   return static_cast<std::uint64_t>(
@@ -186,405 +146,6 @@ std::vector<std::string> buildEnv(const CiWorkflow& workflow, const CiJob& ci_jo
   return env;
 }
 
-// Which part of a step's sandbox setup failed, reported (with its errno) from
-// the forked child so "could not start step" names the actual cause.
-enum SandboxStage : int {
-  kSandboxStageNone = 0,
-  kSandboxStageUnshare,
-  kSandboxStageSetgroups,
-  kSandboxStageUidMap,
-  kSandboxStageGidMap,
-  kSandboxStagePrivateMounts,
-  kSandboxStageCacheBind,
-  kSandboxStageWorkspaceBind,
-  kSandboxStageMask,
-  kSandboxStageWorkdir,
-  kSandboxStagePidInit,
-};
-
-const char* sandboxStageName(int stage) {
-  switch (stage) {
-    case kSandboxStageUnshare: return "creating the step namespaces";
-    case kSandboxStageSetgroups: return "writing /proc/self/setgroups";
-    case kSandboxStageUidMap: return "writing /proc/self/uid_map";
-    case kSandboxStageGidMap: return "writing /proc/self/gid_map";
-    case kSandboxStagePrivateMounts: return "making the mount namespace private";
-    case kSandboxStageCacheBind: return "binding a persistent cache";
-    case kSandboxStageWorkspaceBind: return "binding the workspace";
-    case kSandboxStageMask: return "masking the service tree";
-    case kSandboxStageWorkdir: return "entering the step's working directory";
-    case kSandboxStagePidInit: return "starting the PID namespace's first process";
-    default: return "sandbox setup";
-  }
-}
-
-struct SandboxEntry {
-  bool namespaces = false;
-  bool loopback = false;
-  bool pid_namespace = false;
-  bool setup_failed = false;
-  int failed_stage = kSandboxStageNone;
-  int error = 0;
-};
-
-struct SandboxAck {
-  char mode = 0;        // 'H', 'U', 'L', 'D', or 'F' (sandbox setup failed)
-  pid_t inner_pid = 0;  // host PID of PID-1 inside CLONE_NEWPID, or 0
-  int failed_stage = kSandboxStageNone;  // with 'F': the SandboxStage that failed
-  int error = 0;                         // with 'F': errno at that stage
-};
-
-bool writeAllFd(int fd, const void* data, std::size_t size) {
-  const auto* bytes = static_cast<const unsigned char*>(data);
-  std::size_t written = 0;
-  while (written < size) {
-    const ssize_t n = ::write(fd, bytes + written, size - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    if (n == 0) return false;
-    written += static_cast<std::size_t>(n);
-  }
-  return true;
-}
-
-bool readAllFd(int fd, void* data, std::size_t size) {
-  auto* bytes = static_cast<unsigned char*>(data);
-  std::size_t total = 0;
-  while (total < size) {
-    const ssize_t n = ::read(fd, bytes + total, size - total);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    if (n == 0) return false;
-    total += static_cast<std::size_t>(n);
-  }
-  return true;
-}
-
-#if defined(__linux__)
-bool writeProcFile(const char* path, const std::string& content, bool allow_enoent = false) {
-  const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0) return allow_enoent && errno == ENOENT;
-  const bool ok = writeAllFd(fd, content.data(), content.size());
-  const int write_error = errno;
-  const bool closed = ::close(fd) == 0;
-  if (!ok) errno = write_error;  // report the write's errno, not close()'s
-  return ok && closed;
-}
-
-// Brings the "lo" interface up in the calling process's current network
-// namespace. A freshly unshared (CLONE_NEWNET) namespace starts with loopback
-// down, which otherwise makes 127.0.0.1/::1 unreachable even though the LAN is
-// correctly denied — this is what let a step reach the network at all. Needs no
-// host privilege: CLONE_NEWUSER made this process uid 0 inside the user
-// namespace that owns the new network namespace, and that is what
-// CAP_NET_ADMIN over "lo" is evaluated against.
-bool bringUpLoopback() {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return false;
-  ifreq request{};
-  std::strncpy(request.ifr_name, "lo", IFNAMSIZ - 1);
-  if (::ioctl(fd, SIOCGIFFLAGS, &request) != 0) {
-    ::close(fd);
-    return false;
-  }
-  request.ifr_flags |= IFF_UP | IFF_RUNNING;
-  const bool up = ::ioctl(fd, SIOCSIFFLAGS, &request) == 0;
-  ::close(fd);
-  return up;
-}
-
-// In the freshly forked child: enter unprivileged user, mount, PID (when
-// permitted), and (unless allowed) network namespaces, so the step has no
-// network, cannot see the host mount table, and cannot leak detached processes
-// past exit/timeout/cancel. Every required map and mount is checked; any
-// failure sets setup_failed=true so the caller aborts instead of running
-// unmasked while claiming isolation.
-// The namespace part of a step's sandbox, before any mount: unshare the user,
-// mount, PID (when permitted) and (unless allowed) network namespaces, map the
-// caller to root inside, and make the mount tree private. Returns the
-// SandboxStage that failed (errno still set), or kSandboxStageNone.
-//
-// probeUserNamespaces runs exactly this, so a host that lets an unprivileged
-// user create the namespaces but then refuses the id maps or the private
-// remount -- Ubuntu 24.04 with kernel.apparmor_restrict_unprivileged_userns=1,
-// as on GitHub-hosted runners, denies every capability inside a new user
-// namespace and so fails the uid_map write with EPERM -- is reported as having
-// no usable sandbox (the service then requires ci_allow_degraded=true) rather
-// than claiming isolation and failing every step at setup.
-int enterStepNamespaces(bool allow_network, bool& pid_namespace, bool want_pid = true) {
-  const uid_t uid = ::getuid();
-  const gid_t gid = ::getgid();
-  int base_flags = CLONE_NEWUSER | CLONE_NEWNS;
-  if (!allow_network) base_flags |= CLONE_NEWNET;
-  pid_namespace = false;
-  if (!want_pid) {
-    if (::unshare(base_flags) != 0) return kSandboxStageUnshare;
-  } else if (::unshare(base_flags | CLONE_NEWPID) == 0) {
-    pid_namespace = true;
-  } else if ((errno != EPERM && errno != EINVAL) || ::unshare(base_flags) != 0) {
-    return kSandboxStageUnshare;
-  }
-  if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true)) return kSandboxStageSetgroups;
-  if (!writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n")) return kSandboxStageUidMap;
-  if (!writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) return kSandboxStageGidMap;
-  // Keep our mount changes from propagating back to the host namespace.
-  if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return kSandboxStagePrivateMounts;
-  return kSandboxStageNone;
-}
-
-SandboxEntry enterSandbox(bool allow_network, const std::filesystem::path& bind_source,
-                          const SandboxMounts& mounts, bool want_pid) {
-  bool pid_namespace = false;
-  const int namespace_stage = enterStepNamespaces(allow_network, pid_namespace, want_pid);
-  if (namespace_stage == kSandboxStageUnshare) return {};  // no namespaces at all: host mode
-  if (namespace_stage != kSandboxStageNone) {
-    return {true, false, pid_namespace, true, namespace_stage, errno};
-  }
-  const bool loopback = allow_network || bringUpLoopback();
-  if (!bind_source.empty()) {
-    // Bind each persistent cache into the scratch tree at its fixed relative
-    // location first, so it is carried into kSandboxRoot by the whole-scratch
-    // bind right below — the same fixed path (kSandboxRoot/.cache/<name>) on
-    // every run, whether or not the cache is actually persistent.
-    for (const auto& [real, relative] : mounts.cache_binds) {
-      const std::filesystem::path target = bind_source / relative;
-      // Already created by provisionCaches in the parent; defensive here.
-      std::error_code error;
-      std::filesystem::create_directories(target, error);
-      if (error || ::mount(real.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
-        return {true, loopback, pid_namespace, true, kSandboxStageCacheBind, error ? error.value() : errno};
-      }
-    }
-    // Present the scratch tree at one fixed path (kSandboxRoot). The bind
-    // lives only in this namespace: it never touches the host and is gone
-    // when the step exits.
-    if (::mount(bind_source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
-      return {true, loopback, pid_namespace, true, kSandboxStageWorkspaceBind, errno};
-    }
-  }
-  // Cover the service tree — the state root, sibling scratch/cache trees,
-  // Pages, SSH control sockets, and bare-repository root — with an empty,
-  // private tmpfs (or /dev/null bind for non-directory siblings) at each real
-  // absolute path, longest path first.
-  std::vector<std::filesystem::path> hide = mounts.hide;
-  std::sort(hide.begin(), hide.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
-    if (a.native().size() != b.native().size()) return a.native().size() > b.native().size();
-    return a.native() < b.native();
-  });
-  hide.erase(std::unique(hide.begin(), hide.end()), hide.end());
-  for (const std::filesystem::path& path : hide) {
-    if (path.empty()) continue;
-    struct stat info {};
-    if (::lstat(path.c_str(), &info) != 0) {
-      if (errno == ENOENT || errno == ENOTDIR) continue;
-      return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
-    }
-    if (S_ISDIR(info.st_mode)) {
-      if (::mount("tmpfs", path.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536") != 0) {
-        return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
-      }
-    } else if (!S_ISLNK(info.st_mode)) {
-      if (::mount("/dev/null", path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
-        return {true, loopback, pid_namespace, true, kSandboxStageMask, errno};
-      }
-    }
-  }
-  return {true, loopback, pid_namespace, false, kSandboxStageNone, 0};
-}
-
-// Whether a step's PID namespace can have a /proc of its own. A runner service
-// under systemd hardening (ck-ci-runner.service, ck-git-runner.service) may not
-// mount one: the step then sees the service's /proc, whose PIDs mean nothing
-// inside its PID namespace, and tools that read /proc/<pid> for their own
-// children fail -- bubblewrap ("open /proc/N/ns/ns failed"), ps, pgrep. Such a
-// host runs steps without a PID namespace, as before 2026-11-24, where /proc and
-// the step agree. Probed once per process, in the parent, before any step forks.
-bool stepPidNamespaceUsable() {
-  static const bool usable = [] {
-    const pid_t pid = ::fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-      bool pid_namespace = false;
-      if (enterStepNamespaces(false, pid_namespace) != kSandboxStageNone || !pid_namespace) _exit(1);
-      const pid_t inner = ::fork();  // the PID namespace's first process
-      if (inner < 0) _exit(1);
-      if (inner == 0) {
-        _exit(::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == 0 &&
-              ::getpid() == 1 && ::access("/proc/1/ns/pid", F_OK) == 0 ? 0 : 1);
-      }
-      int status = 0;
-      while (::waitpid(inner, &status, 0) < 0 && errno == EINTR) {
-      }
-      _exit(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1);
-    }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (!ok) {
-      std::cerr << "ck-ci-runnerd: warning: a step's PID namespace cannot mount its own /proc here; "
-                   "steps run without a PID namespace\n";
-    }
-    return ok;
-  }();
-  return usable;
-}
-
-bool probeUserNamespaces(bool allow_network) {
-  const pid_t pid = ::fork();
-  if (pid < 0) return false;
-  if (pid == 0) {
-    bool pid_namespace = false;
-    _exit(enterStepNamespaces(allow_network, pid_namespace) == kSandboxStageNone ? 0 : 1);
-  }
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-// Whether the isolated per-step network namespace's loopback interface can be
-// brought up on this host, probed directly (its own unshare + bring-up, not a
-// whole run) so a systemic failure shows up once in CiSandboxReport rather
-// than being discovered only when a step's own loopback traffic silently
-// fails. Only meaningful when that namespace is actually created; the caller
-// short-circuits this when it is not (allow_network, or namespaces_available
-// is already false).
-bool probeLoopback() {
-  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
-  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
-  // that fails with EPERM, so the probe would always report failure.
-  const uid_t uid = ::getuid();
-  const gid_t gid = ::getgid();
-  const pid_t pid = ::fork();
-  if (pid < 0) return false;
-  if (pid == 0) {
-    if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) _exit(1);
-    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
-      _exit(1);
-    }
-    _exit(bringUpLoopback() ? 0 : 1);
-  }
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-// D6/WP3: whether an unprivileged mount namespace here can actually create a
-// tmpfs mount and have it take effect — the mechanism enterSandbox uses to
-// cover the service tree. Probed generically (its own throwaway directory,
-// not any real run's paths) once per run, the same way probeUserNamespaces
-// checks namespace creation and probeLoopback checks loopback: a kernel or
-// LSM that silently refuses this would otherwise leave every hide/cache_binds
-// mount in enterSandbox a harmless no-op, and a step would see the real,
-// unmasked service tree with nothing to say so.
-bool probeFilesystemMask() {
-  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
-  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
-  // that fails with EPERM, so the probe would always report failure.
-  const uid_t uid = ::getuid();
-  const gid_t gid = ::getgid();
-  char pattern[] = "/tmp/ckgit-mask-probe-XXXXXX";
-  if (::mkdtemp(pattern) == nullptr) return false;
-  const std::string probe_dir = pattern;
-  const std::string sentinel = probe_dir + "/sentinel";
-  const int sentinel_fd = ::open(sentinel.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (sentinel_fd >= 0) {
-    const ssize_t written = ::write(sentinel_fd, "x", 1);
-    ::close(sentinel_fd);
-    (void)written;
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    std::error_code error;
-    std::filesystem::remove_all(probe_dir, error);
-    return false;
-  }
-  if (pid == 0) {
-    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
-    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
-      _exit(1);
-    }
-    if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
-    if (::mount("tmpfs", probe_dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,size=65536") != 0) {
-      _exit(1);
-    }
-    // The mount must actually take effect in this namespace: the sentinel
-    // written into probe_dir before the fork must now be hidden.
-    struct stat info {};
-    _exit(::stat(sentinel.c_str(), &info) == 0 ? 1 : 0);
-  }
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  // The child's mount lived only in its own (now-exited) mount namespace; the
-  // parent's view of probe_dir, including the sentinel, was never touched.
-  std::error_code error;
-  std::filesystem::remove_all(probe_dir, error);
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-// A user/mount namespace alone is not enough to promise the canonical /mnt
-// workspace: some hardened Linux hosts (including GitHub-hosted runners) let
-// an unprivileged user create the namespace and mount tmpfs, but reject a bind
-// of the runner-owned checkout.  Probe the exact operation after the scratch
-// exists, so a step can fall back to that physical scratch rather than dying
-// at chdir(/mnt/src) with exit 126.  The namespace and service-tree masks stay
-// active in that fallback; only the cosmetic fixed workspace path is absent.
-bool probeSandboxWorkspace(const std::filesystem::path& source) {
-  // Read the ids before unshare(CLONE_NEWUSER): inside the new, still unmapped
-  // user namespace getuid()/getgid() return the overflow id 65534, and mapping
-  // that fails with EPERM, so the probe would always report failure.
-  const uid_t uid = ::getuid();
-  const gid_t gid = ::getgid();
-  const pid_t pid = ::fork();
-  if (pid < 0) return false;
-  if (pid == 0) {
-    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(1);
-    if (!writeProcFile("/proc/self/setgroups", "deny", /*allow_enoent=*/true) ||
-        !writeProcFile("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
-        !writeProcFile("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n")) {
-      _exit(1);
-    }
-    if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(1);
-    if (::mount(source.c_str(), kSandboxRoot.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) _exit(1);
-    struct stat info {};
-    _exit(::stat((kSandboxRoot / "src").c_str(), &info) == 0 && S_ISDIR(info.st_mode) ? 0 : 1);
-  }
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-#else
-SandboxEntry enterSandbox(bool, const std::filesystem::path&, const SandboxMounts&, bool) { return {}; }
-bool stepPidNamespaceUsable() { return false; }
-bool probeUserNamespaces(bool) { return false; }
-bool probeLoopback() { return false; }
-bool probeFilesystemMask() { return false; }
-bool probeSandboxWorkspace(const std::filesystem::path&) { return false; }
-#endif
-
-void applyRlimits() {
-  // Rely on the wall-clock timeout and the sandbox for the important bounds;
-  // keep rlimits to what cannot break a legitimate parallel build. No core
-  // dumps, and a generous single-file size cap so a step cannot fill the disk
-  // with one enormous file.
-  const rlimit no_core{0, 0};
-  ::setrlimit(RLIMIT_CORE, &no_core);
-  const rlimit file_size{static_cast<rlim_t>(4) << 30, static_cast<rlim_t>(4) << 30};
-  ::setrlimit(RLIMIT_FSIZE, &file_size);
-}
-
 struct StepOutcome {
   int exit_code = 0;
   bool timed_out = false;
@@ -593,6 +154,7 @@ struct StepOutcome {
   std::string spawn_detail;  // why the step could not start, when known
   bool cancelled = false;
   std::string error_detail;
+  std::string note;          // what happened to background processes the step left
   std::optional<CiExecutionReport> execution;
 };
 
@@ -603,29 +165,36 @@ std::string firstLine(const std::string& text) {
   return line;
 }
 
-// Progress callbacks a running step reports through, polled roughly once a
-// second between output reads. `heartbeat` advances the run's liveness stamp;
-// `cancel_requested` returns true when an operator asked to stop the run, and
-// the runner then kills the step's process group. Either may be empty.
-struct StepHooks {
-  std::function<void()> heartbeat;
-  std::function<bool()> cancel_requested;
-  std::function<void()> tick;  // every poll round (<= 200 ms): lets the sink flush output
-};
+// The runner's own architecture as execution reports name it; empty when it is
+// one they do not know, in which case a run carries no report.
+std::string hostArchitecture() {
+#if defined(__aarch64__) || defined(__arm64__)
+  return "arm64";
+#elif defined(__x86_64__)
+  return "x64";
+#elif defined(__i386__)
+  return "x86";
+#else
+  return {};
+#endif
+}
 
-// Runs one step in the sandbox, streaming its combined output to the sink (up
-// to the log cap) and reporting liveness and cancellation through `hooks`.
+// Runs one step with the isolation this run was found to have, streaming its
+// combined output to the sink (up to the log cap) and reporting liveness and
+// cancellation through `hooks`. `timeout_seconds` is this step's own limit.
 StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesystem::path& cwd,
                         const std::vector<std::string>& env, const CiExecutionOptions& options,
-                        CiResultSink& sink, std::size_t step_index, const std::filesystem::path& bind_source,
-                        const SandboxMounts& mounts, const StepHooks& hooks, bool use_namespaces) {
+                        unsigned timeout_seconds, CiResultSink& sink, std::size_t step_index,
+                        const std::optional<CiStepSandbox>& sandbox, const CiStepIsolation& isolation,
+                        const CiStepHooks& hooks) {
   StepOutcome outcome;
+  const std::string architecture = hostArchitecture();
 #ifdef __APPLE__
   if (options.macos_native_socket) {
     auto last_heartbeat = std::chrono::steady_clock::now();
     try {
       const auto result = runMacNative(*options.macos_native_socket, cwd.parent_path(), argv, env,
-          options.timeout_seconds, options.max_log_bytes,
+          timeout_seconds, options.max_log_bytes,
           [&](std::string_view bytes) { sink.appendLog(step_index, bytes); }, hooks.cancel_requested,
           [&] {
             if (hooks.tick) hooks.tick();
@@ -636,11 +205,6 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
           });
       outcome.exit_code = result.exit_code; outcome.cancelled = result.cancelled;
       outcome.timed_out = result.timed_out; outcome.truncated = result.truncated;
-#if defined(__arm64__) || defined(__aarch64__)
-      const std::string architecture = "arm64";
-#else
-      const std::string architecture = "x64";
-#endif
       if (result.exit_code != 126)
         outcome.execution = CiExecutionReport{"macos", architecture, "seatbelt", "denied",
                                               16ull * 1024 * 1024 * 1024, 256, options.timeout_seconds};
@@ -657,235 +221,37 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
     }
   }
 #endif
-  const auto spawnFailed = [&outcome](const std::string& what, int error) {
-    outcome.spawn_failed = true;
-    outcome.spawn_detail = what + ": " + std::strerror(error);
-    return outcome;
-  };
-  int pipe_fd[2];
-  if (::pipe(pipe_fd) != 0) return spawnFailed("creating the output pipe", errno);
-  int setup_fd[2];
-  if (::pipe(setup_fd) != 0) {
-    const int error = errno;
-    ::close(pipe_fd[0]); ::close(pipe_fd[1]);
-    return spawnFailed("creating the setup pipe", error);
+  CiStepCommand command;
+  command.argv = argv;
+  command.cwd = cwd;
+  command.env = env;
+  command.sandbox = sandbox;
+  command.isolation = isolation;
+  command.timeout_seconds = timeout_seconds;
+  command.max_log_bytes = options.max_log_bytes;
+  std::size_t logged = 0;
+  bool line_open = false;
+  const CiStepOutcome result = runCiStep(command, [&](std::string_view bytes) {
+    logged += bytes.size();
+    line_open = bytes.back() != '\n';
+    sink.appendLog(step_index, bytes);
+  }, hooks);
+  outcome.exit_code = result.exit_code;
+  outcome.timed_out = result.timed_out;
+  outcome.cancelled = result.cancelled;
+  outcome.truncated = result.truncated;
+  outcome.spawn_failed = result.spawn_failed;
+  outcome.spawn_detail = result.spawn_detail;
+  if (result.survivors) {
+    outcome.note = "some of its processes could not be ended";
+  } else if (result.left_running != 0) {
+    outcome.note = "it left " + std::to_string(result.left_running) + " background process" +
+                   (result.left_running == 1 ? "" : "es") + " running, which " +
+                   (result.left_running == 1 ? "was" : "were") + " ended";
   }
-  if (::fcntl(setup_fd[0], F_SETFD, FD_CLOEXEC) != 0 ||
-      ::fcntl(setup_fd[1], F_SETFD, FD_CLOEXEC) != 0) {
-    const int error = errno;
-    ::close(setup_fd[0]); ::close(setup_fd[1]);
-    ::close(pipe_fd[0]); ::close(pipe_fd[1]);
-    return spawnFailed("protecting the setup pipe", error);
-  }
-  const bool want_pid = use_namespaces && stepPidNamespaceUsable();  // probed before the fork
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    const int error = errno;
-    ::close(setup_fd[0]); ::close(setup_fd[1]);
-    ::close(pipe_fd[0]);
-    ::close(pipe_fd[1]);
-    return spawnFailed("forking the step", error);
-  }
-  if (pid == 0) {
-    ::close(setup_fd[0]);
-    ::close(pipe_fd[0]);
-    ::setpgid(0, 0);
-    // Host mode when the run's probe found no usable namespaces: entering them
-    // would only fail part-way (see enterStepNamespaces).
-    const auto applied = use_namespaces ? enterSandbox(options.allow_network, bind_source, mounts, want_pid)
-                                        : SandboxEntry{};
-    if (applied.setup_failed) {
-      const SandboxAck failed{'F', 0, applied.failed_stage, applied.error};
-      static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
-      ::close(setup_fd[1]);
-      _exit(126);
-    }
-    applyRlimits();
-    const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
-      ::close(devnull);
-    }
-    ::dup2(pipe_fd[1], STDOUT_FILENO);
-    ::dup2(pipe_fd[1], STDERR_FILENO);
-    ::close(pipe_fd[1]);
-    if (::chdir(cwd.c_str()) != 0) {
-      const SandboxAck failed{'F', 0, kSandboxStageWorkdir, errno};
-      static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
-      ::close(setup_fd[1]);
-      _exit(126);
-    }
-    std::vector<char*> raw_argv;
-    for (const std::string& argument : argv) raw_argv.push_back(const_cast<char*>(argument.c_str()));
-    raw_argv.push_back(nullptr);
-    static std::vector<char*> raw_env;  // static: outlives the exec setup in this child
-    raw_env.clear();
-    for (const std::string& assignment : env) raw_env.push_back(const_cast<char*>(assignment.c_str()));
-    raw_env.push_back(nullptr);
-    environ = raw_env.data();
-    // Dedicated, close-on-exec channel owned only by the trusted fork stub.
-    // Report the actual namespace/loopback calls, not the earlier host probes.
-    // Close it before untrusted code can inherit or forge a report.
-    const char mode = !applied.namespaces ? 'H' : options.allow_network ? 'U' : applied.loopback ? 'L' : 'D';
-#if defined(__linux__)
-    if (applied.pid_namespace) {
-      int go_pipe[2];
-      if (::pipe(go_pipe) != 0 || ::fcntl(go_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
-          ::fcntl(go_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
-        const SandboxAck failed{'F', 0, kSandboxStagePidInit, errno};
-        static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
-        ::close(setup_fd[1]);
-        _exit(126);
-      }
-      const pid_t inner = ::fork();
-      if (inner < 0) {
-        const int error = errno;
-        ::close(go_pipe[0]);
-        ::close(go_pipe[1]);
-        const SandboxAck failed{'F', 0, kSandboxStagePidInit, error};
-        static_cast<void>(writeAllFd(setup_fd[1], &failed, sizeof(failed)));
-        ::close(setup_fd[1]);
-        _exit(126);
-      }
-      if (inner == 0) {
-        ::close(setup_fd[1]);
-        ::close(go_pipe[1]);
-        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-        // Give the step a /proc of its own PID namespace (this is its PID 1;
-        // the mount lives only in the step's private mount namespace).
-        // Without it /proc still lists the host's PID namespace: ps, pgrep
-        // and pkill then see host processes under host PIDs that mean
-        // nothing (or something else) inside -- `pgrep -f PATTERN` even
-        // matches its own command line, because its own PID in that
-        // listing is not the one getpid() returns. Best effort: a kernel
-        // that refuses the mount leaves the step as it ran before.
-        static_cast<void>(::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr));
-        char go = 0;
-        while (::read(go_pipe[0], &go, 1) < 0 && errno == EINTR) {
-        }
-        ::close(go_pipe[0]);
-        ::execvp(raw_argv[0], raw_argv.data());
-        _exit(127);
-      }
-      ::close(go_pipe[0]);
-      const SandboxAck ack{mode, inner, kSandboxStageNone, 0};
-      const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
-      ::close(setup_fd[1]);
-      if (!ack_written) {
-        ::kill(inner, SIGKILL);
-        ::close(go_pipe[1]);
-        int ignored = 0;
-        while (::waitpid(inner, &ignored, 0) < 0 && errno == EINTR) {
-        }
-        _exit(126);
-      }
-      // Release PID 1 inside the namespace and drop our copies of the output
-      // pipe so the runner sees EOF as soon as the namespace exits.
-      ::close(go_pipe[1]);
-      ::close(STDOUT_FILENO);
-      ::close(STDERR_FILENO);
-      int inner_status = 0;
-      while (::waitpid(inner, &inner_status, 0) < 0 && errno == EINTR) {
-      }
-      if (WIFEXITED(inner_status)) _exit(WEXITSTATUS(inner_status));
-      if (WIFSIGNALED(inner_status)) _exit(128 + WTERMSIG(inner_status));
-      _exit(1);
-    }
-#endif
-    const SandboxAck ack{mode, 0, kSandboxStageNone, 0};
-    const bool ack_written = writeAllFd(setup_fd[1], &ack, sizeof(ack));
-    ::close(setup_fd[1]);
-    if (!ack_written) _exit(126);
-    ::execvp(raw_argv[0], raw_argv.data());
-    _exit(127);
-  }
-
-  ::close(setup_fd[1]);
-  struct SetupReadGuard {
-    int fd;
-    ~SetupReadGuard() { if (fd >= 0) ::close(fd); }
-  } setup_read{setup_fd[0]};
-  ::setpgid(pid, pid);
-  ::close(pipe_fd[1]);
-  SandboxAck ack{};
-  const bool ack_ok = readAllFd(setup_fd[0], &ack, sizeof(ack));
-  ::close(setup_fd[0]);
-  setup_read.fd = -1;
-  const auto killStep = [&]() {
-    if (ack.inner_pid > 0) ::kill(ack.inner_pid, SIGKILL);
-    ::kill(-pid, SIGKILL);
-  };
-  if (!ack_ok || ack.mode == 'F') {
-    killStep();
-    ::close(pipe_fd[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    outcome.spawn_failed = true;
-    if (!ack_ok) {
-      outcome.spawn_detail = "the step's setup process exited before reporting";
-    } else {
-      outcome.spawn_detail = sandboxStageName(ack.failed_stage);
-      if (ack.error != 0) outcome.spawn_detail += std::string(": ") + std::strerror(ack.error);
-    }
-    return outcome;
-  }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(options.timeout_seconds);
-  auto last_hook = std::chrono::steady_clock::now();
-  std::size_t written = 0;
-  bool killed = false;
-  char buffer[8192];
-  for (;;) {
-    if (!killed) {
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      if (remaining <= std::chrono::steady_clock::duration::zero()) {
-        killStep();
-        killed = true;
-        outcome.timed_out = true;
-      }
-    }
-    // Roughly once a second, report liveness and honour a cancel request. A
-    // cancel kills the whole step process tree (PID namespace + process group),
-    // exactly as a timeout does.
-    if (!killed && std::chrono::steady_clock::now() - last_hook >= std::chrono::seconds(1)) {
-      last_hook = std::chrono::steady_clock::now();
-      if (hooks.heartbeat) hooks.heartbeat();
-      if (hooks.cancel_requested && hooks.cancel_requested()) {
-        killStep();
-        killed = true;
-        outcome.cancelled = true;
-      }
-    }
-    if (hooks.tick) hooks.tick();
-    pollfd descriptor{pipe_fd[0], POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, 200);
-    if (ready < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (ready == 0) continue;  // re-evaluate the deadline
-    const ssize_t received = ::read(pipe_fd[0], buffer, sizeof(buffer));
-    if (received < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (received == 0) break;  // child closed the pipe
-    if (!killed) {
-      if (written < options.max_log_bytes) {
-        const std::size_t room = options.max_log_bytes - written;
-        const std::size_t take = std::min(room, static_cast<std::size_t>(received));
-        sink.appendLog(step_index, std::string_view(buffer, take));
-        written += take;
-        if (static_cast<std::size_t>(received) > take) outcome.truncated = true;
-      } else {
-        outcome.truncated = true;
-      }
-    }
-  }
-  ::close(pipe_fd[0]);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  if (!outcome.note.empty()) {
+    const std::string line = std::string(line_open ? "\n" : "") + "[ck-ci-runnerd] the step ended; " + outcome.note + "\n";
+    if (options.max_log_bytes - logged >= line.size()) sink.appendLog(step_index, line);
   }
   // Unknown architectures/platforms keep an absent report rather than guessing.
 #if defined(__linux__)
@@ -895,26 +261,10 @@ StepOutcome executeStep(const std::vector<std::string>& argv, const std::filesys
 #else
   const std::string platform;
 #endif
-#if defined(__aarch64__) || defined(__arm64__)
-  const std::string architecture = "arm64";
-#elif defined(__x86_64__)
-  const std::string architecture = "x64";
-#elif defined(__i386__)
-  const std::string architecture = "x86";
-#else
-  const std::string architecture;
-#endif
-  if (ack_ok && !platform.empty() && !architecture.empty() &&
-      (ack.mode == 'H' || ack.mode == 'U' || ack.mode == 'L' || ack.mode == 'D')) {
-    outcome.execution = CiExecutionReport{platform, architecture, ack.mode == 'H' ? "none" : "linux-namespaces",
-        ack.mode == 'L' ? "loopback-only" : ack.mode == 'D' ? "denied" : "unrestricted", 0, 0, options.timeout_seconds};
-  }
-  if (outcome.timed_out || outcome.cancelled) {
-    outcome.exit_code = -1;  // the step was killed, not exited: its code is meaningless
-  } else if (WIFEXITED(status)) {
-    outcome.exit_code = WEXITSTATUS(status);
-  } else if (WIFSIGNALED(status)) {
-    outcome.exit_code = 128 + WTERMSIG(status);
+  if (!result.spawn_failed && !platform.empty() && !architecture.empty()) {
+    const char* const network = !sandbox || options.allow_network ? "unrestricted" : result.loopback ? "loopback-only" : "denied";
+    outcome.execution = CiExecutionReport{platform, architecture, sandbox ? "linux-namespaces" : "none",
+                                          network, 0, 0, options.timeout_seconds};
   }
   return outcome;
 }
@@ -942,7 +292,7 @@ bool safeOutputPath(const std::filesystem::path& root, const std::filesystem::pa
 // on success, or a short note on error (removing any partial bundle).
 std::string packArtifact(const CiArtifact& artifact, const std::filesystem::path& work,
                          const std::filesystem::path& bundle, std::size_t max_bytes,
-                         const StepHooks& hooks) {
+                         const CiStepHooks& hooks) {
   for (const auto& path : artifact.paths)
     if (!safeOutputPath(work, path)) return "artifact path is missing or traverses a symlink";
   TarPackOptions pack;
@@ -1000,16 +350,16 @@ std::string cacheEnvName(const std::string& name) {
 }
 
 // The result of provisioning a workflow's declared caches: the environment
-// pointing steps at each one, plus (D6/WP3) the real-path -> scratch-relative
-// bind that enterSandbox must establish, each step, for a *persistent*
-// (cache_root-backed) cache under the Linux sandbox, so it still appears at
-// the same fixed path (visible_root/.cache/<name>) as an ephemeral one would.
+// pointing steps at each one, plus the real directory and the name under
+// .cache where the step sandbox binds a *persistent* (cache_root-backed) cache,
+// so it appears at the same fixed path (visible_root/.cache/<name>) as an
+// ephemeral one would.
 // Empty in degraded mode (no Linux sandbox at all) and for an ephemeral
 // cache, which is already inside the scratch tree the whole-scratch bind
 // carries across — see provisionCaches for exactly when an entry is added.
 struct CacheProvision {
   std::vector<std::string> env;
-  std::vector<std::pair<std::filesystem::path, std::filesystem::path>> mounts;
+  std::vector<std::pair<std::filesystem::path, std::string>> mounts;
 };
 
 // Provisions each declared build cache. With a configured cache_root a cache
@@ -1017,19 +367,16 @@ struct CacheProvision {
 // back to a directory inside the scratch (so the workflow still runs, only
 // without persistence). Under the Linux sandbox a step always sees it at the
 // same fixed path — visible_root/.cache/<name> — so a workflow does not need
-// to know whether this server configured persistence; the directory is then,
-// together with the scratch checkout itself, the only place a step can write
-// (see the hide list built in runCiWorkflow). In degraded mode (no Linux
+// to know whether this server configured persistence. In degraded mode (no Linux
 // sandbox: no bind is available to redirect a fixed path to) a persistent
 // cache is exported at its real, persistent path directly instead.
 CacheProvision provisionCaches(const CiWorkflow& workflow, const std::string& project,
                                const std::filesystem::path& cache_root,
                                const std::filesystem::path& scratch,
                                const std::filesystem::path& visible_root) {
-  // The scratch-at-kSandboxRoot bind (established in enterSandbox, per step)
-  // is what makes a fixed visible_root/.cache/<name> path meaningful. Without
-  // it -- degraded mode: no Linux sandbox at all, so visible_root is scratch
-  // itself -- a step runs directly in the real filesystem and there is no
+  // The scratch-at-kSandboxRoot bind (established for each step) is what makes a
+  // fixed visible_root/.cache/<name> path meaningful. Without it -- degraded
+  // mode: no Linux sandbox at all, so visible_root is scratch itself -- a step runs directly in the real filesystem and there is no
   // bind to redirect a persistent cache's fixed path to; it must be exported
   // at its real, persistent path instead, exactly as before this cache also
   // supported the fixed-path form.
@@ -1051,13 +398,11 @@ CacheProvision provisionCaches(const CiWorkflow& workflow, const std::string& pr
       std::filesystem::create_directories(real, error);
       if (error) throw std::runtime_error("could not create the cache '" + cache.name + "'");
       if (sandboxed) {
-        // A mount point for enterSandbox's bind, created empty here; its
-        // content comes from `real` only inside each step's own namespace.
-        // This is what makes a persistent cache appear at the same fixed
-        // path every run, exactly like an ephemeral one below.
-        std::filesystem::create_directories(scratch / relative, error);
-        if (error) throw std::runtime_error("could not create a mount point for cache '" + cache.name + "'");
-        result.mounts.emplace_back(real, relative);
+        // The sandbox shows `real` at the same fixed path every run, exactly
+        // like an ephemeral cache below; here only .cache itself must exist.
+        std::filesystem::create_directories(scratch / ".cache", error);
+        if (error) throw std::runtime_error("could not create the cache directory");
+        result.mounts.emplace_back(real, cache.name);
         visible = visible_root / relative;
       } else {
         visible = real;  // no bind is coming; the real path is the only path
@@ -1076,7 +421,11 @@ CacheProvision provisionCaches(const CiWorkflow& workflow, const std::string& pr
 
 }  // namespace
 
-bool ciSandboxAvailable() { return probeUserNamespaces(false); }
+bool ciSandboxAvailable(std::string* failure) {
+  const CiStepIsolation isolation = probeCiStepIsolation({});
+  if (failure != nullptr) *failure = isolation.failure;
+  return isolation.sandbox;
+}
 
 bool ciSandboxCompiledIn() {
 #if defined(__linux__)
@@ -1242,10 +591,14 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
   record.started_epoch_seconds = nowEpoch();
 
   std::filesystem::path scratch;
+  // The job's own /tmp and /var/tmp, on the same disk as the checkout so a
+  // large build fits. Beside the scratch rather than in it: a step can replace
+  // anything in the tree it sees at /mnt, and the runner binds these by path.
+  std::filesystem::path private_directories;
   const auto removeScratch = [&]() {
     if (scratch.empty() || options.keep_scratch) return;
-    std::error_code error;
-    std::filesystem::remove_all(scratch, error);
+    removeCiTree(scratch);
+    removeCiTree(private_directories);
     scratch.clear();
   };
   struct ScratchGuard {
@@ -1269,21 +622,6 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
   // the record goes straight from Pending to Cancelled and never shows Running.
   if (sink.cancelRequested()) return finish(CiRunStatus::Cancelled, "cancelled before it started");
 
-  CiSandboxReport report;
-  report.probed = true;
-  report.namespaces_available = probeUserNamespaces(options.allow_network);
-  report.network_isolated = report.namespaces_available && !options.allow_network;
-  // Loopback only needs its own probe when the isolated network namespace is
-  // actually created (network_isolated): otherwise a step shares the host's
-  // namespace (allow_network, or namespaces unavailable at all in degraded
-  // mode) and its loopback trivially works, same as the host's.
-  report.loopback_available = !report.network_isolated || probeLoopback();
-  // D6/WP3: the tmpfs/bind masking below is Linux-only, exactly like the
-  // namespaces it runs inside; there is nothing to probe when they are
-  // unavailable, since no masking mount is attempted at all in that case.
-  report.filesystem_masked = report.namespaces_available && probeFilesystemMask();
-  if (sandbox != nullptr) *sandbox = report;
-
   auto last_setup_heartbeat = std::chrono::steady_clock::now();
   const auto checkoutContinue = [&]() {
     sink.tick();
@@ -1303,7 +641,9 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     std::error_code error;
     std::filesystem::create_directories(options.build_root, error);
     scratch = options.build_root / record.run_id;
-    std::filesystem::remove_all(scratch, error);
+    private_directories = options.build_root / (record.run_id + ".private");
+    removeCiTree(scratch);
+    removeCiTree(private_directories);
     std::filesystem::create_directories(scratch / "src", error);
     if (error) throw std::runtime_error("could not create the scratch workspace");
     source.checkout(CiCheckoutRequest{job.project_name, job.commit_id, workflow.checkout, job.ref}, scratch / "src",
@@ -1322,14 +662,48 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 
   const std::filesystem::path work = scratch / "src";  // physical: host-side packing/publishing
 
+  // The service tree a step must never see or write: the configured paths,
+  // every other run's scratch and every cache. The step's own scratch and the
+  // caches it declares are bound to their fixed places before this is covered.
+  // Whole roots, not the entries they have now: another run or cache can appear
+  // while a step is running.
+  CiStepSandbox sandbox_plan;
+  sandbox_plan.workspace = scratch;
+  sandbox_plan.allow_network = options.allow_network;
+  sandbox_plan.hidden = options.hidden_paths;
+  sandbox_plan.hidden.push_back(options.build_root);
+  if (!options.cache_root.empty()) sandbox_plan.hidden.push_back(options.cache_root);
+  if (ciSandboxCompiledIn()) {
+    std::error_code error;
+    const auto privateDirectory = [&](const char* name) {
+      const auto directory = private_directories / name;
+      std::filesystem::create_directories(directory, error);
+      ::chmod(directory.c_str(), 01777);  // what programs expect of /tmp
+      return directory;
+    };
+    sandbox_plan.private_tmp = privateDirectory("tmp");
+    sandbox_plan.private_var_tmp = privateDirectory("var-tmp");
+    ::chmod(private_directories.c_str(), 0700);
+  }
+  const CiStepIsolation isolation = probeCiStepIsolation(sandbox_plan);
   // Where a running step sees the tree. When the Linux sandbox is active its
   // bind mount presents the scratch at one fixed canonical path (kSandboxRoot),
   // so cwd, HOME, TMPDIR and every sister look identical on every run; without
   // the sandbox the step uses the physical scratch directly. Holding this
   // constant is what keeps a build's rendered paths reproducible.
-  const bool sandbox_active = report.namespaces_available && probeSandboxWorkspace(scratch);
-  const std::filesystem::path visible_root = sandbox_active ? kSandboxRoot : scratch;
-  const std::filesystem::path bind_source = sandbox_active ? scratch : std::filesystem::path{};
+  CiSandboxReport report;
+  report.probed = true;
+  report.namespaces_available = isolation.sandbox;
+  report.network_isolated = isolation.sandbox && !options.allow_network;
+  report.loopback_available = !isolation.sandbox || isolation.loopback;
+  report.filesystem_masked = isolation.sandbox;
+  report.failure = isolation.failure;
+  if (sandbox != nullptr) *sandbox = report;
+  if (!isolation.sandbox && options.require_sandbox) {
+    removeScratch();
+    return finish(CiRunStatus::Error, "the step sandbox is unavailable on this runner: " + isolation.failure);
+  }
+  const std::filesystem::path visible_root = isolation.sandbox ? kSandboxRoot : scratch;
   const std::filesystem::path work_visible = visible_root / "src";
   const std::filesystem::path home_visible = visible_root / "home";
   const std::filesystem::path tmp_visible = visible_root / "tmp";
@@ -1441,50 +815,15 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     return finish(CiRunStatus::Error, std::string("needs_artifacts: ") + error.what());
   }
 
-  // D6/WP3 + SEC-05: the service tree a step must never see or write directly,
-  // recomputed right before every step so concurrent sibling runs or caches
-  // created mid-job are masked too. Undeclared caches of this same project are
-  // masked as well (and the whole cache_root is masked when the workflow
-  // declares no persistent caches).
-  std::set<std::filesystem::path> declared_caches;
-  if (!options.cache_root.empty()) {
-    const std::filesystem::path project_cache = (options.cache_root / job.project_name).lexically_normal();
-    for (const CiCache& cache : workflow.caches) {
-      declared_caches.insert((project_cache / cache.name).lexically_normal());
-    }
+  std::optional<CiStepSandbox> step_sandbox;
+  if (isolation.sandbox) {
+    // A cache could be bound only now that it exists; the probe above already
+    // showed that binding works here.
+    sandbox_plan.caches = cache_provision.mounts;
+    step_sandbox = sandbox_plan;
   }
-  const auto buildSandboxMounts = [&]() {
-    SandboxMounts mounts;
-    mounts.cache_binds = cache_provision.mounts;
-    for (const std::filesystem::path& hidden : options.hidden_paths) {
-      if (!hidden.empty()) mounts.hide.push_back(hidden);
-    }
-    const auto hideSiblings = [&](const std::filesystem::path& root,
-                                  const std::set<std::filesystem::path>& keep) {
-      if (root.empty()) return;
-      std::error_code error;
-      std::filesystem::directory_iterator iterator(root, error);
-      const std::filesystem::directory_iterator end;
-      while (!error && iterator != end) {
-        const std::filesystem::path child = iterator->path().lexically_normal();
-        if (keep.find(child) == keep.end()) mounts.hide.push_back(child);
-        iterator.increment(error);
-      }
-    };
-    hideSiblings(options.build_root, {scratch.lexically_normal()});
-    if (!options.cache_root.empty()) {
-      if (declared_caches.empty()) {
-        mounts.hide.push_back(options.cache_root);
-      } else {
-        const std::filesystem::path project_cache = (options.cache_root / job.project_name).lexically_normal();
-        hideSiblings(options.cache_root, {project_cache});
-        hideSiblings(project_cache, declared_caches);
-      }
-    }
-    return mounts;
-  };
 
-  const StepHooks hooks{[&]() { sink.heartbeat(record); },
+  const CiStepHooks hooks{[&]() { sink.heartbeat(record); },
                         [&]() { return sink.leaseLost() || sink.cancelRequested(); },
                         [&]() { sink.tick(); }};
 
@@ -1493,6 +832,7 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 
   CiRunStatus status = CiRunStatus::Success;
   std::string detail;
+  std::string notes;  // what a successful run still has to say
   std::size_t step_index = 0;
   bool stop = false;
   bool consistent_execution = true;
@@ -1506,17 +846,25 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     const std::vector<std::string> env =
         buildEnv(workflow, ci_job, job, options.extra_env, home_visible, tmp_visible, run_env);
     bool job_failed = false;
+    bool cancelled = false;
+    CiJobClock clock(ci_job, options.timeout_seconds);
     for (const CiStep& step : ci_job.steps) {
-      // Honor step conditionals (when/if: on_success, on_failure, always).
-      const bool should_run =
-          step.condition == CiStepCondition::Always ||
-          (step.condition == CiStepCondition::OnSuccess && !job_failed) ||
-          (step.condition == CiStepCondition::OnFailure && job_failed);
-      if (!should_run) continue;
+      if (!ciConditionHolds(step.condition, job_failed)) continue;
       if (sink.cancelRequested()) {
         status = CiRunStatus::Cancelled;
         detail = "run cancelled before step '" + (step.name.empty() ? ci_job.name : step.name) + "'";
-        stop = true;
+        stop = cancelled = true;
+        break;
+      }
+      const unsigned limit = clock.limitFor(step);
+      if (limit == 0) {
+        // Even a cleanup step has no time left to run in.
+        if (!job_failed) {
+          status = CiRunStatus::Timeout;
+          detail = "no time was left for step '" + (step.name.empty() ? ci_job.name : step.name) +
+                   "' under " + clock.description();
+        }
+        job_failed = stop = true;
         break;
       }
       std::vector<std::string> argv;
@@ -1529,10 +877,11 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         argv = step.argv;
       }
       sink.stepStarted(record, step_index);
-      const SandboxMounts step_mounts = buildSandboxMounts();
       const StepOutcome outcome =
-          executeStep(argv, work_visible, env, options, sink, step_index, bind_source, step_mounts, hooks,
-                      report.namespaces_available);
+          executeStep(argv, work_visible, env, options, limit, sink, step_index, step_sandbox, isolation, hooks);
+      if (!outcome.note.empty()) {
+        notes += "; step '" + (step.name.empty() ? ci_job.name : step.name) + "' ended, but " + outcome.note;
+      }
       if (outcome.execution && consistent_execution) {
         if (record.execution && record.execution != outcome.execution) {
           record.execution.reset();
@@ -1550,7 +899,7 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
       if (outcome.cancelled) {
         status = CiRunStatus::Cancelled;
         detail = "run cancelled during step '" + result.name + "'";
-        stop = true;
+        stop = cancelled = true;
         break;
       }
       if (!outcome.error_detail.empty()) {
@@ -1577,7 +926,7 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
       if (outcome.timed_out) {
         if (!job_failed) {
           status = CiRunStatus::Timeout;
-          detail = "step '" + result.name + "' exceeded its " + std::to_string(options.timeout_seconds) + "s budget";
+          detail = "step '" + result.name + "' exceeded " + clock.description();
         }
         job_failed = true;
         stop = true;
@@ -1593,7 +942,9 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         continue;
       }
     }
-    if (!stop && ci_job.artifact.has_value()) {
+    // A stopped run ends with the job that failed; `stop` is set here only by
+    // this job's own outcome, or by a cancellation, which publishes nothing.
+    if (!cancelled && ci_job.artifact.has_value() && ciConditionHolds(ci_job.artifact->condition, job_failed)) {
       try {
         std::error_code error;
         const auto output_status = std::filesystem::symlink_status(outputs,error);
@@ -1603,10 +954,12 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
         std::filesystem::create_directories(outputs, error);
         const std::filesystem::path bundle = outputs / (ci_job.artifact->name + ".tar");
         const std::string note = packArtifact(*ci_job.artifact, work, bundle, options.artifact_max_bytes, hooks);
-        record.artifacts.push_back(sink.putArtifact(*ci_job.artifact, bundle, note, prepared.is_release));
+        // What a failed job leaves is for looking at, never a release asset.
+        record.artifacts.push_back(
+            sink.putArtifact(*ci_job.artifact, bundle, note, prepared.is_release && !job_failed));
         std::filesystem::remove(bundle, error);
       } catch (const std::exception&) {
-        // Artifact collection never fails the build; the run already succeeded.
+        // Artifact collection never decides a build; the steps already did.
       }
     }
   }
@@ -1638,7 +991,7 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
     }
   }
 
-  if (status == CiRunStatus::Success) detail = "all steps passed";
+  if (status == CiRunStatus::Success) detail = "all steps passed" + notes;
   // Commit before the scratch goes: the sink may still read the Pages site.
   const CiRunRecord stored = finish(status, detail);
   removeScratch();
@@ -2098,11 +1451,14 @@ CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandb
   execution.cache_root = options.cache_root;
   execution.state_root = options.state_root;
   execution.extra_env = options.extra_env;
+  execution.require_sandbox = options.require_sandbox;
   // The primary's service tree: the private state root (spool, run records,
   // other projects' releases), Pages, and the bare-repository root (every
   // hosted project's real Git data; sisters are the sanctioned, read-only way
-  // to reach another one).
-  execution.hidden_paths = {options.state_root, options.pages_root};
+  // to reach another one), plus what the caller knows of.
+  execution.hidden_paths = options.hidden_paths;
+  execution.hidden_paths.push_back(options.state_root);
+  execution.hidden_paths.push_back(options.pages_root);
   if (!options.repository.empty()) execution.hidden_paths.push_back(options.repository.parent_path());
 
   LocalCiSource source(options.repository, options.project_name);

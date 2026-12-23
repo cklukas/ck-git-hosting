@@ -505,10 +505,11 @@ inspect their individual jobs for execution properties. Linux and macOS also rep
 channel closed before executing job code. A successful namespace preflight does
 not substitute for the child's own result. Linux reports `linux-namespaces`
 only after namespace creation succeeded, with `loopback-only`, `denied` or
-`unrestricted` network access as applied. This does not independently attest
-every filesystem masking mount. Existing degraded execution is explicitly
-reported as `none` with `unrestricted` networking; macOS development execution
-uses that mode too. No new isolation fallback is introduced.
+`unrestricted` network access as applied. The mounts that hide the runner's own
+files belong to that sandbox and are checked before each run; a runner that
+cannot establish all of them runs no steps without `ci_allow_degraded=true`.
+Degraded execution is explicitly reported as `none` with `unrestricted`
+networking; macOS development execution uses that mode too. No new isolation fallback is introduced.
 
 Memory/process limits of zero mean no such cap was configured. POSIX's separate
 core-dump and single-file-size limits are not represented by those fields. If

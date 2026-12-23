@@ -44,7 +44,8 @@ struct CiRunnerOptions {
   bool allow_network = false;            // Linux: keep a network namespace? default: deny
   bool keep_scratch = false;             // leave the checkout in place for debugging
 
-  // A job's declared artifacts are packed after its steps succeed. Retention
+  // A job's declared artifacts are packed after its steps succeed (or as their
+  // `when:` says). Retention
   // defaults to artifact_retention_days when the workflow does not set one, and
   // any value is clamped to artifact_max_retention_days. A bundle over
   // artifact_max_bytes is dropped and recorded with a note.
@@ -65,6 +66,14 @@ struct CiRunnerOptions {
   // is owned by the runner account, the one place besides the scratch a step
   // can write, and is exported as CKGIT_CACHE_<NAME> plus any bound variables.
   std::filesystem::path cache_root;
+
+  // Refuse to run a step without the Linux sandbox: the run ends as an error
+  // that names what is missing. The serving daemon sets it unless
+  // ci_allow_degraded accepts such runs.
+  bool require_sandbox = false;
+  // More host paths a step must never see, besides the state root, Pages, the
+  // repositories and the build and cache roots (the daemon's control socket).
+  std::vector<std::filesystem::path> hidden_paths;
 
   // Extra environment exported to every step, as KEY=VALUE. Used to expose the
   // sibling checkouts (e.g. CWORKS_CKVISION_DIR) a suite build needs. Values
@@ -104,30 +113,25 @@ struct CiRunnerOptions {
 };
 
 // Isolation the runner applied to a run. On Linux the runner confines each step
-// in unprivileged user, network and mount namespaces (so a step has no network
-// unless allow_network is set, and cannot see the host mount table); rlimits and
-// the wall-clock timeout apply on every platform. Where namespaces are
-// unavailable (macOS development hosts, or a kernel without unprivileged user
-// namespaces) the runner still applies rlimits and the timeout, and reports that
-// the network was not isolated. When an isolated network namespace is created,
-// the runner also brings its loopback interface up so 127.0.0.1/::1 stays
-// reachable (a step's own local server or test fixture) while the LAN remains
-// denied; loopback_available reports whether that succeeded, and is true
-// unconditionally when no isolated namespace was created (loopback then simply
-// is the host's). When the mount namespace is available, the runner also
-// covers the service tree — the state root, the CI build root, the cache
-// root, Pages, and the bare-repository root — with a private tmpfs at each
-// real path, so a step can see and write only its own checkout and its own
-// declared cache; filesystem_masked reports whether that mounting actually
-// took effect (a kernel or LSM could silently refuse it), and like
-// loopback_available is meaningless (left false) when no mount namespace was
-// created at all.
+// in unprivileged user, network and mount namespaces (see ci_step.hpp): a step
+// has no network unless allow_network is set, and sees neither the service tree
+// nor the host's /tmp, /run and terminals. The runner builds the whole sandbox
+// once per run to find out whether it works, so it is applied completely or not
+// at all: namespaces_available and filesystem_masked are true together, and
+// `failure` otherwise says what this host refuses. Where it is unavailable
+// (macOS development hosts, or a kernel without unprivileged user namespaces)
+// the runner still applies rlimits and the timeout. An isolated network
+// namespace has its loopback brought up, so 127.0.0.1/::1 stays reachable (a
+// step's own local server or test fixture) while the LAN is denied;
+// loopback_available reports whether that succeeded, and is true when no
+// isolated namespace was created (loopback then simply is the host's).
 struct CiSandboxReport {
   bool probed = false;  // false when the run ended before anything executed (skipped, cancelled)
   bool namespaces_available = false;
   bool network_isolated = false;
   bool loopback_available = false;
   bool filesystem_masked = false;
+  std::string failure;
 };
 
 // --- preparing a job (always on the main host) ------------------------------
@@ -262,6 +266,7 @@ class CiResultSink {
 
 // The runner-side knobs of an execution.
 struct CiExecutionOptions {
+  bool require_sandbox = false;  // see CiRunnerOptions
   std::optional<std::filesystem::path> macos_native_socket;
   std::string runner;  // the executing runner's name, recorded on the run
   std::filesystem::path build_root;
@@ -273,8 +278,8 @@ struct CiExecutionOptions {
   std::filesystem::path cache_root;
   std::vector<std::string> extra_env;
   // Absolute paths of the service tree a step must never see (masked with an
-  // empty tmpfs inside its mount namespace); the build root's other runs and
-  // the cache root's other projects are always added.
+  // empty tmpfs inside its mount namespace); the build root and the cache root
+  // are always added.
   std::vector<std::filesystem::path> hidden_paths;
   // Optional state root used on the primary runner to materialize cross-job
   // `needs_artifacts` from completed sibling jobs before steps execute.
@@ -407,8 +412,9 @@ CiRunRecord recordCiOutcome(const std::filesystem::path& state_root, const CiJob
 bool ciSandboxCompiledIn();
 
 // Whether this host can confine a step in unprivileged user, mount and network
-// namespaces right now. A remote runner refuses jobs without it unless its
-// configuration explicitly allows running degraded.
-bool ciSandboxAvailable();
+// namespaces right now; otherwise `failure` receives what it refused. A runner
+// refuses jobs without it unless its configuration explicitly allows running
+// degraded.
+bool ciSandboxAvailable(std::string* failure = nullptr);
 
 }  // namespace ckgit

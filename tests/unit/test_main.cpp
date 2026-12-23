@@ -1254,6 +1254,8 @@ void testCiProvisionedInventory();
 void testCiVmProtocol();
 void testCiStore();
 void testCiRunner();
+void testCiStep();
+int runCiHostileStep(int argc, char** argv);
 void testCiDistributed();
 void testCiWeb();
 void testCiControl();
@@ -1261,6 +1263,7 @@ void testPagesStore();
 int testRecovery();
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "--ci-hostile-step") return runCiHostileStep(argc, argv);
   // A hidden mode, not one of the assertion suites below: run as a CI step's
   // argv (see WP2/D2) rather than as the whole test binary, so exercising it
   // inside the sandbox costs one TCP round trip, not the full suite.
@@ -1303,6 +1306,7 @@ int main(int argc, char** argv) {
     testCiVmProtocol();
     testCiStore();
     testCiRunner();
+    testCiStep();
     testCiDistributed();
     testCiWeb();
     testPagesStore();
