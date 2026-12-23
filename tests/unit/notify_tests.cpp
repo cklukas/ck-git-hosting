@@ -939,8 +939,11 @@ void testMonitor() {
   static_cast<void>(monitor.look());
   now += 120;
   static_cast<void>(monitor.look());
-  const auto events = waitingEvents(fixture.state, "a");
-  require(events.size() == 2 && events[0].change == NotifyChange::kExisting && events[1].change == NotifyChange::kExisting,
+  std::multiset<std::string> anew;
+  for (const auto& one : waitingEvents(fixture.state, "a")) {
+    if (one.change != NotifyChange::kOver) anew.insert(std::string(ckgit::notifyChangeName(one.change)) + " " + one.problem.kind);
+  }
+  require(anew == std::multiset<std::string>({"existing ci-failed", "existing disk"}),
           "the problems that exist are told anew, once each");
 }
 

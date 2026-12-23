@@ -25,6 +25,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 fail() {
   echo "$1" >&2
+  "$CKGIT_ADMIN" notify status --json --config "$config" >"$test_root/end.log" 2>&1 || true
   for log in "$test_root"/*.log; do [ ! -f "$log" ] || sed "s|^|$(basename "$log"): |" "$log" >&2; done
   exit 1
 }
@@ -124,9 +125,7 @@ url=http://127.0.0.1:$(cat "$test_root/web.port")/secret-topic
 token=tk_very_secret"
 fi
 
-# This server is a stage, not a server: its own problems are not the subject.
-ignored=$("$CKGIT_ADMIN" doctor --config "$config" --json 2>/dev/null | tr '{' '\n' |
-  sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | sort -u | tr '\n' ',') || true
+ignored=
 secrets="$state/secrets/notify.ini"
 write_settings() {  # write_settings [PROGRAM]
   cat >"$secrets.new" <<INI
@@ -183,6 +182,11 @@ YML
   "$CK_CI_RUNNER" serve --config "$config" --once >"$test_root/runner.log" 2>&1 || fail "the runner failed"
 }
 push_and_run 'exit 3'
+
+# This server is a stage, not a server: its own problems are not the subject.
+ignored=$("$CKGIT_ADMIN" doctor --config "$config" --json 2>/dev/null | tr '{' '\n' |
+  sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | grep -v '^messages$' | sort -u | tr '\n' ',') || true
+write_settings
 
 start_service
 wait_for_messages 1 'the failure that existed'
