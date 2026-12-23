@@ -10,7 +10,8 @@
 #   #.
 # Continued lines are joined, sudo and environment settings are dropped,
 # redirections and comments too.  "a|b" in a synopsis gives one command per
-# alternative, and "[...]" marks what is optional.
+# alternative, and "[...]" marks what is optional.  A "..." on its own stands for
+# arguments the text leaves out.
 BEGIN {
   count = split("ckgit ckgit-admin ck-git-hostingd ck-git-shell ck-ci-runnerd ck-git-runner ck-pagesd ckdocs", list, " ")
   for (i = 1; i <= count; i++) ours[list[i]] = 1
@@ -97,7 +98,7 @@ function simple(words, n, where,    i, program, alternatives, most, round, parts
     print program
     for (k = i + 1; k <= n; k++) {
       word = words[k]
-      if (word == "|") continue
+      if (word == "|" || word == "...") continue
       if (word ~ /[^|]\|[^|]/) { alternatives = split(word, parts, "|"); word = parts[round <= alternatives ? round : alternatives] }
       gsub(/\n/, " ", word)
       print word

@@ -1,16 +1,78 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "../../src/ci-native-macos/account.hpp"
 #include "../../src/ci-native-macos/wire.hpp"
+#include "ckgit/until_ready.hpp"
 
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
 #include <sys/wait.h>
 #include <vector>
 
 using namespace ckgit::native;
 
+namespace {
+
+void testBuildAccount() {
+  using State = BuildAccountState;
+  const BuildAccount ours{"_ckgit_mac", 61002, 61002, "/usr/bin/false", "/var/empty", "ckgit exclusive build slot mac"};
+  const auto state = [](const BuildAccount& found, gid_t group_gid = 61002) {
+    return buildAccountState(found, "_ckgit_mac", 61002, 61002, group_gid);
+  };
+  check(state(ours) == State::kIntact, "setup's account is intact");
+  auto moved = ours;
+  moved.gid = 20;  // what the update to macOS 27.3 did
+  check(state(moved) == State::kGroupMoved, "an update that moves the account's group is recognized");
+  check(state(moved, 0) == State::kForeign && state(moved, 20) == State::kForeign, "without its own group it is not ours");
+  auto other = moved;
+  other.real_name = "somebody";
+  check(state(other) == State::kForeign, "an account with another name is not repaired");
+  for (int field = 0; field < 4; ++field) {
+    auto changed = ours;
+    if (field == 0) changed.uid = 501;
+    if (field == 1) changed.shell = "/bin/zsh";
+    if (field == 2) changed.home = "/Users/somebody";
+    if (field == 3) changed.name = "somebody";
+    check(state(changed) == State::kForeign, "a changed account is refused");
+  }
+}
+
+std::size_t occurrences(const std::string& text, const std::string& part) {
+  std::size_t count = 0;
+  for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++count;
+  return count;
+}
+
+void testUntilReady() {
+  const std::chrono::milliseconds soon{1};
+  int calls = 0;
+  std::ostringstream log;
+  const bool ready = ckgit::untilReady(log, "service", [&] {
+    ++calls;
+    if (calls <= 3) throw std::runtime_error("no disk");
+    if (calls <= 5) throw std::runtime_error("no socket");
+  }, [] { return false; }, soon);
+  check(ready && calls == 6, "it tries until everything is there");
+  check(occurrences(log.str(), "no disk") == 1 && occurrences(log.str(), "no socket") == 1 &&
+        occurrences(log.str(), "service: ready") == 1, "each reason is logged once");
+  std::ostringstream quiet;
+  check(ckgit::untilReady(quiet, "service", [] {}, [] { return false; }, soon) && quiet.str().empty(),
+        "a service that is ready at once says nothing");
+  calls = 0;
+  check(!ckgit::untilReady(quiet, "service", [&] { ++calls; throw std::runtime_error("no disk"); },
+                           [&] { return calls == 2; }, soon) && calls == 2, "a stop ends the waiting");
+}
+
+}  // namespace
+
 int main() {
+  try {
+    testBuildAccount();
+    testUntilReady();
+  } catch (const std::exception& error) { std::cerr << "failed: " << error.what() << '\n'; return 1; }
   const char* temp = std::getenv("TMPDIR");
   if (!temp || !*temp) { std::cerr << "TMPDIR is required\n"; return 1; }
   auto pattern = (std::filesystem::path(temp) / "native-client-XXXXXX").string();

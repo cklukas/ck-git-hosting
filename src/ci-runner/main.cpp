@@ -52,6 +52,7 @@
 #include <mach-o/dyld.h>
 #include "ckgit/macos_vm_workspace.hpp"
 #include "ckgit/macos_sdk_guard.hpp"
+#include "ckgit/until_ready.hpp"
 #include "../ci-vm-host-macos/run_job.hpp"
 #endif
 
@@ -68,6 +69,7 @@ struct BrokerLock {
 void prepareNativeBroker(const ckgit::RunnerConfig& config, const std::filesystem::path& config_path,
                          BrokerLock& lock, std::unique_ptr<ckgit::MacosSdkGuard>& sdk_guard) {
   if (!config.macos_native_socket) throw std::runtime_error("native macOS supervisor is not configured");
+  if (lock.fd >= 0) { ::close(lock.fd); lock.fd = -1; }
   if (config.macos_sdk_mount) {
     sdk_guard = std::make_unique<ckgit::MacosSdkGuard>(config_path, *config.macos_sdk_mount,
                                                       *config.macos_sdk_image, *config.macos_sdk_sha256);
@@ -509,8 +511,11 @@ bool emptyDirectory(const std::filesystem::path& directory) {
 // nothing between jobs. Stops on SIGTERM/SIGINT, handing a job in progress
 // back to the queue. With `once`, exits when the queue is empty.
 int serveRemote(const std::filesystem::path& config_path, bool once) {
-  const ckgit::RunnerConfig config = ckgit::loadRunnerConfig(config_path);
+  ckgit::RunnerConfig config = ckgit::loadRunnerConfig(config_path);
   const bool vm_active = config.macos_vm_base.has_value();
+  std::signal(SIGTERM, onStop);
+  std::signal(SIGINT, onStop);
+  std::signal(SIGPIPE, SIG_IGN);
 #ifdef __APPLE__
   if (!config.macos_native_socket && !vm_active && !config.allow_degraded) {
     std::cerr << "ck-ci-runnerd: configure a native macOS supervisor or a macOS VM before running jobs "
@@ -521,8 +526,17 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
   std::unique_ptr<ckgit::MacosVmRunnerLock> vm_lock;
   std::unique_ptr<ckgit::MacosSdkGuard> sdk_guard;
   std::filesystem::path vm_helper;
-  if (config.macos_native_socket) {
+  if (config.macos_native_socket && once) {
     prepareNativeBroker(config, config_path, broker_lock, sdk_guard);
+  } else if (config.macos_native_socket) {
+    // After a restart of the Mac the runner may be here before the supervisor
+    // or the SDK's disk image. What it waits for may be in its configuration.
+    const auto prepare = [&] {
+      auto current = ckgit::loadRunnerConfig(config_path);
+      prepareNativeBroker(current, config_path, broker_lock, sdk_guard);
+      config = std::move(current);
+    };
+    if (!ckgit::untilReady(std::cerr, "ck-ci-runnerd", prepare, [] { return g_stop != 0; })) return 0;
   } else if (vm_active) {
     ckgit::validateMacosVmStorage(*config.macos_vm_base, *config.macos_vm_work_root, config.macos_vm_min_free_gib);
     validateVmBuildRoot(config.build_root, *config.macos_vm_base, *config.macos_vm_work_root);
@@ -541,9 +555,6 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
   if (vm_active) throw std::runtime_error("macOS VM configuration requires macOS");
 #endif
   ckgit::CiRemoteTransport transport(config, config_path);
-  std::signal(SIGTERM, onStop);
-  std::signal(SIGINT, onStop);
-  std::signal(SIGPIPE, SIG_IGN);
   std::error_code error;
   if (!vm_active) {
     std::filesystem::create_directories(config.build_root, error);

@@ -117,7 +117,7 @@ int setup(int argc, char** argv) {
   ds({group}); ds({group,"PrimaryGroupID",std::to_string(id)}); ds({group,"Password","*"});
   ds({user}); ds({user,"UniqueID",std::to_string(id)}); ds({user,"PrimaryGroupID",std::to_string(id)});
   ds({user,"UserShell","/usr/bin/false"}); ds({user,"NFSHomeDirectory","/var/empty"}); ds({user,"Password","*"});
-  ds({user,"RealName","ckgit exclusive build slot "+name}); ds({user,"IsHidden","1"});
+  ds({user,"RealName",buildAccountRealName(account)}); ds({user,"IsHidden","1"});
   installExecutable(source,helper); installExecutable(source.parent_path()/"ck-ci-runnerd",daemon);
   std::vector<std::string> fields{"ckgit-native-v1",std::to_string(broker_uid),std::to_string(broker_gid),
       std::to_string(id),std::to_string(id),account,work.string(),socket.string(),"offline"};
@@ -135,8 +135,11 @@ int setup(int argc, char** argv) {
     std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>"+xml(service_label)+"</string><key>ProgramArguments</key><array>";
     for (const auto& arg : args) out += "<string>"+xml(arg)+"</string>";
     out += "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ExitTimeOut</key><integer>30</integer><key>Umask</key><integer>63</integer>";
-    if (is_broker) out += "<key>UserName</key><string>"+xml(broker_name)+"</string>";
-    else out += "<key>StandardErrorPath</key><string>"+xml((state/"supervisor.stderr").string())+"</string>";
+    if (is_broker) {
+      const auto log = xml((state/"runner.log").string());
+      out += "<key>UserName</key><string>"+xml(broker_name)+"</string><key>StandardOutPath</key><string>"+log+
+             "</string><key>StandardErrorPath</key><string>"+log+"</string>";
+    } else out += "<key>StandardErrorPath</key><string>"+xml((state/"supervisor.stderr").string())+"</string>";
     out += "<key>EnvironmentVariables</key><dict><key>TMPDIR</key><string>"+xml((work.parent_path()/("ckgit-service-"+name)).string())+"</string></dict></dict></plist>\n";
     return out;
   };
@@ -146,6 +149,8 @@ int setup(int argc, char** argv) {
   // launchd creates a missing StandardErrorPath with its own mode, independent
   // of the child Umask. Precreate it privately before registering the service.
   writeNew(state / "supervisor.stderr", "", 0600);
+  writeNew(state / "runner.log", "", 0600);
+  check(::chown((state / "runner.log").c_str(),broker_uid,broker_gid) == 0, "cannot give the runner its log");
   writeNew(service,plist(label,{helper.string(),"serve",state.string()},false),0644);
   writeNew(broker_service,plist("org.ckgit.runner."+name,{daemon.string(),"serve","--remote","--config",installed_config.string()},true),0644);
   command({"/bin/launchctl","bootstrap","system",service.string()});

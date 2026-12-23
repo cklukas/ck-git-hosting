@@ -1,10 +1,12 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "account.hpp"
 #include "wire.hpp"
 #include "ckgit/runner_config.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/macos_native.hpp"
 #include "ckgit/hash.hpp"
+#include "ckgit/until_ready.hpp"
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <algorithm>
@@ -90,7 +92,7 @@ struct Config {
   std::vector<fs::path> tools;
 };
 void assertQualified(const Config& c);
-Config configuration(const fs::path& state) {
+Config readConfiguration(const fs::path& state) {
   check(::geteuid() == 0, "native service requires root");
   rootFile(state, true); rootFile(state / "config", false);
   const auto fields = decode(readFile(state / "config", 65536));
@@ -101,12 +103,32 @@ Config configuration(const fs::path& state) {
   c.account = fields[5]; c.work = fields[6]; c.socket = fields[7];
   check(fields[8] == "offline" && c.job != c.broker && c.job_group != c.broker_group,
         "native identities must be exclusive and network policy offline");
-  const auto* user = ::getpwnam(c.account.c_str());
-  check(user && user->pw_uid == c.job && user->pw_gid == c.job_group &&
-        std::string(user->pw_shell) == "/usr/bin/false" && std::string(user->pw_dir) == "/var/empty",
-        "native build account changed; refusing UID reuse");
   for (std::size_t i=9; i<fields.size(); ++i) c.tools.emplace_back(fields[i]);
   return c;
+}
+BuildAccountState accountState(const Config& c) {
+  const auto* user = ::getpwnam(c.account.c_str());
+  check(user != nullptr, "native build account "+c.account+" is missing");
+  const BuildAccount found{user->pw_name, user->pw_uid, user->pw_gid, user->pw_shell, user->pw_dir, user->pw_gecos};
+  const auto* group = ::getgrnam(c.account.c_str());
+  return buildAccountState(found, c.account, c.job, c.job_group, group ? group->gr_gid : 0);
+}
+void checkAccount(const Config& c) {
+  const auto state = accountState(c);
+  check(state != BuildAccountState::kGroupMoved, "native build account "+c.account+" is no longer in its own group "+
+        std::to_string(c.job_group)+"; the supervisor restores it when it starts");
+  check(state == BuildAccountState::kIntact, "native build account "+c.account+" changed; refusing UID reuse");
+}
+Config configuration(const fs::path& state) { const auto c = readConfiguration(state); checkAccount(c); return c; }
+void command(const std::vector<std::string>& args);
+// Puts setup's own account back into its group. Jobs get their groups from the
+// protected configuration, never from the account database; the account is
+// restored so that what the database says and what jobs run with stay the same.
+void restoreAccountGroup(const Config& c) {
+  if (accountState(c) != BuildAccountState::kGroupMoved) return;
+  const auto id = std::to_string(c.job_group);
+  command({"/usr/bin/dscl",".","-create","/Users/"+c.account,"PrimaryGroupID",id});
+  std::cerr << "ckgit-macos-native: restored group "+id+" of "+c.account+", which something, likely a macOS update, had changed\n";
 }
 void validateWork(const Config& c) {
   struct statfs filesystem{};
@@ -456,10 +478,11 @@ void execute(const Config& c, int client, const std::vector<std::string>& fields
 }
 void qualify(const Config& c);
 void assertQualified(const Config& c);
-int serve(const fs::path& state) {
-  const auto c = configuration(state);
+void serve(const fs::path& state) {
+  const auto c = readConfiguration(state);
   Fd lock(::open((state / "lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
   check(lock.value >= 0 && ::flock(lock.value, LOCK_EX | LOCK_NB) == 0, "native supervisor already running");
+  restoreAccountGroup(c); checkAccount(c);
   recover(c); // Never expose a ready socket until previous UID membership is gone.
   // Keep broker ownership of this persistent inode; never replace it while a
   // runner may hold the flock across checkout, execution and artifact packing.
@@ -479,7 +502,6 @@ int serve(const fs::path& state) {
   check(::bind(listener.value, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
         ::chown(c.socket.c_str(), c.broker, c.broker_group) == 0 && ::chmod(c.socket.c_str(),0600) == 0 &&
         ::listen(listener.value,4) == 0, "cannot bind native supervisor socket");
-  ::signal(SIGTERM, stop); ::signal(SIGINT, stop); ::signal(SIGPIPE, SIG_IGN);
   while (!stopping) {
     pollfd p{listener.value,POLLIN,0}; if (::poll(&p,1,200) <= 0) continue;
     Fd client(::accept(listener.value,nullptr,nullptr)); if (client.value < 0) continue;
@@ -493,11 +515,18 @@ int serve(const fs::path& state) {
       else throw std::runtime_error("invalid native operation");
     } catch (const std::exception& error) {
       std::cerr << "native request: " << error.what() << '\n';
-      recover(c); // A failed recovery escapes the loop: launchd restarts, still fail-closed.
+      recover(c); // A failed recovery escapes: the socket goes, and serving starts over from the checks.
       try { send(client.value,"E"+std::string(error.what())); } catch (...) {}
     }
   }
-  recover(c); ::unlink(c.socket.c_str()); return 0;
+  recover(c); ::unlink(c.socket.c_str());
+}
+// launchd may start the supervisor before the work volume is mounted. It waits
+// with the reason in its log, holding no socket, instead of ending every time.
+int serveUntilStopped(const fs::path& state) {
+  ::signal(SIGTERM, stop); ::signal(SIGINT, stop); ::signal(SIGPIPE, SIG_IGN);
+  ckgit::untilReady(std::cerr, "ckgit-macos-native", [&] { serve(state); }, [] { return stopping != 0; });
+  return 0;
 }
 #include "setup.inc"
 #include "qualify.inc"
@@ -512,7 +541,7 @@ int main(int argc, char** argv) {
       recover(c); std::cout << "Native UID is empty and workspace ownership recovered.\n"; return 0;
     }
     if (argc == 3 && std::string(argv[1]) == "qualify") { qualify(configuration(argv[2])); return 0; }
-    if (argc == 3 && std::string(argv[1]) == "serve") return serve(argv[2]);
+    if (argc == 3 && std::string(argv[1]) == "serve") return serveUntilStopped(argv[2]);
     if (argc >= 2 && std::string(argv[1]) == "setup") return setup(argc,argv);
     if (argc >= 3 && std::string(argv[1]) == "policy") {
       std::vector<fs::path> tools;

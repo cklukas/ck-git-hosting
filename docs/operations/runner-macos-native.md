@@ -91,7 +91,8 @@ native runner by setting all three fields in its root-owned installed
 `ci_macos_sdk_sha256`. The guard verifies the image digest at startup and
 checks the read-only, ownership-enforced mount, backing image identity, and
 device association before and after every claim poll. If any check fails,
-the broker stops. The image and mount must already have been provisioned and
+the broker takes no job and waits until the check succeeds; its log names the
+reason. The image and mount must already have been provisioned and
 the mount path separately approved in the supervisor's root configuration;
 these settings do not provision dependencies or approve dependency-lock jobs.
 The broker and operator are trusted; the separate sandboxed build identity
@@ -157,6 +158,54 @@ launchd labels. Then run the installed helper's root-only
 the supervisor lock, verifies the account, drains its processes, and restores
 the recorded workspace. Do not delete the build account or journal before
 reconciliation succeeds. Do not rerun setup over a partial installation.
+
+## When the runner takes no jobs
+
+Both services wait for what they need instead of ending: a volume that is not
+mounted yet, the SDK's disk image, each other. They look again every 30 seconds
+and write the reason to their logs once:
+
+```sh
+sudo tail '/Library/Application Support/ckgit-native/<name>/supervisor.stderr'
+sudo tail '/Library/Application Support/ckgit-native/<name>/runner.log'
+```
+
+The main host shows such a runner as offline. With
+[messages](messages.md) set up it also tells you when jobs wait for it.
+
+**After a macOS update.** Updates put local accounts from UID 500 on into group
+20 (`staff`), the build account too. The supervisor recognizes its own account,
+puts it back into its own group and says so in its log. An account that differs
+in anything else is refused: compare it with the setup's description above.
+
+**After a restart of the Mac** an SDK disk image must be attached again; this is
+the operator's task, for example with a launchd service of your own.
+
+### Replace the programs of an installed runner
+
+Setup never replaces an installation. To install a newer version, stop both
+services, copy the two programs, and start the services again:
+
+```sh
+name=<name>
+helper=/Library/PrivilegedHelperTools/org.ckgit.native.$name
+sudo launchctl bootout system/org.ckgit.runner.$name
+sudo launchctl bootout system/org.ckgit.native.$name
+sudo install -o root -g wheel -m 755 build/bin/ck-ci-runnerd build/bin/ckgit-macos-native "$helper/"
+sudo launchctl bootstrap system /Library/LaunchDaemons/org.ckgit.native.$name.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/org.ckgit.runner.$name.plist
+```
+
+Installations made before version 1.2.0 have no log for the runner. Add it while
+the services are stopped; `<broker>` is the account that runs the runner:
+
+```sh
+log="/Library/Application Support/ckgit-native/$name/runner.log"
+plist=/Library/LaunchDaemons/org.ckgit.runner.$name.plist
+sudo install -o <broker> -m 600 /dev/null "$log"
+sudo plutil -insert StandardOutPath -string "$log" "$plist"
+sudo plutil -insert StandardErrorPath -string "$log" "$plist"
+```
 
 ## Development validation
 
