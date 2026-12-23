@@ -289,17 +289,17 @@ CodeInfo parseCodeInfo(std::string_view text) {
     } else {
       auto end = text.find_first_of(" \t{[", index);
       if (end == std::string_view::npos) end = text.size();
-      auto word = text.substr(index, end - index);
-      if (word.starts_with("title=") && word.size() > 6 && (word[6] == '"' || word[6] == '\'')) {
+      auto option = text.substr(index, end - index);
+      if (option.starts_with("title=") && option.size() > 6 && (option[6] == '"' || option[6] == '\'')) {
         // A quoted title may hold spaces: it runs to its closing quote.
-        const auto close = text.find(word[6], index + 7);
+        const auto close = text.find(option[6], index + 7);
         if (close == std::string_view::npos) break;
         info.title = std::string(text.substr(index + 7, close - index - 7));
         end = close + 1;
       } else {
-        const auto equals = word.find('=');
-        const auto name = word.substr(0, equals);
-        const auto value = equals == std::string_view::npos ? std::string_view() : word.substr(equals + 1);
+        const auto equals = option.find('=');
+        const auto name = option.substr(0, equals);
+        const auto value = equals == std::string_view::npos ? std::string_view() : option.substr(equals + 1);
         if (name == ":line-numbers" || name == "showLineNumbers") applyLineNumbersOption(info, value, true);
         else if (name == ":no-line-numbers") applyLineNumbersOption(info, value, false);
       }

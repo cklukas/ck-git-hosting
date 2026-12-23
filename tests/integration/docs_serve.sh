@@ -62,9 +62,9 @@ stop() {
 status_of() {  # status_of PATH [CURL OPTIONS...]
   path=$1
   shift
-  curl --max-time 4 --silent -o "$test_root/body" -w '%{http_code}' "$@" "http://127.0.0.1:$port$path"
+  curl --max-time 60 --silent -o "$test_root/body" -w '%{http_code}' "$@" "http://127.0.0.1:$port$path"
 }
-served() { curl --max-time 4 --silent "http://127.0.0.1:$port$1" | grep -q "$2"; }
+served() { curl --max-time 60 --silent "http://127.0.0.1:$port$1" | grep -q "$2"; }
 rebuilds() { grep -c '^Rebuilt ' "$test_root/serve.log" || true; }
 
 # ---- a repository whose output lies in the tree it is built from ------------

@@ -2070,11 +2070,11 @@ struct Build {
     uses_.push_back({label + source, line, path, fragment});
   }
   // The same for a URL as it stands in the page at `from`.
-  void useAnchorAt(const std::string& source, std::size_t line, const std::string& from, const std::string& url,
+  void useAnchorAt(const std::string& source, std::size_t line, const std::string& from, const std::string& address,
                    const std::string& fragment) {
-    if (url.empty()) return useAnchor(source, line, from, fragment);
-    const bool rooted = url.starts_with('/');  // of a page without a directory of its own
-    const auto decoded = decodePathSegment(url.substr(rooted ? served_under.size() : 0, url.find('?')));
+    if (address.empty()) return useAnchor(source, line, from, fragment);
+    const bool rooted = address.starts_with('/');  // of a page without a directory of its own
+    const auto decoded = decodePathSegment(address.substr(rooted ? served_under.size() : 0, address.find('?')));
     if (const auto path = decoded ? normalizePath(rooted ? *decoded : joinPath(directoryOf(from), *decoded)) : std::nullopt) {
       useAnchor(source, line, *path, fragment);
     }
