@@ -107,6 +107,7 @@ CiRemoteTransport::CiRemoteTransport(RunnerConfig config, std::filesystem::path 
 bool CiRemoteTransport::negotiate(std::string_view version_hex, const std::function<bool()>& should_continue) {
   execution_report_ = false;
   isolation_claim_ = false;
+  artifact_fetch_ = false;
   for (unsigned version = kCiRunnerProtocolVersion; version > 0; --version) {
     CiRemoteTransport candidate(config_, config_path_, version);
     CiRunnerCommand hello;
@@ -119,6 +120,7 @@ bool CiRemoteTransport::negotiate(std::string_view version_hex, const std::funct
       protocol_version_ = version;
       execution_report_ = answer.output.find("\nexecution_report=1\n") != std::string::npos;
       isolation_claim_ = version >= 2 && answer.output.find("\nisolation_claim=1\n") != std::string::npos;
+      artifact_fetch_ = version >= 2 && answer.output.find("\nartifact_fetch=1\n") != std::string::npos;
       return true;
     }
   }
@@ -167,7 +169,8 @@ std::vector<std::string> CiRemoteTransport::sshArguments() const {
 
 CiRemoteTransport::Result CiRemoteTransport::run(const CiRunnerCommand& command, std::string_view input,
                                                  std::chrono::seconds timeout,
-                                                 const std::function<bool()>& should_continue) const {
+                                                 const std::function<bool()>& should_continue,
+                                                 std::size_t output_limit) const {
   ensureSshControlDirectory(config_.build_root);
   std::vector<std::string> argv = sshArguments();
   auto negotiated = command;
@@ -182,7 +185,7 @@ CiRemoteTransport::Result CiRemoteTransport::run(const CiRunnerCommand& command,
   ProcessOptions options;
   options.timeout = timeout;
   options.should_continue = should_continue;
-  options.output_limit = kMaximumCiClaimResponseBytes + 4096;
+  options.output_limit = output_limit;
   options.inherit_stderr = true;
   if (!input.empty()) {
     payload.path = createTempDirectory(config_.build_root, "request-");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_results.hpp"
+#include "ckgit/ci_wait.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -66,6 +67,35 @@ std::optional<CiUploadKind> ciUploadKindFromName(std::string_view name) {
   return std::nullopt;
 }
 
+std::string_view ciWaitKindName(CiWaitKind kind) {
+  switch (kind) {
+    case CiWaitKind::kNeededJob: return "needed-job";
+    case CiWaitKind::kApproval: return "approval";
+    case CiWaitKind::kEarlierRun: return "earlier-run";
+    case CiWaitKind::kPublication: return "publication";
+    case CiWaitKind::kNoRunner: return "no-runner";
+    case CiWaitKind::kNoArtifacts: return "no-artifacts";
+    case CiWaitKind::kRunnersAway: return "runners-away";
+    case CiWaitKind::kRunnersBusy: return "runners-busy";
+    case CiWaitKind::kStarting: return "starting";
+  }
+  return "starting";
+}
+
+std::optional<CiWaitKind> ciWaitKindFromName(std::string_view name) {
+  for (const auto kind : {CiWaitKind::kNeededJob, CiWaitKind::kApproval, CiWaitKind::kEarlierRun,
+                          CiWaitKind::kPublication, CiWaitKind::kNoRunner, CiWaitKind::kNoArtifacts,
+                          CiWaitKind::kRunnersAway, CiWaitKind::kRunnersBusy, CiWaitKind::kStarting}) {
+    if (name == ciWaitKindName(kind)) return kind;
+  }
+  return std::nullopt;
+}
+
+std::string describeCiWait(const std::vector<CiWait>& reasons) {
+  std::string out;
+  for (const auto& reason : reasons) out += (out.empty() ? "" : "; ") + reason.text;
+  return out;
+}
 
 std::string_view ciRunStatusName(CiRunStatus status) {
   switch (status) {

@@ -29,6 +29,10 @@ constexpr std::size_t kMaximumNoteBytes = 256;
 // Counts no real server approaches, bounding a hostile header.
 constexpr std::size_t kMaximumProjects = 65536;
 constexpr std::size_t kMaximumArtifacts = 4096;
+// A reason for waiting, and what may accompany one.
+constexpr std::size_t kMaximumReasonBytes = 2048;
+constexpr std::size_t kMaximumReasons = 128;  // each needed job is one
+constexpr std::size_t kMaximumWaitRunners = 16;
 
 [[noreturn]] void invalid(std::string_view what, std::string_view message) {
   throw std::invalid_argument(std::string(what) + " response " + std::string(message));
@@ -309,6 +313,149 @@ CiRunReport parseCiRunControlResponse(std::string_view response, std::string_vie
   }
   if (!lines.done()) invalid(kWhat, "has records beyond its declared counts");
   return report;
+}
+
+std::string formatCiInfoControlResponse(const CiInfoReport& report) {
+  constexpr std::string_view kWhat = "CI run info";
+  const auto orDash = [](const std::string& value) { return value.empty() ? std::string("-") : value; };
+  // Reasons are sentences built by the server; one never needs more.
+  const auto text = [](const std::string& value) { return encodeText(value.substr(0, kMaximumReasonBytes)); };
+  if (report.runs.size() > kMaximumControlCiRuns) throw std::invalid_argument("too many CI runs for one response");
+  std::string response =
+      "ok " + std::to_string(report.server_epoch_seconds) + " " + std::to_string(report.runs.size()) + "\n";
+  for (const auto& run : report.runs) {
+    if (!isValidCiId(run.run_id) || (!run.rerun_of.empty() && !isValidCiId(run.rerun_of)) ||
+        run.waits.size() > kMaximumCiJobs || run.linked.size() > kMaximumCiRunLinks)
+      throw std::invalid_argument("a CI run's info cannot be represented in a control response");
+    append(response,
+           "info " + run.run_id + " " + std::to_string(run.queued_epoch_seconds) + " " +
+               std::to_string(run.idle_seconds) + " " + orDash(run.rerun_of) + " " +
+               std::to_string(run.linked.size()) + " " + std::to_string(run.waits.size()) + " " +
+               (run.publication ? "1" : "0") + "\n",
+           kWhat);
+    if (run.publication)
+      append(response,
+             "publication " + std::to_string(run.publication->attempts) + " " +
+                 std::to_string(run.publication->next_epoch_seconds) + " " + text(run.publication->error) + "\n",
+             kWhat);
+    for (const auto& other : run.linked)
+      append(response, "linked " + other.run_id + " " + std::string(ciRunStatusName(other.status)) + "\n", kWhat);
+    for (const auto& wait : run.waits) {
+      if (wait.reasons.empty() || wait.reasons.size() > kMaximumReasons)
+        throw std::invalid_argument("a waiting CI job cannot be represented in a control response");
+      append(response,
+             "wait " + wait.run_id + " " + orDash(wait.job) + " " + std::to_string(wait.queued_epoch_seconds) + " " +
+                 std::to_string(wait.reasons.size()) + "\n",
+             kWhat);
+      for (const auto& reason : wait.reasons) {
+        const auto runners = std::min(reason.runners.size(), kMaximumWaitRunners);
+        append(response,
+               "reason " + std::string(ciWaitKindName(reason.kind)) + " " + orDash(reason.run_id) + " " +
+                   orDash(reason.job) + " " + (reason.labels.empty() ? "-" : formatCiLabelList(reason.labels)) + " " +
+                   std::to_string(runners) + " " + text(reason.text) + "\n",
+               kWhat);
+        for (std::size_t index = 0; index < runners; ++index) {
+          const auto& runner = reason.runners[index];
+          append(response,
+                 "runner " + runner.name + " " + runner.state + " " + std::to_string(runner.since_epoch_seconds) +
+                     " " + orDash(runner.busy_with) + "\n",
+                 kWhat);
+        }
+      }
+    }
+  }
+  return response;
+}
+
+CiInfoReport parseCiInfoControlResponse(std::string_view response) {
+  constexpr std::string_view kWhat = "CI run info";
+  ResponseLines lines(response, kWhat);
+  const auto runId = [&](std::string_view field, bool optional) {
+    if (optional && field == "-") return std::string();
+    if (!isValidCiId(field)) invalid(kWhat, "has an invalid run id");
+    return std::string(field);
+  };
+  const auto jobName = [&](std::string_view field) {
+    if (field == "-") return std::string();
+    if (!isValidCiArtifactName(field)) invalid(kWhat, "has an invalid job name");
+    return std::string(field);
+  };
+  const auto count = [&](std::string_view field, std::size_t maximum) {
+    const auto value = parseNumber(field, kWhat);
+    if (value > maximum) invalid(kWhat, "has an invalid count");
+    return static_cast<std::size_t>(value);
+  };
+  const auto header = lines.fields("ok", 3);
+  CiInfoReport report;
+  report.server_epoch_seconds = parseNumber(header[1], kWhat);
+  for (auto runs = count(header[2], kMaximumControlCiRuns); runs != 0; --runs) {
+    const auto fields = lines.fields("info", 8);
+    CiRunInfo run;
+    run.run_id = runId(fields[1], false);
+    if (findCiRunInfo(report, run.run_id) != nullptr) invalid(kWhat, "repeats a run");
+    run.queued_epoch_seconds = parseNumber(fields[2], kWhat);
+    run.idle_seconds = parseNumber(fields[3], kWhat);
+    run.rerun_of = runId(fields[4], true);
+    const auto linked = count(fields[5], kMaximumCiRunLinks);
+    const auto waits = count(fields[6], kMaximumCiJobs);
+    if (parseFlag(fields[7], kWhat)) {
+      const auto state = lines.fields("publication", 4);
+      run.publication = CiPublicationState{static_cast<unsigned>(count(state[1], 1000)), parseNumber(state[2], kWhat),
+                                           decodeText(state[3], kMaximumReasonBytes, kWhat)};
+    }
+    for (std::size_t index = 0; index < linked; ++index) {
+      const auto link = lines.fields("linked", 3);
+      const auto status = ciRunStatusFromName(link[2]);
+      if (!status) invalid(kWhat, "has an invalid run status");
+      run.linked.push_back({runId(link[1], false), *status});
+    }
+    for (std::size_t index = 0; index < waits; ++index) {
+      const auto item = lines.fields("wait", 5);
+      CiJobWait wait;
+      wait.run_id = runId(item[1], false);
+      wait.job = jobName(item[2]);
+      wait.queued_epoch_seconds = parseNumber(item[3], kWhat);
+      const auto reasons = count(item[4], kMaximumReasons);
+      if (reasons == 0) invalid(kWhat, "has a waiting job without a reason");
+      for (std::size_t number = 0; number < reasons; ++number) {
+        const auto line = lines.fields("reason", 7);
+        CiWait reason;
+        const auto kind = ciWaitKindFromName(line[1]);
+        const auto labels = parseCiLabelList(line[4] == "-" ? std::string_view{} : line[4]);
+        if (!kind || !labels) invalid(kWhat, "has an invalid reason");
+        reason.kind = *kind;
+        reason.run_id = runId(line[2], true);
+        reason.job = jobName(line[3]);
+        reason.labels = *labels;
+        reason.text = decodeText(line[6], kMaximumReasonBytes, kWhat);
+        for (auto runners = count(line[5], kMaximumWaitRunners); runners != 0; --runners) {
+          const auto entry = lines.fields("runner", 5);
+          if (!isValidClientId(entry[1]) || !isValidCiLabel(entry[2])) invalid(kWhat, "has an invalid runner");
+          reason.runners.push_back({std::string(entry[1]), std::string(entry[2]), parseNumber(entry[3], kWhat),
+                                    runId(entry[4], true)});
+        }
+        wait.reasons.push_back(std::move(reason));
+      }
+      run.waits.push_back(std::move(wait));
+    }
+    report.runs.push_back(std::move(run));
+  }
+  if (!lines.done()) invalid(kWhat, "has records beyond its declared counts");
+  return report;
+}
+
+const CiRunInfo* findCiRunInfo(const CiInfoReport& report, std::string_view run_id) {
+  const auto found = std::find_if(report.runs.begin(), report.runs.end(),
+                                  [&](const CiRunInfo& run) { return run.run_id == run_id; });
+  return found == report.runs.end() ? nullptr : &*found;
+}
+
+void applyCiRunInfo(const CiInfoReport& report, CiRunRecord& run) {
+  if (const auto* info = findCiRunInfo(report, run.run_id)) {
+    run.queued_epoch_seconds = info->queued_epoch_seconds;
+    run.idle_seconds = info->idle_seconds;
+    run.rerun_of = info->rerun_of;
+  }
 }
 
 std::string ciPlacementNote(const CiRunPlacement& placement) {

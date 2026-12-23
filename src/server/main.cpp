@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <random>
 #include <fcntl.h>
@@ -397,6 +398,16 @@ std::string ciOverviewResponse(const std::filesystem::path& root, const std::fil
   return ckgit::formatCiStatusControlResponse(report);
 }
 
+// `ci-status-info`: what `ci-status` leaves out about the same runs.
+std::string ciStatusInfoResponse(const std::filesystem::path& state_root, std::string_view project) {
+  ckgit::CiInfoReport report;
+  report.server_epoch_seconds = currentEpochSeconds();
+  const auto queue = ckgit::loadCiQueueSnapshot(state_root);
+  for (const auto& run : ckgit::loadCiRuns(state_root, project, ckgit::kMaximumControlCiRuns, true))
+    report.runs.push_back(ckgit::loadCiRunInfo(state_root, queue, run, false));
+  return ckgit::formatCiInfoControlResponse(report);
+}
+
 // Parses a step index or byte offset the shared request grammar has already
 // validated as a canonical decimal in range.
 std::uint64_t validatedNumber(const std::string& token) {
@@ -493,10 +504,10 @@ std::string versionsResponse(const std::optional<std::filesystem::path>& state_r
   return response;
 }
 
-// `ci-run`, `ci-placement`, and `ci-cancel` for a hosted project: the run's
-// full record, the runner and attempt it is on, or a cancel request for a run
-// that is still pending or running. A cancel only writes the marker the runner
-// polls; it is attributed in the event log.
+// The operations on one run of a hosted project: its full record, the runner
+// and attempt it is on, why it waits, or a cancel request for a run that is not
+// over. A cancel writes the marker the runner polls and ends at once whatever
+// no runner has started; it is attributed in the event log.
 void answerCiRunRequest(int client, const ckgit::ControlRequest& request, const std::filesystem::path& repository_root,
                         const std::filesystem::path& state_root, ckgit::ProjectIndex& index) {
   const std::string& project = request.arguments[0];
@@ -512,9 +523,12 @@ void answerCiRunRequest(int client, const ckgit::ControlRequest& request, const 
   } else if (request.operation == "ci-jobs" || request.operation == "ci-jobs2") {
     sendAll(client, ckgit::formatCiJobsControlResponse(ckgit::loadCiJobsReport(state_root, project, run->run_id),
                                                        request.operation == "ci-jobs2"));
-  } else if (!ckgit::ciRunStatusIsActive(run->status)) {
+  } else if (request.operation == "ci-run-info") {
+    sendAll(client, ckgit::formatCiInfoControlResponse(
+        {currentEpochSeconds(), {ckgit::loadCiRunInfo(state_root, ckgit::loadCiQueueSnapshot(state_root), *run, true)}}));
+  } else if (!ckgit::ciRunStatusIsActive(run->status) && !ckgit::isCiRunUnpublished(state_root, run->run_id)) {
     sendError(client, "finished", "the CI run already finished");
-  } else if (!ckgit::requestCiCancel(state_root, project, run->run_id)) {
+  } else if (!ckgit::cancelCiRun(state_root, project, run->run_id)) {
     sendError(client, "norun", "no such CI run");
   } else {
     recordStateEvent(repository_root, state_root, "ci-cancel-requested", project, request.client_id);
@@ -615,14 +629,15 @@ void answerControlRequest(int client, const ckgit::ControlRequest& request,
     sendAll(client, releasesResponse(requireState(), arguments[0]));
   } else if (operation == "ci-overview") {
     sendAll(client, ciOverviewResponse(repository_root, requireState()));
-  } else if (operation == "ci-status" || operation == "ci-run" || operation == "ci-placement" || operation == "ci-jobs" || operation == "ci-jobs2" || operation == "ci-execution" || operation == "ci-log" ||
-             operation == "ci-cancel") {
+  } else if (operation.starts_with("ci-")) {
     const auto& state = requireState();
     const std::string& project = arguments[0];
     if (!isHostedProject(repository_root, project)) {
       sendError(client, "noproject", "no such project");
     } else if (operation == "ci-status") {
       sendAll(client, ciStatusResponse(state, project));
+    } else if (operation == "ci-status-info") {
+      sendAll(client, ciStatusInfoResponse(state, project));
     } else if (operation == "ci-log") {
       answerCiLog(client, state, project, arguments[1], static_cast<std::size_t>(validatedNumber(arguments[2])),
                   validatedNumber(arguments[3]));
@@ -1187,8 +1202,9 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         }
         const auto existing = index.readCiRun(route.project, route.run_id);
         if (!existing) throw ckgit::WebError(404, "CI run was not found.");
-        if (ckgit::ciRunStatusIsActive(existing->status)) {
-          if (!index.requestCiCancel(route.project, route.run_id)) {
+        if (ckgit::ciRunStatusIsActive(existing->status) ||
+            (state_root && ckgit::isCiRunUnpublished(*state_root, route.run_id))) {
+          if (!index.cancelCiRun(route.project, route.run_id)) {
             throw ckgit::WebError(409, "CI run could not be cancelled.");
           }
           index.refreshMetadata(route.project);
@@ -1197,6 +1213,18 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         response.location = "/project/" + route.project + "/ci/" + route.run_id;
         response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
             ckgit::htmlEscape(response.location) + "\">Return to the run</a></p>", &*project);
+      } else if (route.kind == ckgit::RouteKind::kCiRuns && state_root) {
+        std::map<std::string, ckgit::CiRunRow> rows;
+        const auto queue = ckgit::loadCiQueueSnapshot(*state_root);
+        for (const auto& run : project->ci_runs) {
+          auto& row = rows[run.run_id];
+          row.jobs = index.readCiJobs(project->name, run.run_id);
+          if (ckgit::ciRunStatusIsActive(run.status))
+            row.waiting = ckgit::summarizeCiRunWait(*state_root, queue, project->name, run.run_id);
+        }
+        ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
+        response.body = ckgit::pageLayout(project->name + " \xc2\xb7 CI", ckgit::renderCiRuns(*project, rows), &*project,
+                                          &ci_context, ckgit::ciAnyActiveRun(project->ci_runs) ? 3u : 0u);
       } else if (route.kind == ckgit::RouteKind::kCiRun) {
         // The live status page reads the run fresh from disk (not the cached
         // snapshot) plus the running step's log tail. While active it carries
@@ -1205,29 +1233,32 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         const auto run = index.readCiRun(route.project, route.run_id);
         if (!run) throw ckgit::WebError(404, "CI run was not found.");
         const ckgit::CiRunDisplay display = ckgit::ciRunDisplay(*run);
-        const std::size_t live_step = run->steps.size();
-        const auto jobs = index.readCiJobs(project->name, run->run_id);
-        std::optional<std::string> live_log;
+        ckgit::CiRunPage page;
+        page.jobs = index.readCiJobs(project->name, run->run_id);
+        if (state_root) {
+          page.info = ckgit::loadCiRunInfo(*state_root, ckgit::loadCiQueueSnapshot(*state_root), *run, true);
+          page.failures = ckgit::loadCiFailures(*state_root, *run);
+          page.cancel_requested = ckgit::isCiCancelRequested(*state_root, route.project, route.run_id);
+        }
         // Only the end of the running step's log is shown (and the live
         // stream follows from there), so read just that: a step log may be
         // far larger than a whole-file read allows.
-        if (display.active && jobs.empty()) {
-          if (const auto tail = index.readCiLogTail(route.project, route.run_id, live_step, 64 * 1024)) {
-            live_log = tail->bytes;
+        page.live_step = run->steps.size();
+        if (display.active && page.jobs.empty()) {
+          if (const auto tail = index.readCiLogTail(route.project, route.run_id, page.live_step, 64 * 1024)) {
+            page.live_log = tail->bytes;
           }
         }
-        const bool has_sse_script = jobs.empty() && display.active && live_log.has_value();
-        const std::string nonce = has_sse_script ? generateNonce() : std::string();
-        const bool cancel_pending =
-            state_root.has_value() && ckgit::isCiCancelRequested(*state_root, route.project, route.run_id);
+        const bool has_sse_script = page.live_log.has_value();
+        if (has_sse_script) page.nonce = generateNonce();
         ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
         response.body = ckgit::pageLayout(project->name + " \xc2\xb7 CI run",
-            ckgit::renderCiRunDetail(*project, *run, live_log, live_step, nonce, jobs, cancel_pending),
-            &*project, &ci_context, display.active ? 3u : 0u, has_sse_script);
+            ckgit::renderCiRunDetail(*project, *run, page), &*project, &ci_context,
+            display.active || page.info.publication ? 3u : 0u, has_sse_script);
         if (has_sse_script) {
           // Scope the relaxation to this page only, matching the per-step log
           // page: a nonce'd follow script and a same-origin EventSource.
-          response.csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce +
+          response.csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + page.nonce +
                          "'; connect-src 'self'; form-action 'self'";
         }
       } else if (route.kind == ckgit::RouteKind::kCiArtifact) {

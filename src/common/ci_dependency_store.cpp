@@ -294,4 +294,15 @@ void withApprovedCiDependencyReview(const std::filesystem::path& root, std::stri
     fail("review is incomplete or does not match the requested commit and target");
   transaction(record);
 }
+bool ciDependencyApprovedFor(const std::filesystem::path& state_root, std::string_view project,
+                             std::string_view lock_sha256, std::string_view commit) {
+  try {
+    const auto review = getCiDependencyRequest(state_root, project, lock_sha256);
+    return review && ciDependencyApprovalStatus(*review) == "approved" &&
+           std::find(review->commits.begin(), review->commits.end(), commit) != review->commits.end();
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 }  // namespace ckgit

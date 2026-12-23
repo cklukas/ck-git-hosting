@@ -26,6 +26,10 @@ struct CiDependencyRequest {
 };
 // Review status only. This never implies provisioning or authorizes a job.
 std::string_view ciDependencyApprovalStatus(const CiDependencyRequest& request);
+// Whether the lock is approved and that approval covers this commit: a job that
+// names it may start. False when that cannot be read.
+bool ciDependencyApprovedFor(const std::filesystem::path& state_root, std::string_view project,
+                             std::string_view lock_sha256, std::string_view commit);
 // These operations manage review state only; they do not provision or release jobs.
 std::string registerCiDependencyRequest(const std::filesystem::path& state_root, std::string_view project,
                                         std::string_view lock_bytes, std::string_view commit = {});

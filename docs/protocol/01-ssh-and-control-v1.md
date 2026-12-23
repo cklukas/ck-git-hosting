@@ -39,7 +39,9 @@ ckgit-rpc 1 forget-checkout project
 ckgit-rpc 1 releases project
 ckgit-rpc 1 ci-overview
 ckgit-rpc 1 ci-status project
+ckgit-rpc 1 ci-status-info project
 ckgit-rpc 1 ci-run project run-id
+ckgit-rpc 1 ci-run-info project run-id
 ckgit-rpc 1 ci-placement project run-id
 ckgit-rpc 1 ci-jobs project run-id
 ckgit-rpc 1 ci-jobs2 project run-id
@@ -119,12 +121,12 @@ operation, and at most four arguments.
 For version 1, `operation` is `ping`, `version`, `versions`, `list-projects`,
 `checkouts`, `refs`, `refresh`, `create`, `default-branch`,
 `set-default-branch`, `register`, `replace-checkout`, `forget-checkout`,
-`releases`, `ci-overview`, `ci-status`, `ci-run`, `ci-placement`, `ci-jobs`, `ci-jobs2`, `ci-log`, or
+`releases`, `ci-overview`, `ci-status`, `ci-status-info`, `ci-run`, `ci-run-info`, `ci-placement`, `ci-jobs`, `ci-jobs2`, `ci-log`, or
 `ci-cancel`,
 each with exactly the arguments the SSH forms above
 show. `ping`, `version`, `versions`, `list-projects`, `checkouts`, and
 `ci-overview` take none.
-`refs`, `refresh`, `forget-checkout`, `releases`, `ci-status`, and
+`refs`, `refresh`, `forget-checkout`, `releases`, `ci-status`, `ci-status-info`, and
 `default-branch` add one validated project-name argument and reject any
 further arguments. `create` and `set-default-branch` add a validated project
 name and branch.
@@ -287,6 +289,29 @@ ok <more|end> <offset> <byte-count>
   appended (or the note alone for an empty detail) when the runner is not
   `primary` or the attempt is above 1, and the result is cut at the detail
   limit.
+- `ci-run-info project run-id` and `ci-status-info project` say what `ci-run`
+  and `ci-status` leave out, for that run or for each run `ci-status` lists,
+  whose replies stay unchanged. The reply is `ok <server-epoch> <run-count>`
+  and, for each run, one
+  `info <run-id> <queued-epoch> <idle-seconds> <rerun-of-or-dash> <linked-count> <wait-count> <unpublished>`
+  line. `queued-epoch` is 0 when an older version queued the run;
+  `idle-seconds` is the time after its start in which none of its jobs ran.
+  With `unpublished` 1 follows
+  `publication <failed-attempts> <next-attempt-epoch> <error-hex-or-dash>`: the
+  run is over and its results are not stored yet. Then come `linked-count` (at
+  most 16, always 0 in `ci-status-info`) lines `linked <run-id> <status>`, the
+  other runs of the same chain of reruns, and `wait-count` (at most 64) queued
+  jobs, each as `wait <run-id> <job-or-dash> <queued-epoch> <reason-count>`
+  followed by its reasons, the first to be resolved first:
+  `reason <kind> <run-id-or-dash> <job-or-dash> <labels-or-dash> <runner-count> <text-hex>`
+  and `runner-count` (at most 16) lines
+  `runner <name> <state> <since-epoch> <run-id-or-dash>`. `kind` is
+  `needed-job`, `approval`, `earlier-run`, `publication`, `no-runner`,
+  `no-artifacts`, `runners-away`, `runners-busy`, or `starting`; `state` is
+  `disabled`, `no-artifacts`, `offline`, `busy`, or `ready`. A busy runner's run
+  is named only when it belongs to the same project. `text` is the reason as a
+  sentence. An older server refuses both operations at the SSH dispatcher;
+  clients then do without.
 - `ci-jobs project run-id` returns the immutable child mapping of a workflow:
   `ok <parent-run-id> <count>`, then one
   `job <name> <child-run-id> <status> <runner-or-dash> <attempt> <labels-or-dash>`
@@ -323,10 +348,11 @@ ok <more|end> <offset> <byte-count>
   `offset + byte-count`; for the step currently running (or a later step of a
   live run) that may be an empty chunk. A step without a log in a run that
   can no longer write it is answered with `error nolog`.
-- `ci-cancel project run-id` writes the run's cooperative cancel marker, the
-  same marker the dashboard's Cancel button and `ckgit-admin ci cancel` drop,
-  and answers `ok cancelling`; the runner kills the current step at its next
-  check and records the run `cancelled`. A run that already finished is left
+- `ci-cancel project run-id` cancels a run, like the dashboard's Cancel button
+  and `ckgit-admin ci cancel`, and answers `ok cancelling`. Jobs no runner has
+  started end at once. For a running job it writes a cancel marker; the runner
+  kills the current step at its next check and records the job `cancelled`. A
+  run that is over but not published is given up. A run that already finished is left
   unchanged and answered with `error finished the CI run already finished`.
   The daemon appends a `ci-cancel-requested` event naming the requesting
   client ID, which the project page lists under recent events.
@@ -441,6 +467,9 @@ ckgit-runner 1 heartbeat <job-id> <token>
 ckgit-runner 1 put <job-id> <token> <kind> <name> <offset> <total> <sha256>
 ckgit-runner 1 finish <job-id> <token>
 ckgit-runner 1 abandon <job-id> <token>
+ckgit-runner 2 claim <wait-seconds> [<backend>] [artifacts]
+ckgit-runner 2 artifacts <job-id> <token>
+ckgit-runner 2 fetch <job-id> <token> <run-id> <name> <offset> <length>
 ```
 
 Version 2 uses the same operations with `ckgit-runner 2`. `hello` echoes the
@@ -491,6 +520,20 @@ label. A legacy claim carries no backend and cannot claim with or satisfy a
 reserved isolation label. Other version-1 and version-2 operations are
 unchanged. See [Windows isolation labels](../operations/ci-remote-runners.md#require-a-windows-isolation-backend)
 for deployment order and the trusted-runner boundary.
+
+A gateway that hands out the artifacts of other jobs advertises
+`artifact_fetch=1` in `hello`. A runner that can fetch them then ends its claims
+with the word `artifacts`; only such a runner is given a job whose workflow uses
+`needs_artifacts:`, so an older runner never builds one without its inputs.
+
+- `artifacts` answers `artifacts=<count>` and one line
+  `<run-id> <name> <bytes> <sha256> <job-name-hex>` for each artifact the
+  claimed job may take: exactly one for each job its `needs_artifacts:` names.
+- `fetch` renews the lease and answers with exactly `length` (1 to 4194304) raw
+  bytes of one of them from `offset`. Anything the job does not declare, a part
+  outside the bundle, and a lapsed or foreign lease are refused with
+  `error <reason>` and a non-zero exit. The runner repeats a part after a lost
+  connection and verifies the whole bundle's SHA-256 before it unpacks it.
 
 Push processing creates distributed graphs, and the gateway prepares one
 assigned child and collects the parent results at completion. Claim polling

@@ -376,6 +376,7 @@ In the server's `server.ini`:
 # ci_runner_labels=arm64,linux # the server's own runner's labels for runs_on: (besides its name, primary)
 # ci_lease_seconds=90         # a claim lapses without renewal after this long (10..3600)
 # ci_max_attempts=2           # attempts before a job whose runner keeps getting lost is an error (1..10)
+# ci_queue_timeout_seconds=0  # give up a job no runner could have taken for this long (60..2592000; 0 = never)
 # ci_rescan_seconds=300       # safety rescan behind the queue notifications (10..3600)
 ```
 

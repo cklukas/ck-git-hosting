@@ -793,9 +793,11 @@ void testCommitVerifiesStagedOutputs() {
                               ckgit::sha256Hex(asset), 0, asset, 1u << 20);
   ckgit::commitCiRun(policy, tag_job, finishedRecord(tag_job, ckgit::CiRunStatus::Failure), {{"pkg", true, 0, ""}});
   require(ckgit::loadReleases(fixture.state, "demo").empty(), "a failed tag build publishes no release");
-  ckgit::appendCiStagedUpload(fixture.state, "demo", tag_run, ckgit::CiUploadKind::kAsset, "pkg", asset.size(),
+  auto again = tag_job;
+  again.job.job_id = idAfter(tag_run);
+  ckgit::appendCiStagedUpload(fixture.state, "demo", again.job.job_id, ckgit::CiUploadKind::kAsset, "pkg", asset.size(),
                               ckgit::sha256Hex(asset), 0, asset, 1u << 20);
-  ckgit::commitCiRun(policy, tag_job, finishedRecord(tag_job, ckgit::CiRunStatus::Success), {{"pkg", true, 0, ""}});
+  ckgit::commitCiRun(policy, again, finishedRecord(again, ckgit::CiRunStatus::Success), {{"pkg", true, 0, ""}});
   const auto releases = ckgit::loadReleases(fixture.state, "demo");
   require(releases.size() == 1 && releases[0].assets.size() == 1 && releases[0].assets[0].bytes == asset.size(),
           "a successful tag build publishes its verified asset");
@@ -1243,6 +1245,13 @@ std::string hostProject(const Fixture& fixture, const std::string& workflow) {
   return id;
 }
 
+// A release is published only while its tag names the commit that was built.
+void hostTag(const Fixture& fixture, const std::string& tag, const std::string& commit) {
+  const auto result = ckgit::runProcess(
+      {"git", "--git-dir", (fixture.root / "repos" / "demo.git").string(), "tag", tag, commit}, std::chrono::seconds(30));
+  if (result.exit_code != 0) throw std::runtime_error("fixture git failed: " + result.output);
+}
+
 // Runs one gateway operation with `input` as its stdin; returns its stdout.
 std::string gateway(const ckgit::ServerConfig& config, const std::string& runner, const std::string& line,
                     const std::string& input, const Fixture& fixture, int* code = nullptr) {
@@ -1338,6 +1347,7 @@ void testGatewayDistributedRelease() {
   require(gateway(config, "legacy-worker", "ckgit-runner 1 claim 0", "", fixture) == "none\n" &&
           ckgit::loadCiRun(fixture.state, "demo", skipped.job_id)->status == ckgit::CiRunStatus::Skipped,
           "non-triggering v2 pushes retain the ordinary skipped-run behavior");
+  hostTag(fixture, "v4", commit);
   auto parent = sampleJob(ckgit::generateCiId(), "refs/tags/v4");
   parent.commit_id = commit;
   ckgit::enqueueCiWorkflow(fixture.state, config.repo_root / "demo.git", parent);
@@ -1395,6 +1405,7 @@ void testGatewayRecoversPublication() {
   ckgit::ServerConfig config;
   config.repo_root = fixture.root / "repos";
   config.state_root = fixture.state;
+  hostTag(fixture, "v5", commit);
   auto parent = sampleJob(ckgit::generateCiId(), "refs/tags/v5");
   parent.commit_id = commit;
   ckgit::enqueueCiWorkflow(fixture.state, config.repo_root / "demo.git", parent);
@@ -2129,7 +2140,7 @@ void testRunnerShownOnRuns() {
   ckgit::ProjectSummary project;
   project.name = "demo";
   project.ci_runs.push_back(*loaded);
-  const std::string page = ckgit::renderCiRunDetail(project, *loaded, std::nullopt, 0, "nonce");
+  const std::string page = ckgit::renderCiRunDetail(project, *loaded);
   require(page.find("<dt>Runner</dt>") != std::string::npos && page.find("uconsole") != std::string::npos &&
               page.find("<dt>Attempt</dt><dd>2") != std::string::npos,
           "the run page shows the runner and the attempt");
