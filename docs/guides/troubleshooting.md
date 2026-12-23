@@ -119,12 +119,20 @@ nothing arrives, see
   by default. Either vendor/cache the inputs or enable `ci_allow_network=true`
   for trusted workloads (see [CI execution environment](../reference/ci-runtime.md#filesystem)).
 
-## `ckdocs` search shows "Search index unavailable" over `file://`
+## `ckdocs` search shows "Search index unavailable"
 
-When you open a built `public/index.html` directly from disk via `file://`,
-browsers block `fetch("search-index.json")` under same-origin CORS rules. Use
-either:
+The page could not load the files in the site's `_ckdocs-search/` directory.
+Check that:
 
-- `ckdocs serve --root .` for local preview with full search and live reload, or
+- the whole output was published, that directory included (some hosts leave out
+  names that begin with `_`; GitHub Pages does unless the site holds a
+  `.nojekyll` file);
+- a content security policy the web server sends allows `connect-src 'self'`;
+- a page opened from the disk (`file://`) still has the site's other files
+  beside it.
+
+Until then, use:
+
+- `ckdocs serve --root .` for a local preview with live reload, or
 - the **Site index** (`site-index.html`, linked in every page footer), which
   works offline over `file://` with zero JavaScript.

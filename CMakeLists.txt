@@ -61,6 +61,11 @@ else()
   target_compile_definitions(ckgit_options INTERFACE _GNU_SOURCE)
 endif()
 
+# What only ckdocs and its tests use; ckgit_docs below.
+set(DOCS_SOURCES
+  src/common/docs_article.cpp src/common/docs_files.cpp src/common/docs_history.cpp src/common/docs_markdown.cpp
+  src/common/docs_output.cpp src/common/docs_search.cpp src/common/docs_site.cpp)
+
 # Protocol grammars and rendering must not depend on the hosting store or
 # Unix socket transport. Windows builds this layer without POSIX headers.
 set(PORTABLE_SOURCES
@@ -72,7 +77,8 @@ set(PORTABLE_SOURCES
   src/common/docs_i18n.cpp src/common/emoji.cpp src/common/hash.cpp
   src/common/tree_file.cpp src/common/temp_directory.cpp src/common/site_file.cpp
   src/common/highlight.cpp src/common/http_request.cpp src/common/http_router.cpp
-  src/common/markdown.cpp src/common/math.cpp src/common/ref_status.cpp
+  src/common/markdown.cpp src/common/markdown_blocks.cpp src/common/markdown_inlines.cpp
+  src/common/html_entities.cpp src/common/unicode_text.cpp src/common/math.cpp src/common/ref_status.cpp
   src/common/remote_url.cpp src/common/ssh_command.cpp src/common/text.cpp
   src/common/validation.cpp src/common/windows_command_line.cpp src/common/yaml_subset.cpp)
 add_library(ckgit_portable STATIC ${PORTABLE_SOURCES})
@@ -141,7 +147,7 @@ if(NOT WIN32)
   list(TRANSFORM HOST_SOURCES REPLACE "^${CMAKE_CURRENT_SOURCE_DIR}/" "")
   list(REMOVE_ITEM HOST_SOURCES ${PORTABLE_SOURCES} src/common/process.cpp src/common/process_tools.cpp
     src/common/process_windows.cpp src/common/windows.cpp src/common/windows_sandbox.cpp
-    src/common/private_file_windows.cpp src/common/git_repository.cpp src/common/docs_site.cpp
+    src/common/private_file_windows.cpp src/common/git_repository.cpp ${DOCS_SOURCES}
     src/common/ci_remote_transport.cpp src/common/ci_checkout.cpp src/common/ci_remote.cpp src/common/windows_ci_executor.cpp)
   add_library(ckgit_host STATIC ${HOST_SOURCES})
   target_link_libraries(ckgit_host PUBLIC ckgit_docs ckgit_remote)
@@ -275,7 +281,7 @@ if(NOT WIN32)
   endif()
 endif()
 
-add_library(ckgit_docs STATIC src/common/docs_site.cpp)
+add_library(ckgit_docs STATIC ${DOCS_SOURCES})
 target_link_libraries(ckgit_docs PUBLIC ckgit_process ckgit_archive)
 # ckdocs renders Mermaid diagrams with ckplots, pinned in
 # third_party/ckplots/ckplots.cmake: CKPLOTS_DIR, a source archive's bundled
@@ -306,7 +312,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 add_library(ckdocs_mermaid STATIC src/ckdocs/mermaid.cpp)
 target_link_libraries(ckdocs_mermaid PUBLIC ckgit_options ckplots::ckplots)
-add_executable(ckdocs src/ckdocs/main.cpp)
+add_executable(ckdocs src/ckdocs/main.cpp src/ckdocs/serve.cpp)
 target_link_libraries(ckdocs PRIVATE ckgit_docs ckdocs_mermaid)
 if(NOT WIN32)
   install(TARGETS ckdocs RUNTIME DESTINATION bin)
@@ -375,6 +381,10 @@ if(BUILD_TESTING)
       -File "${CMAKE_SOURCE_DIR}/tests/integration/docs_site.ps1"
       -Ckdocs "$<TARGET_FILE:ckdocs>" -TestRoot "${CMAKE_BINARY_DIR}/test-tmp")
     set_tests_properties(docs-windows PROPERTIES TIMEOUT 90)
+    add_test(NAME docs-windows-files COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+      -File "${CMAKE_SOURCE_DIR}/tests/integration/docs_files.ps1"
+      -Ckdocs "$<TARGET_FILE:ckdocs>" -TestRoot "${CMAKE_BINARY_DIR}/test-tmp")
+    set_tests_properties(docs-windows-files PROPERTIES TIMEOUT 180)
   endif()
 endif()
 

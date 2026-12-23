@@ -1244,10 +1244,18 @@ void testMarkdownExtensions();
 void testHighlight();
 void testMath();
 void testMarkdownFeatures();
+void testMarkdownSyntax();
+void testMarkdownPages();
 void testEmoji();
 void testDocsI18n();
 void testDocsSite();
 void testDocsFeatures();
+void testDocsFiles();
+void testDocsMarkdownVersion();
+void testDocsOutput();
+void testDocsSearch();
+void testDocsLinks();
+void testDocsPages();
 void testV1Compatibility();
 void testStateDamage();
 void testServerDoctor();
@@ -1323,6 +1331,15 @@ int main(int argc, char** argv) {
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
+  if (argc > 1 && std::string(argv[1]) == "--docs-only") {
+    bool failed = false;
+    for (const auto suite : {testMarkdownFeatures, testMarkdownSyntax, testMarkdownPages, testDocsI18n, testDocsSite, testDocsFeatures,
+                             testDocsFiles, testDocsMarkdownVersion, testDocsOutput, testDocsSearch, testDocsLinks, testDocsPages}) {
+      try { suite(); }
+      catch (const std::exception& error) { std::cerr << error.what() << '\n'; failed = true; }
+    }
+    return failures == 0 && !failed ? 0 : 1;
+  }
   try {
     testProjectIndex();
     testRouterMarkdown();
@@ -1330,10 +1347,18 @@ int main(int argc, char** argv) {
     testHighlight();
     testMath();
     testMarkdownFeatures();
+    testMarkdownSyntax();
+    testMarkdownPages();
     testEmoji();
     testDocsI18n();
     testDocsSite();
     testDocsFeatures();
+    testDocsFiles();
+    testDocsMarkdownVersion();
+    testDocsOutput();
+    testDocsSearch();
+    testDocsLinks();
+    testDocsPages();
     testDeletion();
     testDashboard();
     testBulkPublishDiscovery();

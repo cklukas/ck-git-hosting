@@ -18,7 +18,8 @@ gantt
     Mockups :a2, after a1, 5d
     section Build
     Backend :2024-01-10, 10d
-    Frontend :after a2, 8d
+    Frontend :b2, after a2, 8d
+    Launch :milestone, after b2, 0d
 ```
 ````
 
@@ -33,5 +34,6 @@ gantt
     Mockups :a2, after a1, 5d
     section Build
     Backend :2024-01-10, 10d
-    Frontend :after a2, 8d
+    Frontend :b2, after a2, 8d
+    Launch :milestone, after b2, 0d
 ```

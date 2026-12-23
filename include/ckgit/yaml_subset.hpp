@@ -35,6 +35,7 @@ struct YamlNode {
   std::vector<YamlNode> items;
   std::vector<YamlEntry> entries;
   std::size_t line = 0;
+  std::size_t key_line = 0;  // of a mapping's value: where its key stands, above a nested value
 };
 
 // A mapping's one key/value pair. A plain aggregate, deliberately not

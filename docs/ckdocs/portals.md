@@ -39,8 +39,10 @@ sites:
 In a portal configuration `site` describes the portal (its title, brand,
 logo, favicon, description, footer, links, and stylesheet), and `home` names an
 optional Markdown page whose content appears on the welcome page above the
-list of sites. The keys that describe one page tree — `source`, `nav`,
-`search`, `exclude`, `front_matter`, `toc`, `markdown` and `i18n` — are build
+list of sites. It may use all that a site's page may: includes, snippets,
+diagrams, formulas, and links into every site. The keys that describe one page tree — `source`, `nav`,
+`search`, `exclude`, `front_matter`, `toc`, `markdown`, `redirects` and `i18n`,
+and `site.edit_url` and `site.last_changed` — are build
 errors next to `sites`; they belong in each site's own configuration, where
 each site may also have translations of its own. `site.lang` and `ui` set the
 welcome page's language and words.
@@ -76,7 +78,8 @@ its own, for example `docs/ckdocs.yml` with `source: docs`.
 | Path in `--out` | Content |
 |---|---|
 | `index.html` | The welcome page: the portal title, description, the `home` intro, then one card per site linking to its home page. |
-| `<id>/` | The site, laid out exactly as a single-site build would lay it out: its own `index.html`, `site-index.html`, `search-index.json` when its configuration turns search on, and its assets. |
+| `404.html` | With `site.url`: [the page for a missing address](publishing.md#the-page-for-a-missing-address), for all sites. |
+| `<id>/` | The site, laid out exactly as a single-site build would lay it out: its own `index.html`, `site-index.html`, its search index when its configuration turns search on, and its assets. |
 | the portal's logo, favicon, stylesheet, and files the intro references | At their path relative to the work tree root. |
 | redirect pages | At the old page paths of the `redirect_from_root` site. |
 | `.ckdocs` | One marker for the whole output. |
@@ -140,7 +143,7 @@ finds the tree in this order:
 
 1. The directory given with `--ref-tree REF=DIR` for exactly that ref. `DIR`
    is relative to the current directory and is read like any root: tracked
-   files if it is a Git work tree, a directory walk otherwise.
+   files if it is the top of a Git work tree, a directory walk otherwise.
 2. Inside a Git work tree, `<ref>` or else `origin/<ref>`, extracted with
    `git archive` into a private temporary directory that is removed after
    the build. The bundled archive library performs extraction; no external
@@ -168,8 +171,9 @@ be the whole build writes, for each of that site's pages except its home
 page, a small page at the old path that refreshes immediately to the page's
 new place under `<id>/`, carries a canonical link to it, and shows a visible
 link for anything that does not follow the refresh. The old `index.html` is
-the welcome page now, so it is not redirected. A fragment in an old URL is
-not carried over, because the redirect uses no script.
+the welcome page now, so it is not redirected. A heading named in an old URL is
+kept where scripts run. The site's translations are redirected as well, and so
+are the addresses its [moved pages](pages.md#moved-pages) had before.
 
 A redirect path that falls inside another site's directory, or that another
 output of the portal already uses, is a build error naming the page; rename

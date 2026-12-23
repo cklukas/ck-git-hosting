@@ -1,5 +1,5 @@
 ---
-description: A Mermaid pie chart example rendered by ckdocs, with values shown on the slices.
+description: A Mermaid pie chart example rendered by ckdocs, with percentages on the slices and the values in the legend.
 ---
 # Pie chart
 

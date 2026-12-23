@@ -16,6 +16,11 @@ namespace ckgit {
 // U+10FFFF are rejected so a value is safe to store and render later.
 bool isValidUtf8(std::string_view value);
 
+// The longest beginning of `value` that is at most `maximum_bytes` long and
+// ends between two characters, never inside one: the one way to shorten text
+// that is stored, indexed or shown. Valid UTF-8 stays valid.
+std::string_view utf8Prefix(std::string_view value, std::size_t maximum_bytes);
+
 // True when any byte is an ASCII control character, including DEL.
 bool hasControlCharacter(std::string_view value);
 
@@ -38,5 +43,10 @@ std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_b
 // abbreviates. Empty when nothing is close, or when two are equally close and
 // a suggestion would be a guess.
 std::string closestMatch(std::string_view word, const std::vector<std::string>& choices);
+
+// `text` without the byte order mark (U+FEFF as EF BB BF) some editors write
+// at the start of a UTF-8 file. The mark says how the file is encoded and is
+// no part of its text, so whatever reads a file's first line drops it first.
+std::string_view withoutByteOrderMark(std::string_view text);
 
 }  // namespace ckgit

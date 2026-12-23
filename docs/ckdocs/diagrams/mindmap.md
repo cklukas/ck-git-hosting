@@ -12,12 +12,12 @@ description: "A Mermaid mindmap example rendered by ckdocs: a central idea with 
 ```mermaid
 mindmap
     root((Project))
-    Goals
-        Ship v1
-        Write docs
-    Team
-        Design
-        Engineering
+        Goals
+            Ship v1
+            Write docs
+        Team
+            Design
+            Engineering
 ```
 ````
 
@@ -26,10 +26,10 @@ mindmap
 ```mermaid
 mindmap
     root((Project))
-    Goals
-        Ship v1
-        Write docs
-    Team
-        Design
-        Engineering
+        Goals
+            Ship v1
+            Write docs
+        Team
+            Design
+            Engineering
 ```

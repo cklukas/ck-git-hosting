@@ -235,13 +235,16 @@ void testBuild() {
   ckgit::DocsBuildReport report;
   ckgit::buildDocsSite(model, site, ckgit::DocsBuildOptions{}, &report);
   for (const auto* file : {"index.html", "guide/a.html", "guide/b.html", "tags/index.html", "tags/einrichtung.html", "tags/c.html",
-                           "img/logo.svg", "search-index.json"}) {
+                           "img/logo.svg", "_ckdocs-search/index.js"}) {
     require(fs::is_regular_file(site / file), std::string("written: ") + file);
   }
+  // A watcher needs every file the build took something from, and those it
+  // looked for in vain: they may appear.
   std::string inputs;
-  for (const auto& input : report.inputs) inputs += " " + input;
-  require(report.inputs == std::vector<std::string>{"docs/_teile/gemeinsam.md", "src/code.cpp"},
-          "the included files are reported as inputs, once each:" + inputs);
+  for (const auto& input : report.inputs) inputs += " " + input.lexically_relative(root).generic_string();
+  for (const auto* file : {"docs/_teile/gemeinsam.md", "src/code.cpp", "src/fehlt.cpp", "docs/img/logo.svg"}) {
+    require(std::count(report.inputs.begin(), report.inputs.end(), root / file) == 1, std::string("an input, once: ") + file + " of" + inputs);
+  }
   require(report.broken_links.size() == 2 && anyContains(report.broken_links, "docs/guide/a.md:17: snippet '../../src/fehlt.cpp' does not exist") &&
               anyContains(report.broken_links, "docs/README.md: link target 'nirgends.md' is not a page of this site"),
           "a missing snippet and a broken feature link are reported:" + [&] {
@@ -288,8 +291,11 @@ void testBuild() {
   require(contains(slurp(site / "tags/index.html"), "<a href=\"c.html\">C++</a> <span class=\"tag-count\">1 Seite</span>") &&
               contains(slurp(site / "tags/index.html"), "<span class=\"tag-count\">2 Seiten</span>"),
           "the tag index counts pages in the site's language");
-  const auto search = slurp(site / "search-index.json");
-  require(contains(search, "\"tags\":[\"Einrichtung\",\"C++\"]") && !contains(search, "guide/b.html"),
+  std::string search;
+  for (const auto& entry : fs::recursive_directory_iterator(site / "_ckdocs-search")) {
+    if (entry.is_regular_file()) search += slurp(entry.path());
+  }
+  require(contains(search, "[\"A\",\"guide/a.html\",\"\",[\"Einrichtung\",\"C++\"],") && !contains(search, "guide/b.html"),
           "search knows tags and leaves out search: false pages");
 
   // A page whose output lies among the tag pages is an error.
@@ -498,7 +504,7 @@ void testDocsP1Regressions() {
                 contains(home, ".diagram-dialog img{margin:auto;"),
             "CKD-03: localized zoom labels and non-clipping dialog CSS");
     require(contains(home, "__ckdocsAbort") && contains(home, "role=\"listbox\"") &&
-                contains(home, "data-empty-label=") && contains(home, "encPath("),
+                contains(home, "data-empty-label=") && contains(home, "encodeURIComponent(section[0])"),
             "CKD-04 & CKD-06: AbortController and accessible encoded search");
   }
   // CKD-07: portal hreflang URLs use portal config.url without double-prefixing.
@@ -580,6 +586,8 @@ void testDocsP2Regressions() {
     require(contains(home_md, "a.html.md"), "CKD-11: non-mermaid page still writes .html.md cleanly");
   }
   // CKD-12 & CKD-13: theme CSS/JS invariants.
+  require(contains(ckgit::kDocsStyles, "img:where(:not([height])){height:auto}"),
+          "an image without a height of its own follows its width, by a rule that does not outweigh the header logo's");
   require(contains(ckgit::kDocsUiScript, "document.querySelectorAll('header.site details')"),
           "CKD-12: header popups all participate in Escape and outside-click dismissal");
   require(contains(ckgit::kDocsUiScript, "return !menu.parentElement.closest('details')"),
@@ -587,6 +595,8 @@ void testDocsP2Regressions() {
   require(contains(ckgit::kDocsStyles, "[dir=rtl] .diagram-tools") &&
               contains(ckgit::kDocsStyles, "[dir=rtl] .page.has-outline>.outline"),
           "CKD-12: RTL rules cover 0.11.0 outline and diagram tools");
+  require(contains(ckgit::kDocsStyles, "[dir=rtl] time{direction:ltr;unicode-bidi:isolate}"),
+          "a date keeps its order in a right-to-left page; without this, 2026-12-23 reads 23-12-2026");
   require(!contains(ckgit::kDocsStyles, "images/web-"),
           "CKD-13: repo-specific images/web- selector removed from generic ckdocs theme");
   require(contains(ckgit::kDocsUiScript, "aria-current") &&

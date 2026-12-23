@@ -32,26 +32,22 @@
 #include <system_error>
 #include <vector>
 
-#include "ckgit/socket.hpp"
 #include "ckgit/temp_directory.hpp"
 #ifdef _WIN32
 #include "ckgit/windows.hpp"
-#include <process.h>
 #include <windows.h>
 #include <atomic>
 #endif
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/docs_output.hpp"
 #include "ckgit/docs_site.hpp"
-#include "ckgit/hash.hpp"
-#include "ckgit/http_request.hpp"
-#include "ckgit/pages_store.hpp"
 #include "mermaid.hpp"
+#include "serve.hpp"
 
 namespace {
 
 namespace fs = std::filesystem;
-namespace net = ckgit::net;
 
 constexpr int kOk = 0;
 constexpr int kFailed = 1;
@@ -85,10 +81,13 @@ void usage(std::ostream& out) {
          "  gitignored planning directory, for example, is never read) or, outside a work\n"
          "  tree, from a walk that skips dotfiles, dot-directories, and symlinks. Links\n"
          "  between pages stay relative, so the result works from file:// and under any URL\n"
-         "  prefix; images and files are copied only when a page references them. --out may\n"
-         "  be absent, empty, or a site this tool wrote before (its .ckdocs marker); --clean\n"
-         "  is required to replace one that already holds pages, and anything else there is\n"
-         "  refused untouched. A link or heading fragment that resolves to nothing stays\n"
+         "  prefix; images and files are copied only when a page references them, and only\n"
+         "  those Git tracks, never hidden ones, unless publish: in the configuration names\n"
+         "  them; a link to another file is reported. --out and its parents may\n"
+         "  be absent, empty, or a site this tool wrote before (its .ckdocs marker), which\n"
+         "  --clean replaces: exactly the files recorded there go, and anything else -- the\n"
+         "  .git of a gh-pages checkout, CNAME, .nojekyll -- stays and is named. A directory\n"
+         "  with other files is refused untouched. A link or heading fragment that resolves to nothing stays\n"
          "  visible text and is reported rather than stopping the build, unless --strict asks\n"
          "  for it to fail instead. check builds into a private temporary directory that is\n"
          "  always removed, implies --strict, and prints the same report -- use it in CI or\n"
@@ -102,7 +101,8 @@ void usage(std::ostream& out) {
          "  its scroll position, and changed images and stylesheets reload; a rebuild that\n"
          "  fails keeps the last good site and shows its error over the open pages. Inside a\n"
          "  Git work tree a new page appears once Git tracks it (git add). --no-watch serves\n"
-         "  the first build only. Pages marked draft: true are left out unless --drafts.\n"
+         "  the first build only. Only requests for localhost or 127.0.0.1 are answered. Pages\n"
+         "  marked draft: true are left out unless --drafts.\n"
          "\n"
          "Several sites:\n"
          "  A configuration with a sites: list builds a portal: a welcome page at the output\n"
@@ -124,7 +124,8 @@ void usage(std::ostream& out) {
          "                  extracting it from the repository. Repeatable; portal only.\n"
          "  --out DIR       Where to write the site (default: <root>/public for build, a\n"
          "                  removed-on-exit directory for serve). build, serve.\n"
-         "  --clean         Replace an existing site already at --out. build only.\n"
+         "  --clean         Replace the site already at --out: the files ckdocs wrote there,\n"
+         "                  nothing else. build only.\n"
          "  --port PORT     Loopback port to serve on (default: 8422). serve only.\n"
          "  --no-watch      Do not rebuild when the sources change. serve only.\n"
          "  --drafts        Build pages whose front matter says draft: true, which are\n"
@@ -153,7 +154,8 @@ void usage(std::ostream& out) {
          "  0  Built (or checked) with nothing to report; serve exits 0 after Ctrl+C.\n"
          "  1  Failed to build, or a warning became a failure under --strict.\n"
          "  2  Invalid arguments; see the usage above.\n"
-         "  3  Built with warnings (build only, without --strict); read the report.\n";
+         "  3  Built with warnings (build only, without --strict); read the report.\n"
+         "  128 and a signal's number (130 for Ctrl+C): stopped; the output is unchanged.\n";
 }
 
 enum class Command { kBuild, kCheck, kServe };
@@ -291,501 +293,53 @@ struct ScopedTempDirectory {
   ScopedTempDirectory& operator=(const ScopedTempDirectory&) = delete;
 };
 
-// ---- serve: a small, loopback-only static file server ---------------------
+// ---- stopping ---------------------------------------------------------------
 //
-// This is deliberately independent of ck-pagesd's own accept loop (which
-// carries systemd/ServerConfig/runtime-recording concerns that do not apply
-// to an ephemeral CLI preview); it shares only the two pieces that matter for
-// two servers to behave identically to a reader -- the HTTP request parser
-// (ckgit::parseReadOnlyHttpRequest) and the traversal-safe file resolution
-// (ckgit::readSiteFile / ckgit::decodeRequestPath), both already used by
-// ck-pagesd (src/pages-server/main.cpp).
+// Ctrl+C or a CI job's end must not leave a half-written directory beside the
+// output: the build notices between two files and undoes what it did. A
+// second signal ends the process at once.
 
 #ifdef _WIN32
-std::atomic_bool g_serve_stop = false;
-BOOL WINAPI onServeConsoleStop(DWORD event) {
+std::atomic_int g_stop_signal = 0;
+BOOL WINAPI onConsoleStop(DWORD event) {
   if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT &&
       event != CTRL_LOGOFF_EVENT && event != CTRL_SHUTDOWN_EVENT) return FALSE;
-  g_serve_stop = true;
+  if (g_stop_signal != 0) return FALSE;
+  g_stop_signal = SIGINT;
   // Returning from a close/shutdown handler lets Windows terminate the
   // process immediately. Give the main thread its allotted cleanup window:
-  // it closes the listener, removes the preview directory and exits normally.
+  // it closes the listener, removes the private directory and exits normally.
   if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) Sleep(5000);
   return TRUE;
 }
 #else
-volatile std::sig_atomic_t g_serve_stop = 0;
+volatile std::sig_atomic_t g_stop_signal = 0;
 #endif
-void onServeStop(int) { g_serve_stop = 1; }
-
-constexpr std::size_t kMaximumServeRequestBytes = 16 * 1024;
-constexpr std::size_t kMaximumServedFileBytes = static_cast<std::size_t>(1) << 30;  // matches kMaximumPagesFileBytes
-constexpr std::size_t kMaximumLiveClients = 64;
-constexpr std::size_t kMaximumListedChanges = 512;
-// The path the live-update channel answers on. A site cannot have a file
-// there: ckdocs never writes a dot-name, and a page or asset named so would
-// need a `__ckdocs` directory, which is reserved.
-constexpr std::string_view kLiveEventsPath = "/__ckdocs/events";
-
-bool readServeHeaders(net::Socket fd, std::string* out) {
-  char buffer[4096];
-  while (out->find("\r\n\r\n") == std::string::npos) {
-    if (out->size() >= kMaximumServeRequestBytes) return false;
-    const std::size_t room = std::min(sizeof(buffer), kMaximumServeRequestBytes - out->size());
-    const auto received = net::read(fd, buffer, room);
-    if (received < 0 && net::interrupted()) continue;
-    if (received <= 0) return false;
-    out->append(buffer, static_cast<std::size_t>(received));
-  }
-  return true;
-}
-
-bool writeServeAll(net::Socket fd, std::string_view data) {
-  std::size_t offset = 0;
-  while (offset < data.size()) {
-    const auto written = net::write(fd, data.data() + offset, data.size() - offset);
-    if (written < 0 && net::interrupted()) continue;
-    if (written <= 0) return false;
-    offset += static_cast<std::size_t>(written);
-  }
-  return true;
-}
-
-void sendServeResponse(net::Socket fd, int status, std::string_view reason, std::string_view content_type,
-                       std::string_view body, bool head_only, std::string_view extra_headers = {}) {
-  const std::string headers = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) +
-                              "\r\nContent-Type: " + std::string(content_type) +
-                              "\r\nContent-Length: " + std::to_string(body.size()) +
-                              std::string(extra_headers) +
-                              "\r\nX-Content-Type-Options: nosniff"
-                              "\r\nReferrer-Policy: no-referrer"
-                              "\r\nCache-Control: no-cache"
-                              "\r\nConnection: close\r\n\r\n";
-  if (!writeServeAll(fd, headers)) return;
-  if (!head_only) writeServeAll(fd, body);
-}
-
-void sendServeError(net::Socket fd, int status, std::string_view reason, bool head_only,
-                    std::string_view extra_headers = {}) {
-  const std::string body =
-      "<!doctype html><meta charset=utf-8><title>" + std::to_string(status) + "</title><p>" + std::string(reason) + "</p>\n";
-  sendServeResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only, extra_headers);
-}
-
-std::string jsonString(std::string_view value) {
-  std::string out = "\"";
-  for (const unsigned char byte : value) {
-    switch (byte) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (byte < 0x20) {
-          constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out += kHex[byte >> 4];
-          out += kHex[byte & 0x0f];
-        } else {
-          out += static_cast<char>(byte);
-        }
-    }
-  }
-  return out + "\"";
-}
-
-// ---- live updates ------------------------------------------------------------
-//
-// While serve watches, every page it sends carries a small script that opens
-// a Server-Sent Events stream on kLiveEventsPath. After each rebuild the
-// server lists the output files whose bytes changed; the page fetches itself
-// again and swaps its head styles and body in place (keeping the scroll
-// position) when it is among them, and re-requests just the images and
-// stylesheets that changed otherwise. A failed rebuild shows its error over
-// the page until the next good one. Nothing of this is written to the built
-// site: the script is added to HTML responses on the way out.
-
-struct LiveState {
-  std::vector<net::Socket> clients;
-  std::string session;  // tells a page that the server restarted (it reloads then)
-  std::uint64_t build = 1;
-  std::map<std::string, std::string> files;  // output path ("/x/y.html") -> SHA-256 of its bytes
-  std::string failure;                       // the last rebuild's error, empty after a good one
-};
-
-// Every file of the built site with a hash of its bytes.
-std::map<std::string, std::string> snapshotSite(const fs::path& site) {
-  std::map<std::string, std::string> files;
-  std::error_code error;
-  fs::recursive_directory_iterator walk(site, fs::directory_options::skip_permission_denied, error);
-  for (; !error && walk != fs::recursive_directory_iterator(); walk.increment(error)) {
-    if (!walk->is_regular_file(error)) continue;
-    const auto relative = fs::relative(walk->path(), site, error).generic_string();
-    if (error || relative == ckgit::kDocsSiteMarker) continue;
-    files.emplace("/" + relative, ckgit::sha256HexOfFile(walk->path()));
-  }
-  return files;
-}
-
-std::string liveScript(const LiveState& live) {
-  // The JSON values are produced here; the page reads them as literals.
-  return "<script data-ckdocs-live>(function(){"
-         "if(window.__ckdocsLive)return;window.__ckdocsLive=1;"
-         "var session=" + jsonString(live.session) + ",build=" + std::to_string(live.build) + ",banner=null;"
-         R"JS(
-function here(){var p=decodeURIComponent(location.pathname);return p.charAt(p.length-1)==='/'?p+'index.html':p}
-function pathOf(url){try{return decodeURIComponent(new URL(url,location.href).pathname)}catch(e){return ''}}
-function bust(url,n){var u=new URL(url,location.href);u.searchParams.set('ckdocs-live',n);return u.href}
-function clearError(){if(banner&&banner.parentNode)banner.parentNode.removeChild(banner);banner=null}
-function showError(text){
-  clearError();banner=document.createElement('div');banner.setAttribute('role','alert');
-  banner.style.cssText='position:fixed;left:1rem;right:1rem;top:1rem;z-index:2147483647;max-height:60vh;overflow:auto;padding:1rem 1.2rem;border-radius:.6rem;border:2px solid #cf222e;background:#fff5f5;color:#3b0a0f;box-shadow:0 .8rem 2rem #0004;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap';
-  var close=document.createElement('button');close.type='button';close.textContent='×';close.setAttribute('aria-label','Dismiss');
-  close.style.cssText='float:right;border:0;background:none;font-size:1.4rem;line-height:1;cursor:pointer;color:inherit';
-  close.onclick=clearError;banner.appendChild(close);
-  var title=document.createElement('strong');title.textContent='ckdocs: the rebuild failed; still serving the last good build\n\n';
-  banner.appendChild(title);banner.appendChild(document.createTextNode(text));document.body.appendChild(banner);
-}
-function swap(){
-  fetch(location.href,{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()}).then(function(html){
-    var doc=new DOMParser().parseFromString(html,'text/html'),x=window.scrollX,y=window.scrollY;
-    if(window.__ckdocsAbort){try{window.__ckdocsAbort.abort();}catch(e){}}
-    window.__ckdocsAbort=window.AbortController?new AbortController():null;
-    document.title=doc.title;
-    var lang=doc.documentElement.getAttribute('lang');
-    if(lang)document.documentElement.setAttribute('lang',lang);else document.documentElement.removeAttribute('lang');
-    var dir=doc.documentElement.getAttribute('dir');
-    if(dir)document.documentElement.setAttribute('dir',dir);else document.documentElement.removeAttribute('dir');
-    var headSel='style,link[rel=stylesheet],link[rel=icon],link[rel=alternate],link[rel=describedby],meta[name]';
-    var fresh=doc.head.querySelectorAll(headSel),stale=document.head.querySelectorAll(headSel);
-    for(var i=0;i<fresh.length;i++)document.head.appendChild(document.importNode(fresh[i],true));
-    for(var j=0;j<stale.length;j++)stale[j].parentNode.removeChild(stale[j]);
-    var body=document.importNode(doc.body,true),scripts=body.querySelectorAll('script');
-    for(var k=0;k<scripts.length;k++){
-      var old=scripts[k];
-      if(old.hasAttribute('data-ckdocs-live')){old.parentNode.removeChild(old);continue}
-      var run=document.createElement('script');run.textContent=old.textContent;old.parentNode.replaceChild(run,old);
-    }
-    document.documentElement.replaceChild(body,document.body);
-    window.scrollTo(x,y);
-  })['catch'](function(){location.reload()});
-}
-function refresh(changed,n){
-  var nodes=document.querySelectorAll('img[src],link[rel=stylesheet][href],source[srcset]');
-  for(var i=0;i<nodes.length;i++){
-    var node=nodes[i],attribute=node.tagName==='LINK'?'href':node.tagName==='SOURCE'?'srcset':'src',value=node.getAttribute(attribute);
-    if(changed.indexOf(pathOf(value))>=0)node.setAttribute(attribute,bust(value,n));
-  }
-}
-if(!window.EventSource)return;
-var source=new EventSource('/__ckdocs/events');
-source.addEventListener('hello',function(e){var d=JSON.parse(e.data);if(d.session!==session||d.build!==build)location.reload()});
-source.addEventListener('reload',function(e){
-  var d=JSON.parse(e.data);build=d.build;clearError();
-  if(d.changed==='all'||d.changed.indexOf(here())>=0)swap();else refresh(d.changed,d.build);
-});
-source.addEventListener('failure',function(e){showError(JSON.parse(e.data).message)});
-})();</script>)JS";
-}
-
-// Sends one event to every live page, dropping those that are gone.
-void broadcast(LiveState& live, std::string_view event, const std::string& data) {
-  const std::string message = "event: " + std::string(event) + "\ndata: " + data + "\n\n";
-  std::vector<net::Socket> kept;
-  for (const net::Socket client : live.clients) {
-    if (writeServeAll(client, message)) kept.push_back(client);
-    else net::close(client);
-  }
-  live.clients = std::move(kept);
-}
-
-std::string helloEvent(const LiveState& live) {
-  return "{\"session\":" + jsonString(live.session) + ",\"build\":" + std::to_string(live.build) + "}";
-}
-
-// Answers one request. Returns true when the connection became a live-update
-// stream the caller keeps open; false when it is done with it.
-bool handleServeConnection(net::Socket fd, const fs::path& site, LiveState* live) {
-  std::string raw;
-  if (!readServeHeaders(fd, &raw)) return false;
-  const std::optional<ckgit::HttpRequest> request =
-      ckgit::parseReadOnlyHttpRequest(raw, ckgit::HttpTargetMode::kStaticSite);
-  if (!request.has_value()) {
-    sendServeError(fd, 400, "Bad Request", false);
-    return false;
-  }
-  if (request->method == ckgit::HttpMethod::kPost) {
-    sendServeError(fd, 405, "Method Not Allowed", false, "\r\nAllow: GET, HEAD");
-    return false;
-  }
-  const bool head_only = request->method == ckgit::HttpMethod::kHead;
-  std::string_view target = request->target;
-  const auto query = target.find_first_of("?#");
-  if (query != std::string_view::npos) target = target.substr(0, query);
-  if (target == kLiveEventsPath) {
-    if (live == nullptr || head_only) {
-      sendServeError(fd, 404, "Not Found", head_only);
-      return false;
-    }
-    if (live->clients.size() >= kMaximumLiveClients) {
-      sendServeError(fd, 503, "Service Unavailable", false);
-      return false;
-    }
-    const std::string opening = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                "X-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\nretry: 1000\n\n"
-                                "event: hello\ndata: " + helloEvent(*live) + "\n\n" +
-                                (live->failure.empty() ? std::string()
-                                                       : "event: failure\ndata: {\"message\":" + jsonString(live->failure) + "}\n\n");
-    if (!writeServeAll(fd, opening)) return false;
-    live->clients.push_back(fd);
-    return true;
-  }
-  const std::optional<std::string> decoded = ckgit::decodeRequestPath(target);
-  if (!decoded.has_value() || decoded->empty() || decoded->front() != '/') {
-    sendServeError(fd, 404, "Not Found", head_only);
-    return false;
-  }
-  std::optional<ckgit::PageFile> page =
-      ckgit::readSiteFile(site, std::string_view(*decoded).substr(1), kMaximumServedFileBytes);
-  if (!page.has_value()) {
-    sendServeError(fd, 404, "Not Found", head_only);
-    return false;
-  }
-  if (live != nullptr && page->content_type.starts_with("text/html")) {
-    const std::string script = liveScript(*live);
-    const auto body_end = page->content.rfind("</body>");
-    if (body_end != std::string::npos) page->content.insert(body_end, script);
-    else page->content += script;
-  }
-  sendServeResponse(fd, 200, "OK", page->content_type, page->content, head_only);
-  return false;
-}
-
-// The files and directories a build read, as a cheap change fingerprint for
-// serve's rebuild-on-change: the configuration, every page and included
-// file, and every entry (with its size and modification time) under the
-// watched trees, skipping dot-names (so .git) and the output directory. A
-// new or removed file changes its directory's entry list, so it is noticed
-// too.
-struct WatchSet {
-  std::vector<fs::path> files;
-  std::vector<fs::path> trees;
-  fs::path out;
-};
-
-std::uint64_t fingerprint(const WatchSet& watch) {
-  std::uint64_t hash = 1469598103934665603ull;  // FNV-1a over names, sizes, times
-  const auto mix = [&hash](std::string_view bytes) {
-    for (const unsigned char byte : bytes) {
-      hash ^= byte;
-      hash *= 1099511628211ull;
-    }
-  };
-  const auto mixEntry = [&](const fs::path& path) {
-    std::error_code error;
-    const auto status = fs::symlink_status(path, error);
-    mix(path.generic_string());
-    if (error || !fs::exists(status)) {
-      mix("-");
-      return;
-    }
-    const auto time = fs::last_write_time(path, error).time_since_epoch().count();
-    mix(std::string_view(reinterpret_cast<const char*>(&time), sizeof(time)));
-    if (fs::is_regular_file(status)) {
-      const auto size = fs::file_size(path, error);
-      mix(std::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
-    }
-  };
-  for (const auto& file : watch.files) mixEntry(file);
-  for (const auto& tree : watch.trees) {
-    std::error_code error;
-    mixEntry(tree);
-    fs::recursive_directory_iterator walk(tree, fs::directory_options::skip_permission_denied, error);
-    for (; !error && walk != fs::recursive_directory_iterator(); walk.increment(error)) {
-      const fs::path& path = walk->path();
-      const std::string name = path.filename().string();
-      if ((!name.empty() && name.front() == '.') || (!watch.out.empty() && path == watch.out)) {
-        walk.disable_recursion_pending();
-        continue;
-      }
-      mixEntry(path);
-    }
-  }
-  return hash;
-}
-
-// Serves `site` on 127.0.0.1:`port` (0 = an OS-chosen port) until SIGINT or
-// SIGTERM. Prints the bound port once listening, in the same "<program>:
-// ... ready on <port>" shape ck-git-hostingd and ck-pagesd already use. With
-// `rebuild`, it fingerprints `watch` between requests -- as often as the scan
-// itself allows, from ten times a second for a small tree to every two
-// seconds for a huge one -- and once a change has held still for one scan,
-// calls `rebuild` (which answers its error, or "") and tells the open pages
-// what changed.
-int runServe(const fs::path& site, unsigned short port, const std::function<std::string()>& rebuild, const WatchSet& watch) {
-  [[maybe_unused]] net::Runtime network;
-  const net::Socket listener = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listener == net::invalid) throw std::runtime_error("could not create the listening socket");
-  net::reuse(listener);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // loopback only: a local preview, never LAN-exposed
-  address.sin_port = htons(port);
-  if (::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-      ::listen(listener, 16) != 0) {
-    const int bind_errno = net::error();
-    net::close(listener);
-    throw std::runtime_error("could not bind 127.0.0.1:" + std::to_string(port) + ": " + std::to_string(bind_errno));
-  }
-
+void onStop(int signal) {
 #ifdef _WIN32
-  std::signal(SIGTERM, onServeStop);
-  std::signal(SIGINT, onServeStop);
-  if (!SetConsoleCtrlHandler(onServeConsoleStop, TRUE)) {
-    net::close(listener);
-    throw std::runtime_error("could not install preview shutdown handler");
-  }
+  g_stop_signal = signal;
+#else
+  g_stop_signal = static_cast<std::sig_atomic_t>(signal);
+#endif
+}
+
+void watchForStop() {
+#ifdef _WIN32
+  std::signal(SIGTERM, onStop);
+  if (!SetConsoleCtrlHandler(onConsoleStop, TRUE)) throw std::runtime_error("could not install the shutdown handler");
 #else
   struct sigaction action {};
-  action.sa_handler = onServeStop;
-  ::sigaction(SIGTERM, &action, nullptr);
-  ::sigaction(SIGINT, &action, nullptr);
-  // A page that goes away mid-write must not end the server.
-  std::signal(SIGPIPE, SIG_IGN);
-
+  action.sa_handler = onStop;
+  action.sa_flags = SA_RESETHAND;
+  for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+    struct sigaction before {};
+    // One that is ignored (nohup) stays ignored.
+    if (::sigaction(signal, nullptr, &before) == 0 && before.sa_handler != SIG_IGN) ::sigaction(signal, &action, nullptr);
+  }
 #endif
-
-  unsigned short bound_port = port;
-  sockaddr_in bound{};
-  net::Length bound_size = sizeof(bound);
-  if (::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &bound_size) == 0 && bound_size == sizeof(bound)) {
-    bound_port = ntohs(bound.sin_port);
-  }
-  using Clock = std::chrono::steady_clock;
-  std::optional<LiveState> live;
-  if (rebuild) {
-    live.emplace();
-    live->session = std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + "-" +
-                    std::to_string(static_cast<long long>(
-#ifdef _WIN32
-                    ::_getpid()
-#else
-                    ::getpid()
-#endif
-));
-    live->files = snapshotSite(site);
-  }
-  std::cout << "ckdocs: serve ready on " << bound_port << "\n" << std::flush;
-  constexpr auto kHeartbeat = std::chrono::seconds(15);
-  auto scan_interval = std::chrono::milliseconds(100);
-  const auto scan = [&]() {
-    const auto started = Clock::now();
-    const auto value = fingerprint(watch);
-    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
-    scan_interval = std::clamp(spent * 10, std::chrono::milliseconds(100), std::chrono::milliseconds(2000));
-    return value;
-  };
-  std::uint64_t built = rebuild ? scan() : 0;
-  // A changed fingerprint waiting to settle. Not a std::optional: GCC 12 takes
-  // comparing one here for a read of an uninitialized value (-Wmaybe-uninitialized).
-  bool settling = false;
-  std::uint64_t pending = 0;
-  auto next_scan = Clock::now() + scan_interval;
-  auto next_heartbeat = Clock::now() + kHeartbeat;
-  while (g_serve_stop == 0) {
-    std::vector<net::Poll> waiting{{listener, POLLIN, 0}};
-    if (live) {
-      for (const net::Socket client : live->clients) waiting.push_back({client, POLLIN, 0});
-    }
-    const int ready = net::poll(waiting.data(), waiting.size(), rebuild ? 50 : 200);
-    if (ready < 0 && !net::interrupted()) break;
-    if (ready > 0 && live) {
-      // A live page sends nothing; readable means it went away.
-      std::vector<net::Socket> kept;
-      for (std::size_t index = 1; index < waiting.size(); ++index) {
-        const net::Socket client = waiting[index].fd;
-        if ((waiting[index].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-          char ignored[256];
-          const auto received = net::read(client, ignored, sizeof(ignored));
-          if (received <= 0) {
-            net::close(client);
-            continue;
-          }
-        }
-        kept.push_back(client);
-      }
-      live->clients = std::move(kept);
-    }
-    if (ready > 0 && (waiting[0].revents & POLLIN) != 0) {
-      const net::Socket client = ::accept(listener, nullptr, nullptr);
-      if (client != net::invalid) {
-        net::timeout(client, 10);
-        bool kept = false;
-        try {
-          kept = handleServeConnection(client, site, live ? &*live : nullptr);
-        } catch (const std::exception&) {
-        }
-        if (!kept) net::close(client);
-      }
-    }
-    if (!rebuild) continue;
-    const auto now = Clock::now();
-    if (live && now >= next_heartbeat) {
-      next_heartbeat = now + kHeartbeat;
-      std::vector<net::Socket> kept;
-      for (const net::Socket client : live->clients) {
-        if (writeServeAll(client, ": ping\n\n")) kept.push_back(client);
-        else net::close(client);
-      }
-      live->clients = std::move(kept);
-    }
-    if (now < next_scan) continue;
-    const std::uint64_t value = scan();
-    next_scan = Clock::now() + scan_interval;
-    if (value == built) {
-      settling = false;
-    } else if (!settling || pending != value) {
-      settling = true;  // wait one more scan: an editor may still be writing
-      pending = value;
-    } else {
-      settling = false;
-      built = value;
-      const std::string failure = rebuild();
-      if (!failure.empty()) {
-        live->failure = failure;
-        broadcast(*live, "failure", "{\"message\":" + jsonString(failure) + "}");
-        continue;
-      }
-      live->failure.clear();
-      auto files = snapshotSite(site);
-      std::vector<std::string> changed;
-      for (const auto& [path, hash] : files) {
-        const auto before = live->files.find(path);
-        if (before == live->files.end() || before->second != hash) changed.push_back(path);
-      }
-      for (const auto& [path, hash] : live->files) {
-        if (files.count(path) == 0) changed.push_back(path);
-      }
-      live->files = std::move(files);
-      ++live->build;
-      std::string list;
-      if (changed.size() > kMaximumListedChanges) {
-        list = "\"all\"";
-      } else {
-        list = "[";
-        for (std::size_t index = 0; index < changed.size(); ++index) list += (index ? "," : "") + jsonString(changed[index]);
-        list += "]";
-      }
-      broadcast(*live, "reload", "{\"build\":" + std::to_string(live->build) + ",\"changed\":" + list + "}");
-    }
-  }
-  if (live) {
-    for (const net::Socket client : live->clients) net::close(client);
-  }
-  net::close(listener);
-  return kOk;
 }
+
+bool stopped() { return g_stop_signal != 0; }
 
 int run(const std::string& command_name, int argc, char** argv) {
   const Command command = command_name == "build"   ? Command::kBuild
@@ -808,11 +362,13 @@ int run(const std::string& command_name, int argc, char** argv) {
     if (error) { std::cerr << "ckdocs: cannot resolve '" << directory.string() << "'\n"; return kFailed; }
   }
 
+  watchForStop();
   const bool strict = options.strict || command == Command::kCheck;  // check always implies --strict
   std::optional<ScopedTempDirectory> scratch;
   fs::path target;
   ckgit::DocsBuildOptions build_options;
   build_options.mermaid_renderer = ckgit::renderMermaid;
+  build_options.should_continue = [] { return !stopped(); };
   // serve rebuilds the same site again and again; diagrams it has drawn
   // once are reused until their source changes.
   ckgit::DocsDiagramCache diagram_cache;
@@ -832,14 +388,19 @@ int run(const std::string& command_name, int argc, char** argv) {
     // every change, and a second run must be able to replace it as well.
     build_options.clean = options.clean || command == Command::kServe;
   }
-  if (command == Command::kServe) build_options.clean = true;  // rebuilds replace the served site
+  if (command == Command::kServe) {
+    build_options.clean = true;  // rebuilds replace the served site
+    build_options.served_under = "/";
+  }
 
   // One complete build: configuration, model, site, report. Throws on
   // anything that must stop a build; returns the exit status otherwise and
   // records what a rebuild must watch.
-  WatchSet watch;
-  watch.out = target;
+  ckdocs::WatchSet watch;
   const auto buildOnce = [&](bool rebuilding) -> int {
+    // What a killed build left goes before the tree is read: outside Git its
+    // pages would pass for sources.
+    ckgit::settleDocsOutput(target);
     const fs::path config_path = options.config ? fs::absolute(*options.config) : root / "ckdocs.yml";
     ckgit::DocsConfig config =
         options.config ? ckgit::parseDocsConfig(readWholeFile(*options.config)) : ckgit::readDocsConfig(root);
@@ -861,6 +422,10 @@ int run(const std::string& command_name, int argc, char** argv) {
     std::optional<ckgit::DocsPortalModel> portal;
     watch.files = {config_path};
     watch.trees.clear();
+    // `git add` makes a file publishable without touching it.
+    const auto watchIndex = [&](const ckgit::DocsTree& files) {
+      for (const auto& file : files.watchedFiles()) watch.files.push_back(file);
+    };
     if (several) {
       ckgit::DocsPortalOptions portal_options;
       portal_options.ref_trees = ref_trees;
@@ -868,8 +433,10 @@ int run(const std::string& command_name, int argc, char** argv) {
       portal = ckgit::loadDocsPortal(root, config, portal_options, &problems);
       watch.trees.push_back(root);  // every site's tree and configuration lives below it
       for (const auto& [ref, directory] : ref_trees) watch.trees.push_back(directory);
+      watchIndex(*portal->files);
     } else {
       model = ckgit::loadDocsSite(root, config, &problems);
+      watchIndex(*model->files);
       watch.trees.push_back(model->source.empty() ? root : root / model->source);
       for (const auto& locale : config.locales) {
         if (!locale.source.empty()) watch.trees.push_back(root / locale.source);
@@ -877,12 +444,6 @@ int run(const std::string& command_name, int argc, char** argv) {
       for (const auto& page : model->pages) watch.files.push_back(root / page.source);
       for (const auto& translation : model->translations) {
         for (const auto& page : translation.pages) watch.files.push_back(root / page.source);
-      }
-      if (!config.logo.empty()) watch.files.push_back(root / config.logo);
-      if (!config.favicon.empty()) watch.files.push_back(root / config.favicon);
-      if (!config.stylesheet.empty()) watch.files.push_back(root / config.stylesheet);
-      for (const auto& link : config.selector.links) {
-        if (!link.icon.empty()) watch.files.push_back(root / link.icon);
       }
     }
 
@@ -892,8 +453,8 @@ int run(const std::string& command_name, int argc, char** argv) {
       ckgit::buildDocsPortal(*portal, target, build_options, &report);
     } else {
       ckgit::buildDocsSite(*model, target, build_options, &report);
-      for (const auto& input : report.inputs) watch.files.push_back(root / input);
     }
+    for (const auto& input : report.inputs) watch.files.push_back(input);
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     // Extracted ref trees are only read while building; serve must not keep them.
@@ -909,6 +470,7 @@ int run(const std::string& command_name, int argc, char** argv) {
       return kFailed;
     }
     if (!options.quiet) {
+      for (const auto& note : report.notes) std::cout << "note: " << note << "\n";
       for (const auto& problem : problems) std::cout << "warning: " << problem << "\n";
       const std::string in_sites = sites > 0 ? " in " + std::to_string(sites) + " site(s)" : std::string();
       if (command == Command::kCheck) {
@@ -920,6 +482,13 @@ int run(const std::string& command_name, int argc, char** argv) {
         std::cout << report.bytes_written << " byte(s) to " << target.string();
         if (rebuilding) std::cout << " in " << elapsed << " ms";
         std::cout << ".\n";
+        if (!report.kept.empty() && !rebuilding) {
+          constexpr std::size_t kNamed = 8;
+          std::cout << "Kept what ckdocs did not write there: ";
+          for (std::size_t at = 0; at < report.kept.size() && at < kNamed; ++at) std::cout << (at ? ", " : "") << report.kept[at];
+          if (report.kept.size() > kNamed) std::cout << " and " << report.kept.size() - kNamed << " more";
+          std::cout << ".\n";
+        }
       }
       std::cout << std::flush;
     }
@@ -946,7 +515,8 @@ int run(const std::string& command_name, int argc, char** argv) {
       }
     };
   }
-  return runServe(target, options.port.value_or(kDefaultServePort), rebuild, watch);
+  ckdocs::serve(target, options.port.value_or(kDefaultServePort), rebuild, watch, stopped);
+  return kOk;
 }
 
 }  // namespace
@@ -976,6 +546,10 @@ int ckdocsMain(int argc, char* argv[]) {
   try {
     return run(command, argc, argv);
   } catch (const std::exception& error) {
+    if (stopped()) {
+      std::cerr << "ckdocs: stopped; the output is as it was before\n";
+      return 128 + static_cast<int>(g_stop_signal);
+    }
     // Library errors carry the "ckdocs: " prefix already.
     const std::string_view text = error.what();
     std::cerr << (text.starts_with("ckdocs: ") ? "" : "ckdocs: ") << text << "\n";

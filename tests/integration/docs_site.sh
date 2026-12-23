@@ -81,6 +81,13 @@ if ! "$CKDOCS" build --root "$repo_root" --out "$site" --strict >"$test_root/bui
 fi
 
 # A publishing host override must change both indexes without editing config.
+# A page of the diagram gallery shows the source of the diagram it draws.
+for page in "$repo_root"/docs/ckdocs/diagrams/*.md; do
+  awk '/^```mermaid$/ { block += 1; inside = 1; next } /^```$/ { inside = 0 } inside { text[block] = text[block] $0 "\n" }
+       END { exit !(block == 2 && text[1] != "" && text[1] == text[2]) }' "$page" ||
+    { echo "$page does not draw the source it shows" >&2; exit 1; }
+done
+
 "$CKDOCS" build --root "$repo_root" --site-url https://publish.example.test/project --out "$test_root/host-site" --strict >"$test_root/host-build.log" 2>&1
 grep -qF '(https://publish.example.test/project/hosting/index.html.md)' "$test_root/host-site/llms.txt" ||
   { echo "--site-url did not override llms.txt URLs" >&2; exit 1; }
@@ -131,12 +138,17 @@ grep -qF '<img src="images/ckdocs.svg" alt="">' "$site/ckdocs/index.html" ||
 grep -qF 'href="../../ckdocs/configuration.html' "$site/hosting/operations/07-docs-sites.html" ||
   { echo "a link from one site's page into the other site did not resolve" >&2; exit 1; }
 
+grep -qF 'href="/ck-git-hosting/ckdocs/index.html"' "$site/404.html" ||
+  { echo "the page for a missing address does not lead to the sites" >&2; exit 1; }
+
 # Restricted to *.html: the site legitimately carries copied non-HTML
 # assets (this guide links to this very script, which is why it is one),
 # and this check must not flag literal shell text in a copied source file.
-if find "$site" -name '*.html' -exec grep -l 'href="/[^/]\|src="/[^/]' {} + >/dev/null 2>&1; then
+# The page for a missing address is read at any depth, so its links, and only
+# its, begin at the server's root.
+if find "$site" -name '*.html' ! -path "$site/404.html" -exec grep -l 'href="/[^/]\|src="/[^/]' {} + >/dev/null 2>&1; then
   echo "an absolute href or src leaked into the built site:" >&2
-  find "$site" -name '*.html' -exec grep -n 'href="/[^/]\|src="/[^/]' {} + >&2
+  find "$site" -name '*.html' ! -path "$site/404.html" -exec grep -n 'href="/[^/]\|src="/[^/]' {} + >&2
   exit 1
 fi
 
@@ -159,6 +171,7 @@ while IFS= read -r page; do
       http://*|https://*|mailto:*|'#'*) continue ;;
     esac
     target=${target%%#*}
+    [ "$page_rel" != 404.html ] || target=${target#/ck-git-hosting/}
     [ -n "$target" ] || continue
     target_dir=$(dirname "$target")
     target_base=$(basename "$target")

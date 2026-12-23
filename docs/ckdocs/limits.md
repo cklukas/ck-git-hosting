@@ -18,10 +18,12 @@ read at all is covered under [Security](security.md).
 | Rendered page | 4 MiB of HTML | The build stops, naming the page. |
 | Navigation depth | 4 levels (tab, two levels of group, pages) | A configuration error; derived navigation folds deeper directories into their parent. |
 | Navigation entries | 4,096 | A configuration error. |
+| Entries a page's menus show in full | 256 | The menus show [the part that leads on from the page](pages.md#how-pages-are-found-named-and-ordered). |
 | Sites in a portal | 8 | A configuration error. |
 | Translations | 16 | A configuration error. |
 | Header links | 8 | A configuration error. |
-| `exclude` patterns | 64 | A configuration error. |
+| `redirects` | 4,096; `redirect_from` of one page: 32 | A configuration error; further `redirect_from` entries are ignored with a warning. |
+| `exclude` patterns, `publish` patterns | 64 each | A configuration error. |
 | Whole output | 8 GiB, 100,000 files, 1 GiB per file | The build stops (the bounds of ck-git Pages). |
 
 ## Configuration and front matter
@@ -71,15 +73,20 @@ A diagram over a bound stays as its Mermaid source, with a warning.
 
 ## Search
 
-| Bound | Value | When reached |
-|---|---|---|
-| `search-index.json` | 2 MiB | The last pages are left out of the index, with a warning. |
-| Excerpt per section | 200 bytes | Cut at a character boundary. |
+The index has no limit of its own: it holds every word of every page, and its
+text, in parts of about 32 KiB that are loaded when a query needs them.
+
+| Bound | Value |
+|---|---|
+| Length of an indexed word | 48 characters; a longer one is found by its first 48 |
+| Words of a query | The first 12 |
+| Results shown at once | 20 pages, with up to 3 places each |
 
 ## The preview server
 
 | Bound | Value |
 |---|---|
-| Request headers | 16 KiB |
+| Request headers | 16 KiB, within 10 seconds |
+| Connections at once | 256; a new one then takes the place of the oldest unfinished one |
 | Open pages receiving live updates | 64 |
 | Files listed as changed after a rebuild | 512 (beyond that, every open page refreshes its content) |

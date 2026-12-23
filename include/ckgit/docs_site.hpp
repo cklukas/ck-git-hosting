@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "ckgit/docs_files.hpp"
 #include "ckgit/docs_i18n.hpp"
 
 namespace ckgit {
@@ -28,6 +29,7 @@ inline constexpr std::size_t kMaximumDocsNavDepth = 4;     // tab = 1, groups be
 inline constexpr std::size_t kMaximumDocsNavEntries = 4096;
 inline constexpr std::size_t kMaximumDocsLinks = 8;
 inline constexpr std::size_t kMaximumDocsExcludes = 64;
+inline constexpr std::size_t kMaximumDocsPublished = 64;
 inline constexpr std::size_t kMaximumDocsForeignFrontMatterKeys = 32;
 inline constexpr std::size_t kMaximumDocsConfigBytes = 64 * 1024;
 inline constexpr std::size_t kMaximumDocsTitleBytes = 128;
@@ -41,6 +43,12 @@ inline constexpr std::size_t kMaximumDocsLocales = 16;
 inline constexpr std::size_t kMaximumDocsPageTags = 32;      // tags (and keywords) on one page
 inline constexpr std::size_t kMaximumDocsTagBytes = 64;
 inline constexpr std::size_t kMaximumDocsHeroActions = 8;   // buttons in a landing page's hero
+inline constexpr std::size_t kMaximumDocsRedirects = 4096;   // of a site, in ckdocs.yml
+inline constexpr std::size_t kMaximumDocsPageRedirects = 32;  // redirect_from of one page
+// A page's menus list every page of the site up to this many entries. Beyond
+// it they are cut down to what leads on from the page, or else the menus of a
+// site of n pages would hold n * n links.
+inline constexpr std::size_t kDocsFullMenuEntries = 256;
 inline constexpr std::size_t kMaximumDocsFeatures = 16;      // cards on a landing page
 
 struct DocsLink {
@@ -61,8 +69,9 @@ struct DocsSelectorConfig {
 };
 
 // One `nav:` entry as configured: a page (`page` set; `title` optional and
-// otherwise the page's own), a group (`title` and `pages`), or a group with a
-// page of its own (`page` and `pages`; `title` optional). The file form:
+// otherwise the page's own), a group (`title` and `pages`), a group with a
+// page of its own (`page` and `pages`; `title` optional), or a link out of the
+// site (`title` and `url`). The file form:
 //
 //   nav:
 //     - page: README.md                       # a tab showing one page
@@ -71,11 +80,14 @@ struct DocsSelectorConfig {
 //         - docs/operations/01-installation.md
 //         - title: Continuous delivery
 //           pages: [docs/operations/04-ci-cd.md]
+//     - title: Forum
+//       url: https://forum.example.org/
 //
 // (`- Title: path` is not used because the YAML subset keeps keys plain.)
 struct DocsNavEntry {
   std::string title;
   std::string page;
+  std::string url;
   std::vector<DocsNavEntry> pages;
 };
 
@@ -129,6 +141,19 @@ struct DocsLocaleEntry {
   std::vector<std::pair<std::string, std::string>> ui;
 };
 
+// One `redirects:` entry: an address the site had before, and what stands
+// there now.
+//
+//   redirects:
+//     - from: guide/setup.html        # or guide/setup.md, or guide/old/
+//       to: docs/install.md#linux     # a page of the site, or an http(s) URL
+struct DocsRedirectEntry {
+  std::string from;  // the output path, site-relative
+  std::string to;    // a page's root-relative source, or a URL
+  std::string fragment;
+  std::size_t line = 0;
+};
+
 // `ckdocs.yml` at the repository root. Every path is repository-relative
 // and must be a safe relative path (no leading `/`, no `.`/`..` component,
 // no backslash). Unknown keys are rejected: this file is ours.
@@ -146,10 +171,20 @@ struct DocsConfig {
   std::vector<DocsLink> links;  // header links
   DocsSelectorConfig selector; // portal site-selector appearance and external links
   std::string stylesheet;       // an extra stylesheet, copied as-is
+  std::string image;            // the picture link previews show, copied into the site
+  // Where a page's source can be edited, with `{path}` for its path in the
+  // repository; empty = no link.
+  std::string edit_url;
+  bool last_changed = false;  // show when Git last saw a page's source change
   std::string source;           // the page tree; empty = `docs/` when present, else the root
   std::string home;             // the home page; empty = the source's README.md/index.md, else README.md at the root
-  std::vector<std::string> exclude;  // path prefixes or trailing-`*` patterns, root- or source-relative
+  std::vector<std::string> exclude;  // patterns (docsPatternMatches), root- or source-relative
+  // Patterns, root-relative, of files that belong on the site although they
+  // are hidden or Git does not track them (DocsTree); they are copied whether
+  // or not a page links them.
+  std::vector<std::string> publish;
   std::vector<DocsNavEntry> nav;     // empty = derived from the tree
+  std::vector<DocsRedirectEntry> redirects;
   bool search = false;
   bool llms = true;  // llms.txt, Markdown versions, discovery and footer links; portal-wide
   // front_matter.foreign_keys: page front matter keys that belong to other
@@ -158,7 +193,7 @@ struct DocsConfig {
   std::vector<std::string> foreign_front_matter_keys;
   // `sites:` makes this a portal config: one build holding several sites
   // and a generated welcome page. Then only `site`, `home` (the welcome
-  // page's Markdown intro) and `ui` may sit beside it; source, nav, search,
+  // page's Markdown intro), `publish` and `ui` may sit beside it; source, nav, search,
   // exclude, front_matter, toc, markdown and i18n belong to each site's own
   // config.
   std::vector<DocsSiteEntry> sites;
@@ -221,14 +256,25 @@ struct DocsPage {
   std::string source;  // repository-relative, `/` separators
   std::string output;  // site-relative output path, e.g. "operations/01-installation.html"
   std::string title;
+  bool title_given = false;  // by front matter: the page shows it when its text has no title of its own
   std::string description;
   std::string author;  // front matter `author`, shown in the byline
   std::string date;    // front matter `date`, a validated YYYY-MM-DD calendar date
   std::optional<int> nav_order;  // front matter `nav_order` (or `sidebar_position`)
   bool nav_exclude = false;
+  // front matter `unlisted: true`: published, and reached by whoever knows its
+  // address, but named by nothing a search engine or a reader looks through
+  // (sitemap.xml, llms.txt, tag pages, search), and marked noindex.
+  bool unlisted = false;
   bool home = false;
   std::string nav_title;  // front matter `sidebar_label`: the page's title in navigation
   std::string slug;       // front matter `slug`, as written; `output` already follows it
+  // Front matter `redirect_from`: addresses the page had before, as written.
+  std::vector<std::string> redirect_from;
+  // The page a web server shows for an address without one (404.md): it is
+  // read under any address, so its links begin at the server's root.
+  bool not_found = false;
+  std::string last_changed;  // YYYY-MM-DD, with site.last_changed and where Git knows
   std::vector<std::string> tags;
   std::vector<std::string> keywords;
   std::string layout = "doc";  // `doc`, `page` (no sidebar, outline or pager) or `home` (the landing page)
@@ -247,8 +293,9 @@ struct DocsPage {
   // Where the page sits in its language's page tree (its source relative to
   // that tree; "" for the home page), shared by a page and its translations.
   std::string counterpart;
-  // The same page's path in the other language's tree, so a link written in
-  // either finds it (a translation links to the default page and back).
+  // The same page's path in the other tree -- for a translation the default
+  // language's, for a fallback the translation's -- so that a link reaches it
+  // from a page whose own tree is that other one.
   std::string alias;
   // A default-language page standing in for a translation that does not exist yet.
   bool fallback = false;
@@ -261,11 +308,23 @@ struct DocsPage {
 struct DocsNavItem {
   std::string title;
   std::optional<std::size_t> page;  // index into DocsSiteModel::pages; a group may have one (configured, or its README)
+  std::string url = {};             // a link out of the site, instead of a page
   std::vector<DocsNavItem> children;
+};
+
+// An address that leads on to another: to a page of the site or to a URL.
+struct DocsRedirect {
+  std::string output;  // the old address as a site-relative output path
+  std::optional<std::size_t> page;
+  std::string url;
+  std::string fragment;
+  std::string named_by;  // the file that asks for it, for errors
+  std::size_t line = 0;
 };
 
 struct DocsSiteModel {
   std::filesystem::path root;
+  std::shared_ptr<const DocsTree> files;  // which of the root's files may be published
   std::string source;  // the effective page tree, root-relative; empty is the root itself
   std::string title;   // the site title: config, else the root directory's name
   DocsConfig config;
@@ -278,9 +337,12 @@ struct DocsSiteModel {
   // page limit, unreadable, not UTF-8, or a draft), each with the reason;
   // links to them are reported with it.
   std::map<std::string, std::string> skipped;
+  // What is worth knowing but no fault of the documentation.
+  std::vector<std::string> notes;
   std::string lang;            // the pages' language
   std::string language_label;  // its name in the language menu
   DocsUiText ui;               // the interface text in that language
+  std::vector<DocsRedirect> redirects;  // sorted by output
   // Each tag with the pages carrying it, in title order.
   std::map<std::string, std::vector<std::size_t>> tags;
   // The translations (i18n.locales), each a site of its own rendered under
@@ -288,9 +350,9 @@ struct DocsSiteModel {
   std::vector<DocsSiteModel> translations;
 };
 
-// Enumerates pages (`git ls-files` inside a Git work tree, so nothing
+// Enumerates pages (the files Git tracks inside a work tree, so nothing
 // untracked is ever published; a directory walk that skips symlinks and
-// dot-names otherwise), reads each page's front matter and first heading,
+// dot-names otherwise: DocsTree, opened for `root` unless given), reads each page's front matter and first heading,
 // derives output paths and the navigation, and checks the bounds; then does
 // the same for each translation in config.locales, adding a fallback page
 // for every page a translation lacks (unless its `fallback` is off). Throws
@@ -302,7 +364,7 @@ struct DocsSiteModel {
 // UTF-8 -- unless that page is the home page, which stops the build) to
 // `warnings`. A nav entry naming a left-out page is dropped with it.
 DocsSiteModel loadDocsSite(const std::filesystem::path& root, const DocsConfig& config,
-                           std::vector<std::string>* warnings);
+                           std::vector<std::string>* warnings, std::shared_ptr<const DocsTree> files = nullptr);
 
 // "01-getting-started.md" -> "Getting started".
 std::string docsTitleFromFilename(std::string_view name);
@@ -310,7 +372,8 @@ std::string docsTitleFromFilename(std::string_view name);
 // ---- building ----------------------------------------------------------------
 
 // The file every site carries at its root, so a later build can tell an
-// output directory it wrote from one it must not touch.
+// output directory it wrote from one it must not touch, and the files it
+// wrote there from everybody else's (docs_output.hpp).
 inline constexpr std::string_view kDocsSiteMarker = ".ckdocs";
 inline constexpr std::string_view kDocsSiteIndexPage = "site-index.html";
 // Generated at the output root for crawlers and AI tools: a sitemap of every
@@ -322,16 +385,11 @@ inline constexpr std::string_view kDocsSiteIndexPage = "site-index.html";
 inline constexpr std::string_view kDocsSitemapFile = "sitemap.xml";
 inline constexpr std::string_view kDocsLlmsFile = "llms.txt";
 
-// Opt-in search (`search: true` in ckdocs.yml): a generated index, read by a
-// small inline script the theme embeds. `kMaximumDocsSearchIndexBytes` bounds
-// the whole file; a site whose full index would exceed it keeps entries for
-// as many pages as fit (dropped from the end) rather than failing the build,
-// reported as a build warning. `kMaximumDocsSearchExcerptChars` bounds each
-// section's plain-text excerpt (bytes, cut at a UTF-8 boundary, not a strict
-// codepoint count).
-inline constexpr std::string_view kDocsSearchIndexPage = "search-index.json";
-inline constexpr std::size_t kMaximumDocsSearchIndexBytes = 2 * 1024 * 1024;
-inline constexpr std::size_t kMaximumDocsSearchExcerptChars = 200;
+// Everything ckdocs generates besides pages lies in a directory of its own
+// whose name begins with this: `_ckdocs-mermaid/` holds the diagrams,
+// `_ckdocs-search/` the index of the opt-in search (docs_search.hpp). No page
+// or asset may be written there.
+inline constexpr std::string_view kDocsReservedPrefix = "_ckdocs-";
 
 struct DocsDiagram {
   std::string light_svg;
@@ -353,10 +411,20 @@ struct DocsDiagramCache {
   std::map<std::string, DocsDiagram> diagrams;
 };
 
+// The page a web server shows for an address without one, written with
+// site.url; a page 404.md of the page tree takes its place.
+inline constexpr std::string_view kDocsNotFoundPage = "404.html";
+
 struct DocsBuildOptions {
   bool clean = false;  // replace an existing output directory that carries the marker
+  // The path the site's root is served under ("/docs/"), where that is not
+  // what site.url says: a preview.
+  std::string served_under{};
   DocsDiagramRenderer mermaid_renderer{};
   DocsDiagramCache* diagram_cache = nullptr;
+  // Asked between two files; false ends the build with an exception, and the
+  // output stays as it was.
+  std::function<bool()> should_continue{};
 };
 
 struct DocsBuildReport {
@@ -365,17 +433,23 @@ struct DocsBuildReport {
   std::size_t diagrams_rendered = 0;
   std::size_t assets_generated = 0;
   std::size_t bytes_written = 0;
-  std::size_t redirects_written = 0;        // a portal's redirect_from_root pages
+  std::size_t redirects_written = 0;        // moved pages, and a portal's redirect_from_root pages
   // "<page>:<line>: link target '<target>' <reason>", one entry for every
   // link of a page to the same target with the same reason; repeats add
   // " (<n> links; also line(s) ...)".
   std::vector<std::string> broken_links;
-  // "<page>: '<href>' names no heading on <target page>", repeats once with " (<n> links)"
+  // "<page>:<line>: '#<fragment>' names no heading on <target page>", grouped
+  // like broken_links.
   std::vector<std::string> broken_anchors;
-  std::vector<std::string> warnings;        // other build-time findings, e.g. a truncated search index
-  // Files the pages read besides themselves (`<<<` snippets and
-  // `<!--@include:-->` parts), repository-relative, for a watcher.
-  std::vector<std::string> inputs;
+  std::vector<std::string> warnings;        // other build-time findings, e.g. a formula that does not parse
+  // What is worth knowing but no fault of the documentation, such as a clone
+  // without the history site.last_changed asks for. Not a reason to fail.
+  std::vector<std::string> notes;
+  // Every file the build read besides the pages (assets, snippets, included
+  // parts, the welcome page's intro), for a watcher.
+  std::vector<std::filesystem::path> inputs;
+  // What `out` holds besides the site and was left as it is (`.git/`, CNAME).
+  std::vector<std::string> kept;
 };
 
 // Renders every page of the model into `out`: the site's HTML (each page
@@ -388,9 +462,9 @@ struct DocsBuildReport {
 // source). Relative links between pages become relative links between their
 // output files, so the site works from `file://` as well as under any URL
 // prefix. Everything is written to a fresh sibling temporary directory and
-// swapped into place at the end: `out` may be absent, empty, or a site with
-// the marker when `clean` is set; anything else is refused and left alone,
-// and no failure ever leaves a partial `out`. Throws std::runtime_error
+// put into place at the end (docs_output.hpp): `out` may be absent, empty, or
+// a site with the marker when `clean` is set, whose files -- and no others --
+// are replaced; anything else is refused and left alone. Throws std::runtime_error
 // ("ckdocs: …") on failure; broken links and anchors are reported, not fatal.
 void buildDocsSite(const DocsSiteModel& model, const std::filesystem::path& out, const DocsBuildOptions& options,
                    DocsBuildReport* report);
@@ -404,6 +478,7 @@ struct DocsPortalSite {
 
 struct DocsPortalModel {
   std::filesystem::path root;  // the work tree root: the portal's logo, stylesheet and intro live here
+  std::shared_ptr<const DocsTree> files;  // which of its files may be published
   DocsConfig config;           // the portal config itself
   std::vector<DocsPortalSite> sites;
   // The private directory ref trees were extracted into, if any; removed when

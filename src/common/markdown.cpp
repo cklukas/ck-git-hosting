@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <functional>
 #include <cctype>
 #include <cstdint>
 #include <exception>
@@ -18,44 +17,24 @@
 #include <utility>
 #include <vector>
 
-#include "ckgit/emoji.hpp"
 #include "ckgit/highlight.hpp"
 #include "ckgit/math.hpp"
 #include "ckgit/http_router.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/yaml_subset.hpp"
+#include "markdown_internal.hpp"
 
 namespace ckgit {
 namespace {
 
-// Where one line of the text being rendered came from: its 1-based line in
-// the document and, for a line spliced in by `<!--@include:-->`, the include
-// it belongs to (an index into Renderer::include_directories_; 0 is the
-// document itself). An included line carries the line of its directive, so a
-// finding inside a part still points at a line of the page.
-struct SourceLine {
-  std::size_t line = 0;
-  std::size_t origin = 0;
-};
-
-using Lines = std::vector<std::string>;
-using LineNumbers = std::vector<SourceLine>;
+using namespace markdown;
 
 constexpr std::size_t kMaximumIncludeDepth = 4;     // an include inside an include inside ...
 constexpr std::size_t kMaximumIncludes = 256;       // includes of every kind in one document
 constexpr std::size_t kMaximumTabs = 16;            // tabs in one code group or tab set
 constexpr std::size_t kMaximumHighlightRanges = 64;  // `{1,3-5,…}` ranges on one code block
-
-std::string_view trim(std::string_view value) {
-  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
-  while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
-  return value;
-}
-
-std::string_view trimLeft(std::string_view value) {
-  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
-  return value;
-}
+constexpr std::size_t kMaximumInlineDepth = 24;      // elements inside one another in a paragraph
 
 void append(std::string& output, std::string_view value) {
   if (value.size() > kMaximumMarkdownOutputBytes - output.size()) {
@@ -85,40 +64,6 @@ std::string escaped(std::string_view value) {
   return output;
 }
 
-std::size_t indentation(std::string_view line) {
-  std::size_t columns = 0;
-  for (char byte : line) {
-    if (byte == ' ') ++columns;
-    else if (byte == '\t') columns += 4 - columns % 4;
-    else break;
-  }
-  return columns;
-}
-
-std::string removeIndent(std::string_view line, std::size_t columns) {
-  std::size_t removed = 0;
-  while (!line.empty() && removed < columns) {
-    if (line.front() == ' ') ++removed;
-    else if (line.front() == '\t') removed += 4 - removed % 4;
-    else break;
-    line.remove_prefix(1);
-  }
-  return std::string(removed > columns ? removed - columns : 0, ' ') + std::string(line);
-}
-
-bool punctuation(unsigned char byte) {
-  return byte >= 0x21 && byte <= 0x7e && std::ispunct(byte) != 0;
-}
-
-std::string unescape(std::string_view value) {
-  std::string result;
-  for (std::size_t index = 0; index < value.size(); ++index) {
-    if (value[index] == '\\' && index + 1 < value.size() && punctuation(value[index + 1])) ++index;
-    result += value[index];
-  }
-  return result;
-}
-
 std::optional<std::string> decodeUrl(std::string_view value) {
   auto hex = [](unsigned char byte) -> int {
     if (byte >= '0' && byte <= '9') return byte - '0';
@@ -141,43 +86,99 @@ std::optional<std::string> decodeUrl(std::string_view value) {
   return result;
 }
 
-// `directory` is where the text holding the link lives relative to the
-// document ("" for the document itself, else an included part's directory);
-// a relative target is taken from there.
-std::optional<std::string> linkTarget(std::string_view original, bool image, const LinkContext& context,
-                                      std::size_t line, std::string_view directory = {}) {
-  const auto value = unescape(trim(original));
-  if (value.empty() || std::any_of(value.begin(), value.end(), [](unsigned char byte) {
-        return byte < 0x20 || byte == 0x7f || byte == '\\';
-      })) return {};
+// `value` with every byte a URL cannot hold percent-encoded; the escapes and
+// separators it already has stay as they are.
+std::string encodeUrl(std::string_view value) {
+  std::string result;
+  for (const char byte : value) {
+    if (alphanumeric(static_cast<unsigned char>(byte)) || std::string_view("-_.~!*'();:@&=+$,/?#[]%").find(byte) != std::string_view::npos) {
+      result += byte;
+    } else {
+      result += encodePathSegment(std::string_view(&byte, 1));
+    }
+  }
+  return result;
+}
+
+// The schemes a link may have: those that lead to a page, a file, a message
+// or a call. Everything else is refused, above all what a browser would run
+// (`javascript:`, `data:`) or hand to a program on the reader's computer.
+constexpr std::array<std::string_view, 11> kLinkSchemes{"http", "https", "mailto", "tel", "sms", "ftp", "ftps", "sftp", "irc", "ircs", "xmpp"};
+constexpr std::array<std::string_view, 2> kImageSchemes{"http", "https"};
+
+template <std::size_t Count>
+std::string joined(const std::array<std::string_view, Count>& names) {
+  std::string result;
+  for (std::size_t index = 0; index < Count; ++index) {
+    if (index > 0) result += index + 1 == Count ? " and " : ", ";
+    result += names[index];
+  }
+  return result;
+}
+
+// Where a link leads, or why it leads nowhere. Without either, the resolver
+// refused the target and has reported it.
+struct LinkTarget {
+  std::optional<std::string> url;
+  std::string problem;
+};
+
+LinkTarget refused(std::string problem) { return {std::nullopt, std::move(problem)}; }
+
+// `destination` is decoded: neither backslash escapes nor character
+// references hide a scheme from the checks here. `directory` is where the
+// text holding the link lives relative to the document ("" for the document
+// itself, else an included part's directory); a relative target is taken
+// from there.
+LinkTarget linkTarget(std::string_view destination, bool image, const LinkContext& context, std::size_t line,
+                      std::string_view directory = {}) {
+  const auto value = trim(destination);
+  if (value.empty()) return refused("is empty");
+  if (std::any_of(value.begin(), value.end(), [](unsigned char byte) { return byte < 0x20 || byte == 0x7f; })) {
+    return refused("holds a control character");
+  }
   const auto colon = value.find(':');
-  const auto first_separator = value.find_first_of("/#?");
-  if (colon != std::string::npos && (first_separator == std::string::npos || colon < first_separator)) {
-    auto scheme = value.substr(0, colon);
+  if (colon != std::string_view::npos && colon < value.find_first_of("/#?")) {
+    std::string scheme(value.substr(0, colon));
     std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char byte) {
       return static_cast<char>(std::tolower(byte));
     });
-    if (scheme == "http" || scheme == "https" || (!image && scheme == "mailto")) return value;
-    return {};
+    const bool allowed = image ? std::find(kImageSchemes.begin(), kImageSchemes.end(), scheme) != kImageSchemes.end()
+                               : std::find(kLinkSchemes.begin(), kLinkSchemes.end(), scheme) != kLinkSchemes.end();
+    if (allowed) return {encodeUrl(value), {}};
+    return refused("has a scheme that is not allowed (" + (image ? joined(kImageSchemes) : joined(kLinkSchemes)) +
+                   " are; a file name with a colon needs ./ before it)");
   }
-  if (value.starts_with("//") || value.find('?') != std::string::npos) return {};
+  if (value.find('\\') != std::string_view::npos) return refused("holds a backslash");
+  if (value.starts_with("//")) return refused("starts with //; write the scheme too, as in https://");
   const auto hash = value.find('#');
-  std::string fragment;
-  if (hash != std::string::npos) {
-    const auto decoded = decodeUrl(std::string_view(value).substr(hash + 1));
-    if (!decoded) return {};
-    fragment = "#" + encodePathSegment(*decoded);
+  std::string fragment, place;
+  if (hash != std::string_view::npos) {
+    const auto decoded = decodeUrl(value.substr(hash + 1));
+    if (!decoded) return refused("holds an invalid % escape");
+    place = *decoded;
+    fragment = "#" + encodePathSegment(place);
   }
-  if (hash == 0 && !image) return fragment;
-  auto decoded = decodeUrl(std::string_view(value).substr(0, hash));
-  if (!decoded || decoded->empty()) return {};
+  const auto reportPlace = [&](const std::string& url) {
+    if (!image && !place.empty() && context.fragment_reporter) context.fragment_reporter(url, place, line);
+  };
+  if (hash == 0 && !image) {
+    reportPlace({});
+    return {fragment, {}};
+  }
+  const auto path_and_query = value.substr(0, hash);
+  const auto question = path_and_query.find('?');
+  auto decoded = decodeUrl(path_and_query.substr(0, question));
+  if (!decoded) return refused("holds an invalid % escape");
+  if (decoded->empty()) return refused("names no file");
   if (!directory.empty() && decoded->front() != '/') *decoded = std::string(directory) + "/" + *decoded;
   if (context.resolver) {
     const auto resolved = context.resolver(*decoded, image, line);
     if (!resolved) return {};
-    return *resolved + fragment;
+    reportPlace(*resolved);
+    return {*resolved + (question == std::string_view::npos ? std::string() : encodeUrl(path_and_query.substr(question))) + fragment, {}};
   }
-  if (!isValidProjectName(context.project) || !isObjectId(context.commit_id)) return {};
+  if (!isValidProjectName(context.project) || !isObjectId(context.commit_id)) return refused("cannot be resolved here");
   std::string path = decoded->front() == '/' ? decoded->substr(1) :
       (context.directory.empty() ? "" : context.directory + "/") + *decoded;
   std::vector<std::string> components;
@@ -185,7 +186,7 @@ std::optional<std::string> linkTarget(std::string_view original, bool image, con
     const auto slash = path.find('/', start);
     const auto component = path.substr(start, slash == std::string::npos ? path.size() - start : slash - start);
     if (component == "..") {
-      if (components.empty()) return {};
+      if (components.empty()) return refused("leaves the repository");
       components.pop_back();
     } else if (!component.empty() && component != ".") components.push_back(component);
     if (slash == std::string::npos) break;
@@ -201,51 +202,10 @@ std::optional<std::string> linkTarget(std::string_view original, bool image, con
   const auto route = image ? "/raw/" : tree ? "/tree/" : "/blob/";
   const auto& ref = !image && !context.ref.empty() ? context.ref : context.commit_id;
   auto result = "/project/" + context.project + route + encodePathSegment(ref) + ":" + encodePathSegment(path);
-  if (parseHttpRoute(result).kind == RouteKind::kNotFound) return {};
-  return result + fragment;
-}
-
-struct ListMarker {
-  bool ordered = false;
-  std::size_t indent = 0;
-  std::size_t content_offset = 0;
-  std::size_t content_indent = 0;
-  std::string start;
-};
-
-std::optional<ListMarker> listMarker(std::string_view line) {
-  const auto indent = indentation(line);
-  if (indent > 3) return {};
-  std::size_t index = 0;
-  while (index < line.size() && line[index] == ' ') ++index;
-  const auto marker_start = index;
-  if (index >= line.size()) return {};
-  bool ordered = false;
-  std::string start;
-  if (line[index] == '-' || line[index] == '+' || line[index] == '*') ++index;
-  else {
-    while (index < line.size() && line[index] >= '0' && line[index] <= '9') ++index;
-    if (index == marker_start || index - marker_start > 9 || index == line.size() ||
-        (line[index] != '.' && line[index] != ')')) return {};
-    ordered = true;
-    start = line.substr(marker_start, index - marker_start);
-    ++index;
-  }
-  if (index < line.size() && line[index] != ' ' && line[index] != '\t') return {};
-  if (index < line.size()) ++index;
-  return ListMarker{ordered, indent, index, index, start};
-}
-
-bool thematic(std::string_view line) {
-  line = trim(line);
-  if (line.empty() || (line.front() != '-' && line.front() != '*' && line.front() != '_')) return false;
-  const char marker = line.front();
-  std::size_t count = 0;
-  for (char byte : line) {
-    if (byte == marker) ++count;
-    else if (byte != ' ' && byte != '\t') return false;
-  }
-  return count >= 3;
+  if (parseHttpRoute(result).kind == RouteKind::kNotFound) return refused("names no file");
+  // A query means nothing to a file of the repository (it is there for
+  // another host, as in `logo.png?raw=true`), so the route goes without it.
+  return {result + fragment, {}};
 }
 
 // What a fence's info string (or a `<<<` snippet's `{…}`) says about the
@@ -347,28 +307,6 @@ CodeInfo parseCodeInfo(std::string_view text) {
     }
   }
   return info;
-}
-
-struct Fence { char marker; std::size_t length; std::string info; };
-
-std::optional<Fence> fenceStart(std::string_view line) {
-  if (indentation(line) > 3) return {};
-  line = trim(line);
-  if (line.empty() || (line.front() != '`' && line.front() != '~')) return {};
-  std::size_t count = 0;
-  while (count < line.size() && line[count] == line.front()) ++count;
-  if (count < 3) return {};
-  auto info = trim(line.substr(count));
-  if (line.front() == '`' && info.find('`') != std::string_view::npos) return {};
-  return Fence{line.front(), count, std::string(info)};
-}
-
-// The line that closes `fence`: its marker, at least as long, and nothing else.
-bool fenceCloses(const Fence& fence, std::string_view line) {
-  const auto closing = trim(line);
-  std::size_t count = 0;
-  while (count < closing.size() && closing[count] == fence.marker) ++count;
-  return indentation(line) <= 3 && count >= fence.length && trim(closing.substr(count)).empty();
 }
 
 // ---- marked lines inside code ----------------------------------------------
@@ -580,97 +518,6 @@ std::string dedent(std::string_view content) {
   return result;
 }
 
-// ---- containers ----------------------------------------------------------------
-
-// A `:::` line: the opener of a container (with its kind and the rest of the
-// line) or, with an empty kind, a closer. `colons` is the marker's length.
-struct ContainerLine {
-  std::size_t colons = 0;
-  std::string kind;
-  std::string title;
-  bool open = false;  // `{open}` after a details title
-};
-
-constexpr std::array<std::string_view, 10> kContainerKinds{"info",    "note",   "tip",    "important",  "warning",
-                                                           "caution", "danger", "details", "code-group", "tabs"};
-
-std::optional<ContainerLine> containerLine(std::string_view line) {
-  if (indentation(line) > 3) return std::nullopt;
-  auto text = trim(line);
-  std::size_t colons = 0;
-  while (colons < text.size() && text[colons] == ':') ++colons;
-  if (colons < 3) return std::nullopt;
-  text = trim(text.substr(colons));
-  ContainerLine result;
-  result.colons = colons;
-  if (text.empty()) return result;
-  std::size_t end = 0;
-  while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '-')) ++end;
-  auto kind = std::string(text.substr(0, end));
-  std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char byte) { return static_cast<char>(std::tolower(byte)); });
-  if (std::find(kContainerKinds.begin(), kContainerKinds.end(), kind) == kContainerKinds.end()) return std::nullopt;
-  auto rest = text.substr(end);
-  if (!rest.empty() && rest.front() == '[') {
-    // Docusaurus spells the title right after the kind: `:::tip[Title]`.
-    const auto close = rest.rfind(']');
-    if (close == std::string_view::npos) return std::nullopt;
-    result.title = std::string(trim(rest.substr(1, close - 1)));
-    rest = rest.substr(close + 1);
-  } else if (!rest.empty() && rest.front() != ' ' && rest.front() != '\t') {
-    return std::nullopt;
-  }
-  rest = trim(rest);
-  if (rest.ends_with("{open}")) {
-    result.open = true;
-    rest = trim(rest.substr(0, rest.size() - 6));
-  }
-  if (result.title.empty()) result.title = std::string(rest);
-  result.kind = std::move(kind);
-  return result;
-}
-
-// `== Label` starting a tab inside `::: tabs`.
-std::optional<std::string_view> tabLabel(std::string_view line) {
-  if (indentation(line) > 3) return std::nullopt;
-  const auto text = trim(line);
-  if (!text.starts_with("== ") || trim(text.substr(3)).empty()) return std::nullopt;
-  return trim(text.substr(3));
-}
-
-// `[^label]: ` at the start of a footnote definition; the label as written.
-std::optional<std::string_view> footnoteDefinition(std::string_view line, std::size_t* content = nullptr) {
-  if (indentation(line) > 3) return std::nullopt;
-  const auto text = trimLeft(line);
-  if (!text.starts_with("[^")) return std::nullopt;
-  const auto close = text.find("]:");
-  if (close == std::string_view::npos || close <= 2) return std::nullopt;
-  const auto label = text.substr(2, close - 2);
-  if (label.size() > 64 || label.find_first_of(" \t[]") != std::string_view::npos) return std::nullopt;
-  if (content != nullptr) *content = (line.size() - text.size()) + close + 2;
-  return label;
-}
-
-std::string footnoteKey(std::string_view label) {
-  std::string key(label);
-  std::transform(key.begin(), key.end(), key.begin(), [](unsigned char byte) { return static_cast<char>(std::tolower(byte)); });
-  return key;
-}
-
-// `: ` opening a definition in a definition list; the definition's content offset.
-std::optional<std::size_t> definitionMarker(std::string_view line) {
-  if (indentation(line) > 3) return std::nullopt;
-  const auto text = trimLeft(line);
-  if (text.size() < 2 || text.front() != ':' || (text[1] != ' ' && text[1] != '\t') || trim(text.substr(1)).empty()) {
-    return std::nullopt;
-  }
-  return line.size() - text.size() + 2;
-}
-
-// `<<< path…`: a code snippet include.
-bool snippetLine(std::string_view line) {
-  return indentation(line) <= 3 && trimLeft(line).starts_with("<<< ") && trim(trimLeft(line).substr(4)).size() > 0;
-}
-
 // `<!--@include: target-->` alone on a line: the target as written.
 std::optional<std::string_view> markdownIncludeLine(std::string_view line) {
   if (indentation(line) > 3) return std::nullopt;
@@ -682,153 +529,6 @@ std::optional<std::string_view> markdownIncludeLine(std::string_view line) {
   if (text.empty()) return std::nullopt;
   return text;
 }
-
-std::size_t headingLevel(std::string_view line) {
-  if (indentation(line) > 3) return 0;
-  line = trim(line);
-  std::size_t count = 0;
-  while (count < line.size() && line[count] == '#') ++count;
-  return count >= 1 && count <= 6 && (count == line.size() || line[count] == ' ' || line[count] == '\t') ? count : 0;
-}
-
-std::vector<std::string> tableCells(std::string_view line) {
-  line = trim(line);
-  if (!line.empty() && line.front() == '|') line.remove_prefix(1);
-  if (!line.empty() && line.back() == '|' && (line.size() == 1 || line[line.size() - 2] != '\\')) line.remove_suffix(1);
-  std::vector<std::string> cells;
-  std::string cell;
-  std::size_t code_run = 0;
-  for (std::size_t index = 0; index < line.size(); ++index) {
-    if (line[index] == '\\' && index + 1 < line.size()) {
-      cell += line[index++];
-      cell += line[index];
-    } else if (line[index] == '`') {
-      std::size_t count = 1;
-      while (index + count < line.size() && line[index + count] == '`') ++count;
-      if (code_run == 0) code_run = count;
-      else if (code_run == count) code_run = 0;
-      cell.append(count, '`');
-      index += count - 1;
-    } else if (line[index] == '|' && code_run == 0) {
-      cells.emplace_back(trim(cell));
-      cell.clear();
-    } else cell += line[index];
-  }
-  cells.emplace_back(trim(cell));
-  return cells;
-}
-
-std::optional<std::vector<std::string>> tableAlignment(std::string_view line) {
-  if (line.find('|') == std::string_view::npos) return {};
-  const auto cells = tableCells(line);
-  if (cells.size() > 128) return {};
-  std::vector<std::string> alignment;
-  for (auto cell : cells) {
-    const bool left = !cell.empty() && cell.front() == ':';
-    const bool right = !cell.empty() && cell.back() == ':';
-    if (left) cell.erase(0, 1);
-    if (right && !cell.empty()) cell.pop_back();
-    if (cell.empty() || !std::all_of(cell.begin(), cell.end(), [](char byte) { return byte == '-'; })) return {};
-    alignment.push_back(left && right ? "center" : right ? "right" : "left");
-  }
-  return alignment;
-}
-
-// GitHub's alerts: a blockquote whose first line is exactly one of these
-// markers (case-sensitive, nothing else on the line) and which has content
-// below it. Any other first line, or a marker with no body, is a blockquote.
-struct AlertKind {
-  std::string_view marker;
-  std::string_view kind;   // the class suffix
-  std::string_view title;  // the visible title
-};
-
-constexpr AlertKind kAlertKinds[] = {
-    {"[!NOTE]", "note", "Note"},
-    {"[!TIP]", "tip", "Tip"},
-    {"[!IMPORTANT]", "important", "Important"},
-    {"[!WARNING]", "warning", "Warning"},
-    {"[!CAUTION]", "caution", "Caution"},
-};
-
-const AlertKind* alertKind(const Lines& quoted) {
-  if (quoted.empty()) return nullptr;
-  const auto first = trim(quoted.front());
-  const bool has_body = std::any_of(quoted.begin() + 1, quoted.end(),
-                                    [](const std::string& line) { return !trim(line).empty(); });
-  if (!has_body) return nullptr;
-  for (const auto& kind : kAlertKinds) {
-    if (first == kind.marker) return &kind;
-  }
-  return nullptr;
-}
-
-// A task-list marker at the start of a list item's first line: `[ ]`, `[x]`
-// or `[X]` after at most three spaces, then whitespace, then the item's text
-// on the same line. `rest` is that text.
-struct TaskMarker {
-  bool checked = false;
-  std::string rest;
-};
-
-std::optional<TaskMarker> taskMarker(std::string_view line) {
-  std::size_t index = 0;
-  while (index < line.size() && index < 3 && line[index] == ' ') ++index;
-  if (line.size() < index + 4 || line[index] != '[' || line[index + 2] != ']') return {};
-  const char state = line[index + 1];
-  if (state != ' ' && state != 'x' && state != 'X') return {};
-  if (line[index + 3] != ' ' && line[index + 3] != '\t') return {};
-  const auto rest = trimLeft(line.substr(index + 4));
-  if (rest.empty()) return {};
-  return TaskMarker{state != ' ', std::string(rest)};
-}
-
-// The raw HTML a document may write: a few attribute-free inline tags and the
-// <details>/<summary> disclosure block. Without attributes none of them can
-// carry a URL, a style, or a script, so they are as safe on the dashboard's
-// origin as on a docs site; every other tag stays escaped text.
-constexpr std::array<std::string_view, 6> kInlineHtmlTags{"kbd", "sub", "sup", "mark", "ins", "small"};
-constexpr std::array<std::string_view, 2> kVoidHtmlTags{"br", "wbr"};
-
-struct InlineHtmlTag {
-  std::string_view name;
-  bool closing = false;
-  bool empty = false;  // <br>, <wbr>: no closing tag
-  std::size_t length = 0;
-};
-
-// An allowed tag at the start of `text`, in exactly one spelling: lowercase,
-// no attributes, `<br>`/`<br/>`/`<br />` for the void ones.
-std::optional<InlineHtmlTag> inlineHtmlTag(std::string_view text) {
-  if (!text.starts_with('<')) return std::nullopt;
-  const bool closing = text.size() > 1 && text[1] == '/';
-  const std::size_t name_start = closing ? 2 : 1;
-  for (const auto name : kInlineHtmlTags) {
-    if (text.substr(name_start).starts_with(name) && text.size() > name_start + name.size() &&
-        text[name_start + name.size()] == '>') {
-      return InlineHtmlTag{name, closing, false, name_start + name.size() + 1};
-    }
-  }
-  if (closing) return std::nullopt;
-  for (const auto name : kVoidHtmlTags) {
-    const auto rest = text.substr(1);
-    if (!rest.starts_with(name)) continue;
-    for (const std::string_view ending : {">", "/>", " />"}) {
-      if (rest.substr(name.size()).starts_with(ending)) return InlineHtmlTag{name, false, true, 1 + name.size() + ending.size()};
-    }
-  }
-  return std::nullopt;
-}
-
-// `<details>` or `<details open>` alone on a line opens a disclosure block.
-std::optional<bool> detailsOpener(std::string_view line) {
-  const auto text = trim(line);
-  if (text == "<details>") return false;
-  if (text == "<details open>") return true;
-  return std::nullopt;
-}
-
-bool detailsCloser(std::string_view line) { return trim(line) == "</details>"; }
 
 // Whether one UTF-8 sequence is a pictograph or symbol a heading id leaves
 // out: emoji and their joiners, selectors and tags, arrows, technical and
@@ -848,6 +548,49 @@ bool symbolSequence(std::string_view sequence) {
          (code >= 0xfe00 && code <= 0xfe0f) || (code >= 0x1f000 && code <= 0x1faff) || (code >= 0xe0000 && code <= 0xe007f);
 }
 
+// Calls `take` with every line of `text`: they end with a line feed, a
+// carriage return, or both.
+template <typename Take>
+void forEachLine(std::string_view text, Take take) {
+  for (std::size_t start = 0; start < text.size();) {
+    const auto end = text.find_first_of("\r\n", start);
+    take(text.substr(start, end == std::string_view::npos ? end : end - start));
+    if (end == std::string_view::npos) break;
+    start = end + (text.substr(end).starts_with("\r\n") ? 2 : 1);
+  }
+}
+
+bool blank(std::string_view text) { return text.find_first_not_of(" \t\n") == std::string_view::npos; }
+
+// `text` without the white space around it.
+std::string_view stripped(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\n')) text.remove_prefix(1);
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\n')) text.remove_suffix(1);
+  return text;
+}
+
+// Finds the source line of a place in a block's text. Links are met in
+// order, so counting goes on from the last place asked for.
+class LineFinder {
+ public:
+  LineFinder(std::string_view text, const LineNumbers& numbers) : text_(text), numbers_(numbers) {}
+
+  SourceLine at(std::size_t offset) {
+    if (numbers_.empty()) return {};
+    if (offset < counted_) counted_ = newlines_ = 0;
+    newlines_ += static_cast<std::size_t>(std::count(text_.begin() + static_cast<std::ptrdiff_t>(counted_),
+                                                     text_.begin() + static_cast<std::ptrdiff_t>(offset), '\n'));
+    counted_ = offset;
+    return numbers_[std::min(newlines_, numbers_.size() - 1)];
+  }
+
+ private:
+  std::string_view text_;
+  const LineNumbers& numbers_;
+  std::size_t counted_ = 0;
+  std::size_t newlines_ = 0;
+};
+
 class Renderer {
  public:
   Renderer(const LinkContext& context, std::size_t input_size, std::vector<MarkdownHeading>* outline,
@@ -857,273 +600,55 @@ class Renderer {
   // The whole document: its includes spliced in, its blocks, and the
   // footnotes it references.
   std::string render(Lines lines, LineNumbers numbers) {
-    include_directories_.assign(1, std::string());
-    if (context_.include_reader) expandIncludes(lines, numbers, 0, {});
-    collectFootnoteLabels(lines);
-    std::string output = blocks(std::move(lines), std::move(numbers));
+    parse(std::move(lines), std::move(numbers));
+    std::string output = children(*tree_.document, false);
     append(output, footnoteSection());
     return output;
   }
 
-  // `numbers` holds the source of each entry of `lines`. `lead` is HTML placed
-  // at the start of the first paragraph (a task item's checkbox); it is
-  // dropped if the first block is not a paragraph.
-  std::string blocks(Lines lines, LineNumbers numbers, std::size_t depth = 0, bool tight = false,
-                     std::string_view lead = {}) {
-    std::string output;
-    if (depth >= kMaximumMarkdownDepth) {
-      append(output, "<pre>");
-      for (const auto& line : lines) { escape(output, line); append(output, "\n"); }
-      append(output, "</pre>\n");
-      return output;
-    }
-    for (std::size_t index = 0; index < lines.size();) {
-      spend(lines[index].size() + 1);
-      if (comment_open_) {
-        // An inline comment may continue across paragraph or block boundaries.
-        // Ignore Markdown-looking content inside it before identifying blocks.
-        const auto closing = lines[index].find("-->");
-        if (closing == std::string::npos) { ++index; continue; }
-        lines[index].erase(0, closing + 3);
-        comment_open_ = false;
-      }
-      if (trim(lines[index]).empty()) { ++index; continue; }
-      if (const auto fence = fenceStart(lines[index])) {
-        const auto first = index;
-        const auto indent = indentation(lines[index++]);
-        std::string code;
-        while (index < lines.size()) {
-          if (fenceCloses(*fence, lines[index])) { ++index; break; }
-          append(code, removeIndent(lines[index++], indent));
-          append(code, "\n");
-        }
-        const CodeInfo info = parseCodeInfo(fence->info);
-        append(output, codeBlock(info, code, languageForName(info.language), numbers[first], true));
-      } else if (const auto container = containerLine(lines[index]); container && !container->kind.empty()) {
-        const auto end = containerEnd(lines, index);
-        const auto from = static_cast<std::ptrdiff_t>(index + 1);
-        const auto to = static_cast<std::ptrdiff_t>(end);
-        append(output, renderContainer(*container, Lines(lines.begin() + from, lines.begin() + to),
-                                       LineNumbers(numbers.begin() + from, numbers.begin() + to), depth, numbers[index]));
-        index = end < lines.size() ? end + 1 : end;
-      } else if (context_.include_reader && snippetLine(lines[index])) {
-        append(output, snippet(trim(lines[index]).substr(4), numbers[index], true));
-        ++index;
-      } else if (indentation(lines[index]) >= 4) {
-        append(output, "<pre><code>");
-        std::string code;
-        while (index < lines.size() && (indentation(lines[index]) >= 4 || trim(lines[index]).empty())) {
-          append(code, removeIndent(lines[index++], 4));
-          append(code, "\n");
-        }
-        while (code.ends_with("\n\n")) code.pop_back();
-        escape(output, code);
-        append(output, "</code></pre>\n");
-      } else if (const auto level = headingLevel(lines[index])) {
-        enterBlock(numbers, index, index + 1);
-        auto text = trim(lines[index++]);
-        text = trim(text.substr(level));
-        std::size_t closing = text.size();
-        while (closing > 0 && text[closing - 1] == '#') --closing;
-        if (closing < text.size() && (closing == 0 || text[closing - 1] == ' ' || text[closing - 1] == '\t')) text = trim(text.substr(0, closing));
-        const auto visible = withoutComments(text);
-        const auto rendered = inlineText(visible, 0);
-        const auto [id, plain] = headingId(rendered);
-        append(output, "<h" + std::to_string(level) + " id=\"" + escaped(id) + "\">");
-        append(output, rendered);
-        append(output, "</h" + std::to_string(level) + ">\n");
-        if (depth == 0 && outline_ != nullptr) outline_->push_back({static_cast<int>(level), id, plain});
-      } else if (thematic(lines[index])) {
-        append(output, "<hr>\n");
-        ++index;
-      } else if (const auto end = detailsEnd(lines, index); end.has_value()) {
-        // <details>, an optional <summary>…</summary> line, Markdown blocks,
-        // then </details> on a line of its own, nested ones counted.
-        const bool open = *detailsOpener(lines[index]);
-        std::size_t inner = index + 1;
-        while (inner < *end && trim(lines[inner]).empty()) ++inner;
-        std::string summary;
-        if (inner < *end) {
-          const auto text = trim(lines[inner]);
-          if (text.starts_with("<summary>") && text.ends_with("</summary>") && text.size() >= 19) {
-            enterBlock(numbers, inner, inner + 1);
-            summary = inlineText(withoutComments(text.substr(9, text.size() - 19)), 0);
-            ++inner;
-          }
-        }
-        append(output, open ? "<details open>" : "<details>");
-        if (!summary.empty()) append(output, "<summary>" + summary + "</summary>");
-        append(output, "\n");
-        append(output, blocks(Lines(lines.begin() + static_cast<std::ptrdiff_t>(inner),
-                                    lines.begin() + static_cast<std::ptrdiff_t>(*end)),
-                              LineNumbers(numbers.begin() + static_cast<std::ptrdiff_t>(inner),
-                                          numbers.begin() + static_cast<std::ptrdiff_t>(*end)),
-                              depth + 1));
-        append(output, "</details>\n");
-        index = *end + 1;
-      } else if (trim(lines[index]).starts_with('>')) {
-        Lines quoted;
-        LineNumbers quoted_numbers;
-        while (index < lines.size() && indentation(lines[index]) <= 3 && trim(lines[index]).starts_with('>')) {
-          quoted_numbers.push_back(numbers[index]);
-          auto line = trimLeft(lines[index++]);
-          line.remove_prefix(1);
-          if (!line.empty() && line.front() == ' ') line.remove_prefix(1);
-          quoted.emplace_back(line);
-        }
-        if (const auto* alert = alertKind(quoted)) {
-          quoted.erase(quoted.begin());
-          quoted_numbers.erase(quoted_numbers.begin());
-          append(output, "<div class=\"alert alert-" + std::string(alert->kind) + "\"><p class=\"alert-title\">" +
-                             escaped(label(alert->kind)) + "</p>\n");
-          append(output, blocks(quoted, quoted_numbers, depth + 1));
-          append(output, "</div>\n");
-        } else {
-          append(output, "<blockquote>\n");
-          append(output, blocks(quoted, quoted_numbers, depth + 1));
-          append(output, "</blockquote>\n");
-        }
-      } else if (const auto marker = listMarker(lines[index])) {
-        const bool ordered = marker->ordered;
-        std::string items;
-        bool tasks = false;
-        while (index < lines.size()) {
-          const auto current = listMarker(lines[index]);
-          if (!current || current->ordered != ordered || current->indent != marker->indent) break;
-          LineNumbers item_numbers{numbers[index]};
-          Lines item{lines[index++].substr(current->content_offset)};
-          bool loose = false;
-          while (index < lines.size()) {
-            if (trim(lines[index]).empty()) {
-              if (index + 1 >= lines.size()) { ++index; break; }
-              const auto next = listMarker(lines[index + 1]);
-              if (next && next->indent == marker->indent) { ++index; break; }
-              if (indentation(lines[index + 1]) <= marker->indent) break;
-              loose = true;
-              item.emplace_back();
-              item_numbers.push_back(numbers[index]);
-              ++index;
-              continue;
-            }
-            const auto next = listMarker(lines[index]);
-            if (next && next->indent == marker->indent) break;
-            if (indentation(lines[index]) <= marker->indent && beginsBlock(lines[index])) break;
-            item_numbers.push_back(numbers[index]);
-            item.push_back(removeIndent(lines[index++], current->content_indent));
-          }
-          // A task marker counts only when what follows it on the line is
-          // paragraph text, so `[ ] # x` or `[ ] > x` stay literal.
-          std::string_view item_lead;
-          if (const auto task = taskMarker(item.front())) {
-            const bool table = task->rest.find('|') != std::string::npos && item.size() > 1 && tableAlignment(item[1]);
-            if (!beginsBlock(task->rest) && !table) {
-              item.front() = task->rest;
-              item_lead = task->checked ? "<input type=\"checkbox\" disabled checked> " : "<input type=\"checkbox\" disabled> ";
-              tasks = true;
-            }
-          }
-          append(items, item_lead.empty() ? "<li>" : "<li class=\"task-list-item\">");
-          append(items, blocks(item, item_numbers, depth + 1, !loose, item_lead));
-          append(items, "</li>\n");
-        }
-        append(output, ordered ? "<ol" : "<ul");
-        if (tasks) append(output, " class=\"contains-task-list\"");
-        if (ordered && marker->start != "1") append(output, " start=\"" + marker->start + "\"");
-        append(output, ">\n");
-        append(output, items);
-        append(output, ordered ? "</ol>\n" : "</ul>\n");
-      } else if (index + 1 < lines.size() && lines[index].find('|') != std::string::npos && tableAlignment(lines[index + 1])) {
-        const auto alignments = *tableAlignment(lines[index + 1]);
-        const auto headers = tableCells(lines[index]);
-        enterBlock(numbers, index, index + 1);
-        if (headers.size() != alignments.size()) {
-          append(output, "<p>"); append(output, inlineText(withoutComments(lines[index++]), 0)); append(output, "</p>\n");
-          continue;
-        }
-        append(output, "<table><thead><tr>");
-        tableRow(output, headers, alignments, true);
-        append(output, "</tr></thead><tbody>\n");
-        index += 2;
-        while (index < lines.size() && !trim(lines[index]).empty() && lines[index].find('|') != std::string::npos && !beginsBlock(lines[index])) {
-          append(output, "<tr>");
-          enterBlock(numbers, index, index + 1);
-          tableRow(output, tableCells(lines[index++]), alignments, false);
-          append(output, "</tr>\n");
-        }
-        append(output, "</tbody></table>\n");
-      } else if (const auto formula = displayMath(lines, index)) {
-        append(output, math(formula->first, true, numbers[index]) + "\n");
-        index = formula->second;
-      } else if (const auto label = footnoteDefinition(lines[index]); label && footnote_labels_.count(footnoteKey(*label)) != 0) {
-        index = collectFootnote(lines, numbers, index);
-      } else {
-        const std::size_t first = index;
-        std::string paragraph = lines[index++];
-        while (index < lines.size() && !trim(lines[index]).empty() && !beginsBlock(lines[index]) &&
-               !definitionMarker(lines[index])) {
-          if (index + 1 < lines.size() && lines[index].find('|') != std::string::npos && tableAlignment(lines[index + 1])) break;
-          append(paragraph, "\n");
-          append(paragraph, lines[index++]);
-        }
-        // A term line (or several) right above `: definition` is a definition list.
-        std::size_t probe = index;
-        if (probe < lines.size() && trim(lines[probe]).empty()) ++probe;
-        if (probe < lines.size() && definitionMarker(lines[probe]) && !definitionMarker(lines[first])) {
-          index = definitionList(output, lines, numbers, first, depth);
-          continue;
-        }
-        const auto visible = withoutComments(paragraph);
-        enterBlock(numbers, first, index, visible);
-        if (!trim(visible).empty()) {
-          if (!tight) append(output, "<p>");
-          if (!lead.empty()) {
-            append(output, lead);
-            lead = {};
-          }
-          append(output, inlineText(visible, 0));
-          append(output, tight ? "\n" : "</p>\n");
-        }
+  // The text of the first level-1 heading outside every container.
+  std::string title(Lines lines, LineNumbers numbers) {
+    parse(std::move(lines), std::move(numbers));
+    for (const Block* block : tree_.document->children) {
+      if (block->kind == Block::Kind::Heading && block->level == 1) {
+        auto text = headingId(inlineHtml(stripped(block->text), block->numbers)).second;
+        if (!text.empty()) return text;
       }
     }
-    return output;
+    return {};
   }
 
  private:
   const LinkContext& context_;
-  std::size_t work_;
+  WorkBudget work_;
   std::vector<MarkdownHeading>* outline_;
   const MarkdownCodeRenderer& code_renderer_;
+  BlockTree tree_;
   std::map<std::string, std::size_t> heading_counts_;
   std::set<std::string> heading_ids_;
-  bool comment_open_{false};
-  // Where the block whose inline text is being rendered came from: the
-  // source line of each of its lines, and, for a paragraph, the joined text
-  // the inline renderer reads, so a link is placed on the line it is written
-  // on. Newlines are counted incrementally, as links are met in order.
-  LineNumbers block_numbers_;
-  std::string_view block_text_;
-  std::size_t counted_offset_{0};
-  std::size_t counted_newlines_{0};
 
   // Includes: the directory of each spliced-in part relative to the document
   // (index 0 is the document itself), and how many files were included.
-  std::vector<std::string> include_directories_;
+  std::vector<std::string> include_directories_{std::string()};
   std::size_t includes_{0};
   std::size_t included_bytes_{0};
   std::size_t tab_sets_{0};
-  // Footnotes: the labels defined at the top level (found before rendering,
-  // so a reference may precede its definition), each definition's text, and
-  // the order of first reference, which numbers them.
-  struct Footnote {
-    Lines lines;
-    LineNumbers numbers;
-    std::size_t number = 0;      // 0 until first referenced
+  // Footnotes are numbered in the order of their first reference.
+  struct FootnoteUse {
+    std::size_t number = 0;  // 0 until first referenced
     std::size_t references = 0;
-    bool collected = false;
   };
-  std::set<std::string> footnote_labels_;
-  std::map<std::string, Footnote> footnotes_;
+  std::map<std::string, FootnoteUse> footnotes_;
   std::vector<std::string> footnote_order_;
+
+  void parse(Lines lines, LineNumbers numbers) {
+    if (context_.include_reader) expandIncludes(lines, numbers, 0, {});
+    BlockOptions options;
+    options.snippets = static_cast<bool>(context_.include_reader);
+    options.maximum_depth = kMaximumMarkdownDepth;
+    options.report = [this](const std::string& message, SourceLine where) { report(message, where); };
+    tree_ = parseBlocks(lines, numbers, options, work_);
+  }
 
   void report(const std::string& message, SourceLine where) const {
     if (context_.reporter) context_.reporter(message, where.line);
@@ -1164,7 +689,7 @@ class Renderer {
       throw std::length_error("included content exceeds 512 KiB");
     }
     included_bytes_ += bytes;
-    work_ += bytes * 64;
+    work_.add(bytes * 64);
     return true;
   }
 
@@ -1175,7 +700,7 @@ class Renderer {
   void expandIncludes(Lines& lines, LineNumbers& numbers, std::size_t depth, std::vector<std::string> chain) {
     std::optional<Fence> fence;
     for (std::size_t index = 0; index < lines.size(); ++index) {
-      spend(lines[index].size() + 1);
+      work_.spend(lines[index].size() + 1);
       if (fence) {
         if (fenceCloses(*fence, lines[index])) fence.reset();
         continue;
@@ -1231,15 +756,10 @@ class Renderer {
       const std::size_t origin = include_directories_.size() - 1;
       Lines part;
       LineNumbers part_numbers;
-      for (std::size_t start = 0; start < content.size();) {
-        const auto newline = content.find('\n', start);
-        auto line = std::string_view(content).substr(start, newline == std::string::npos ? std::string::npos : newline - start);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      forEachLine(content, [&](std::string_view line) {
         part.emplace_back(line);
         part_numbers.push_back({where.line, origin});
-        if (newline == std::string::npos) break;
-        start = newline + 1;
-      }
+      });
       auto inner_chain = chain;
       inner_chain.push_back(target);
       expandIncludes(part, part_numbers, depth + 1, std::move(inner_chain));
@@ -1307,7 +827,7 @@ class Renderer {
     if (includes_ >= kMaximumIncludes) return asText("more than " + std::to_string(kMaximumIncludes) + " includes");
     const auto included = context_.include_reader(includeTarget(path, where), false, where.line);
     if (!included) return asText({});
-    std::string code = included->content;
+    std::string code(withoutByteOrderMark(included->content));
     if (!region.empty()) {
       std::size_t first = 0, last = 0;
       if (region.size() > 1 && region.front() == 'L') {
@@ -1358,72 +878,10 @@ class Renderer {
   // A formula as MathML; what the converter could not understand is marked
   // in place and reported.
   std::string math(std::string_view tex, bool display, SourceLine where) {
-    spend(tex.size() * 8 + 64);
+    work_.spend(tex.size() * 8 + 64);
     auto rendered = renderTexMath(tex, display);
     for (const auto& error : rendered.errors) report("math: " + error, where);
     return std::move(rendered.html);
-  }
-
-  // `$$` starting a display formula at `index`: the formula and the index
-  // after its closing `$$` (on the same line, or on a later one ending with
-  // it); nothing when it is never closed.
-  std::optional<std::pair<std::string, std::size_t>> displayMath(const Lines& lines, std::size_t index) {
-    if (indentation(lines[index]) > 3) return std::nullopt;
-    const auto first = trim(lines[index]);
-    if (!first.starts_with("$$")) return std::nullopt;
-    const auto rest = first.substr(2);
-    // `$$ … $$` alone on its line is a display; a line holding more than one
-    // formula, or text after one, is a paragraph with inline math.
-    if (const auto closing = rest.find("$$"); closing != std::string_view::npos) {
-      if (closing + 2 == rest.size() && !trim(rest.substr(0, closing)).empty()) {
-        return std::pair<std::string, std::size_t>{std::string(rest.substr(0, closing)), index + 1};
-      }
-      return std::nullopt;
-    }
-    std::string tex(rest);
-    for (std::size_t at = index + 1; at < lines.size(); ++at) {
-      spend(lines[at].size() + 1);
-      const auto line = trim(lines[at]);
-      if (line.ends_with("$$")) {
-        tex += "\n";
-        tex += line.substr(0, line.size() - 2);
-        return std::pair<std::string, std::size_t>{tex, at + 1};
-      }
-      if (line.empty()) return std::nullopt;  // a formula does not span a blank line
-      tex += "\n";
-      tex += lines[at];
-    }
-    return std::nullopt;
-  }
-
-  // An inline formula at value[index] (`$…$`, or `$$…$$` shown as a
-  // display): its markup and the bytes it spans. As on GitHub and in Pandoc,
-  // dollar signs that are not math stay text: the opening `$` is followed by
-  // a non-space, the closing one follows a non-space and is not followed by a
-  // digit, and the formula holds no other unescaped `$` -- so `$5 and $10`
-  // is text, and each search ends at the next dollar sign (linear time).
-  std::optional<std::pair<std::string, std::size_t>> inlineMath(std::string_view value, std::size_t index) {
-    const bool display = index + 1 < value.size() && value[index + 1] == '$';
-    const std::size_t open = display ? 2 : 1;
-    if (index + open >= value.size() || std::isspace(static_cast<unsigned char>(value[index + open])) != 0) return std::nullopt;
-    for (std::size_t at = index + open; at < value.size(); ++at) {
-      spend(1);
-      if (value[at] == '\\' && at + 1 < value.size()) {
-        ++at;
-        continue;
-      }
-      if (value[at] != '$') continue;
-      if (display) {
-        if (at + 1 >= value.size() || value[at + 1] != '$') return std::nullopt;
-        return std::pair<std::string, std::size_t>{math(value.substr(index + 2, at - index - 2), true, lineOf(value.substr(index))),
-                                                   at + 2 - index};
-      }
-      if (std::isspace(static_cast<unsigned char>(value[at - 1])) != 0) return std::nullopt;
-      if (at + 1 < value.size() && std::isdigit(static_cast<unsigned char>(value[at + 1])) != 0) return std::nullopt;
-      return std::pair<std::string, std::size_t>{math(value.substr(index + 1, at - index - 1), false, lineOf(value.substr(index))),
-                                                 at + 1 - index};
-    }
-    return std::nullopt;
   }
 
   // ---- code blocks ----
@@ -1493,67 +951,155 @@ class Renderer {
     return "<div class=\"code-block\"><div class=\"code-title\">" + escaped(info.title) + "</div>" + pre + "</div>\n";
   }
 
-  // ---- containers ----
+  // ---- blocks ----
 
-  // The line that closes the container opened at `index`, counting the
-  // containers nested in it and skipping fenced code; the end of the lines
-  // when it is never closed (it then runs to the end of its parent).
-  std::size_t containerEnd(const Lines& lines, std::size_t index) {
-    const auto opener = containerLine(lines[index]);
-    std::vector<std::size_t> open_colons{opener ? opener->colons : 3};
-    std::optional<Fence> fence;
-    for (std::size_t at = index + 1; at < lines.size(); ++at) {
-      spend(lines[at].size() + 1);
-      if (fence) {
-        if (fenceCloses(*fence, lines[at])) fence.reset();
-        continue;
-      }
-      if ((fence = fenceStart(lines[at]))) continue;
-      const auto line = containerLine(lines[at]);
-      if (!line) continue;
-      if (!line->kind.empty()) {
-        open_colons.push_back(line->colons);
-      } else if (line->colons >= open_colons.back()) {
-        open_colons.pop_back();
-        if (open_colons.empty()) return at;
-      }
+  // The blocks inside `parent`. `tight`: paragraphs of a list without blank
+  // lines go without <p>. `lead` is HTML placed at the start of the first
+  // block, a paragraph whose first `skip` bytes it stands for (the checkbox
+  // of a task-list item).
+  std::string children(const Block& parent, bool tight, std::string_view lead = {}, std::size_t skip = 0) {
+    std::string output;
+    for (const Block* child : parent.children) {
+      append(output, lead.empty() ? block(*child, tight) : paragraph(*child, tight, lead, skip));
+      lead = {};
     }
-    return lines.size();
+    return output;
   }
 
-  // Splits a container's lines where `starts` says a part begins, at its own
-  // level only (not inside fenced code or a nested container). Lines before
-  // the first part are returned as part 0 with an empty label.
-  struct Part {
-    std::string label;
-    Lines lines;
-    LineNumbers numbers;
-  };
-  std::vector<Part> splitParts(const Lines& lines, const LineNumbers& numbers,
-                               const std::function<std::optional<std::string>(std::size_t)>& starts) {
-    std::vector<Part> parts(1);
-    std::vector<std::size_t> nested_colons;
-    std::optional<Fence> fence;
-    for (std::size_t at = 0; at < lines.size(); ++at) {
-      spend(lines[at].size() + 1);
-      if (fence) {
-        if (fenceCloses(*fence, lines[at])) fence.reset();
-      } else if (const auto line = containerLine(lines[at])) {
-        if (!line->kind.empty()) nested_colons.push_back(line->colons);
-        else if (!nested_colons.empty() && line->colons >= nested_colons.back()) nested_colons.pop_back();
-      } else {
-        if (nested_colons.empty()) {
-          if (const auto label = starts(at)) {
-            parts.push_back(Part{*label, {}, {}});
-            if (tabLabel(lines[at])) continue;  // `== Label` itself is not content
-          }
-        }
-        fence = fenceStart(lines[at]);
+  std::string block(const Block& block, bool tight) {
+    using Kind = Block::Kind;
+    switch (block.kind) {
+      case Kind::Paragraph: return paragraph(block, tight);
+      case Kind::Heading: return heading(block);
+      case Kind::Rule: return "<hr>\n";
+      case Kind::Code: {
+        const std::string code = block.numbers.empty() ? std::string() : block.text + "\n";
+        if (!block.fenced) return "<pre><code>" + escaped(code) + "</code></pre>\n";
+        const CodeInfo info = parseCodeInfo(block.name);
+        return codeBlock(info, code, languageForName(info.language), block.where, true);
       }
-      parts.back().lines.push_back(lines[at]);
-      parts.back().numbers.push_back(numbers[at]);
+      case Kind::Literal: return "<pre>" + escaped(block.text) + "\n</pre>\n";
+      case Kind::Html: return htmlBlock(block, tight);
+      case Kind::Formula: return math(block.text, true, block.where) + "\n";
+      case Kind::Snippet: return snippet(block.text, block.where, true);
+      case Kind::Table: return table(block);
+      case Kind::Quote:
+        if (!block.name.empty()) return callout(block.name, escaped(label(block.name)), block);
+        return "<blockquote>\n" + children(block, false) + "</blockquote>\n";
+      case Kind::List: return list(block);
+      case Kind::DefinitionList: return definitionList(block);
+      case Kind::Details:
+        return std::string(block.open ? "<details open>" : "<details>") +
+               (block.title.empty() ? "" : "<summary>" + title(block, {}) + "</summary>") + "\n" + children(block, false) +
+               "</details>\n";
+      case Kind::Container: return container(block);
+      default: return {};  // a footnote is shown at the end; the rest only occurs inside the blocks above
     }
-    return parts;
+  }
+
+  std::string paragraph(const Block& block, bool tight, std::string_view lead = {}, std::size_t skip = 0) {
+    const auto text = stripped(std::string_view(block.text).substr(skip));
+    const InlineTree tree = parseInlines(text, inlineOptions(), work_);
+    LineFinder lines(text, block.numbers);
+    // An image with a caption, alone in its paragraph, is a figure.
+    const std::uint32_t figure = lead.empty() ? captionedImage(tree) : 0;
+    bool shown = false;
+    const std::string html = inlineHtml(tree, lines, true, figure, &shown);
+    if (shown) {
+      const auto& caption = tree.links[tree.nodes[figure].link].caption;
+      return "<figure>" + html + "<figcaption>" + inlineHtml(caption, {block.where}) + "</figcaption></figure>\n";
+    }
+    if (blank(html) && lead.empty()) return {};
+    return (tight ? "" : "<p>") + std::string(lead) + html + (tight ? "\n" : "</p>\n");
+  }
+
+  std::string heading(const Block& block) {
+    const auto rendered = inlineHtml(stripped(block.text), block.numbers);
+    const auto [id, plain] = headingId(rendered);
+    if (outline_ != nullptr && block.parent == tree_.document) outline_->push_back({static_cast<int>(block.level), id, plain});
+    const std::string level = std::to_string(block.level);
+    return "<h" + level + " id=\"" + escaped(id) + "\">" + rendered + "</h" + level + ">\n";
+  }
+
+  // HTML is shown as text, apart from the few tags that are allowed anywhere
+  // and comments, which are not shown at all. As in HTML itself, nothing in
+  // it is Markdown.
+  std::string htmlBlock(const Block& block, bool tight) {
+    std::string html;
+    if (block.html == HtmlBlock::Tag || (block.html == HtmlBlock::Comment && block.closed)) {
+      html = inlineHtml(stripped(block.text), block.numbers, true, false);
+    } else if (block.html != HtmlBlock::Comment) {
+      html = escaped(stripped(block.text));
+    }
+    html = std::string(stripped(html));
+    if (html.empty()) return {};
+    return (tight ? "" : "<p>") + html + (tight ? "\n" : "</p>\n");
+  }
+
+  std::string list(const Block& block) {
+    std::string items;
+    bool tasks = false;
+    for (const Block* item : block.children) {
+      std::string_view checkbox;
+      std::size_t skip = 0;
+      if (!item->children.empty() && item->children.front()->kind == Block::Kind::Paragraph) {
+        if (const auto task = taskMarker(item->children.front()->text)) {
+          checkbox = task->checked ? "<input type=\"checkbox\" disabled checked> " : "<input type=\"checkbox\" disabled> ";
+          skip = task->length;
+          tasks = true;
+        }
+      }
+      append(items, checkbox.empty() ? "<li>" : "<li class=\"task-list-item\">");
+      append(items, children(*item, !block.loose, checkbox, skip));
+      append(items, "</li>\n");
+    }
+    const std::string tag = block.ordered ? "ol" : "ul";
+    return "<" + tag + (tasks ? " class=\"contains-task-list\"" : "") +
+           (block.ordered && block.start != "1" ? " start=\"" + block.start + "\"" : "") + ">\n" + items + "</" + tag + ">\n";
+  }
+
+  std::string definitionList(const Block& block) {
+    std::string output = "<dl>\n";
+    for (const Block* child : block.children) {
+      if (child->kind == Block::Kind::Term) append(output, "<dt>" + inlineHtml(child->text, child->numbers) + "</dt>\n");
+      else append(output, "<dd>" + children(*child, !child->loose) + "</dd>\n");
+    }
+    append(output, "</dl>\n");
+    return output;
+  }
+
+  std::string table(const Block& block) {
+    std::string output = "<table><thead><tr>";
+    tableRow(output, block.header, block.alignment, "th");
+    append(output, "</tr></thead><tbody>\n");
+    for (const auto& row : block.rows) {
+      append(output, "<tr>");
+      tableRow(output, row, block.alignment, "td");
+      append(output, "</tr>\n");
+    }
+    append(output, "</tbody></table>\n");
+    return output;
+  }
+
+  void tableRow(std::string& output, const TableRow& row, const std::vector<std::string>& alignment, const std::string& tag) {
+    for (std::size_t index = 0; index < alignment.size(); ++index) {
+      append(output, "<" + tag + " class=\"align-" + alignment[index] + "\">");
+      if (index < row.cells.size()) append(output, inlineHtml(row.cells[index], {row.where}));
+      append(output, "</" + tag + ">");
+    }
+  }
+
+  // ---- containers ----
+
+  // A container's or tab's title as HTML, or `fallback` when it has none.
+  std::string title(const Block& block, std::string_view fallback) {
+    if (block.title.empty()) return escaped(fallback);
+    return inlineHtml(block.title, {block.title_where.line != 0 ? block.title_where : block.where});
+  }
+
+  std::string callout(std::string_view kind, const std::string& title, const Block& block) {
+    return "<div class=\"alert alert-" + std::string(kind) + "\"><p class=\"alert-title\">" + title + "</p>\n" +
+           children(block, false) + "</div>\n";
   }
 
   // Radio inputs and labels, then the panels: CSS shows the panel of the
@@ -1574,76 +1120,41 @@ class Renderer {
     return out;
   }
 
-  std::string renderContainer(const ContainerLine& container, const Lines& lines, const LineNumbers& numbers,
-                              std::size_t depth, SourceLine where) {
-    if (depth + 1 >= kMaximumMarkdownDepth) return blocks(lines, numbers, depth + 1);
-    const auto title = [&](std::string_view fallback) {
-      if (container.title.empty()) return escaped(fallback);
-      enterBlock(LineNumbers{where}, 0, 1);
-      return inlineText(withoutCommentsIsolated(container.title), 0);
-    };
-    if (container.kind == "details") {
-      return std::string(container.open ? "<details class=\"details-container\" open>" : "<details class=\"details-container\">") +
-             "<summary>" + title(label("details")) + "</summary>\n" + blocks(lines, numbers, depth + 1) + "</details>\n";
+  std::string container(const Block& block) {
+    if (block.name == "details") {
+      return std::string(block.open ? "<details class=\"details-container\" open>" : "<details class=\"details-container\">") +
+             "<summary>" + title(block, label("details")) + "</summary>\n" + children(block, false) + "</details>\n";
     }
+    if (block.name != "code-group" && block.name != "tabs") return callout(block.name, title(block, label(block.name)), block);
     // A tab set is numbered before its panels render, so ids follow the
     // document's order even when sets nest.
-    const std::size_t number = container.kind == "code-group" || container.kind == "tabs" ? ++tab_sets_ : 0;
-    if (container.kind == "code-group") {
-      // Every fenced block or `<<<` snippet starts a tab; anything else
-      // joins the tab before it.
-      auto parts = splitParts(lines, numbers, [&](std::size_t at) -> std::optional<std::string> {
-        if (fenceStart(lines[at]) || (context_.include_reader && snippetLine(lines[at]))) return std::string();
-        return std::nullopt;
-      });
-      std::vector<std::string> labels, panels;
-      std::string before = blocks(parts.front().lines, parts.front().numbers, depth + 1);
-      for (std::size_t index = 1; index < parts.size(); ++index) {
-        auto& part = parts[index];
-        std::string panel;
-        std::string tab;
-        if (const auto fence = fenceStart(part.lines.front())) {
-          std::size_t at = 1;
-          const auto indent = indentation(part.lines.front());
-          std::string code;
-          while (at < part.lines.size() && !fenceCloses(*fence, part.lines[at])) {
-            append(code, removeIndent(part.lines[at++], indent));
-            append(code, "\n");
-          }
-          if (at < part.lines.size()) ++at;
-          const CodeInfo info = parseCodeInfo(fence->info);
-          tab = !info.title.empty() ? info.title : !info.language.empty() ? info.language : std::to_string(index);
-          panel = codeBlock(info, code, languageForName(info.language), part.numbers.front(), false);
-          panel += blocks(Lines(part.lines.begin() + static_cast<std::ptrdiff_t>(at), part.lines.end()),
-                          LineNumbers(part.numbers.begin() + static_cast<std::ptrdiff_t>(at), part.numbers.end()), depth + 1);
-        } else {
-          CodeInfo info;
-          panel = snippet(trim(part.lines.front()).substr(4), part.numbers.front(), false, &info);
-          tab = !info.title.empty() ? info.title : std::to_string(index);
-          panel += blocks(Lines(part.lines.begin() + 1, part.lines.end()), LineNumbers(part.numbers.begin() + 1, part.numbers.end()),
-                          depth + 1);
-        }
-        labels.push_back(escaped(tab));
-        panels.push_back(std::move(panel));
+    const std::size_t number = ++tab_sets_;
+    const bool code_group = block.name == "code-group";
+    std::string before;
+    std::vector<std::string> labels, panels;
+    for (const Block* child : block.children) {
+      if (code_group && child->kind == Block::Kind::Code && child->fenced) {
+        // Every fenced block or `<<<` snippet starts a tab; anything else
+        // joins the tab before it.
+        const std::string code = child->numbers.empty() ? std::string() : child->text + "\n";
+        const CodeInfo info = parseCodeInfo(child->name);
+        labels.push_back(escaped(!info.title.empty()      ? info.title
+                                 : !info.language.empty() ? info.language
+                                                          : std::to_string(labels.size() + 1)));
+        panels.push_back(codeBlock(info, code, languageForName(info.language), child->where, false));
+      } else if (code_group && child->kind == Block::Kind::Snippet) {
+        CodeInfo info;
+        panels.push_back(snippet(child->text, child->where, false, &info));
+        labels.push_back(escaped(!info.title.empty() ? info.title : std::to_string(labels.size() + 1)));
+      } else if (child->kind == Block::Kind::Tab) {
+        // A label is a control, so nothing in it can be a link.
+        labels.push_back(inlineHtml(child->title, {child->title_where}, false));
+        panels.push_back(children(*child, false));
+      } else {
+        append(panels.empty() ? before : panels.back(), this->block(*child, false));
       }
-      return before + tabsOrPanels(number, "code-group", labels, panels, where);
     }
-    if (container.kind == "tabs") {
-      auto parts = splitParts(lines, numbers, [&](std::size_t at) -> std::optional<std::string> {
-        if (const auto tab = tabLabel(lines[at])) return std::string(*tab);
-        return std::nullopt;
-      });
-      std::vector<std::string> labels, panels;
-      std::string before = blocks(parts.front().lines, parts.front().numbers, depth + 1);
-      for (std::size_t index = 1; index < parts.size(); ++index) {
-        enterBlock(LineNumbers{parts[index].numbers.empty() ? where : parts[index].numbers.front()}, 0, 1);
-        labels.push_back(inlineText(withoutCommentsIsolated(parts[index].label), 0, false));
-        panels.push_back(blocks(parts[index].lines, parts[index].numbers, depth + 1));
-      }
-      return before + tabsOrPanels(number, "tab-set", labels, panels, where);
-    }
-    return "<div class=\"alert alert-" + container.kind + "\"><p class=\"alert-title\">" + title(label(container.kind)) +
-           "</p>\n" + blocks(lines, numbers, depth + 1) + "</div>\n";
+    return before + tabsOrPanels(number, code_group ? "code-group" : "tab-set", labels, panels, block.where);
   }
 
   // A tab set, or -- with more tabs than the stylesheet can switch -- the
@@ -1662,70 +1173,10 @@ class Renderer {
 
   // ---- footnotes ----
 
-  void collectFootnoteLabels(const Lines& lines) {
-    std::optional<Fence> fence;
-    for (const auto& line : lines) {
-      spend(line.size() + 1);
-      if (fence) {
-        if (fenceCloses(*fence, line)) fence.reset();
-        continue;
-      }
-      if ((fence = fenceStart(line))) continue;
-      if (const auto label = footnoteDefinition(line)) footnote_labels_.insert(footnoteKey(*label));
-    }
-  }
-
-  // Takes the definition starting at `index`: its first line's text, lazy
-  // continuation lines, and blocks indented by four columns after blank
-  // lines. The first definition of a label wins. Returns the next index.
-  std::size_t collectFootnote(const Lines& lines, const LineNumbers& numbers, std::size_t index) {
-    std::size_t content = 0;
-    const auto key = footnoteKey(*footnoteDefinition(lines[index], &content));
-    Footnote& note = footnotes_[key];
-    const bool first = !note.collected;
-    note.collected = true;
-    Lines body{std::string(trimLeft(std::string_view(lines[index]).substr(content)))};
-    LineNumbers body_numbers{numbers[index]};
-    ++index;
-    while (index < lines.size()) {
-      if (trim(lines[index]).empty()) {
-        std::size_t next = index;
-        while (next < lines.size() && trim(lines[next]).empty()) ++next;
-        if (next >= lines.size() || indentation(lines[next]) < 4) break;
-        for (; index < next; ++index) {
-          body.emplace_back();
-          body_numbers.push_back(numbers[index]);
-        }
-        continue;
-      }
-      if (indentation(lines[index]) >= 4) {
-        body.push_back(removeIndent(lines[index], 4));
-      } else if (!trim(body.back()).empty() && !beginsBlock(lines[index]) && !footnoteDefinition(lines[index])) {
-        body.push_back(lines[index]);
-      } else {
-        break;
-      }
-      body_numbers.push_back(numbers[index]);
-      ++index;
-    }
-    if (first) {
-      note.lines = std::move(body);
-      note.numbers = std::move(body_numbers);
-    }
-    return index;
-  }
-
-  // `[^label]` at value[index], when the label is defined: the reference's
-  // markup, and the number of bytes it spans.
-  std::optional<std::pair<std::string, std::size_t>> footnoteReference(std::string_view value, std::size_t index) {
-    // A label is at most 64 bytes, so the search never looks further.
-    const auto close = value.substr(0, std::min(value.size(), index + 2 + 65)).find(']', index + 2);
-    if (close == std::string_view::npos || close == index + 2 || close - index - 2 > 64) return std::nullopt;
-    const auto written = value.substr(index + 2, close - index - 2);
-    if (written.find_first_of(" \t\n[") != std::string_view::npos) return std::nullopt;
-    const auto key = footnoteKey(written);
-    if (footnote_labels_.count(key) == 0) return std::nullopt;
-    Footnote& note = footnotes_[key];
+  // A reference to a defined footnote: the next number, or the one the note
+  // already has.
+  std::string footnoteReference(const std::string& key) {
+    FootnoteUse& note = footnotes_[key];
     if (note.number == 0) {
       footnote_order_.push_back(key);
       note.number = footnote_order_.size();
@@ -1733,8 +1184,7 @@ class Renderer {
     ++note.references;
     const std::string number = std::to_string(note.number);
     const std::string id = "fnref:" + number + (note.references > 1 ? ":" + std::to_string(note.references) : "");
-    return std::pair<std::string, std::size_t>{
-        "<sup class=\"footnote-ref\"><a href=\"#fn:" + number + "\" id=\"" + id + "\">" + number + "</a></sup>", close + 1 - index};
+    return "<sup class=\"footnote-ref\"><a href=\"#fn:" + number + "\" id=\"" + id + "\">" + number + "</a></sup>";
   }
 
   // The referenced footnotes in order of first reference, each with links
@@ -1744,12 +1194,11 @@ class Renderer {
     if (footnote_order_.empty()) return {};
     std::vector<std::string> bodies;
     for (std::size_t index = 0; index < footnote_order_.size(); ++index) {
-      const Footnote& note = footnotes_[footnote_order_[index]];
-      bodies.push_back(blocks(note.lines, note.numbers, 1));
+      bodies.push_back(children(*tree_.footnotes.at(footnote_order_[index]), false));
     }
     std::string out = "<section class=\"footnotes\" aria-label=\"" + escaped(context_.labels.footnotes) + "\">\n<ol>\n";
     for (std::size_t index = 0; index < footnote_order_.size(); ++index) {
-      const Footnote& note = footnotes_[footnote_order_[index]];
+      const FootnoteUse& note = footnotes_[footnote_order_[index]];
       const std::string number = std::to_string(note.number);
       std::string backrefs;
       for (std::size_t reference = 1; reference <= note.references; ++reference) {
@@ -1768,235 +1217,219 @@ class Renderer {
     return out;
   }
 
-  // ---- definition lists ----
+  // ---- inline elements ----
 
-  // Term lines, then `: definition` items (each may continue on lines
-  // indented by two or more, and across blank lines that are followed by
-  // such lines), repeated for each term group. Returns the next index.
-  std::size_t definitionList(std::string& output, const Lines& lines, const LineNumbers& numbers, std::size_t at, std::size_t depth) {
-    const auto blank = [&](std::size_t index) { return trim(lines[index]).empty(); };
-    append(output, "<dl>\n");
-    while (true) {
-      while (at < lines.size() && !blank(at) && !definitionMarker(lines[at])) {
-        enterBlock(numbers, at, at + 1);
-        append(output, "<dt>" + inlineText(withoutComments(trim(lines[at])), 0) + "</dt>\n");
-        ++at;
-      }
-      bool loose = false;
-      if (at < lines.size() && blank(at)) {
-        loose = true;
-        ++at;
-      }
-      while (at < lines.size()) {
-        const auto marker = definitionMarker(lines[at]);
-        if (!marker) break;
-        Lines definition{lines[at].substr(*marker)};
-        LineNumbers definition_numbers{numbers[at]};
-        ++at;
-        while (at < lines.size()) {
-          spend(lines[at].size() + 1);
-          if (blank(at)) {
-            if (at + 1 < lines.size() && indentation(lines[at + 1]) >= 2 && !blank(at + 1)) {
-              loose = true;
-              definition.emplace_back();
-              definition_numbers.push_back(numbers[at]);
-              ++at;
-              continue;
-            }
-            break;
-          }
-          if (definitionMarker(lines[at])) break;
-          if (indentation(lines[at]) >= 2) {
-            definition.push_back(removeIndent(lines[at], std::min<std::size_t>(indentation(lines[at]), 4)));
-          } else if (!trim(definition.back()).empty() && !beginsBlock(lines[at])) {
-            definition.push_back(lines[at]);
-          } else {
-            break;
-          }
-          definition_numbers.push_back(numbers[at]);
-          ++at;
-        }
-        append(output, "<dd>" + blocks(definition, definition_numbers, depth + 1, !loose) + "</dd>\n");
-        if (at + 1 < lines.size() && blank(at) && definitionMarker(lines[at + 1])) {
-          loose = true;
-          ++at;
-        }
-      }
-      // Another group: (blank lines,) term lines, (a blank line,) a definition.
-      std::size_t next = at;
-      while (next < lines.size() && blank(next)) ++next;
-      std::size_t terms_end = next;
-      while (terms_end < lines.size() && !blank(terms_end) && !definitionMarker(lines[terms_end]) && !beginsBlock(lines[terms_end])) {
-        ++terms_end;
-      }
-      std::size_t probe = terms_end;
-      if (probe < lines.size() && blank(probe)) ++probe;
-      if (terms_end > next && probe < lines.size() && definitionMarker(lines[probe]) &&
-          (terms_end == lines.size() || blank(terms_end) || definitionMarker(lines[terms_end]))) {
-        at = next;
-        continue;
-      }
-      break;
+  InlineOptions inlineOptions(bool markdown = true) const { return {&tree_.definitions, &tree_.footnotes, markdown}; }
+
+  // The markup of a text that lies in the lines `numbers`. `links`: whether
+  // it may hold links; without, they show as their text. `markdown` is false
+  // for HTML, where only tags, comments and character references count.
+  std::string inlineHtml(std::string_view text, const LineNumbers& numbers, bool links = true, bool markdown = true) {
+    const InlineTree tree = parseInlines(text, inlineOptions(markdown), work_);
+    LineFinder lines(text, numbers);
+    return inlineHtml(tree, lines, links);
+  }
+
+  // The image that makes its paragraph a figure: it has a caption and is all
+  // there is, by itself or as the label of a link. 0 when there is none.
+  static std::uint32_t captionedImage(const InlineTree& tree) {
+    std::uint32_t index = tree.nodes[0].first;
+    while (index != 0 && tree.nodes[index].next == 0) {
+      const InlineNode& node = tree.nodes[index];
+      if (node.kind == InlineNode::Kind::Image) return tree.links[node.link].has_caption ? index : 0;
+      if (node.kind != InlineNode::Kind::Link) return 0;
+      index = node.first;
     }
-    append(output, "</dl>\n");
-    return at;
+    return 0;
   }
 
+  // An open element while the tree is written, without recursion: how deep
+  // emphasis nests is up to the document.
+  struct Frame {
+    std::uint32_t next = 0;    // the element to write next
+    std::string closing;       // what ends this one
+    std::size_t tags = 0;      // the allowed tags open where it started
+    bool linked = false;       // inside a link, where no other can be
+  };
 
-  void enterBlock(const LineNumbers& numbers, std::size_t first, std::size_t end, std::string_view text = {}) {
-    block_numbers_.assign(numbers.begin() + static_cast<std::ptrdiff_t>(first),
-                          numbers.begin() + static_cast<std::ptrdiff_t>(end));
-    block_text_ = text;
-    counted_offset_ = 0;
-    counted_newlines_ = 0;
-  }
-
-  // The source line of a link whose destination is `written`, a view into the
-  // block's text; the block's first line when it is not (a table cell, a
-  // heading -- single lines anyway). A comment spanning lines inside a
-  // paragraph can shift the count; the result stays within the block.
-  SourceLine lineOf(std::string_view written) {
-    if (block_numbers_.empty()) return {};
-    const char* begin = block_text_.data();
-    const std::less<const char*> before;  // a total order, even for unrelated buffers
-    if (begin == nullptr || before(written.data(), begin) || before(begin + block_text_.size(), written.data())) {
-      return block_numbers_.front();
-    }
-    const auto offset = static_cast<std::size_t>(written.data() - begin);
-    if (offset < counted_offset_) {
-      counted_offset_ = 0;
-      counted_newlines_ = 0;
-    }
-    counted_newlines_ += static_cast<std::size_t>(
-        std::count(block_text_.begin() + static_cast<std::ptrdiff_t>(counted_offset_),
-                   block_text_.begin() + static_cast<std::ptrdiff_t>(offset), '\n'));
-    counted_offset_ = offset;
-    return block_numbers_[std::min(counted_newlines_, block_numbers_.size() - 1)];
-  }
-  // A link's href or an image's src, resolved from where its text came from.
-  std::optional<std::string> target(std::string_view written, bool image) {
-    const SourceLine where = lineOf(written);
-    const std::string_view directory =
-        where.origin < include_directories_.size() ? std::string_view(include_directories_[where.origin]) : std::string_view();
-    return linkTarget(written, image, context_, where.line, directory);
-  }
-
-
-  void spend(std::size_t count) {
-    if (count > work_) throw std::length_error("Markdown parsing work limit exceeded");
-    work_ -= count;
-  }
-
-  std::size_t find(std::string_view value, std::string_view needle, std::size_t start) {
-    for (std::size_t index = start; index + needle.size() <= value.size(); ++index) {
-      spend(needle.size());
-      if (value.substr(index, needle.size()) == needle && (index == 0 || value[index - 1] != '\\')) return index;
-    }
-    return std::string_view::npos;
-  }
-
-  // CommonMark §6.1: backtick strings inside code spans are matched verbatim
-  // (backslashes are ordinary characters, never escaping a closing backtick).
-  std::size_t findBackticks(std::string_view value, std::size_t count, std::size_t start) {
-    for (std::size_t index = start; index < value.size();) {
-      spend(1);
-      if (value[index] != '`') { ++index; continue; }
-      std::size_t run = 1;
-      while (index + run < value.size() && value[index + run] == '`') { spend(1); ++run; }
-      if (run == count) return index;
-      index += run;
-    }
-    return std::string_view::npos;
-  }
-
-  std::size_t skipCodeSpan(std::string_view value, std::size_t start) {
-    std::size_t count = 1;
-    while (start + count < value.size() && value[start + count] == '`') ++count;
-    const auto end = findBackticks(value, count, start + count);
-    return end == std::string_view::npos ? start + count : end + count;
-  }
-
-  std::string withoutCommentsIsolated(std::string_view value) {
-    const bool saved = comment_open_;
-    comment_open_ = false;
-    std::string out = withoutComments(value);
-    comment_open_ = saved;
-    return out;
-  }
-
-  std::string withoutComments(std::string_view value) {
+  std::string inlineHtml(const InlineTree& tree, LineFinder& lines, bool links, std::uint32_t figure = 0, bool* figure_shown = nullptr) {
+    using Kind = InlineNode::Kind;
     std::string output;
-    for (std::size_t index = 0; index < value.size();) {
-      spend(1);
-      if (comment_open_) {
-        const auto end = value.find("-->", index);
-        spend(end == std::string_view::npos ? value.size() - index : end + 3 - index);
-        if (end == std::string_view::npos) break;
-        comment_open_ = false;
-        index = end + 3;
+    std::vector<Frame> frames{{tree.nodes[0].first, {}, 0, !links}};
+    // The allowed tags open at this point. One still open where the element
+    // around it ends is closed there, so none leaks into the rest of the page.
+    std::vector<std::string_view> tags;
+    while (!frames.empty()) {
+      Frame& frame = frames.back();
+      if (frame.next == 0) {
+        for (; tags.size() > frame.tags; tags.pop_back()) append(output, "</" + std::string(tags.back()) + ">");
+        append(output, frame.closing);
+        frames.pop_back();
         continue;
       }
-      if (value[index] == '\\' && index + 1 < value.size() && punctuation(value[index + 1])) {
-        append(output, value.substr(index, 2));
-        index += 2;
-        continue;
+      const InlineNode& node = tree.nodes[frame.next];
+      const bool is_figure = frame.next == figure;
+      const bool linked = frame.linked;
+      const bool deep = frames.size() + tags.size() >= kMaximumInlineDepth;
+      frame.next = node.next;
+      work_.spend(1);
+      const auto enter = [&](std::string_view opening, std::string closing, bool in_link) {
+        append(output, opening);
+        frames.push_back({node.first, std::move(closing), tags.size(), in_link});
+      };
+      const auto emphasis = [&](std::string_view tag, std::size_t markers) {
+        const std::string written(markers, node.delimiter);
+        if (deep) enter(written, written, linked);
+        else enter("<" + std::string(tag) + ">", "</" + std::string(tag) + ">", linked);
+      };
+      switch (node.kind) {
+        case Kind::Text: {
+          std::string text(tree.text(node));
+          for (; frame.next != 0 && tree.nodes[frame.next].kind == Kind::Text; frame.next = tree.nodes[frame.next].next) {
+            text += tree.text(tree.nodes[frame.next]);
+          }
+          writeText(output, text, linked);
+          break;
+        }
+        case Kind::Verbatim: escape(output, tree.range(node)); break;
+        case Kind::SoftBreak: append(output, "\n"); break;
+        case Kind::HardBreak: append(output, "<br>\n"); break;
+        case Kind::Code: append(output, "<code>" + escaped(tree.text(node)) + "</code>"); break;
+        case Kind::Formula: append(output, math(tree.range(node), node.flag, lines.at(node.begin))); break;
+        case Kind::Tag: {
+          const auto name = tree.text(node);
+          if (name == "br" || name == "wbr") {
+            append(output, "<" + std::string(name) + ">");
+          } else if (!node.flag && !deep) {
+            append(output, "<" + std::string(name) + ">");
+            tags.push_back(name);
+          } else if (node.flag && tags.size() > frame.tags && tags.back() == name) {
+            append(output, "</" + std::string(name) + ">");
+            tags.pop_back();
+          } else {
+            escape(output, tree.range(node));  // closes nothing that is open here
+          }
+          break;
+        }
+        case Kind::Emphasis: emphasis("em", 1); break;
+        case Kind::Strong: emphasis("strong", 2); break;
+        case Kind::Strike: emphasis("del", 2); break;
+        case Kind::Footnote:
+          if (linked) escape(output, tree.range(node));
+          else append(output, footnoteReference(std::string(tree.text(node))));
+          break;
+        case Kind::Autolink: {
+          const auto text = tree.text(node);
+          if (linked) {
+            escape(output, text);
+            break;
+          }
+          const std::string destination = (node.flag ? "mailto:" : text.starts_with("www.") ? "http://" : "") + std::string(text);
+          const auto target = linkTarget(destination, false, context_, lines.at(node.begin).line);
+          if (target.url) {
+            append(output, "<a href=\"" + escaped(*target.url) + "\">" + escaped(text) + "</a>");
+          } else {
+            escape(output, node.angle ? tree.range(node) : text);
+            // `<key:value>` has the form of an autolink but is a placeholder
+            // more often than not; `<scheme://…>` is meant as a link.
+            if (node.angle && text.find("://") != std::string_view::npos) reportLink(text, false, target, lines.at(node.begin));
+          }
+          break;
+        }
+        case Kind::Link: {
+          if (linked) {
+            enter({}, {}, true);
+            break;
+          }
+          const InlineLink& link = tree.links[node.link];
+          const auto url = deep ? std::nullopt : resolve(link, false, lines.at(node.begin));
+          if (!url) {
+            escape(output, tree.range(node));  // as written: a visible gap is better than a link to nowhere
+            break;
+          }
+          enter("<a href=\"" + escaped(*url) + "\"" + (link.has_title ? " title=\"" + escaped(link.title) + "\"" : "") + ">", "</a>", true);
+          break;
+        }
+        case Kind::Image: {
+          const InlineLink& link = tree.links[node.link];
+          const SourceLine where = lines.at(node.begin);
+          if (!link.problem.empty()) report(link.problem, where);
+          const auto url = link.tag && !link.problem.empty() ? std::nullopt : resolve(link, true, where);
+          if (!url) {
+            escape(output, tree.range(node));
+            break;
+          }
+          append(output, "<img src=\"" + escaped(*url) + "\"" + (link.has_title ? " title=\"" + escaped(link.title) + "\"" : "") +
+                             " alt=\"" + escaped(plainText(tree, node)) + "\"" +
+                             (link.width.empty() ? "" : " width=\"" + link.width + "\"") +
+                             (link.height.empty() ? "" : " height=\"" + link.height + "\"") + " loading=\"lazy\">");
+          if (is_figure) {
+            if (figure_shown != nullptr) *figure_shown = true;
+          } else if (link.has_caption) {
+            report("an image has a caption only when it is alone in its paragraph", where);
+            escape(output, tree.source.substr(link.attributes, node.end - link.attributes));
+          }
+          break;
+        }
       }
-      if (value[index] == '`') {
-        const auto next = skipCodeSpan(value, index);
-        append(output, value.substr(index, next - index));
-        index = next;
-        continue;
-      }
-      if (value.substr(index).starts_with("<!--")) {
-        comment_open_ = true;
-        index += 4;
-        continue;
-      }
-      append(output, value.substr(index++, 1));
     }
     return output;
   }
 
-  bool beginsBlock(std::string_view line) {
-    if (headingLevel(line) != 0 || thematic(line) || fenceStart(line).has_value() || listMarker(line).has_value() ||
-        (indentation(line) <= 3 && trim(line).starts_with('>')) || detailsOpener(line).has_value() || detailsCloser(line) ||
-        containerLine(line).has_value() || (context_.include_reader && snippetLine(line)) ||
-        (indentation(line) <= 3 && trim(line).starts_with("$$"))) {
-      return true;
+  // Text, with the e-mail addresses in it linked as on GitHub: letters,
+  // digits and `.+-_`, an `@`, and a host name with a dot in it that ends
+  // with a letter.
+  void writeText(std::string& output, std::string_view text, bool linked) {
+    std::size_t written = 0;
+    for (auto at = linked ? std::string_view::npos : text.find('@'); at != std::string_view::npos; at = text.find('@', at + 1)) {
+      const auto in = [&](std::size_t index, std::string_view others) {
+        return alphanumeric(static_cast<unsigned char>(text[index])) || others.find(text[index]) != std::string_view::npos;
+      };
+      std::size_t begin = at;
+      while (begin > written && in(begin - 1, ".+-_")) --begin;
+      std::size_t end = at + 1;
+      std::size_t dots = 0;
+      for (; end < text.size(); ++end) {
+        if (text[end] == '.') {
+          if (end + 1 >= text.size() || !in(end + 1, {})) break;
+          ++dots;
+        } else if (!in(end, "-_")) {
+          break;
+        }
+      }
+      if (begin == at || dots == 0 || (end < text.size() && text[end] == '@') ||
+          std::isalpha(static_cast<unsigned char>(text[end - 1])) == 0) continue;
+      escape(output, text.substr(written, begin - written));
+      const std::string address(text.substr(begin, end - begin));
+      append(output, "<a href=\"mailto:" + address + "\">" + address + "</a>");
+      written = end;
+      at = end - 1;
     }
-    const auto label = footnoteDefinition(line);
-    return label && footnote_labels_.count(footnoteKey(*label)) != 0;
+    escape(output, text.substr(written));
   }
 
-  // The index of the `</details>` line that closes a <details> opener at
-  // `index`, skipping fenced code and counting nested ones; nothing when the
-  // line opens no block or the block is never closed (it then stays text).
-  std::optional<std::size_t> detailsEnd(const Lines& lines, std::size_t index) {
-    if (indentation(lines[index]) > 3 || !detailsOpener(lines[index]).has_value()) return std::nullopt;
-    std::size_t open = 1;
-    std::optional<Fence> fence;
-    for (std::size_t at = index + 1; at < lines.size(); ++at) {
-      spend(lines[at].size() + 1);
-      if (fence.has_value()) {
-        if (fenceCloses(*fence, lines[at])) fence.reset();
-        continue;
-      }
-      if ((fence = fenceStart(lines[at]))) continue;
-      if (detailsOpener(lines[at]).has_value()) ++open;
-      if (detailsCloser(lines[at]) && --open == 0) return at;
-    }
-    return std::nullopt;
+  // A link's href or an image's src, resolved from where its text came from.
+  // What cannot be one is reported.
+  std::optional<std::string> resolve(const InlineLink& link, bool image, SourceLine where) const {
+    const auto target = linkTarget(link.destination, image, context_, where.line, include_directories_[where.origin]);
+    if (!target.url) reportLink(link.destination, image, target, where);
+    return target.url;
+  }
+
+  void reportLink(std::string_view destination, bool image, const LinkTarget& target, SourceLine where) const {
+    if (target.problem.empty()) return;  // the resolver has reported it
+    report(std::string(image ? "image" : "link") + " target " + quoted(destination) + " " + target.problem, where);
   }
 
   // The heading's unique id and its plain text (for an outline).
   std::pair<std::string, std::string> headingId(std::string_view rendered) {
     // Slugs follow the heading's displayed text, so links contribute their
     // label and images their alternative text rather than their destinations.
-    // Only markup generated by inlineText is stripped; escaped raw HTML stays
+    // Only markup generated by inlineHtml is stripped; escaped raw HTML stays
     // visible, just as it does in the heading itself.
     std::string text;
     for (std::size_t index = 0; index < rendered.size();) {
-      spend(1);
+      work_.spend(1);
       if (rendered[index] == '<') {
         const auto end = rendered.find('>', index + 1);
         if (end == std::string_view::npos) break;
@@ -2008,12 +1441,12 @@ class Renderer {
           return stop == std::string_view::npos ? rendered.size() : stop + closing.size();
         };
         if (tag.starts_with("<annotation")) {
-          spend(end - index);
+          work_.spend(end - index);
           index = skipTo("</annotation>");
           continue;
         }
         if (tag.starts_with("<sup class=\"footnote-ref\">")) {
-          spend(end - index);
+          work_.spend(end - index);
           index = skipTo("</sup>");
           continue;
         }
@@ -2024,13 +1457,13 @@ class Renderer {
             if (finish != std::string_view::npos) append(text, tag.substr(alt + 6, finish - alt - 6));
           }
         } else if (tag == "<br>") append(text, " ");
-        spend(end - index);
+        work_.spend(end - index);
         index = end + 1;
       } else append(text, rendered.substr(index++, 1));
     }
     std::string plain;
     for (std::size_t index = 0; index < text.size();) {
-      spend(1);
+      work_.spend(1);
       const auto rest = std::string_view(text).substr(index);
       bool decoded = false;
       for (const auto& [entity, character] :
@@ -2080,245 +1513,9 @@ class Renderer {
       candidate = result + (count == 0 ? "" : "-" + std::to_string(count));
       ++count;
     } while (!heading_ids_.insert(candidate).second);
+    // A heading may span lines; its text is one.
+    std::replace(plain.begin(), plain.end(), '\n', ' ');
     return {candidate, std::string(trim(plain))};
-  }
-
-  void tableRow(std::string& output, const std::vector<std::string>& cells,
-                const std::vector<std::string>& alignment, bool header) {
-    const std::string tag = header ? "th" : "td";
-    for (std::size_t index = 0; index < alignment.size(); ++index) {
-      append(output, "<" + tag + " class=\"align-" + alignment[index] + "\">");
-      if (index < cells.size()) append(output, inlineText(withoutComments(cells[index]), 0));
-      append(output, "</" + tag + ">");
-    }
-  }
-
-  std::string inlineText(std::string_view value, std::size_t depth, bool allow_links = true) {
-    if (depth >= kMaximumMarkdownDepth) return escaped(value);
-    std::string output;
-    // Allowed inline tags opened in this run of text; any still open at its
-    // end are closed there, so one never leaks into the rest of the page.
-    std::vector<std::string_view> open_tags;
-    for (std::size_t index = 0; index < value.size();) {
-      spend(1);
-      if (value[index] == '\\' && index + 1 < value.size() && (punctuation(value[index + 1]) || value[index + 1] == '\n')) {
-        if (value[index + 1] == '\n') append(output, "<br>\n");
-        else escape(output, value.substr(index + 1, 1));
-        index += 2;
-        continue;
-      }
-      if (value[index] == '\n') {
-        if (index >= 2 && value[index - 1] == ' ' && value[index - 2] == ' ') {
-          while (!output.empty() && output.back() == ' ') output.pop_back();
-          append(output, "<br>\n");
-        } else append(output, "\n");
-        ++index;
-        continue;
-      }
-      if (value[index] == '`') {
-        std::size_t count = 1;
-        while (index + count < value.size() && value[index + count] == '`') ++count;
-        const auto delimiter = value.substr(index, count);
-        const auto end = findBackticks(value, count, index + count);
-        if (end != std::string_view::npos) {
-          std::string code(value.substr(index + count, end - index - count));
-          std::replace(code.begin(), code.end(), '\n', ' ');
-          if (code.size() >= 2 && code.front() == ' ' && code.back() == ' ' && code.find_first_not_of(' ') != std::string::npos) code = code.substr(1, code.size() - 2);
-          append(output, "<code>"); escape(output, code); append(output, "</code>");
-          index = end + count;
-          continue;
-        }
-        escape(output, delimiter);
-        index += count;
-        continue;
-      }
-      if (value[index] == '$') {
-        if (const auto formula = inlineMath(value, index)) {
-          append(output, formula->first);
-          index += formula->second;
-          continue;
-        }
-        escape(output, value.substr(index, 1));
-        ++index;
-        continue;
-      }
-      if (allow_links && value[index] == '[' && index + 1 < value.size() && value[index + 1] == '^') {
-        if (const auto reference = footnoteReference(value, index)) {
-          append(output, reference->first);
-          index += reference->second;
-          continue;
-        }
-      }
-      if (value[index] == ':' && (index == 0 || std::isalnum(static_cast<unsigned char>(value[index - 1])) == 0)) {
-        // An emoji shortcode: `:name:` with nothing alphanumeric right before it.
-        std::size_t end = index + 1;
-        while (end < value.size() && end - index <= kMaximumEmojiShortcodeBytes &&
-               (std::isalnum(static_cast<unsigned char>(value[end])) != 0 || value[end] == '_' || value[end] == '+' ||
-                value[end] == '-')) {
-          ++end;
-        }
-        if (end < value.size() && value[end] == ':' && end > index + 1) {
-          if (const auto emoji = emojiForShortcode(value.substr(index + 1, end - index - 1))) {
-            append(output, *emoji);
-            index = end + 1;
-            continue;
-          }
-        }
-      }
-      // A link's label is rendered without links (`allow_links` is false
-      // there), but an image may still be the label: `[![alt](src)](href)`.
-      const bool image = value[index] == '!' && index + 1 < value.size() && value[index + 1] == '[';
-      if (image || (allow_links && value[index] == '[')) {
-        const auto label_start = index + (image ? 2 : 1);
-        std::size_t label_end = label_start;
-        std::size_t nested = 1;
-        for (; label_end < value.size(); ++label_end) {
-          spend(1);
-          if (value[label_end] == '\\' && label_end + 1 < value.size()) { ++label_end; continue; }
-          if (value[label_end] == '`') { label_end = skipCodeSpan(value, label_end) - 1; continue; }
-          if (value[label_end] == '[') ++nested;
-          if (value[label_end] == ']' && --nested == 0) break;
-        }
-        if (label_end < value.size() && label_end + 1 < value.size() && value[label_end + 1] == '(') {
-          const auto destination_start = label_end + 2;
-          std::size_t end = destination_start;
-          nested = 1;
-          bool angle = end < value.size() && value[end] == '<';
-          for (; end < value.size(); ++end) {
-            spend(1);
-            if (value[end] == '\\' && end + 1 < value.size()) { ++end; continue; }
-            if (angle) { if (value[end] == '>') angle = false; continue; }
-            if (value[end] == '(') ++nested;
-            if (value[end] == ')' && --nested == 0) break;
-          }
-          if (end < value.size()) {
-            auto destination = trim(value.substr(destination_start, end - destination_start));
-            std::string_view title;
-            if (destination.starts_with('<')) {
-              const auto close = destination.find('>');
-              if (close != std::string_view::npos) { title = trim(destination.substr(close + 1)); destination = destination.substr(1, close - 1); }
-            } else {
-              const auto space = destination.find_first_of(" \t\n");
-              if (space != std::string_view::npos) { title = trim(destination.substr(space)); destination = destination.substr(0, space); }
-            }
-            const bool valid_title = title.empty() || (title.size() >= 2 &&
-              ((title.front() == '"' && title.back() == '"') || (title.front() == '\'' && title.back() == '\'')));
-            const auto url = valid_title ? target(destination, image) : std::nullopt;
-            if (url) {
-              append(output, image ? "<img src=\"" : "<a href=\"");
-              escape(output, *url); append(output, "\"");
-              if (!title.empty()) { append(output, " title=\""); escape(output, unescape(title.substr(1, title.size() - 2))); append(output, "\""); }
-              if (image) {
-                append(output, " alt=\""); escape(output, unescape(value.substr(label_start, label_end - label_start))); append(output, "\" loading=\"lazy\">");
-              } else {
-                append(output, ">"); append(output, inlineText(value.substr(label_start, label_end - label_start), depth + 1, false)); append(output, "</a>");
-              }
-            } else escape(output, value.substr(index, end + 1 - index));
-            index = end + 1;
-            continue;
-          }
-        }
-      }
-      if (value[index] == '<') {
-        if (const auto tag = inlineHtmlTag(value.substr(index))) {
-          spend(tag->length);
-          if (tag->empty) {
-            append(output, "<" + std::string(tag->name) + ">");
-          } else if (!tag->closing) {
-            append(output, "<" + std::string(tag->name) + ">");
-            open_tags.push_back(tag->name);
-          } else if (!open_tags.empty() && open_tags.back() == tag->name) {
-            append(output, "</" + std::string(tag->name) + ">");
-            open_tags.pop_back();
-          } else {
-            escape(output, value.substr(index, tag->length));  // closes nothing open here
-          }
-          index += tag->length;
-          continue;
-        }
-      }
-      if (value[index] == '<' && allow_links) {
-        const auto end = find(value, ">", index + 1);
-        if (end != std::string_view::npos) {
-          const auto candidate = value.substr(index + 1, end - index - 1);
-          const auto colon = candidate.find(':');
-          const bool email = colon == std::string_view::npos && candidate.find('@') != std::string_view::npos && candidate.find_first_of(" \t\n<>\"") == std::string_view::npos;
-          const auto url = (colon != std::string_view::npos || email) ? linkTarget(email ? "mailto:" + std::string(candidate) : std::string(candidate), false, context_, lineOf(candidate).line) : std::nullopt;
-          if (url) {
-            append(output, "<a href=\""); escape(output, *url); append(output, "\">"); escape(output, candidate); append(output, "</a>");
-            index = end + 1;
-            continue;
-          }
-        }
-      }
-      if (value[index] == '~') {
-        // GitHub strikethrough: exactly two tildes, no whitespace just inside
-        // either pair. A single tilde and a run of three or more are text.
-        std::size_t count = 1;
-        while (index + count < value.size() && value[index + count] == '~') ++count;
-        if (count == 2 && index + 2 < value.size() && std::isspace(static_cast<unsigned char>(value[index + 2])) == 0) {
-          std::size_t end = index + 2;
-          bool closed = false;
-          while (end + 1 < value.size()) {
-            spend(1);
-            if (value[end] == '\\' && end + 1 < value.size()) { end += 2; continue; }
-            if (value[end] == '`') { end = skipCodeSpan(value, end); continue; }
-            if (value[end] != '~') { ++end; continue; }
-            std::size_t run = 1;
-            while (end + run < value.size() && value[end + run] == '~') ++run;
-            if (run == 2 && end > index + 2 && std::isspace(static_cast<unsigned char>(value[end - 1])) == 0) { closed = true; break; }
-            end += run;
-          }
-          if (closed) {
-            append(output, "<del>");
-            append(output, inlineText(value.substr(index + 2, end - index - 2), depth + 1, allow_links));
-            append(output, "</del>");
-            index = end + 2;
-            continue;
-          }
-        }
-        escape(output, value.substr(index, count));
-        index += count;
-        continue;
-      }
-      if (value[index] == '*' || value[index] == '_') {
-        const auto marker = value[index];
-        std::size_t count = 1;
-        while (index + count < value.size() && value[index + count] == marker && count < 3) ++count;
-        const bool intraword = marker == '_' && index > 0 && std::isalnum(static_cast<unsigned char>(value[index - 1])) != 0;
-        if (!intraword && index + count < value.size() && std::isspace(static_cast<unsigned char>(value[index + count])) == 0) {
-          std::size_t end = index + count;
-          while (end < value.size()) {
-            spend(1);
-            if (value[end] == '\\' && end + 1 < value.size()) { end += 2; continue; }
-            if (value[end] == '`') { end = skipCodeSpan(value, end); continue; }
-            if (value[end] != marker) { ++end; continue; }
-            std::size_t run = 1;
-            while (end + run < value.size() && value[end + run] == marker) ++run;
-            const bool can_close = end > index + count &&
-                std::isspace(static_cast<unsigned char>(value[end - 1])) == 0 &&
-                !(marker == '_' && end + run < value.size() &&
-                  std::isalnum(static_cast<unsigned char>(value[end + run])) != 0);
-            if (run >= count && can_close) { end += run - count; break; }
-            end += run;
-          }
-          if (end >= value.size()) end = std::string_view::npos;
-          if (end != std::string_view::npos && end > index + count && std::isspace(static_cast<unsigned char>(value[end - 1])) == 0) {
-            append(output, count == 1 ? "<em>" : count == 2 ? "<strong>" : "<em><strong>");
-            append(output, inlineText(value.substr(index + count, end - index - count), depth + 1, allow_links));
-            append(output, count == 1 ? "</em>" : count == 2 ? "</strong>" : "</strong></em>");
-            index = end + count;
-            continue;
-          }
-        }
-      }
-      escape(output, value.substr(index++, 1));
-    }
-    while (!open_tags.empty()) {
-      append(output, "</" + std::string(open_tags.back()) + ">");
-      open_tags.pop_back();
-    }
-    return output;
   }
 };
 
@@ -2363,31 +1560,43 @@ std::string_view frontMatterKey(std::string_view line, std::string_view& rest) {
   return key;
 }
 
+// A document's lines and where each one is from.
+void readLines(std::string_view source, std::size_t first_line, Lines& lines, LineNumbers& numbers) {
+  if (source.size() > kMaximumMarkdownInputBytes) throw std::length_error("Markdown input exceeds 512 KiB");
+  forEachLine(withoutByteOrderMark(source), [&](std::string_view line) {
+    lines.emplace_back(line);
+    numbers.push_back({first_line + numbers.size(), 0});
+  });
+}
+
 }  // namespace
 
 std::string renderMarkdown(std::string_view source, const LinkContext& context,
                            std::vector<MarkdownHeading>* outline, const MarkdownCodeRenderer& code_renderer) {
-  if (source.size() > kMaximumMarkdownInputBytes) throw std::length_error("Markdown input exceeds 512 KiB");
   if (outline != nullptr) outline->clear();
   Lines lines;
   LineNumbers numbers;
-  for (std::size_t start = 0; start < source.size();) {
-    const auto newline = source.find('\n', start);
-    auto line = source.substr(start, newline == std::string_view::npos ? source.size() - start : newline - start);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    lines.emplace_back(line);
-    numbers.push_back({context.first_line + numbers.size(), 0});
-    if (newline == std::string_view::npos) break;
-    start = newline + 1;
-  }
+  readLines(source, context.first_line, lines, numbers);
   return Renderer(context, source.size(), outline, code_renderer).render(std::move(lines), std::move(numbers));
+}
+
+std::string markdownTitle(std::string_view source) {
+  LinkContext context;
+  context.resolver = [](std::string_view target, bool, std::size_t) { return std::optional<std::string>(target); };
+  Lines lines;
+  LineNumbers numbers;
+  readLines(source, 1, lines, numbers);
+  const MarkdownCodeRenderer no_renderer;
+  return Renderer(context, source.size(), nullptr, no_renderer).title(std::move(lines), std::move(numbers));
 }
 
 bool isValidFrontMatterKey(std::string_view key) {
   return !key.empty() && key.size() <= kMaximumFrontMatterKeyBytes && hasOnlyFrontMatterKeyBytes(key);
 }
 
-std::optional<FrontMatter> splitFrontMatter(std::string_view source) {
+std::optional<FrontMatter> splitFrontMatter(std::string_view file) {
+  // A byte order mark, which some editors put first, is not part of line 1.
+  const auto source = withoutByteOrderMark(file);
   // Physical lines up to the closing fence, without newlines or a trailing CR;
   // lines[0] is the opening fence.
   std::vector<std::string_view> lines;
@@ -2417,7 +1626,7 @@ std::optional<FrontMatter> splitFrontMatter(std::string_view source) {
   // list item, a comment, or blank), or this is a document that merely starts
   // with a thematic break.
   FrontMatter result;
-  result.body_offset = body_offset;
+  result.body_offset = body_offset + (file.size() - source.size());
   std::string block = "\n";
   std::string_view pending_key;  // a `key:` with nothing after it, awaiting its block
   std::size_t pending_line = 0;
@@ -2462,7 +1671,7 @@ std::optional<FrontMatter> splitFrontMatter(std::string_view source) {
 
 std::string_view markdownBody(std::string_view source) {
   const auto front = splitFrontMatter(source);
-  return front ? source.substr(front->body_offset) : source;
+  return front ? source.substr(front->body_offset) : withoutByteOrderMark(source);
 }
 
 }  // namespace ckgit

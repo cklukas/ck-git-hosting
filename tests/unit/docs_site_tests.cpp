@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -227,8 +228,8 @@ void testConfig() {
   std::string many_links = "version: 1\nsite:\n  title: x\n  links:\n";
   for (int index = 0; index < 9; ++index) many_links += "    - title: L" + std::to_string(index) + "\n      url: https://x/" + std::to_string(index) + "\n";
   require(contains(rejection(many_links), "site has too many links"), "at most 8 links");
-  require(contains(rejection(minimal + "exclude: ['*']\n"), "exclude pattern '*' must be"), "an exclude that matches everything");
-  require(contains(rejection(minimal + "exclude: ['../x']\n"), "exclude pattern '../x' must be"), "an exclude outside the tree");
+  require(contains(rejection(minimal + "exclude: ['*']\n"), "exclude pattern '*' matches everything"), "an exclude that matches everything");
+  require(contains(rejection(minimal + "exclude: ['../x']\n"), "exclude pattern '../x' must be a relative path"), "an exclude outside the tree");
   require(contains(rejection(minimal + "home: docs/x.txt\n"), "home must be a Markdown page"), "home must be Markdown");
   require(contains(rejection(minimal + "nav:\n  - title: A\n"), "a nav entry needs a 'page', 'pages' or both"),
           "a nav entry is a page, a group or a group with a page");
@@ -343,7 +344,7 @@ void testDiscovery() {
   require(std::count_if(warnings.begin(), warnings.end(), [](const std::string& warning) { return contains(warning, "not named by nav"); }) == 3,
           "unmentioned pages are warned about, except the excluded one");
   ckgit::DocsConfig missing;
-  missing.nav.push_back(ckgit::DocsNavEntry{"", "docs/none.md", {}});
+  missing.nav.push_back(ckgit::DocsNavEntry{"", "docs/none.md", {}, {}});
   require(contains(loadError(scratch.root, missing), "nav names 'docs/none.md', which is not a page"), "a nav path must be a page");
 
   // Excludes match root- and source-relative paths; home can be chosen.
@@ -585,7 +586,7 @@ void testBuild() {
   require(report.broken_links.size() == 2 && contains(report.broken_links[0], "docs/a/01-x.md:3: link target 'nope.md' is not a page") &&
               contains(report.broken_links[1], "'../../CONTRIBUTING.md' is not a page"),
           "broken links are reported with their page");
-  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "docs/a/01-x.md: '02-y.html#nope' names no heading on docs/a/02-y.md"),
+  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "docs/a/01-x.md:3: '#nope' names no heading on docs/a/02-y.md"),
           "a fragment that names no heading is reported; #y and #install are fine");
   const auto tabs = between(x, "<nav class=\"tabs\"", "</nav>");
   require(contains(tabs, "<a class=\"tab-link\" href=\"../index.html\">Home</a>") &&
@@ -629,7 +630,7 @@ void testBuild() {
               contains(index, "href=\"a/01-x.html#install\">Install</a>") && contains(index, "href=\"b/deep/inner.html\">Inner</a>"),
           "the site index lists every tab, page, heading, and unlisted page");
   const auto marker = slurp(site / ".ckdocs");
-  require(contains(marker, "version=1\n") && contains(marker, "pages=8\n"), "the marker records the site");
+  require(contains(marker, "version=2\n") && contains(marker, "pages=8\n"), "the marker records the site");
 
   // Rebuilding: refused without --clean, replaced with it, never touching foreign directories.
   bool refused = false;
@@ -644,9 +645,10 @@ void testBuild() {
   ckgit::DocsBuildOptions clean;
   clean.clean = true;
   ckgit::buildDocsSite(model, site, clean, &report);
-  require(!fs::exists(site / "stale.html") && fs::is_regular_file(site / ".ckdocs") && report.pages_written == 8 &&
-              !hasTemporaryLeftovers(scratch.root, "site"),
-          "--clean replaces the previous site whole");
+  require(slurp(site / "stale.html") == "old" && report.kept == std::vector<std::string>{"stale.html"} &&
+              fs::is_regular_file(site / ".ckdocs") && report.pages_written == 8 && !hasTemporaryLeftovers(scratch.root, "site"),
+          "--clean replaces the previous site and keeps what ckdocs did not write");
+  fs::remove(site / "stale.html");
   fs::create_directories(scratch.root / "other");
   write(scratch.root / "other/x.txt", "keep");
   bool foreign = false;
@@ -669,10 +671,6 @@ void testBuild() {
   require(fs::is_regular_file(scratch.root / "empty/index.html"), "an empty directory is filled without --clean");
 }
 
-// Every JSON object this test expects, in the exact byte-for-byte shape
-// searchPageEntryJson/buildSearchIndexJson emit -- these tests intentionally
-// have no JSON parser available, so shape is checked as substrings, the same
-// way the rest of this file checks generated HTML.
 // One unusable file does not stop a site: a page over the 512 KiB limit or
 // not UTF-8 is left out with a warning (and dropped from nav), and links to it
 // say why. Broken links are reported once per page and target with the lines
@@ -716,7 +714,7 @@ void testFindingsAndLeftOutPages() {
   require(report.broken_links == expected, "broken links are grouped per target with their lines: " +
                                                (report.broken_links.empty() ? std::string() : report.broken_links[0]));
   require(report.broken_anchors.size() == 1 &&
-              report.broken_anchors[0] == "docs/links.md: 'page.html#none' names no heading on docs/page.md (2 links)",
+              report.broken_anchors[0] == "docs/links.md:7: '#none' names no heading on docs/page.md (2 links)",
           "a repeated bad fragment is reported once with its count");
 
   write(scratch.root / "docs/index.md", "# Home\n" + std::string(ckgit::kMaximumMarkdownInputBytes, 'x') + "\n");
@@ -858,15 +856,28 @@ void testListings() {
           "a linked file cannot replace a generated one");
 }
 
+// Everything the search of a site can load, as one text.
+std::string searchIndex(const fs::path& site) {
+  std::set<fs::path> files;
+  for (const auto& entry : fs::recursive_directory_iterator(site / "_ckdocs-search")) {
+    if (entry.is_regular_file()) files.insert(entry.path());
+  }
+  std::string text;
+  for (const auto& file : files) text += slurp(file);
+  return text;
+}
+
+// What the index holds; how it is written is docs_search_tests.cpp's subject,
+// and how it is read docs_search_test.mjs's.
 void testSearch() {
   Scratch scratch;
   std::string long_paragraph;
-  while (long_paragraph.size() < 260) long_paragraph += "lorem ipsum ";
+  while (long_paragraph.size() < 5000) long_paragraph += "lorem ipsum ";
   write(scratch.root / "README.md",
         "A lead paragraph before any heading, mentioning zephyrxyz uniquely here.\n\n"
         "# Home\n\nIntro text for the first section.\n\n"
         "## Alpha\n\nAlpha section body.\n\n"
-        "## Beta\n\n" + long_paragraph + "\n");
+        "## Beta\n\n" + long_paragraph + "final\n");
   write(scratch.root / "hidden.md", "---\nnav_exclude: true\n---\n# Hidden page\n\nHidden body text.\n");
   write(scratch.root / "notes/extra.md", "---\ndescription: Checks a \"relative\" data-index\n---\n"
                                          "# Extra notes\n\nA nested page, for checking a relative data-index.\n");
@@ -878,42 +889,22 @@ void testSearch() {
   const auto site = scratch.root / "site";
   ckgit::DocsBuildReport report;
   ckgit::buildDocsSite(model, site, ckgit::DocsBuildOptions{}, &report);
-  require(report.warnings.empty(), "no truncation warning for a small fixture");
-  require(fs::is_regular_file(site / "search-index.json"), "search: true writes the index");
-
-  const auto json = slurp(site / "search-index.json");
-  require(json.starts_with("{\"version\":1,\"pages\":[") && json.ends_with("]}"),
-          "the index has the documented envelope");
-  require(contains(json, "\"title\":\"Home\",\"url\":\"index.html\",\"sections\":["),
-          "each page entry carries its title, url, and a sections array");
-  require(contains(json, "{\"heading\":\"\",\"anchor\":\"\",\"excerpt\":\"A lead paragraph before any heading, mentioning zephyrxyz uniquely here.\"}"),
-          "text before the first heading becomes a lead section with no heading or anchor");
-  require(contains(json, "{\"heading\":\"Home\",\"anchor\":\"home\",\"excerpt\":\"Intro text for the first section.\"}"),
-          "the page's own h1 starts an ordinary section, keyed by its own slug");
-  require(contains(json, "{\"heading\":\"Alpha\",\"anchor\":\"alpha\",\"excerpt\":\"Alpha section body.\"}"),
-          "a heading section's excerpt is the text after that heading, not repeating the heading's own text");
-  require(contains(json, "\"title\":\"Extra notes\",\"url\":\"notes/extra.html\","
-                         "\"description\":\"Checks a \\\"relative\\\" data-index\",\"sections\":["),
-          "a page's front matter description travels in its search entry");
-  require(contains(json, "\"title\":\"Home\",\"url\":\"index.html\",\"sections\":["),
-          "a page without a description has no description field");
+  require(report.warnings.empty(), "no warning");
+  require(fs::is_regular_file(site / "_ckdocs-search/index.js"), "search: true writes the index");
+  const auto index = searchIndex(site);
+  require(contains(index, "[\"Home\",\"index.html\",\"\",[],[[\"\",\"\",\"A lead paragraph before any heading, mentioning zephyrxyz uniquely here. "
+                          "Intro text for the first section.\"],[\"alpha\",\"Alpha\",\"Alpha section body.\"],[\"beta\",\"Beta\",\"lorem ipsum "),
+          "a page's own text, then a section per heading: " + index.substr(0, 2000));
+  require(contains(index, "lorem ipsum final\"]]]"), "a long section is there to its last word");
+  require(contains(index, "[\"Extra notes\",\"notes/extra.html\",\"Checks a \\\"relative\\\" data-index\",[],"),
+          "a page's description travels in its entry");
   const auto index_page = slurp(site / "site-index.html");
   require(contains(index_page, "notes/extra.html\">Extra notes</a><p class=\"index-description\">Checks a &quot;relative&quot; data-index</p>"),
           "the site index shows a page's description under its link, escaped");
   require(!contains(between(index_page, "index.html\">Home</a>", "</li>"), "index-description"),
           "a page without a description shows none");
-  require(contains(json, "\"title\":\"Hidden page\",\"url\":\"hidden.html\""),
-          "a page excluded from navigation (nav_exclude) still gets a search entry -- it is still part of the site");
-
-  const auto beta_at = json.find("\"heading\":\"Beta\"");
-  require(beta_at != std::string::npos, "the Beta section is present");
-  const auto excerpt_at = json.find("\"excerpt\":\"", beta_at);
-  require(excerpt_at != std::string::npos, "Beta has an excerpt");
-  const auto excerpt_start = excerpt_at + 11;
-  const auto excerpt_end = json.find("\"}", excerpt_start);
-  const auto excerpt = json.substr(excerpt_start, excerpt_end - excerpt_start);
-  require(excerpt.size() == ckgit::kMaximumDocsSearchExcerptChars, "an excerpt longer than the bound is cut to exactly that many bytes");
-  require(long_paragraph.rfind(excerpt, 0) == 0, "the cut excerpt is a verbatim prefix of the source text, not paraphrased or reordered");
+  require(contains(index, "[\"Hidden page\",\"hidden.html\""),
+          "a page excluded from navigation (nav_exclude) is still part of the site and found");
 
   // Disabled by default: no index, and no search markup on the page. A
   // separate model, loaded without search: true -- model.config.search is
@@ -925,7 +916,7 @@ void testSearch() {
   ckgit::DocsBuildReport plain_report;
   const auto plain_site = scratch.root / "plain";
   ckgit::buildDocsSite(plain_model, plain_site, ckgit::DocsBuildOptions{}, &plain_report);
-  require(!fs::exists(plain_site / "search-index.json"), "search-index.json is only written when search: true");
+  require(!fs::exists(plain_site / "_ckdocs-search"), "the index is only written when search: true");
   const auto plain_home = slurp(plain_site / "index.html");
   require(!contains(plain_home, "<input type=\"search\"") && !contains(plain_home, "data-index=") &&
               !contains(plain_home, "fetch("),
@@ -935,20 +926,21 @@ void testSearch() {
   // the input's data-index is relative to the page the same way any other
   // page-to-root reference is.
   const auto home = slurp(site / "index.html");
-  require(contains(home, "<input type=\"search\" id=\"ckdocs-search\"") && contains(home, " hidden data-index=\"search-index.json\">"),
+  require(contains(home, "<div class=\"search-panel\" id=\"ckdocs-search-panel\" hidden><input type=\"search\" id=\"ckdocs-search\"") &&
+              contains(home, " data-index=\"_ckdocs-search/index.js\">"),
           "the root page's search input points at the index directly");
   require(contains(home, "<noscript><a href=\"site-index.html\">Site index</a></noscript>"),
           "the no-script fallback links to the site index");
   require(contains(home, "aria-label=\"Open search\"") &&
-              contains(home, "aria-expanded=\"false\" aria-controls=\"ckdocs-search\" hidden>"),
+              contains(home, "aria-expanded=\"false\" aria-controls=\"ckdocs-search-panel\" hidden>"),
           "search starts as a labelled collapsed disclosure, enhanced only when script runs");
   require(contains(home, "<script>") && contains(home, "getElementById('ckdocs-search')"),
           "the inline search script is embedded in the page");
   const auto hidden_page = slurp(site / "hidden.html");
-  require(contains(hidden_page, "data-index=\"search-index.json\""),
+  require(contains(hidden_page, "data-index=\"_ckdocs-search/index.js\""),
           "a root-level page's data-index points at the index directly, like any other page-relative reference");
   const auto nested_page = slurp(site / "notes/extra.html");
-  require(contains(nested_page, "data-index=\"../search-index.json\""),
+  require(contains(nested_page, "data-index=\"../_ckdocs-search/index.js\""),
           "a nested page's data-index climbs back to the site root, like any other page-relative reference");
 }
 
@@ -1053,9 +1045,8 @@ void testFrontMatter() {
   require(!contains(plain, "class=\"byline\"") && !contains(plain, "<meta name=\"author\"") && !contains(plain, "<meta name=\"date\""),
           "a page without author or date has neither byline nor meta tags");
   require(!contains(slurp(site / "site-index.html"), "<meta name=\"author\""), "the site index carries no page's metadata");
-  const auto json = slurp(site / "search-index.json");
-  require(contains(json, "{\"heading\":\"Home\",\"anchor\":\"home\",\"excerpt\":\"Body text.\"}") && !contains(json, "Klukas"),
-          "the byline adds nothing to the search index");
+  const auto search = searchIndex(site);
+  require(contains(search, "[[\"\",\"\",\"Body text.\"]]]") && !contains(search, "Klukas"), "the byline is no part of a page's text");
 }
 
 void testMermaidArtifacts() {
@@ -1272,7 +1263,7 @@ void testPortalBuild() {
   require(warnings.empty(), "no load warnings");
   for (const auto* file : {"index.html", ".ckdocs", "portal/logo.svg", "guide.html", "cpp/index.html", "cpp/api.html",
                            "cpp/site-index.html", "python/index.html", "python/guide.html", "python/site-index.html",
-                           "python/search-index.json"}) {
+                           "python/_ckdocs-search/index.js"}) {
     require(fs::is_regular_file(out / file), std::string("portal output: ") + file);
   }
   for (const auto* index : {"cpp/site-index.html", "python/site-index.html"}) {
@@ -1288,7 +1279,7 @@ void testPortalBuild() {
               contains(portal_llms, "(python/guide.html.md)") && !fs::exists(out / "sitemap.xml") &&
               !fs::exists(out / "cpp/llms.txt"),
           "a portal writes one llms.txt for every site and no sitemap without site.url");
-  require(!fs::exists(out / "search-index.json") && !fs::exists(out / "site-index.html") && !fs::exists(out / "cpp/search-index.json") &&
+  require(!fs::exists(out / "_ckdocs-search") && !fs::exists(out / "site-index.html") && !fs::exists(out / "cpp/_ckdocs-search") &&
               !fs::exists(out / "cpp/.ckdocs") && !fs::exists(out / "python/.ckdocs"),
           "one marker; search only where a site asked for it");
   require(report.pages_written == 5 && report.redirects_written == 1 && report.assets_copied == 5,
@@ -1298,7 +1289,7 @@ void testPortalBuild() {
   }
   require(report.broken_links.size() == 1 && report.broken_links[0] == "python: docs/guide.md:3: link target 'nope.md' is not a page of this site",
           "a site's broken link is reported under its id");
-  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "portal/welcome.md: '#nowhere' names no heading"),
+  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "portal/welcome.md:3: '#nowhere' names no heading on portal/welcome.md"),
           "the intro's own fragments are checked");
   require(!hasTemporaryLeftovers(scratch.root, "out"), "no temporary directory is left behind");
 
@@ -1319,7 +1310,7 @@ void testPortalBuild() {
   require(contains(python_guide, "<a href=\"https://example.test/src\" rel=\"noopener\">Source</a>") &&
               contains(python_guide, "<span>© Portal</span>"),
           "a site without links or footer shows the portal's");
-  require(contains(python_guide, "<nav class=\"tabs\"") && contains(python_guide, "data-index=\"search-index.json\""),
+  require(contains(python_guide, "<nav class=\"tabs\"") && contains(python_guide, "data-index=\"_ckdocs-search/index.js\""),
           "the site keeps its tabs and its own search");
 
   const auto api = slurp(out / "cpp/api.html");

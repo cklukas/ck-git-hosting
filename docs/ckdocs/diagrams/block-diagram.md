@@ -1,5 +1,5 @@
 ---
-description: "A Mermaid block diagram example rendered by ckdocs: blocks laid out in columns with connections."
+description: "A Mermaid block diagram example rendered by ckdocs: blocks laid out in columns, one of them two columns wide."
 ---
 # Block diagram
 

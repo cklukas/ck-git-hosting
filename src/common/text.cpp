@@ -64,6 +64,15 @@ bool isValidUtf8(std::string_view value) {
   return true;
 }
 
+std::string_view utf8Prefix(std::string_view value, std::size_t maximum_bytes) {
+  if (value.size() <= maximum_bytes) return value;
+  // The byte after the cut tells: a continuation byte belongs to a character
+  // that began before it, which then has to go as a whole.
+  std::size_t end = maximum_bytes;
+  while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xc0) == 0x80) --end;
+  return value.substr(0, end);
+}
+
 std::string hexEncode(std::string_view bytes) {
   static constexpr char kDigits[] = "0123456789abcdef";
   std::string encoded;
@@ -91,6 +100,11 @@ std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_b
     decoded.push_back(static_cast<char>((high << 4) | low));
   }
   return decoded;
+}
+
+std::string_view withoutByteOrderMark(std::string_view text) {
+  if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
+  return text;
 }
 
 bool hasControlCharacter(std::string_view value) {

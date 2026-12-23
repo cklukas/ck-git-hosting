@@ -107,7 +107,7 @@ CKGIT_MACOS_NATIVE := $(BUILD_DIR_ABS)/bin/ckgit-macos-native
 endif
 PAGES_SERVER_SOURCES := src/pages-server/main.cpp
 OUTBOX_SOURCES := src/outbox/main.cpp
-CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
+CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/serve.cpp src/ckdocs/mermaid.cpp
 
 # ckdocs renders Mermaid diagrams with ckplots at the commit pinned in
 # third_party/ckplots/ckplots.cmake, which also finds its source:
