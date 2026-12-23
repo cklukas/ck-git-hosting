@@ -90,11 +90,30 @@ journalctl -u ck-git-hosting.service -b
 sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
 ```
 
-`ckgit-admin doctor` audits `server.ini`, directory ownership and private modes
-(`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, active or
-expired CI leases, registered runners, and free disk headroom (pass `--json` for
-machine-readable output; exits `0` when healthy and `1` when warnings or errors
-are found).
+`ckgit-admin doctor` looks for everything that can end or endanger the server and
+says for each finding what to do:
+
+- the configuration, ownership and private modes (`0700`/`0750`) of the
+  directories, and whether the repositories are where the server expects them;
+- whether the daemon, the CI runner and the Pages server answer and run the
+  installed version;
+- the last backup, its last complete check and its second copy
+  ([Backup and recovery](03-backup-and-recovery.md));
+- free space on every disk involved, in bytes, in percent and in files;
+- each repository: a default branch that exists, the `post-receive` hook, the
+  settings that bring a push to the disk before it is confirmed, and the result
+  of its last integrity check;
+- damaged records, projects without a repository, CI jobs that nobody works on,
+  and runners older than the server;
+- on a Raspberry Pi, too little power or throttling, now or since the last start,
+  and on every Linux system a clock that is not synchronised.
+
+It changes nothing and is quick, so it can run every few minutes. The exit code
+is `0` when everything is fine, `1` when there are warnings, `3` when there are
+errors, and `2` for wrong arguments. `--json` prints the findings for a program;
+each has an `id` that stays the same between versions, a `severity` (`ok`,
+`warn`, `error`), the `project` it is about if it is about one, a `message` and a
+`remediation`.
 
 The unit denies every address except localhost. If you front the dashboard or
 Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy

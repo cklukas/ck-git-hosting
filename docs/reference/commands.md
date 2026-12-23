@@ -56,12 +56,19 @@ ckgit completion bash|zsh|fish|powershell
 ckgit-admin create NAME --config SERVER-CONFIG [--default-branch BRANCH] [--hook-directory PATH] [--dry-run]
 ckgit-admin default-branch NAME [BRANCH] --config SERVER-CONFIG [--dry-run]
 ckgit-admin remove-project NAME --config SERVER-CONFIG [--control-socket PATH] [--dry-run] [--yes]
-ckgit-admin backup --output NEW-DIR --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin backup --config SERVER-CONFIG [--verify] [--new-directory] [--no-server-config]
+ckgit-admin backup status --config SERVER-CONFIG [--json]
+ckgit-admin backup --output NEW-DIR --config SERVER-CONFIG [--no-server-config] [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]
 ckgit-admin restore-backup BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin trash list --config SERVER-CONFIG [--json]
 ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin delete-ref PROJECT (--branch NAME | --tag NAME) --config SERVER-CONFIG [--dry-run] [--yes]
+ckgit-admin deleted-refs PROJECT --config SERVER-CONFIG [--json]
+ckgit-admin restore-ref PROJECT (--branch NAME | --tag NAME) [--as NAME] --config SERVER-CONFIG
+ckgit-admin check-repositories [PROJECT] --config SERVER-CONFIG [--minutes N]
+ckgit-admin adopt-repo-root --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin doctor --config SERVER-CONFIG [--json]
 ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--json]
 ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
@@ -115,7 +122,8 @@ without fetching or pushing. `--json` is available on `ckgit status`,
 `ckgit branches`, `ckgit checkout list`, `ckgit sync --dry-run`, `ckgit doctor`,
 `ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
 `ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
-`keys list|audit`, `trash list`, `runner list`, and `ci runs`.
+`backup status`, `deleted-refs`, `keys list|audit`, `trash list`, `runner list`,
+and `ci runs`.
 `ckgit release download --output PATH` writes the verified tarball to an exact
 destination path (mutually exclusive with `--into DIR`).
 

@@ -28,12 +28,14 @@ git tag -a v1.0.0 -m 'Release 1.0'      # annotate for release notes
 git push ckgit v1.0.0                   # build and publish the release (or: ckgit sync)
 ```
 
-To remove a release tag on the server (as the `ckgit` service account):
+To remove a release tag on the server, with its release and every asset:
 
 ```sh
-sudo -u ckgit git --git-dir /srv/ck-git-hosting/repos/myproject.git update-ref -d refs/tags/v1.0.0
-sudo -u ckgit rm -rf /var/lib/ck-git-hosting/state/releases/myproject/v1.0.0
+sudo -u ckgit ckgit-admin delete-ref myproject --tag v1.0.0 --config /etc/ck-git-hosting/server.ini
 ```
+
+The tag itself can be brought back for 90 days with `ckgit-admin restore-ref`; the
+release and its files cannot.
 
 Download a release asset the same way as a CI artifact:
 
