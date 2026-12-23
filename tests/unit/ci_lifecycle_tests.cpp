@@ -195,6 +195,7 @@ void testPublicationFailureIsLimitedAndSaid() {
   check(attempt().size() == 1, "a failed attempt is reported");
   auto state = ckgit::loadCiPublicationState(lab.state, "demo", id);
   check(state && state->attempts == 1 && !state->error.empty() && state->next_epoch_seconds > 0, "and remembered");
+  check(ckgit::nextCiPublicationAttempt(lab.state) == state->next_epoch_seconds, "the runner knows when to try again");
   check(attempt().empty() && attempt().empty() && ckgit::loadCiPublicationState(lab.state, "demo", id)->attempts == 1,
         "it is not repeated before its time");
   check(!lab.claim(), "meanwhile the next run of the branch waits");
@@ -211,6 +212,7 @@ void testPublicationFailureIsLimitedAndSaid() {
   check(failed.status == CiRunStatus::Error && failed.detail.find("could not be published") != std::string::npos,
         "the run ends with an error that says why: " + failed.detail);
   check(attempt().empty(), "and is left alone");
+  check(!ckgit::nextCiPublicationAttempt(lab.state), "nothing is due any more");
   fs::rename(away, lab.repository());
   const auto after = lab.claim();
   check(after && after->job.parent_run_id == next, "the next run of the branch starts");

@@ -293,8 +293,8 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: warning: spool notifications unavailable — rescanning every " << rescan
               << "s\n";
   }
-  // Waits until the queue changes, the next safety rescan or maintenance sweep
-  // is due, or a stop is requested. Waiting happens in short slices only so a
+  // Waits until the queue changes, the next safety rescan, repeated publication
+  // or maintenance sweep is due, or a stop is requested. Waiting happens in short slices only so a
   // signal is noticed promptly; the spool itself is not read while waiting.
   const auto waitForWork = [&]() {
     const auto start = std::chrono::steady_clock::now();
@@ -309,6 +309,17 @@ int serve(const std::filesystem::path& config_path, bool once) {
       const auto lapse_in =
           std::chrono::seconds(*next_lease_expiry + 1 > now ? *next_lease_expiry + 1 - now : 0);
       if (start + lapse_in < deadline) deadline = start + lapse_in;
+    }
+    try {
+      if (const auto due = ckgit::nextCiPublicationAttempt(state_root)) {
+        // One that is overdue could not even be tried (the repositories' disk
+        // is not there, say): look again soon, but not all the time.
+        const std::uint64_t now = nowEpoch();
+        const auto due_in = std::chrono::seconds(std::max<std::uint64_t>(*due > now ? *due - now : 0, 5));
+        if (start + due_in < deadline) deadline = start + due_in;
+      }
+    } catch (const std::exception& error) {
+      std::cerr << "ck-ci-runnerd: could not look for results to publish: " << error.what() << "\n";
     }
     if (last_sweep != 0) {
       const std::uint64_t now = nowEpoch();

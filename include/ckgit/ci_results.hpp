@@ -139,6 +139,10 @@ struct CiPublicationState {
 std::optional<CiPublicationState> loadCiPublicationState(const std::filesystem::path& state_root,
                                                          std::string_view project, std::string_view run_id);
 
+// When the next publication is due that failed before, if any is waiting: the
+// branch waits for it, so an idle server must not sleep past it.
+std::optional<std::uint64_t> nextCiPublicationAttempt(const std::filesystem::path& state_root);
+
 // Attempt group publication after a child finished. Legacy jobs are a no-op.
 // Throws what an attempt that will be repeated ran into.
 std::optional<CiRunRecord> finalizeCiParentForChild(const CiCommitPolicy& policy, const CiJobRequest& child);

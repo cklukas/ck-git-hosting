@@ -694,6 +694,15 @@ std::optional<CiPublicationState> loadCiPublicationState(const std::filesystem::
   return state;
 }
 
+std::optional<std::uint64_t> nextCiPublicationAttempt(const std::filesystem::path& state_root) {
+  std::optional<std::uint64_t> next;
+  for (const auto& parent : listCiUnpublishedWorkflows(state_root)) {
+    const auto state = loadCiPublicationState(state_root, parent.project_name, parent.job_id);
+    if (state && (!next || state->next_epoch_seconds < *next)) next = state->next_epoch_seconds;
+  }
+  return next;
+}
+
 std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& policy,
                                                     const CiPreparedJob& prepared) {
   if (prepared.workflow.version != 2 || !prepared.job.parent_run_id.empty())
