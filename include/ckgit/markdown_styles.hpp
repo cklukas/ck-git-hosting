@@ -8,9 +8,9 @@
 namespace ckgit {
 
 // The rules for what renderMarkdown writes beyond plain CommonMark --
-// footnotes, definition lists, `:::` containers, code titles and marked
-// lines, tabs and code groups, math, and the highlighter's newer token
-// classes -- shared by the dashboard's stylesheet and every ckdocs page so a
+// footnotes, definition lists, captioned images, `:::` containers, code
+// titles and marked lines, tabs and code groups, math, and the highlighter's
+// newer token classes -- shared by the dashboard's stylesheet and every ckdocs page so a
 // document looks the same in both. It uses the colour tokens both define
 // (--bg, --panel, --text, --muted, --line, --accent, --tint). Tabs are radio
 // inputs and labels: the checked input's panel shows, so they need no
@@ -20,6 +20,7 @@ inline constexpr std::string_view kMarkdownStyles = R"CSS(
 .footnote-ref{font-size:.75em;line-height:0;vertical-align:super}.footnote-ref a{padding:0 .1em}
 section.footnotes{margin-top:2.5rem;padding-top:.5rem;border-top:1px solid var(--line);font-size:.9rem;color:var(--muted)}section.footnotes ol{padding-left:1.4rem}section.footnotes li:target{background:var(--tint)}.footnote-backref{text-decoration:none}
 :is(.readme,article) dl{display:block;margin:1rem 0}:is(.readme,article) dt{font-weight:600;margin-top:.75rem}:is(.readme,article) dd{margin:.2rem 0 0 1.5rem}:is(.readme,article) dd>p:first-child{margin-top:0}
+img[height]{object-fit:contain}figure:not(.mermaid){margin:1.5rem 0;text-align:center}figcaption{margin-top:.5rem;font-size:.9rem;color:var(--muted)}
 .alert-info{--alert:var(--muted)}.alert-danger{--alert:#cf222e}
 details.details-container{margin:1rem 0;padding:.5rem 1rem;border:1px solid var(--line);border-radius:.4rem}
 .code-block{margin:1rem 0;border:1px solid var(--line);border-radius:.4rem;overflow:hidden;background:var(--panel)}.code-block>pre{margin:0;border:0;border-radius:0}

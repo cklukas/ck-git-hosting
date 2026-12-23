@@ -51,7 +51,7 @@ code{background:var(--tint);padding:.1rem .3rem;border-radius:.25rem}pre code{ba
 blockquote{border-left:3px solid var(--line);margin:1rem 0;padding-left:1rem;color:var(--muted)}
 kbd{font:.85em ui-monospace,SFMono-Regular,Consolas,monospace;padding:.1em .4em;border:1px solid var(--line);border-bottom-width:2px;border-radius:.3em;background:var(--tint)}
 article details{margin:1rem 0;padding:.5rem 1rem;border:1px solid var(--line);border-radius:.4rem}article details>summary{cursor:pointer;font-weight:600}article details[open]>summary{margin-bottom:.5rem}
-img{max-width:100%;height:auto}
+img{max-width:100%}img:not([height]){height:auto}
 figure.mermaid{margin:1.5rem 0;padding:1rem;overflow:auto;border:1px solid var(--line);border-radius:.6rem}
 figure.mermaid img{display:block;margin:auto}
 .table-wrap,article table{display:block;overflow:auto;max-width:100%}article table{border-collapse:collapse}th,td{text-align:left;padding:.5rem .7rem;border:1px solid var(--line);vertical-align:top}th{background:var(--tint)}
