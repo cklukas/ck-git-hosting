@@ -43,6 +43,7 @@
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/dashboard.hpp"
+#include "ckgit/descriptors.hpp"
 #include "ckgit/project_index.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/ci_manual.hpp"
@@ -802,7 +803,7 @@ int bindSocket(const std::filesystem::path& requested_path) {
     throw std::runtime_error("could not inspect control socket path");
   }
 
-  const int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int descriptor = ckgit::openSocket(AF_UNIX, SOCK_STREAM);
   if (descriptor < 0) {
     throw std::runtime_error("could not create control socket");
   }
@@ -831,7 +832,7 @@ int bindSocket(const std::filesystem::path& requested_path) {
 }
 
 int bindHttpSocket(unsigned short port, unsigned short* bound_port) {
-  const int descriptor = socket(AF_INET, SOCK_STREAM, 0);
+  const int descriptor = ckgit::openSocket(AF_INET, SOCK_STREAM);
   if (descriptor < 0) {
     throw std::runtime_error("could not create HTTP socket");
   }
@@ -856,7 +857,6 @@ int bindHttpSocket(unsigned short port, unsigned short* bound_port) {
     close(descriptor);
     throw std::runtime_error("could not read bound HTTP port");
   }
-  fcntl(descriptor, F_SETFD, FD_CLOEXEC);
   *bound_port = ntohs(bound.sin_port);
   return descriptor;
 }
@@ -1735,9 +1735,8 @@ void serveHttp(int listener, HttpService& service) {
   while (!stop_requested) {
     pollfd pending{listener, POLLIN, 0};
     if (poll(&pending, 1, 250) <= 0) continue;
-    const int client = accept(listener, nullptr, nullptr);
+    const int client = ckgit::acceptConnection(listener);
     if (client < 0) continue;
-    fcntl(client, F_SETFD, FD_CLOEXEC);
     {
       std::lock_guard lock(mutex);
       if (queue.size() >= kMaximumQueuedHttpClients) {
@@ -1778,7 +1777,6 @@ int serve(const Options& options) {
   ckgit::ProjectIndex index(repository_root, state_root);
   index.start();
   const int listener = bindSocket(options.control_socket);
-  fcntl(listener, F_SETFD, FD_CLOEXEC);
   unsigned short bound_http_port = 0;
   const int http_listener = options.http_port.has_value() ? bindHttpSocket(*options.http_port, &bound_http_port) : -1;
   std::cout << "ck-git-hostingd: control socket ready\n" << std::flush;
@@ -1792,7 +1790,7 @@ int serve(const Options& options) {
   while (!stop_requested) {
     pollfd ready{listener, POLLIN, 0};
     if (poll(&ready, 1, 250) <= 0) continue;
-    const int client = accept(listener, nullptr, nullptr);
+    const int client = ckgit::acceptConnection(listener);
     if (client < 0) {
       if (errno == EINTR) {
         continue;
@@ -1800,7 +1798,6 @@ int serve(const Options& options) {
       close(listener);
       throw std::runtime_error("could not accept control connection");
     }
-    fcntl(client, F_SETFD, FD_CLOEXEC);
     try {
       setSocketTimeouts(client);
       if (!sameUserPeer(client)) {

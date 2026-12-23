@@ -3,6 +3,8 @@
 
 #include "ckgit/outbox.hpp"
 
+#include "ckgit/descriptors.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -370,11 +372,8 @@ OutboxStatus readOutboxStatus(const std::filesystem::path& state_root, std::stri
 }
 
 StopSignal::StopSignal() {
-  if (::pipe(pipe_) != 0) throw std::runtime_error(std::string("could not create the stop signal: ") + std::strerror(errno));
-  for (const int descriptor : pipe_) {
-    ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
-    ::fcntl(descriptor, F_SETFL, O_NONBLOCK);
-  }
+  if (!openPipe(pipe_)) throw std::runtime_error(std::string("could not create the stop signal: ") + std::strerror(errno));
+  for (const int descriptor : pipe_) ::fcntl(descriptor, F_SETFL, O_NONBLOCK);
 }
 
 StopSignal::~StopSignal() {

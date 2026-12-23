@@ -80,6 +80,10 @@ ProgramResult runCurl(const std::string& curl, const std::string& configuration,
   char buffer[1024];
   for (;;) {
     bool idle = true;
+    // Asked before reading: once curl has ended, everything it wrote is in the
+    // pipe. The end of the output says less. Whatever else has the pipe open
+    // would turn a message that arrived into one that is sent again.
+    const auto exit = process.poll();
     if (!left.empty()) {
       const auto written = process.write(left);
       if (written < 0) left = {};  // it ended without reading everything; its exit status says why
@@ -90,9 +94,9 @@ ProgramResult runCurl(const std::string& curl, const std::string& configuration,
     if (received > 0) {
       result.output.append(buffer, std::min(static_cast<std::size_t>(received), 256 - std::min<std::size_t>(256, result.output.size())));
       idle = false;
-    }
-    if (received < 0 && left.empty()) {
-      if (const auto exit = process.poll()) { result.exit = exit; return result; }
+    } else if (exit) {
+      result.exit = exit;
+      return result;
     }
     if (stop.requested()) { result.stopped = true; return result; }
     if (steady_clock::now() >= deadline) return result;
@@ -216,7 +220,9 @@ OutboxOutcome sendToProgram(const NotifyTarget& target, const std::vector<Notify
                           : renderNotifyJson(events, options.dashboard_url) + "\n");
   ProcessOptions process;
   process.timeout = options.time_limit;
-  process.output_limit = 4096;
+  // Only its exit status counts, not when the last of its helpers lets go of
+  // the output: a mail program may go on delivering in the background.
+  process.discard_output = true;
   process.input_file = sending.path() / name;
   process.should_continue = [&stop] { return !stop.requested(); };
   std::optional<ProcessResult> result;

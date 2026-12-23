@@ -276,7 +276,7 @@ AuthorizedKeyInstallation installAuthorizedKeyLine(const std::filesystem::path& 
   const std::string pattern = (directory / ("." + file.filename().string() + ".XXXXXX")).string();
   std::vector<char> temporary(pattern.begin(), pattern.end());
   temporary.push_back('\0');
-  const Descriptor replacement(::mkstemp(temporary.data()));
+  const Descriptor replacement(::mkostemp(temporary.data(), O_CLOEXEC));
   if (replacement.fd < 0) fileError("cannot write in", directory, errno);
   const std::filesystem::path replacement_path(temporary.data());
   try {

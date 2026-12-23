@@ -127,7 +127,7 @@ std::vector<CiDependencyDecision> history(std::string_view bytes, const CiDepend
   return result;
 }
 std::vector<std::string> names(int fd) {
-  int copied = dup(fd);
+  int copied = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (copied < 0) fail("cannot list requests");
   DIR* d = fdopendir(copied);
   if (!d) {
