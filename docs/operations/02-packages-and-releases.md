@@ -7,12 +7,12 @@ description: Which packages are built where, installing on Linux, macOS and Wind
 
 | Artifact | Built by | Target |
 |---|---|---|
-| `ck-git-hosting_V_arm64.deb`, `ck-git-hosting_V_amd64.deb` | `packaging/build-deb.sh` in a Debian 13 container | Debian 13 servers, including Raspberry Pi 4/5 on arm64 |
-| `ckgit_V_arm64.deb`, `ckgit_V_amd64.deb` | same | Debian 13 clients |
+| `ck-git-hosting_V_arm64.deb`, `ck-git-hosting_V_amd64.deb` | `packaging/build-deb.sh` in a Debian 12 container | servers with Debian 12, Ubuntu 24.04, or newer, including Raspberry Pi 4/5 on arm64 |
+| `ckgit_V_arm64.deb`, `ckgit_V_amd64.deb` | same | clients with the same systems |
 | `ckdocs_V_arm64.deb`, `ckdocs_V_amd64.deb` | same | the documentation-site generator, standalone (no file overlap with the other two, so it installs anywhere independently) |
 | `ck-git-runner_V_arm64.deb`, `ck-git-runner_V_amd64.deb` | same | a [remote CI runner](ci-remote-runners.md) for another machine (its own binary path, account and unit; no file overlap with the server package) |
-| `ck-git-hosting-V-linux-{arm64,amd64}.tar.gz` | `packaging/build-tarball.sh` | other systemd distributions with glibc 2.41 or newer; carries `bin/ckdocs` too |
-| `ckgit-V-macos-{arm64,x86_64}.tar.gz` | same, `--client-only` | macOS clients; carries `bin/ckdocs` too |
+| `ck-git-hosting-V-linux-{arm64,amd64}.tar.gz` | `packaging/build-tarball.sh` | other systemd distributions with glibc 2.36 and GCC 12's libstdc++ or newer; carries `bin/ckdocs` too |
+| `ckgit-V-macos-{arm64,x86-64}.tar.gz` | same, `--client-only` | macOS clients; carries `bin/ckdocs` too |
 | `ckgit-V-windows-x64.zip` | CMake/CPack in the Windows workflow | portable Windows 11 x64 client, ckdocs and remote CI runner |
 | `ckgit-V-windows-x64-setup.exe` | `packaging/windows/ckgit.iss` with Inno Setup 6 | Windows client plus ckdocs; current-user or all-users installation |
 | `ckdocs-V-windows-x64-setup.exe` | `packaging/windows/ckdocs.iss` with Inno Setup 6 | standalone Windows documentation tool |
@@ -48,29 +48,45 @@ completed the running-preview upgrade and cleanup successfully.
 Windows installers are unsigned. Git for Windows and OpenSSH are external
 client prerequisites; see [client setup](../guides/client-setup.md).
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+`.github/workflows/ci.yml` runs on every push, and on pull requests from other
+repositories:
 
-- Linux amd64 and arm64 with GCC and Clang: strict `-Werror` build plus the
-  unit and integration suites (`make all check`).
-- macOS Apple silicon and Intel: the same.
-- Debian 13 container on both architectures: builds all four packages, runs
-  `lintian` for information, installs them with `apt`, confirms the daemon,
-  CI runner, Pages, and ckdocs binaries and units are in place, creates a
-  device key line and a project, removes the packages while verifying that
-  `server.ini` and the repository survive, then purges and verifies that the
-  repository still survives.
+- Linux amd64 and arm64 with GCC and Clang, and macOS on Intel: strict
+  `-Werror` build plus every test (`make all check`).
+- The unit tests with AddressSanitizer and UBSan (`make test-asan`), and half a
+  minute of searching with each [fuzz target](../reference/build-and-test.md#memory-checks-and-fuzzing).
+  An input that makes one fail is kept as the `failing-fuzz-inputs` artifact.
+- Debian 12 container on both architectures: every test, then all four packages,
+  `lintian` for information, and installation, update, failed update and removal
+  with `packaging/install.sh`.
+- The packages from that job on Debian 12, Debian 13 and Ubuntu 24.04:
+  `tests/packages/package_cycle.sh` installs them with `apt`, follows the
+  [quickstart](../guides/quickstart.md) command by command against a real sshd,
+  updates, removes and purges them, and checks what must survive each step.
 
-Successful Debian package jobs upload `debian-amd64` and `debian-arm64`
-artifacts containing the exact tested `.deb` files, `SHA256SUMS` and
-`BUILD-INFO` with the source commit and architecture. The Windows job uploads
-`windows-x64`. These branch/PR artifacts let an operator qualify matching
-server and Windows packages before creating a release tag; uploading them
-does not deploy a server or publish a release.
+A push that changes only documentation runs only the tests that read it. A new
+push replaces the run of an older one on the same branch; on `master` a run that
+has started is finished.
+
+macOS on Apple silicon has a workflow of its own, `macos-arm64.yml`. GitHub can
+be out of these machines for hours and then cancels the job, and the CI run
+neither waits for it nor fails with it.
+
+The Debian jobs upload `debian-amd64` and `debian-arm64` artifacts containing the
+exact tested `.deb` files, `SHA256SUMS` and `BUILD-INFO` with the source commit
+and architecture. The Windows job uploads `windows-x64`. These branch/PR
+artifacts let an operator qualify matching server and Windows packages before
+creating a release tag; uploading them does not deploy a server or publish a
+release.
 
 Debian CI pins the binaries' runtime version and the package version to the
-tested GitHub commit, including when checkout uses a source archive without
-`.git`. Verify the downloaded checksums and `BUILD-INFO` before installing;
-a successful upload alone does not establish that every expected file arrived.
+tested GitHub commit. Verify the downloaded checksums and `BUILD-INFO` before
+installing; a successful upload alone does not establish that every expected
+file arrived.
+
+Every action is fixed by its commit, and `tests/integration/workflows.sh` (part
+of `make check`) refuses a workflow with an action that is not, a job without a
+time limit, or more rights than a job needs.
 
 Every job passes `BUILD_ROOT=$RUNNER_TEMP`, overriding the Makefile's own
 portable default (`TMPDIR`, or `/tmp`; a checkout's own `local.mk` can pin a
@@ -82,25 +98,32 @@ those labels change.
 
 ## Debian and Raspberry Pi
 
-```text
-sudo apt install ./ck-git-hosting_0.1.0_arm64.deb
-sudo ckgit-admin authorized-key --client-id mac-studio --public-key mac-studio.pub \
-  | sudo tee -a /etc/ck-git-hosting/authorized_keys
+```sh
+sudo apt install ./ck-git-hosting_<version>_<arch>.deb
+sudo ckgit-admin authorized-key --client-id mac-studio --public-key mac-studio.pub --install
 ```
+
+The packages name the C and C++ libraries they were built against and are built
+on Debian 12, the oldest supported system, so they install there and on
+everything newer. On an older system `apt` and `dpkg` refuse them before
+touching an installed version.
 
 The package installs the same tree as `packaging/install.sh`, with two
 package-specific choices: the units live in `/usr/lib/systemd/system`, and
 `authorized_keys` is created by the maintainer script rather than shipped, so
 neither an upgrade nor a purge touches device keys by accident.
-`server.ini` and the sshd drop-in are conffiles. `apt remove` keeps
-configuration, state, repositories, and the account; `apt purge` removes
-configuration and state and still keeps every bare repository and the
-account, printing what was left behind.
+`server.ini`, the sshd drop-in, and the example in `deploy.d` are conffiles.
+Installing a newer package updates the server and restarts its services; one you
+disabled stays disabled. `apt remove` keeps configuration, state, repositories,
+and the account; `apt purge` removes configuration and state and still keeps
+every bare repository and the account, printing what was left behind. The
+`runner.ini` of a `ck-git-runner` package on the same machine stays.
 
 The maintainer scripts skip `systemctl` when systemd is not running and skip
 the sshd reload when `sshd` is absent, which is how the container test runs.
 If `sshd -t` rejects the drop-in, it is renamed to `.disabled` and sshd is not
-reloaded.
+reloaded; if sshd rejects its configuration without the drop-in too, nothing is
+renamed and the package says so.
 
 Build packages locally on a Debian host:
 
@@ -108,6 +131,10 @@ Build packages locally on a Debian host:
 make BUILD_ROOT=/tmp/ck BUILD_DIR=/tmp/ck/build all check
 sh packaging/build-deb.sh --build-dir /tmp/ck/build --output /tmp/ck/dist
 ```
+
+`dpkg-shlibdeps` (package `dpkg-dev`) reads the library versions from the built
+programs, so a package built on your system installs on that release and newer
+ones.
 
 `--stage-only` writes the four package roots (`ck-git-hosting`, `ckgit`,
 `ck-git-runner`, and `ckdocs`) without `dpkg-deb`, which the test suite uses on
@@ -142,7 +169,7 @@ sudo sh packaging/install.sh --build-dir . --dry-run
 sudo sh packaging/install.sh --build-dir . --yes
 ```
 
-The archive is built against Debian 13's glibc. Older distributions build
+The archive is built against Debian 12's glibc. Older distributions build
 from source with Make, a C++20 compiler, and CMake 3.24+ (for the bundled
 `libarchive` build and the pinned `ckplots` library; a release's source
 archive carries both, a Git checkout fetches `ckplots`, see
@@ -163,12 +190,12 @@ brew install ckgit
 brew install --HEAD ckgit
 ```
 
-After every release the workflow's final job rewrites the formula's `url`,
-`sha256`, `homepage`, and `head` for that release and commits the change to
-the default branch, so `brew upgrade ckgit` follows releases automatically. Use
-`--HEAD` if you want to build directly from the tip of `master`.
+After every release the workflow rewrites the formula's `url`, `sha256`,
+`homepage`, and `head` for that release and commits the change to the default
+branch, so `brew upgrade ckgit` follows releases automatically. Use `--HEAD` if
+you want to build directly from the tip of `master`.
 
-Without Homebrew, unpack `ckgit-V-macos-arm64.tar.gz` or the `x86_64`
+Without Homebrew, unpack `ckgit-V-macos-arm64.tar.gz` or the `x86-64`
 archive and copy `bin/ckgit` to a directory on `PATH`.
 
 ## Cutting a release
@@ -178,12 +205,21 @@ archive and copy `bin/ckgit` to a directory on `PATH`.
 3. The release workflow builds and tests every artifact, publishes the
    release with `SHA256SUMS`, and updates the Homebrew formula.
 
-The release does not wait for the macOS Apple silicon client, because GitHub
-can be out of those machines for hours. Its tarball is added to the release,
-and to `SHA256SUMS`, when that job finishes. If the job fails or GitHub cancels
-it, the release is complete except for that file and the workflow run shows as
-failed; **Re-run failed jobs** builds the file and adds it. Homebrew builds from
-the source archive and does not need it.
+The release is a draft, which only you can see, until every file is there and
+its bytes on GitHub are those that were built. When a job fails, **Re-run failed
+jobs** continues where it stopped. Every job can be repeated, also for a release
+that is already published: a file that is there is never replaced, even if a
+second build came out different, and `SHA256SUMS` and the checksum in the
+Homebrew formula are always computed from the published files. A tag that was
+moved to another commit is refused; give the changed version a new number.
+
+The release does not wait for the macOS Apple silicon client. Once the release
+is published, the workflow starts `release-macos-arm64.yml`, which builds the
+tarball and adds it and its line in `SHA256SUMS`. If GitHub has no machine for
+so long that it cancels the job, the daily run of that workflow tries again for
+the latest release until the file is there; **Run workflow** with a tag does it
+for any release at once. Homebrew builds from the source archive and does not
+need it.
 
 Release notes are generated from a fixed template; edit the release on GitHub
 afterwards for anything version-specific.

@@ -610,6 +610,58 @@ void testIntegrityCheck(const fs::path& scratch) {
   require(ckgit::loadIntegrityResults(server.state).size() == 2, "a removed project is forgotten");
 }
 
+// Every directory below the state root is either in the backup or one of those
+// that are left out on purpose. A part of the server that adds one later is
+// saved without any change here; if it must not be, it has to be named.
+void testStateFolders(const fs::path& scratch) {
+  Server server(scratch / "folders");
+  server.create("alpha");
+  const std::set<std::string> left_out{"runtime", "outbox", "secrets"};
+  const std::string password = "password-that-stays-here";
+  for (const char* directory : {"runtime", "outbox", "outbox/messages", "outbox/messages/waiting", "secrets", "later", "later/deep", "ci"}) {
+    privateDirectory(server.state / directory);
+  }
+  writeFile(server.state / "runtime" / "server.ini", "version=1\n");
+  writeFile(server.state / "outbox" / "messages" / "waiting" / "owner.ini", password + "\n");
+  writeFile(server.state / "secrets" / "notify.ini", password + "\n");
+  writeFile(server.state / "secrets" / "mirror-alpha.key", password + "\n");
+  writeFile(server.state / "secrets" / ".staging-1", password + "\n");
+  writeFile(server.state / "later" / "deep" / "record.ini", "kept=1\n");
+  writeFile(server.state / "ci" / "schedule.ini", "schema_version=1\n");
+  writeFile(server.root / "server.ini", "schema_version=1\n");
+
+  const auto backup = server.root / "saved";
+  ckgit::BackupOptions options;
+  options.server_files = {{"server.ini", server.root / "server.ini"}};
+  ckgit::backupHostedRepositories(server.paths(), backup, options);
+  ckgit::verifyBackup(backup, BackupCheck::kFull, false);
+  for (const auto& entry : fs::directory_iterator(server.state)) {
+    const auto name = entry.path().filename().string();
+    require(fs::exists(backup / "state" / name) != left_out.contains(name), "the state directory " + name + " is saved, or left out on purpose");
+  }
+  for (const auto& entry : fs::recursive_directory_iterator(backup)) {
+    if (entry.is_regular_file()) require(!contains(readFile(entry.path()), password), "no credential is in " + entry.path().string());
+  }
+  require(ckgit::credentialsMissingFromBackup(backup) == std::vector<std::string>({"mirror-alpha.key", "notify.ini"}),
+          "the names of the credentials are in the backup");
+  options.server_files.clear();
+  ckgit::backupHostedRepositories(server.paths(), server.root / "plain", options);
+  require(ckgit::credentialsMissingFromBackup(server.root / "plain").empty() &&
+              readFile(server.root / "plain" / "manifest.sha256").starts_with("CKGIT-BACKUP 1\n"),
+          "without the configuration it stays in the older format");
+
+  // What the services of the new server have made already stays.
+  const ckgit::RecoveryPaths fresh{privateDirectory(server.root / "new-repos"), privateDirectory(server.root / "new-state"), std::nullopt};
+  for (const char* directory : {"runtime", "outbox", "outbox/messages", "secrets", "ci"}) privateDirectory(fresh.state_root / directory);
+  writeFile(fresh.state_root / "secrets" / "notify.ini", "new\n");
+  ckgit::restoreBackup(fresh, backup);
+  require(readFile(fresh.state_root / "later" / "deep" / "record.ini") == "kept=1\n" && fs::exists(fresh.state_root / "ci" / "schedule.ini"),
+          "directories that this version does not know are restored");
+  require(readFile(fresh.state_root / "secrets" / "notify.ini") == "new\n" && fs::exists(fresh.state_root / "outbox" / "messages") &&
+              !fs::exists(fresh.state_root / "secrets" / "mirror-alpha.key"),
+          "the credentials and the outgoing work of this machine are not touched");
+}
+
 }  // namespace
 
 void testBackups() {
@@ -618,6 +670,7 @@ void testBackups() {
   testPushesDuringBackup(scratch.path());
   testEveryKindOfRef(scratch.path());
   testIncremental(scratch.path());
+  testStateFolders(scratch.path());
   testSchedule(scratch.path());
   testFullDisk(scratch.path());
   testCrash(scratch.path());

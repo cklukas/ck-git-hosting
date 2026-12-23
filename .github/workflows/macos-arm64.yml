@@ -1,0 +1,40 @@
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Builds and tests on macOS with Apple silicon. This is a workflow of its own
+# because GitHub can be out of these machines for hours and then cancels the
+# job: the CI run neither waits for it nor fails with it. A newer push takes
+# the place of one that still waits.
+
+name: macOS Apple silicon
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - CMakeLists.txt
+      - CMakePresets.json
+      - Makefile
+      - VERSION
+      - include/**
+      - packaging/**
+      - src/**
+      - tests/**
+      - third_party/**
+      - .github/workflows/macos-*.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    name: macOS arm64
+    uses: ./.github/workflows/macos-client.yml
+    with:
+      runner: macos-15
+      arch: arm64

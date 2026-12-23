@@ -3,7 +3,7 @@
 set -eu
 [ "$#" = 1 ] || { echo 'Usage: macos_native_check.sh RUNNER' >&2; exit 1; }
 runner=$1
-case "${TMPDIR:-}" in /Volumes/S8T/tmp/*|/Volumes/PRO-BLADE/tmp/*) ;; *) echo 'Unapproved TMPDIR' >&2; exit 1;; esac
+: "${TMPDIR:?select an isolated test directory}"
 task=$(mktemp -d "${TMPDIR%/}/ckgit-native-check.XXXXXXXX")
 mkdir -m 700 "$task/work" "$task/tmp"
 export TMPDIR="$task/tmp"

@@ -215,6 +215,7 @@ done
 # CI-10: ck-pages runtime component, pages_http_port health probe, set -f glob
 # guard, and dpkg stderr logging are present in ck-git-hosting-deploy.
 grep -q 'ck-pages) echo ck-pagesd ;;' "$deploy" || fail "ck-pages runtime component check missing"
+grep -q 'ck-outbox) echo ck-outboxd ;;' "$deploy" || fail "ck-outbox runtime component check missing"
 grep -q '127.0.0.1:\$pages_http_port/' "$deploy" || fail "ck-pages HTTP health probe missing"
 grep -q 'set -f' "$deploy" || fail "glob-expansion guard missing in ck-git-hosting-deploy"
 grep -q 'dpkg -i failed for' "$deploy" || fail "dpkg stderr logging missing in ck-git-hosting-deploy"

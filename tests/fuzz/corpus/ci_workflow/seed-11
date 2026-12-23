@@ -1,0 +1,6 @@
+version: 1
+on: { tags: [v*, release-1] }
+jobs:
+  - name: a
+    steps:
+      - run: [x]

@@ -65,8 +65,10 @@ struct BackupOptions {
 // preserved original Git configuration, and private metadata. The server goes on
 // working: repositories are copied without a lock, each from one snapshot of its
 // refs, and changes made meanwhile are added at the end. Reflogs, unreachable
-// objects, and the state directories `runtime` (what this machine is doing) and
-// `secrets` (private keys that can be made again) are left out. Set
+// objects, and three state directories are left out: `runtime` (what this
+// machine is doing), `outbox` (work for other machines that still waits) and
+// `secrets` (keys and tokens that can be made again and must not travel). Any
+// other state directory is copied, whether this version knows it or not. Set
 // allow_legacy_fsck only for historical repositories with benign Git fsck
 // formatting quirks (such as zeroPaddedFilemode); object-hash and graph
 // integrity remain enforced.
@@ -93,6 +95,10 @@ struct BackupManifest {
 };
 constexpr std::size_t kMaximumBackupManifestBytes = 64 * 1024 * 1024;
 BackupManifest readBackupManifest(std::string_view text);
+// The names of the credentials that the backed-up server had in `secrets`, for
+// whoever has to set them up again after a restore. Nothing for a format 1
+// backup, which does not record them.
+std::vector<std::string> credentialsMissingFromBackup(const std::filesystem::path& backup);
 // The files that no longer have the content they were backed up with.
 std::vector<std::string> damagedBackupFiles(const std::filesystem::path& backup);
 // Takes the backup's name away first, so that an interruption leaves nothing

@@ -34,6 +34,7 @@
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/notify.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_settings.hpp"
 #include "ckgit/repository_store.hpp"
@@ -71,9 +72,9 @@ constexpr std::uint64_t kDiskWarnShareBelow = 20 * kGiB;
 constexpr std::uint64_t kDiskErrorShareBelow = 2 * kGiB;
 // Every repository gets its turn within this time; see integrity_check.hpp.
 constexpr std::uint64_t kIntegrityMaximumAge = 45 * kDay;
-// How long a CI run may wait for a runner before that is worth a word.
-constexpr std::uint64_t kCiPatience = 60 * 60;
 constexpr std::uint64_t kBackupMaximumDuration = 2 * kDay;
+// How long a CI run may wait before that is worth a word.
+constexpr std::uint64_t kCiLongWait = 60 * 60;
 
 std::string joined(const std::vector<std::string>& items) {
   constexpr std::size_t kShown = 12;
@@ -187,7 +188,7 @@ class Doctor {
       guarded("metadata.consistency", [this] { checkMetadataConsistency(); });
       guarded("metadata.events", [this] { checkMetadataDamage(); });
       guarded("integrity", [this] { checkIntegrity(); });
-      guarded("ci.problems", [this] { checkCiProblems(); });
+      guarded("ci.work", [this] { checkCiWork(); });
       guarded("ci.runners", [this] { checkCiRunners(); });
     }
     // What follows describes a running server, so it needs its configuration.
@@ -195,6 +196,7 @@ class Doctor {
       guarded("daemon", [this] { checkDaemon(); });
       if (state_ok_) guarded("services", [this] { checkServices(); });
       if (state_ok_) guarded("backup", [this] { checkBackup(); });
+      if (state_ok_) guarded("messages", [this] { checkMessages(); });
       guarded("power", [this] { checkPower(); });
       guarded("clock", [this] { checkClock(); });
     }
@@ -333,7 +335,7 @@ class Doctor {
     state_ok_ = true;
     add("state_root", DoctorSeverity::Ok, "state_root is private (0700) and owned by current user: " + state_root_.string());
     std::vector<std::string> unsafe;
-    for (const char* name : {"checkouts", "projects", "events", "ci", "releases", "runtime"}) {
+    for (const char* name : {"checkouts", "projects", "events", "ci", "releases", "runtime", "outbox", "secrets"}) {
       struct stat entry {};
       if (lstat((state_root_ / name).c_str(), &entry) == 0 &&
           (!S_ISDIR(entry.st_mode) || entry.st_uid != geteuid() || (entry.st_mode & 0077) != 0)) {
@@ -531,54 +533,45 @@ class Doctor {
     }
   }
 
-  // What CI itself finds wrong, as one finding for each kind and project: ten
-  // waiting runs of a project have one cause and need one action.
-  void checkCiProblems() {
-    struct Kind {
-      CiProblemKind kind;
-      std::string id;
-      std::string good;
-      std::string what;
-      std::string remedy;
-    };
-    const std::vector<Kind> kinds{
-        {CiProblemKind::kUnpublished, "ci.publication", "The results of all finished CI runs are published.",
-         "The results of a finished CI run cannot be published",
-         "Remove the cause; the server tries again by itself. `ckgit-admin ci cancel PROJECT RUN` gives up and lets later runs go on."},
-        {CiProblemKind::kSilent, "ci.leases", "No CI job has lost its runner.", "A CI job has lost its runner",
-         "Look at `systemctl status ck-ci-runner`; a runner that asks for work takes the job back."},
-        {CiProblemKind::kWaiting, "ci.waiting", "No CI job waits for a runner that is not there.",
-         "A CI run waits for a runner that is not there",
-         "Start the runner, or end the run with `ckgit-admin ci cancel PROJECT RUN`."},
-        {CiProblemKind::kSetAside, "ci.damaged", "No CI record had to be set aside.", "CI records were damaged",
-         "Their runs were settled without them, and the files are removed after a week. When it happens again, look at the "
-         "disk and at the supply voltage."},
-    };
-    const auto problems = checkCiHealth(state_root_);
-    for (const auto& kind : kinds) {
-      std::map<std::string, std::vector<const CiProblem*>> by_project;
-      for (const auto& problem : problems) {
-        if (problem.kind != kind.kind) continue;
-        // Work that waits is normal, also for a computer that is asleep.
-        if (problem.kind == CiProblemKind::kWaiting &&
-            (!problem.absent_runner || problem.since_epoch_seconds + kCiPatience > now_)) continue;
-        by_project[problem.project].push_back(&problem);
+  // The findings of checkCiHealth, which `ckgit ci`, the dashboard and the
+  // messages use too, so that all of them say the same. One for each kind and
+  // project: ten waiting runs of a project have one cause and need one action.
+  void checkCiWork() {
+    std::map<CiProblemKind, std::map<std::string, std::vector<std::string>>> found;
+    for (const auto& problem : checkCiHealth(state_root_)) {
+      // A run that waits for its turn is no finding.
+      if (problem.kind == CiProblemKind::kWaiting &&
+          (problem.since_epoch_seconds == 0 || problem.since_epoch_seconds + kCiLongWait > now_)) {
+        continue;
       }
-      if (by_project.empty()) add(kind.id, DoctorSeverity::Ok, kind.good);
-      for (const auto& [project, found] : by_project) {
-        const auto& first = *found.front();
-        std::string message = kind.what;
-        if (!first.run_id.empty()) message += " (run " + first.run_id + (first.job.empty() ? "" : ", job " + first.job) + ")";
-        message += ": " + first.text + ".";
-        if (first.since_epoch_seconds != 0) message += " This began " + age(now_, first.since_epoch_seconds) + ".";
-        if (found.size() > 1) message += " " + std::to_string(found.size() - 1) + " more in this project.";
-        auto remedy = kind.remedy;
-        if (const auto at = remedy.find("PROJECT RUN"); at != std::string::npos) {
-          remedy.replace(at, std::string_view("PROJECT RUN").size(), project + " " + first.run_id + configArgument());
-        }
-        add(kind.id, DoctorSeverity::Warn, message, remedy, project);
-      }
+      std::string where;
+      if (!problem.run_id.empty()) where = "run " + problem.run_id + (problem.job.empty() ? "" : " (job " + problem.job + ")") + ": ";
+      found[problem.kind][problem.project].push_back(where + problem.text);
     }
+    const auto report = [&](CiProblemKind kind, const std::string& id, const std::string& what, const std::string& remediation) {
+      for (const auto& [project, problems] : found[kind]) {
+        auto action = remediation;
+        if (const auto at = action.find("PROJECT"); at != std::string::npos && !project.empty()) {
+          action.replace(at, std::string_view("PROJECT").size(), project);
+        }
+        add(id, DoctorSeverity::Warn, what + (project.empty() ? "" : " in " + project) + ": " + joined(problems) + ".",
+            action, project);
+      }
+    };
+    const bool good = found.empty();
+    const std::string cancel = "`ckgit-admin ci cancel PROJECT RUN" + configArgument() + "`";
+    report(CiProblemKind::kUnpublished, "ci.publication", "Results of finished CI runs are not published",
+           "The server tries again by itself. Remove the cause it names, for instance a full disk, or give up with " + cancel + ".");
+    report(CiProblemKind::kSilent, "ci.leases", "CI jobs are stuck",
+           "Ensure ck-ci-runnerd is running, which gives such a job to another runner.");
+    report(CiProblemKind::kWaiting, "ci.waiting", "CI runs have waited for more than an hour",
+           "Remove the reason, or cancel the run with " + cancel + ".");
+    report(CiProblemKind::kRunnerAway, "ci.runner_offline", "Jobs wait for a CI runner that is away",
+           "Start the runner, enable it with `ckgit-admin runner enable`, or cancel the runs.");
+    report(CiProblemKind::kSetAside, "ci.records", "CI records are damaged",
+           "Look at the *.rejected files below " + (state_root_ / "ci").string() + " and delete them. When it happens again, "
+           "look at the disk and at the supply voltage.");
+    if (good) add("ci.work", DoctorSeverity::Ok, "No CI run is stuck, unpublished or waiting for long.");
   }
 
   void checkCiRunners() {
@@ -650,6 +643,10 @@ class Doctor {
         add(service.id, DoctorSeverity::Ok, std::string(service.name) + " is running.");
       }
     }
+  }
+
+  void checkMessages() {
+    for (auto& check : notifyDoctorChecks(state_root_, now_)) report_.checks.push_back(std::move(check));
   }
 
   void checkBackup() {
@@ -936,7 +933,17 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
   }
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot read authorized_keys file: " + path.string());
+  std::ostringstream content;
+  content << in.rdbuf();
+  return inspectAuthorizedKeys(content.str(), expected_repo_root, expected_state_root, expected_control_socket);
+}
 
+std::vector<AuthorizedKeyEntry> inspectAuthorizedKeys(
+    const std::string& content,
+    const std::optional<fs::path>& expected_repo_root,
+    const std::optional<fs::path>& expected_state_root,
+    const std::optional<fs::path>& expected_control_socket) {
+  std::istringstream in(content);
   std::vector<AuthorizedKeyEntry> entries;
   std::size_t line_no = 0;
   for (std::string line; std::getline(in, line);) {
@@ -975,6 +982,7 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
     std::string key_blob, comment;
     ks >> entry.key_type >> key_blob;
     std::getline(ks >> std::ws, comment);
+    entry.key_data = key_blob;
     if (!key_blob.empty()) {
       entry.key_fingerprint = keyFingerprint(key_blob);
     }
@@ -1039,6 +1047,19 @@ std::vector<AuthorizedKeyEntry> inspectAuthorizedKeysFile(
             !entry.control_socket.empty() && entry.control_socket != expected_control_socket->string()) {
           entry.warnings.push_back("control_socket mismatch (" + entry.control_socket + " vs " + expected_control_socket->string() + ")");
         }
+      }
+    }
+    // sshd obeys the first line of a key and never reaches a second one, and a
+    // client ID shared by two keys makes their events indistinguishable.
+    for (const auto& earlier : entries) {
+      if (!entry.key_data.empty() && earlier.key_data == entry.key_data) {
+        entry.warnings.push_back("Same key as line " + std::to_string(earlier.line_number) +
+                                 "; sshd uses only the first line of a key.");
+      }
+      if (entry.role != "unrestricted" && earlier.role != "unrestricted" && !entry.client_id.empty() &&
+          earlier.client_id == entry.client_id) {
+        entry.warnings.push_back("Client ID '" + entry.client_id + "' is also used on line " +
+                                 std::to_string(earlier.line_number) + ".");
       }
     }
     entries.push_back(std::move(entry));

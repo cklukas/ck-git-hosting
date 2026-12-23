@@ -1,0 +1,2 @@
+version: 1
+runs_on: [x86_64, macos, macos]

@@ -1,0 +1,8 @@
+A[^b] and B[^A] and again[^b].
+
+[^a]: First *note*.
+[^b]: Second
+    continued.
+
+    More.
+[^unused]: Never shown.

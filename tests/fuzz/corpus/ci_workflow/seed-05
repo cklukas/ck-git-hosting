@@ -1,0 +1,7 @@
+version: 1
+on:
+  schedule: ['bad cron']
+jobs:
+  - name: a
+    steps:
+      - run: [true]

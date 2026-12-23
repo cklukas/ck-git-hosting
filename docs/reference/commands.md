@@ -70,8 +70,10 @@ ckgit-admin restore-ref PROJECT (--branch NAME | --tag NAME) [--as NAME] --confi
 ckgit-admin check-repositories [PROJECT] --config SERVER-CONFIG [--minutes N]
 ckgit-admin adopt-repo-root --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin doctor --config SERVER-CONFIG [--json]
+ckgit-admin notify test [--target NAME] --config SERVER-CONFIG
+ckgit-admin notify status [--json] --config SERVER-CONFIG
 ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--json]
-ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
+ckgit-admin authorized-key --client-id ID --public-key FILE [--install [--authorized-keys FILE]] [--config FILE] [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
 ckgit-admin ci runs NAME --config SERVER-CONFIG [--json]
 ckgit-admin ci log NAME RUN [STEP] [--job JOB] [--follow] --config SERVER-CONFIG
@@ -90,10 +92,12 @@ ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root
 ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini [--once]
 ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1|2|3 ...'
 ck-git-runner serve --remote --config /etc/ck-git-hosting/runner.ini [--once]
-ck-git-runner check --config /etc/ck-git-hosting/runner.ini
+ck-ci-runnerd check --config RUNNER.INI  # macOS and Windows runners
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
 ck-pagesd serve --config /etc/ck-git-hosting/server.ini
 ck-pagesd check --config /etc/ck-git-hosting/server.ini
+ck-outboxd serve --config /etc/ck-git-hosting/server.ini [--once]
+ck-outboxd check --config /etc/ck-git-hosting/server.ini
 
 ckdocs build [--root DIR] [--source DIR] [--site-url URL] [--config FILE] [--ref-tree REF=DIR]... [--out DIR] [--clean] [--drafts] [--strict] [--quiet]
 ckdocs check [--root DIR] [--source DIR] [--site-url URL] [--config FILE] [--ref-tree REF=DIR]... [--drafts] [--quiet]
@@ -123,7 +127,7 @@ without fetching or pushing. `--json` is available on `ckgit status`,
 `ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
 `ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
 `backup status`, `deleted-refs`, `keys list|audit`, `trash list`, `runner list`,
-and `ci runs`.
+`notify status`, and `ci runs`.
 `ckgit release download --output PATH` writes the verified tarball to an exact
 destination path (mutually exclusive with `--into DIR`).
 

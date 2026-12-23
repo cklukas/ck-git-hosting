@@ -74,6 +74,10 @@ mkdir -p "$test_root/state/runtime" "$test_root/state/ci/groups" "$test_root/sta
 chmod 0755 "$test_root/state/runtime"
 printf 'version=0.11.0\npid=1\nstarted=1\n' >"$test_root/state/runtime/ck-git-hostingd.txt"
 chmod 0644 "$test_root/state/runtime/ck-git-hostingd.txt"
+# Neither must queued work for other machines or the credentials for it.
+mkdir -m 0700 "$test_root/state/outbox" "$test_root/state/outbox/messages" "$test_root/state/secrets"
+printf 'token=must-stay-here\n' >"$test_root/state/secrets/notify.ini"
+chmod 0600 "$test_root/state/secrets/notify.ini"
 chmod 0700 "$test_root/state/ci" "$test_root/state/ci/groups" "$test_root/state/ci/dependencies" "$test_root/state/ci/dependencies/alpha"
 printf 'schema_version=1\n' >"$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"
 chmod 0600 "$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"
@@ -91,6 +95,8 @@ contains "$command_output" 'use --yes'
 capture admin backup --output "$test_root/backup" --yes
 succeeded
 contains "$command_output" 'verified and saved'
+[ ! -e "$test_root/backup/state/outbox" ] && [ ! -e "$test_root/backup/state/secrets" ] ||
+  fail 'credentials or queued outgoing work went into the backup'
 # Remove the synthetic backup-only group fixture before live remove-project tests
 # so removeProjectCi parses only real CI state (we test CI cleanup error surfacing below).
 rm -f "$test_root/state/ci/groups/00000000000000000001-abcdabcd.ini"

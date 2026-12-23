@@ -9,3 +9,6 @@
 /third_party/libarchive/*.tar.xz -text
 /third_party/libarchive/COPYING text eol=lf
 /third_party/libarchive/SOURCE-NOTICES.txt text eol=lf
+
+# Inputs of the fuzz targets are compared byte by byte, also on Windows.
+/tests/fuzz/corpus/** -text

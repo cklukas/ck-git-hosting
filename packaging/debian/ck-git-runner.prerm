@@ -1,0 +1,12 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Maintainer script of the ck-git-runner package; packaging/build-deb.sh
+# copies it into the package unchanged.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl disable --now ck-git-runner.service >/dev/null 2>&1 || true
+fi
+exit 0

@@ -184,6 +184,10 @@ rmdir "$test_root/repos"
 mv "$test_root/repos-away" "$test_root/repos"
 admin 0 adopt-repo-root
 contains "$output" 'already known'
+mkdir -m 0700 "$test_root/state/secrets"
+printf 'password\n' >"$test_root/state/secrets/notify.ini"
+printf 'password\n' >"$test_root/state/secrets/mirror-alpha.key"
+chmod 0600 "$test_root/state/secrets/notify.ini" "$test_root/state/secrets/mirror-alpha.key"
 admin 0 backup
 
 # Everything burned down except for the second copy.
@@ -191,12 +195,19 @@ newest=$(ls "$test_root/second" | grep Z | tail -n 1)
 refs_before=$(git -C "$test_root/repos/alpha.git" for-each-ref)
 sed -e "s#$test_root/repos#$test_root/new-repos#; s#$test_root/state#$test_root/new-state#" "$config" >"$test_root/new.ini"
 rm -rf "$test_root/repos" "$test_root/state" "$test_root/backups"
-mkdir -m 0700 "$test_root/new-state/runtime" "$test_root/new-state/ci" "$test_root/new-state/ci/spool"
+mkdir -m 0700 "$test_root/new-state/runtime" "$test_root/new-state/ci" "$test_root/new-state/ci/spool" \
+  "$test_root/new-state/outbox" "$test_root/new-state/secrets"
+printf 'targets\n' >"$test_root/new-state/secrets/notify.ini"
+chmod 0600 "$test_root/new-state/secrets/notify.ini"
 config="$test_root/new.ini"
 admin 0 restore-backup "$test_root/second/$newest" --dry-run
 [ ! -e "$test_root/new-repos/alpha.git" ] || fail 'a preview restored something'
+if grep -rq password "$test_root/second"; then fail 'a credential is in the backup'; fi
 admin 0 restore-backup "$test_root/second/$newest" --yes
 contains "$output" "$test_root/second/$newest/server"
+contains "$output" 'set them up again'
+contains "$output" '  mirror-alpha.key'
+case "$output" in *'  notify.ini'*) fail 'a credential that is there again was called missing' ;; esac
 [ "$(git -C "$test_root/new-repos/alpha.git" for-each-ref)" = "$refs_before" ] || fail 'the restored refs differ'
 [ -e "$test_root/new-state/events/events.log" ] || fail 'the restored server has no events'
 contains "$(git -C "$test_root/new-repos/alpha.git" config --list --local)" 'transfer.hiderefs=refs/ckgit'

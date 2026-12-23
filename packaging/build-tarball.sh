@@ -16,6 +16,7 @@ usage() {
   cat <<'USAGE'
 Usage: build-tarball.sh --build-dir DIR --output DIR --platform NAME [--version V] [--client-only]
 
+  --version V      release version; defaults to the VERSION file
   --platform NAME  archive suffix such as linux-arm64, linux-amd64, macos-arm64
   --client-only    package only bin/ckgit and bin/ckdocs (for macOS and other client hosts)
 USAGE
@@ -63,7 +64,11 @@ if [ "$client_only" -eq 1 ]; then
 else
   name="ck-git-hosting-$version-$platform"
 fi
+# Neither the umask nor the account of whoever builds belongs in the archive.
+umask 022
 stage="$output/$name"
+trap 'rm -rf "$stage" "$output/$name.tar.gz.new"' EXIT
+trap 'exit 1' HUP INT TERM
 rm -rf "$stage"
 install -d -m 0755 "$stage/bin" "$stage/docs/operations"
 [ -f "$build_dir/bin/ckgit" ] || fail "missing $build_dir/bin/ckgit"
@@ -71,7 +76,7 @@ install -m 0755 "$build_dir/bin/ckgit" "$stage/bin/ckgit"
 [ -f "$build_dir/bin/ckdocs" ] || fail "missing $build_dir/bin/ckdocs"
 install -m 0755 "$build_dir/bin/ckdocs" "$stage/bin/ckdocs"
 if [ "$client_only" -eq 0 ]; then
-  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd; do
+  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-outboxd; do
     [ -f "$build_dir/bin/$binary" ] || fail "missing $build_dir/bin/$binary"
     install -m 0755 "$build_dir/bin/$binary" "$stage/bin/$binary"
   done
@@ -81,15 +86,7 @@ if [ "$client_only" -eq 0 ]; then
   install -m 0755 "$script_dir/install.sh" "$stage/packaging/install.sh"
   install -m 0755 "$script_dir/uninstall.sh" "$stage/packaging/uninstall.sh"
   install -m 0755 "$script_dir/ck-git-hosting-deploy" "$stage/packaging/ck-git-hosting-deploy"
-  install -m 0644 "$script_dir/systemd/ck-git-hosting.service" "$stage/packaging/systemd/ck-git-hosting.service"
-  install -m 0644 "$script_dir/systemd/ck-ci-runner.service" "$stage/packaging/systemd/ck-ci-runner.service"
-  install -m 0644 "$script_dir/systemd/ck-git-runner.service" "$stage/packaging/systemd/ck-git-runner.service"
-  install -m 0644 "$script_dir/systemd/ck-pages.service" "$stage/packaging/systemd/ck-pages.service"
-  install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.service" "$stage/packaging/systemd/ck-git-hosting-deploy.service"
-  install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.timer" "$stage/packaging/systemd/ck-git-hosting-deploy.timer"
-  for unit in ck-git-hosting-backup.service ck-git-hosting-backup.timer ck-git-hosting-check.service ck-git-hosting-check.timer; do
-    install -m 0644 "$script_dir/systemd/$unit" "$stage/packaging/systemd/$unit"
-  done
+  install -m 0644 "$script_dir"/systemd/*.service "$script_dir"/systemd/*.timer "$stage/packaging/systemd/"
   install -m 0644 "$script_dir/deploy.d/ck-git-hosting.conf.example" "$stage/packaging/deploy.d/ck-git-hosting.conf.example"
 fi
 install -m 0644 "$source_root/README.md" "$stage/README.md"
@@ -100,7 +97,14 @@ install -m 0644 "$source_root/VERSION" "$stage/VERSION"
 for document in "$source_root"/docs/operations/*.md; do
   install -m 0644 "$document" "$stage/docs/operations/$(basename "$document")"
 done
-mkdir -p "$output"
-(cd "$output" && tar -czf "$name.tar.gz" "$name")
-rm -rf "$stage"
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  set -- --owner=root:0 --group=root:0 --sort=name
+else
+  # bsdtar, on a Mac: without extended attributes, which would be unpacked as
+  # stray ._ files elsewhere.
+  set -- --uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata
+fi
+# Under its final name only once it is complete.
+(cd "$output" && tar "$@" -czf "$name.tar.gz.new" "$name")
+mv "$output/$name.tar.gz.new" "$output/$name.tar.gz"
 printf 'Built %s\n' "$output/$name.tar.gz"

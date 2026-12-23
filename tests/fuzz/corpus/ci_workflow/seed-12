@@ -1,0 +1,10 @@
+version: 2
+jobs:
+  - name: windows-lpac
+    runs_on: [windows, x64, lpac]
+    steps:
+      - run: [cmake.exe, --build, build]
+  - name: windows-vm
+    runs_on: [windows, x64, hyperv-hcs]
+    steps:
+      - run: [cmake.exe, --build, build]

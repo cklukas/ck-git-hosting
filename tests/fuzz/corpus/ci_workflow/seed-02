@@ -1,0 +1,14 @@
+version: 2
+on: { branches: [main] }
+jobs:
+  - name: linux
+    runs_on: [linux]
+    steps:
+      - run: [make, all]
+  - name: windows
+    runs_on: [windows, x64]
+    steps:
+      - run: [cmake.exe, -P, packaging/windows/build-ci.cmake]
+    artifacts:
+      name: windows-installers
+      paths: [dist]

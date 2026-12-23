@@ -38,6 +38,31 @@
       "inherits": "windows-release",
       "generator": "NMake Makefiles",
       "binaryDir": "$env{TMPDIR}/ckgit-lpac-release"
+    },
+    {
+      "name": "asan",
+      "displayName": "Linux and macOS with memory and undefined-behaviour checks",
+      "generator": "Ninja",
+      "binaryDir": "$env{TMPDIR}/ckgit-asan",
+      "condition": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "type": "notEquals",
+            "lhs": "${hostSystemName}",
+            "rhs": "Windows"
+          },
+          {
+            "type": "notEquals",
+            "lhs": "$env{TMPDIR}",
+            "rhs": ""
+          }
+        ]
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS"
+      }
     }
   ],
   "buildPresets": [
@@ -45,6 +70,11 @@
       "name": "windows-release",
       "configurePreset": "windows-release",
       "jobs": 2
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "jobs": 4
     }
   ],
   "testPresets": [
@@ -53,6 +83,18 @@
       "configurePreset": "windows-release",
       "output": {
         "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "exclude": {
+          "label": "integration"
+        }
       }
     }
   ]

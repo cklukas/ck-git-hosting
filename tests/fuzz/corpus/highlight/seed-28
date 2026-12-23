@@ -1,0 +1,8 @@
+<span class="hl-k">[t]</span>
+<span class="hl-a">a</span> = <span class="hl-s">&quot;s&quot;</span> <span class="hl-c"># c</span>
+<span class="hl-a">d</span> = <span class="hl-n">1979-05-27</span>
+<span class="hl-k">[[x]]</span>
+<span class="hl-a">y</span> = { <span class="hl-a">z</span> = <span class="hl-n">1</span> }
+<span class="hl-a">m</span> = <span class="hl-s">&quot;&quot;&quot;</span>
+<span class="hl-s">two</span>
+<span class="hl-s">&quot;&quot;&quot;</span>

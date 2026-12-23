@@ -14,6 +14,7 @@
 #include "ckgit/ci_dependency_commit.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/process.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 void require(bool ok, const char* why) {
@@ -47,7 +48,7 @@ struct Fixture {
                                  "-c",
                                  "core.hooksPath=/dev/null"};
     cmd.insert(cmd.end(), args.begin(), args.end());
-    auto r = ckgit::runProcess(cmd, std::chrono::seconds(15), 65536);
+    auto r = ckgit::runProcess(cmd, kHangGuard, 65536);
     if (r.exit_code != 0 || r.timed_out || r.output_truncated)
       throw std::runtime_error("dependency test git failed: " + r.output);
     while (!r.output.empty() && (r.output.back() == '\n' || r.output.back() == '\r')) r.output.pop_back();
@@ -98,7 +99,7 @@ void testCiDependencyCommit() {
     std::vector<std::string> command{admin.string(), "ci", "dependencies"};
     command.insert(command.end(), args.begin(), args.end());
     command.insert(command.end(), {"--config", config.string()});
-    return ckgit::runProcess(command, std::chrono::seconds(15), 65536);
+    return ckgit::runProcess(command, kHangGuard, 65536);
   };
   const std::vector<std::string> check{"check", "demo", original, "lock.yml"};
   auto checked = cli(check);

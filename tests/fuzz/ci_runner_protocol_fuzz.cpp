@@ -5,9 +5,6 @@
 // dispatcher and gateway accept, the claim answer a runner reads, and the
 // finish payload the gateway reads. None may crash, hang, or accept input that
 // does not round-trip to the same record.
-//
-//   clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -Iinclude \
-//     tests/fuzz/ci_runner_protocol_fuzz.cpp src/common/*.cpp src/common/web/*.cpp -o ci-runner-protocol-fuzz
 
 #include <cstddef>
 #include <cstdint>

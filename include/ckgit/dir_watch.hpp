@@ -39,7 +39,11 @@ class DirectoryWatch {
   // change; pending events are consumed, so several changes in a burst wake the
   // caller once. Returns false on timeout (and always sleeps the full timeout
   // when inactive).
-  bool wait(std::chrono::milliseconds timeout);
+  //
+  // `interrupt_descriptor`, when given, ends the wait at once while it is
+  // readable; that alone is not a change. A service with several waiting
+  // threads passes a descriptor that becomes readable when it has to stop.
+  bool wait(std::chrono::milliseconds timeout, int interrupt_descriptor = -1);
 
  private:
   int descriptor_ = -1;

@@ -1,0 +1,4 @@
+@echo off
+rem c
+:l
+set A=%B% %1 %%i !C! %~dp0

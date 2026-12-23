@@ -44,11 +44,27 @@ constexpr std::size_t kEntryLimit = 1000000;
 constexpr std::chrono::hours kRecoveryTimeout{12};
 constexpr std::string_view kManifestHeader = "CKGIT-BACKUP ";
 constexpr std::string_view kManifestHash = "\nHASH SHA256\n";
+// In the "server" directory of a backup: one name per line.
+constexpr char kCredentialNames[] = "credentials-left-out.txt";
 
 // What belongs to this machine and not to the hosted data: the status of the
 // running services, queued work for other machines, and the credentials for
 // it, which must not travel with a backup.
 bool isMachineState(const fs::path& name) { return name == "runtime" || name == "outbox" || name == "secrets"; }
+
+// The names, never the content, of what is in `secrets`.
+std::string credentialNames(const fs::path& state) {
+  std::set<std::string> names;
+  std::error_code missing;
+  for (const auto& entry : fs::directory_iterator(state / "secrets", missing)) {
+    const auto name = entry.path().filename().string();
+    const bool printable = std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 0x20 && c != 0x7f; });
+    if (printable && !name.starts_with('.')) names.insert(name);
+  }
+  std::string result;
+  for (const auto& name : names) result += name + "\n";
+  return result;
+}
 
 class DirectoryLock {
  public:
@@ -1199,6 +1215,11 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
     if (!fs::exists(stage.path() / "server")) privateDirectory(stage.path() / "server");
     copyRegularFile(path, stage.path() / "server" / name, 0600, true);
   }
+  if (!options.server_files.empty()) {
+    if (const auto left_out = credentialNames(paths.state_root); !left_out.empty()) {
+      writeFile(stage.path() / "server" / kCredentialNames, left_out);
+    }
+  }
   writeFile(stage.path() / "manifest.sha256",
             manifest(stage.path(), options.server_files.empty() ? 1 : 2, digestsOf(options.previous), &summary));
   // On the disk first, so that the check reads what will still be there later.
@@ -1284,6 +1305,15 @@ bool holdsNoRecords(const fs::path& state) {
 }
 
 }  // namespace
+
+std::vector<std::string> credentialsMissingFromBackup(const fs::path& backup) {
+  const auto list = backup / "server" / kCredentialNames;
+  std::vector<std::string> result;
+  if (!entryExists(list)) return result;
+  std::istringstream lines(readFile(list));
+  for (std::string name; std::getline(lines, name);) if (!name.empty()) result.push_back(name);
+  return result;
+}
 
 std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs::path& backup,
                                        bool dry_run, bool allow_legacy_fsck, BackupCheck preview) {

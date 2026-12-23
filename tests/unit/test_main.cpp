@@ -36,6 +36,7 @@
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_renderer.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 
@@ -675,11 +676,11 @@ void testProcessTimeoutKillsTree() {
   const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started);
   expect(result.timed_out, "process helper reports the timeout");
   expect(elapsed.count() < 5, "process helper returns promptly after killing the child tree");
-  const auto quiet = ckgit::runProcess({"sh", "-c", "read line; echo got:$line"}, std::chrono::seconds(5));
+  const auto quiet = ckgit::runProcess({"sh", "-c", "read line; echo got:$line"}, kHangGuard);
   expect(!quiet.timed_out && quiet.exit_code == 0 && quiet.output == "got:\n",
          "children read end-of-file from /dev/null instead of waiting on the terminal");
   ckgit::ProcessOptions options;
-  options.timeout = std::chrono::seconds(5);
+  options.timeout = kHangGuard;
   options.inherit_stderr = true;
   const auto split = ckgit::runProcess(
       {"sh", "-c", "echo out; echo '(expected stderr line from testProcessTimeoutKillsTree)' >&2"}, options);
@@ -1236,6 +1237,7 @@ int runLoopbackProbe() {
 
 }  // namespace
 
+void testAuthorizedKeyInstallation();
 void testProjectIndex();
 void testRouterMarkdown();
 void testMarkdownExtensions();
@@ -1277,6 +1279,8 @@ void testCiArtifactFetch();
 void testCiWeb();
 void testCiControl();
 void testPagesStore();
+void testOutbox();
+void testNotify();
 int testRecovery();
 
 int main(int argc, char** argv) {
@@ -1294,6 +1298,16 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-distributed-only") {
     try { testCiDistributed(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--outbox-only") {
+    try { testOutbox(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--notify-only") {
+    try { testNotify(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1350,6 +1364,8 @@ int main(int argc, char** argv) {
     testCiArtifactFetch();
     testCiWeb();
     testPagesStore();
+    testOutbox();
+    testNotify();
     failures += testRecovery();
     testValidation();
     testRemoteUrls();
@@ -1361,6 +1377,7 @@ int main(int argc, char** argv) {
     testClientState();
     testServerConfig();
     testAuthorizedKeys();
+    testAuthorizedKeyInstallation();
     testProcessTimeoutKillsTree();
     testRuntimeStatus();
     testSshCommandGrammar();

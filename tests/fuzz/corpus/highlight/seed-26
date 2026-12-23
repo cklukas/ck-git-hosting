@@ -1,0 +1,6 @@
+<!DOCTYPE html>
+<p class=x id="a">A &amp; B<!-- c --></p>
+<script>let a = 1; // c
+< c --></p>
+<script>let a = 1; // c
+</script><style>p { colo/script><style>p { color: #fff; }</style>

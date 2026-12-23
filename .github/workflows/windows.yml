@@ -11,7 +11,9 @@ permissions:
   contents: read
 jobs:
   build:
+    name: Build, test and package
     runs-on: windows-2025
+    timeout-minutes: 120
     env:
       VSCMD_SKIP_SENDTELEMETRY: '1'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -20,7 +22,9 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - name: Disable optional Visual Studio build telemetry
         run: |
           # Hosted GitHub runners are ephemeral. Microsoft's documented
@@ -108,10 +112,11 @@ jobs:
             & $test @common -ExerciseRestartFailure
             & $test @common -ExerciseRestartFailure -ExerciseMultipleServices
           } finally { Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
           path: |
             ${{ runner.temp }}/dist/*.zip
             ${{ runner.temp }}/dist/*-setup.exe
           if-no-files-found: error
+          overwrite: true

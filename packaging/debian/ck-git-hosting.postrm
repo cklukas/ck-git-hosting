@@ -1,0 +1,42 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Maintainer script of the ck-git-hosting package; packaging/build-deb.sh
+# copies it into the package unchanged.
+set -e
+
+reload_sshd() {
+  [ -d /run/systemd/system ] && command -v sshd >/dev/null 2>&1 || return 0
+  [ -d /run/sshd ] || install -d -m 0755 -o root -g root /run/sshd
+  if sshd -t 2>/dev/null; then
+    systemctl reload ssh.service >/dev/null 2>&1 || systemctl reload sshd.service >/dev/null 2>&1 || true
+  fi
+}
+
+case "$1" in
+  remove)
+    if [ -d /run/systemd/system ]; then
+      systemctl --system daemon-reload >/dev/null || true
+    fi
+    ;;
+  purge)
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+      deb-systemd-helper purge ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service \
+        ck-git-hosting-check.timer >/dev/null || true
+    fi
+    # The directory is shared with the ck-git-runner package, which may stay.
+    if [ -d /etc/ck-git-hosting ]; then
+      find /etc/ck-git-hosting -mindepth 1 -maxdepth 1 ! -name 'runner.ini*' -exec rm -rf {} +
+      rmdir --ignore-fail-on-non-empty /etc/ck-git-hosting
+    fi
+    rm -rf /var/lib/ck-git-hosting
+    rm -f /etc/ssh/sshd_config.d/ck-git-hosting.conf.disabled
+    if [ -d /run/systemd/system ]; then
+      systemctl --system daemon-reload >/dev/null || true
+    fi
+    reload_sshd
+    echo "ck-git-hosting: bare repositories in /srv/ck-git-hosting/repos and the ckgit account were kept; remove them manually if wanted" >&2
+    ;;
+esac
+exit 0

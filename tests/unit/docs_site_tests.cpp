@@ -20,6 +20,7 @@
 #include "ckgit/http_router.hpp"
 #include "ckgit/markdown.hpp"
 #include "ckgit/process.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 
@@ -60,7 +61,7 @@ void write(const fs::path& path, const std::string& content) {
 void git(const fs::path& path, std::vector<std::string> arguments) {
   std::vector<std::string> command{"git", "-C", path.string(), "-c", "commit.gpgSign=false"};
   command.insert(command.end(), arguments.begin(), arguments.end());
-  const auto result = ckgit::runProcess(command, std::chrono::seconds(10), 4 * 1024 * 1024);
+  const auto result = ckgit::runProcess(command, kHangGuard, 4 * 1024 * 1024);
   require(result.exit_code == 0 && !result.timed_out, "fixture git failed: " + result.output);
 }
 
@@ -1381,10 +1382,10 @@ void testPortalBuild() {
   fs::create_directories(tree);
   const auto archived = ckgit::runProcess({"git", "-C", root.string(), "archive", "--format=tar",
                                            "--output=" + (scratch.root / "main.tar").string(), "main"},
-                                          std::chrono::seconds(20), 64 * 1024);
+                                          kHangGuard, 64 * 1024);
   require(archived.exit_code == 0, "fixture archive");
   const auto unpacked = ckgit::runProcess({"tar", "-xf", (scratch.root / "main.tar").string(), "-C", tree.string()},
-                                          std::chrono::seconds(20), 64 * 1024);
+                                          kHangGuard, 64 * 1024);
   require(unpacked.exit_code == 0, "fixture unpack");
   ckgit::DocsPortalOptions given;
   given.ref_trees.emplace("main", tree);
@@ -1398,7 +1399,7 @@ void testPortalBuild() {
   require(slurp(out / "python/guide.html") == python_guide, "--ref-tree builds the same pages as the extracted ref");
 
   // origin/<ref> stands in for a ref only fetched as a remote-tracking branch.
-  const auto head = ckgit::runProcess({"git", "-C", root.string(), "rev-parse", "main"}, std::chrono::seconds(10), 4096);
+  const auto head = ckgit::runProcess({"git", "-C", root.string(), "rev-parse", "main"}, kHangGuard, 4096);
   git(root, {"update-ref", "refs/remotes/origin/published", head.output.substr(0, head.output.find('\n'))});
   std::string variant = portal_yaml;
   variant.replace(variant.find("ref: main"), 9, "ref: published");

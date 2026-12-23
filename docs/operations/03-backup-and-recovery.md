@@ -153,13 +153,16 @@ It does **not** contain
   read. Without them every client is warned after a restore that the server has
   changed. Keep a copy in a safe place, or confirm the new fingerprint once on
   each client;
-- **private keys and tokens** of the server, such as those for messages, mirrors
-  and the second copy. They must not travel with a backup, and all of them can be
-  made again. A key file beside `server.ini` is left out for the same reason;
+- **private keys and tokens** of the server: everything in `state/secrets`, such
+  as the settings for [messages](messages.md) with their passwords and the keys
+  of mirrors, and the key for the second copy. They must not travel with a
+  backup, and all of them can be made again. The backup keeps only their names
+  (`server/credentials-left-out.txt`), and a restore lists the ones that are
+  missing. A key file beside `server.ini` is left out for the same reason;
 - published Pages sites and CI caches, which the next CI run makes again;
 - the trash of removed projects, reflogs, and Git objects nothing refers to;
 - what only describes this machine now, such as the state of running services,
-  and work for other machines that still waits.
+  and work for other machines that still waits in `state/outbox`.
 
 Backups hold everything you host, and configuration files may hold passwords.
 They are private to the service account; keep every other copy private too.
@@ -190,7 +193,7 @@ Remove `restore-test` afterwards.
 1. Install ck-git-hosting on the new machine and stop its services:
 
    ```sh
-   sudo systemctl stop ck-git-hosting ck-ci-runner ck-pages
+   sudo systemctl stop ck-git-hosting ck-ci-runner ck-pages ck-outbox
    ```
 
 2. Bring the newest backup within reach of the `ckgit` account. If only the
@@ -218,13 +221,14 @@ Remove `restore-test` afterwards.
    ```sh
    sudo install -o root -g root -m 0644 /mnt/backup/fetched/20260105T013000Z/server/authorized_keys \
      /etc/ck-git-hosting/authorized_keys
-   sudo systemctl start ck-git-hosting ck-ci-runner ck-pages
+   sudo systemctl start ck-git-hosting ck-ci-runner ck-pages ck-outbox
    sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
    ```
 
 5. Put the host keys back, or remove the old one from each client with
-   `ssh-keygen -R HOST` and confirm the new one. Make new keys and tokens for
-   mirrors, messages and the second copy.
+   `ssh-keygen -R HOST` and confirm the new one. Set up again what the restore
+   listed as missing from `state/secrets`, such as the
+   [messages](messages.md#set-it-up), and make a new key for the second copy.
 
 The state directory must not hold records yet; what a service leaves there when
 it runs for the first time does not matter. Existing projects are never

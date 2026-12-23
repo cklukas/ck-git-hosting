@@ -3,6 +3,7 @@
 
 #include "ckgit/git_repository.hpp"
 #include "ckgit/process.hpp"
+#include "../hang_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -39,7 +40,7 @@ void git(const std::filesystem::path& directory,
          std::initializer_list<std::string> arguments) {
   std::vector<std::string> command{"git", "-C", directory.string()};
   command.insert(command.end(), arguments.begin(), arguments.end());
-  const auto result = ckgit::runProcess(command, std::chrono::seconds(20), 1024 * 1024);
+  const auto result = ckgit::runProcess(command, kHangGuard, 1024 * 1024);
   require(result.exit_code == 0 && !result.timed_out && !result.output_truncated,
           "fixture Git failed: " + result.output);
 }
