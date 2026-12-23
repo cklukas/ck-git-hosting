@@ -78,7 +78,15 @@ commits are not here to be counted.
 ## Shell completion
 
 ```sh
-source <(ckgit completion zsh)   # after compinit; also bash, fish, powershell
+source <(ckgit completion zsh)    # after compinit
+source <(ckgit completion bash)   # also in Git Bash on Windows
+ckgit completion fish | source
+```
+
+In PowerShell:
+
+```powershell
+ckgit completion powershell | Out-String | Invoke-Expression
 ```
 
 Completion covers commands and options as well as names: hosted projects, local
