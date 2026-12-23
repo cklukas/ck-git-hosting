@@ -57,7 +57,11 @@ int openPrivateDirectory(const std::filesystem::path& path) {
 
 int ensurePrivateDirectoryAt(int parent, std::string_view name) {
   const std::string directory_name(name);
-  if (mkdirat(parent, directory_name.c_str(), kPrivateDirectoryMode) != 0 && errno != EEXIST) {
+  if (mkdirat(parent, directory_name.c_str(), kPrivateDirectoryMode) == 0) {
+    // The entry in the parent must survive a power cut as surely as the
+    // records that are written below it.
+    if (fsync(parent) != 0) throw std::runtime_error("could not sync metadata directory");
+  } else if (errno != EEXIST) {
     throw std::runtime_error("could not create metadata directory");
   }
   const int descriptor = openat(parent, directory_name.c_str(),
@@ -143,6 +147,14 @@ std::string readRecordAt(int directory, std::string_view name) {
   }
 }
 
+// The content of a checkout record is damaged. The file itself is ours and
+// private, so the record is left out and reported instead of taking the whole
+// project page (or every later registration of this client) down with it.
+class DamagedRecord : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 CheckoutMetadata parseRecord(std::string_view content, std::string_view project,
                              std::string_view expected_client) {
   std::array<std::string_view, 5> lines{};
@@ -150,7 +162,7 @@ CheckoutMetadata parseRecord(std::string_view content, std::string_view project,
   for (std::size_t index = 0; index < lines.size(); ++index) {
     const std::size_t newline = content.find('\n', start);
     if (newline == std::string_view::npos) {
-      throw std::runtime_error("checkout metadata record has invalid framing");
+      throw DamagedRecord("checkout metadata record has invalid framing");
     }
     lines[index] = content.substr(start, newline - start);
     start = newline + 1;
@@ -158,7 +170,7 @@ CheckoutMetadata parseRecord(std::string_view content, std::string_view project,
   if (start != content.size() || lines[0] != "schema_version=1" ||
       lines[1].rfind("client_id=", 0) != 0 || lines[2].rfind("project=", 0) != 0 ||
       lines[3].rfind("path_hex=", 0) != 0 || lines[4].rfind("last_seen_epoch=", 0) != 0) {
-    throw std::runtime_error("checkout metadata record has invalid schema");
+    throw DamagedRecord("checkout metadata record has invalid schema");
   }
   const std::string_view client = lines[1].substr(std::string_view("client_id=").size());
   const std::string_view stored_project = lines[2].substr(std::string_view("project=").size());
@@ -169,7 +181,7 @@ CheckoutMetadata parseRecord(std::string_view content, std::string_view project,
   const auto [end, parse_error] = std::from_chars(epoch_text.data(), epoch_text.data() + epoch_text.size(), epoch);
   if (!isValidClientId(client) || client != expected_client || stored_project != project ||
       !decoded_path.has_value() || parse_error != std::errc{} || end != epoch_text.data() + epoch_text.size()) {
-    throw std::runtime_error("checkout metadata record contains invalid data");
+    throw DamagedRecord("checkout metadata record contains invalid data");
   }
   return CheckoutMetadata{std::string(client), *decoded_path, epoch};
 }
@@ -240,13 +252,14 @@ bool isFullReportedPath(std::string_view path) {
   return path.find('/') != std::string_view::npos || path.find('\\') != std::string_view::npos;
 }
 
-std::vector<CheckoutMetadata> loadCheckoutMetadataLocked(int root, std::string_view project_name) {
+std::vector<CheckoutMetadata> loadCheckoutMetadataLocked(int root, std::string_view project_name,
+                                                         std::vector<std::string>* damaged = nullptr) {
   bool missing = false;
   const Descriptor checkouts(openPrivateDirectoryAt(root, "checkouts", &missing));
   if (missing) return {};
   const Descriptor project(openPrivateDirectoryAt(checkouts, project_name, &missing));
   if (missing) return {};
-  const int scan_descriptor = dup(project);
+  const int scan_descriptor = openat(project, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   DIR* entries = scan_descriptor < 0 ? nullptr : fdopendir(scan_descriptor);
   if (entries == nullptr) {
     if (scan_descriptor >= 0) close(scan_descriptor);
@@ -264,7 +277,11 @@ std::vector<CheckoutMetadata> loadCheckoutMetadataLocked(int root, std::string_v
       if (!isValidClientId(client)) {
         throw std::runtime_error("checkout metadata filename is invalid");
       }
-      records.push_back(parseRecord(readRecordAt(project, filename), project_name, client));
+      try {
+        records.push_back(parseRecord(readRecordAt(project, filename), project_name, client));
+      } catch (const DamagedRecord&) {
+        if (damaged != nullptr) damaged->emplace_back(client);
+      }
     }
     closedir(entries);
   } catch (...) {
@@ -321,7 +338,9 @@ void lockMetadata(int descriptor, int operation) {
 }
 
 std::vector<std::string> directoryNames(int descriptor) {
-  const int copy = dup(descriptor);
+  // Opened anew: a duplicate would share the read position, and a second scan
+  // of the same directory would then find it empty.
+  const int copy = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   DIR* directory = copy < 0 ? nullptr : fdopendir(copy);
   if (directory == nullptr) {
     if (copy >= 0) close(copy);
@@ -340,8 +359,18 @@ std::vector<std::string> directoryNames(int descriptor) {
   return result;
 }
 
+bool sameFile(const struct stat& left, const struct stat& right) {
+  return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+// Every event log, oldest first. After a crash in the middle of a rotation the
+// live log and its new archive can be two names of one file; it is listed once,
+// as the archive.
 std::vector<std::string> eventLogNames(int events) {
   std::vector<std::string> names;
+  struct stat live {};
+  const bool has_live = fstatat(events, "events.log", &live, AT_SYMLINK_NOFOLLOW) == 0 && live.st_nlink > 1;
+  bool live_is_archived = false;
   for (auto& name : directoryNames(events)) {
     if (name == "events.log" || (name.starts_with("events.") && name.ends_with(".log"))) {
       struct stat status {};
@@ -349,9 +378,11 @@ std::vector<std::string> eventLogNames(int events) {
           !S_ISREG(status.st_mode) || status.st_uid != geteuid() || (status.st_mode & 0077) != 0) {
         throw std::runtime_error("server event archive is unsafe");
       }
+      if (has_live && name != "events.log" && sameFile(live, status)) live_is_archived = true;
       names.push_back(std::move(name));
     }
   }
+  if (live_is_archived) std::erase(names, "events.log");
   // Fixed-width sequence suffixes sort after the first archive of a month;
   // the live log is always newest, including after a system-clock adjustment.
   const auto key = [](const std::string& name) {
@@ -365,38 +396,73 @@ std::vector<std::string> eventLogNames(int events) {
   return names;
 }
 
-std::vector<StateEvent> parseEvents(std::string_view content) {
-  std::vector<StateEvent> records;
+// Ten digits last until the year 2286. A longer number is two records run
+// together, not a time.
+constexpr std::size_t kMaximumEpochDigits = 10;
+
+std::optional<StateEvent> parseEvent(std::string_view line) {
+  if (line.empty() || line.size() > kMaximumEventLineBytes) return std::nullopt;
+  std::array<std::string_view, 4> fields{};
   std::size_t start = 0;
-  while (start < content.size()) {
-    const auto newline = content.find('\n', start);
-    if (newline == std::string_view::npos) break;  // Ignore an incomplete final append after a crash.
-    const auto line = content.substr(start, newline - start);
-    start = newline + 1;
-    if (line.empty() || line.size() > kMaximumEventLineBytes) {
-      throw std::runtime_error("server event log has invalid framing");
-    }
-    const auto first = line.find('\t');
-    const auto second = first == std::string_view::npos ? first : line.find('\t', first + 1);
-    const auto third = second == std::string_view::npos ? second : line.find('\t', second + 1);
-    if (first == std::string_view::npos || second == std::string_view::npos ||
-        third == std::string_view::npos || line.find('\t', third + 1) != std::string_view::npos) {
-      throw std::runtime_error("server event log has invalid schema");
-    }
-    const auto epoch_text = line.substr(0, first);
-    const auto kind = line.substr(first + 1, second - first - 1);
-    const auto project = line.substr(second + 1, third - second - 1);
-    const auto client = line.substr(third + 1);
-    std::uint64_t epoch = 0;
-    const auto [end, error] = std::from_chars(epoch_text.data(), epoch_text.data() + epoch_text.size(), epoch);
-    if (error != std::errc{} || end != epoch_text.data() + epoch_text.size() ||
-        !isValidEventKind(kind) || !isValidProjectName(project) || !isValidClientId(client)) {
-      throw std::runtime_error("server event log contains invalid data");
-    }
-    records.push_back({epoch, std::string(kind), std::string(project), std::string(client)});
+  for (std::size_t index = 0; index + 1 < fields.size(); ++index) {
+    const auto tab = line.find('\t', start);
+    if (tab == std::string_view::npos) return std::nullopt;
+    fields[index] = line.substr(start, tab - start);
+    start = tab + 1;
   }
-  return records;
+  fields[3] = line.substr(start);
+  const auto [epoch_text, kind, project, client] = fields;
+  std::uint64_t epoch = 0;
+  const auto [end, error] = std::from_chars(epoch_text.data(), epoch_text.data() + epoch_text.size(), epoch);
+  if (epoch_text.size() > kMaximumEpochDigits || error != std::errc{} ||
+      end != epoch_text.data() + epoch_text.size() || !isValidEventKind(kind) || !isValidProjectName(project) ||
+      !isValidClientId(client)) {
+    return std::nullopt;
+  }
+  return StateEvent{epoch, std::string(kind), std::string(project), std::string(client)};
 }
+
+// Servers up to 1.1 appended the next record straight behind an unfinished
+// one. What such a line ends with is a complete record that was confirmed; what
+// it begins with never was. A record's time has had ten digits since 2001, so
+// the last ten digits before the last three tabs are where the good one starts.
+std::optional<StateEvent> recordAtEndOf(std::string_view line) {
+  std::size_t tab = line.size();
+  for (int count = 0; count < 3; ++count) {
+    if (tab == 0) return std::nullopt;
+    tab = line.rfind('\t', tab - 1);
+    if (tab == std::string_view::npos) return std::nullopt;
+  }
+  if (tab < kMaximumEpochDigits) return std::nullopt;
+  return parseEvent(line.substr(tab - kMaximumEpochDigits));
+}
+
+struct EventLogContent {
+  std::vector<StateEvent> events;
+  std::vector<std::string> damaged;  // complete lines that are not one record
+  std::size_t finished_bytes{};      // everything up to the last line's end
+};
+
+// Reads what can be read. A damaged line costs that line, never the log.
+EventLogContent readEvents(std::string_view content) {
+  EventLogContent result;
+  while (result.finished_bytes < content.size()) {
+    const auto newline = content.find('\n', result.finished_bytes);
+    // The rest is an append that never finished and was never confirmed.
+    if (newline == std::string_view::npos) break;
+    const auto line = content.substr(result.finished_bytes, newline - result.finished_bytes);
+    result.finished_bytes = newline + 1;
+    auto event = parseEvent(line);
+    if (!event.has_value()) {
+      result.damaged.emplace_back(line);
+      event = recordAtEndOf(line);
+    }
+    if (event.has_value()) result.events.push_back(std::move(*event));
+  }
+  return result;
+}
+
+std::vector<StateEvent> parseEvents(std::string_view content) { return readEvents(content).events; }
 
 std::string serializeEvent(const StateEvent& event) {
   return std::to_string(event.epoch_seconds) + "\t" + event.kind + "\t" +
@@ -418,16 +484,77 @@ void rotateEvents(int events) {
       suffix = "." + std::string(6 - suffix.size(), '0') + suffix;
     }
     const std::string archive = prefix + suffix + ".log";
-    // linkat refuses to replace an existing archive, even across restarts.
-    if (linkat(events, "events.log", events, archive.c_str(), 0) == 0) {
-      if (fsync(events) != 0 || unlinkat(events, "events.log", 0) != 0 || fsync(events) != 0) {
-        throw std::runtime_error("could not finish server event rotation");
-      }
-      return;
+    struct stat existing {};
+    if (fstatat(events, archive.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) continue;
+    if (errno != ENOENT) throw std::runtime_error("could not inspect server event archive");
+    // Every writer holds the exclusive state lock, so the free name stays free
+    // and one rename moves the log: there is no moment with two copies or none.
+    if (renameat(events, "events.log", events, archive.c_str()) != 0 || fsync(events) != 0) {
+      throw std::runtime_error("could not archive server event log");
     }
-    if (errno != EEXIST) throw std::runtime_error("could not archive server event log");
+    return;
   }
   throw std::runtime_error("server event archive sequence exhausted");
+}
+
+constexpr std::string_view kEventRepairs = "event-log-repairs.log";
+constexpr std::size_t kMaximumRepairBytes = 64 * 1024;
+
+// Keeps what a repair took out of a log: time, log, and the line in hex. The
+// file lies in runtime/, which holds no hosted data and is not backed up.
+void recordEventRepair(int root, const std::string& log, const std::vector<std::string>& damaged) {
+  const Descriptor runtime(ensurePrivateDirectoryAt(root, "runtime"));
+  std::string content;
+  struct stat status {};
+  if (fstatat(runtime, std::string(kEventRepairs).c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
+    content = readPrivateFileAt(runtime, kEventRepairs, kMaximumRepairBytes, "event log repair record");
+  }
+  const auto now = std::to_string(currentEpochSeconds());
+  for (const auto& line : damaged) {
+    content += now + "\t" + log + "\t" + hexEncode(std::string_view(line).substr(0, 2 * kMaximumEventLineBytes)) + "\n";
+  }
+  while (content.size() > kMaximumRepairBytes) content.erase(0, content.find('\n') + 1);
+  atomicReplacePrivateFileAt(runtime, kEventRepairs, content, "event log repair record");
+}
+
+// Settles one log so that every line is one record again and the next append
+// starts on a line of its own. The caller holds the exclusive state lock.
+// Returns the number of damaged lines that were taken apart.
+std::size_t repairEventLog(int root, int events, const std::string& name) {
+  const auto content = readPrivateFileAt(events, name, kMaximumEventLogBytes, "server event log");
+  const auto log = readEvents(content);
+  if (log.damaged.empty() && log.finished_bytes == content.size()) return 0;
+  std::string repaired;
+  for (const auto& event : log.events) repaired += serializeEvent(event);
+  if (!log.damaged.empty()) recordEventRepair(root, name, log.damaged);
+  atomicReplacePrivateFileAt(events, name, repaired, "server event log");
+  return log.damaged.size();
+}
+
+// A rotation of an older version that stopped halfway left the full log under
+// both names. The archive is the name that stays.
+void finishEventRotation(int events) {
+  struct stat live {};
+  if (fstatat(events, "events.log", &live, AT_SYMLINK_NOFOLLOW) != 0 || live.st_nlink < 2) return;
+  for (const auto& name : directoryNames(events)) {
+    struct stat status {};
+    if (name == "events.log" || !name.starts_with("events.") || !name.ends_with(".log") ||
+        fstatat(events, name.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0 || !sameFile(live, status)) {
+      continue;
+    }
+    if (unlinkat(events, "events.log", 0) != 0 || fsync(events) != 0) {
+      throw std::runtime_error("could not finish server event rotation");
+    }
+    return;
+  }
+}
+
+// Files a crashed writer left in a directory whose writers all hold the
+// exclusive state lock, which the caller has now: nobody will finish them.
+void removeStagingFiles(int directory) {
+  for (const auto& name : directoryNames(directory)) {
+    if (name.starts_with(".staging-")) unlinkat(directory, name.c_str(), 0);
+  }
 }
 
 void removeEntryAt(int parent, const std::string& name, bool dry_run, unsigned depth = 0) {
@@ -574,26 +701,33 @@ void appendStateEvent(const std::filesystem::path& state_root, std::string_view 
   const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
   lockMetadata(root, LOCK_EX);
   const Descriptor events(ensurePrivateDirectoryAt(root, "events"));
-  int log = openat(events, "events.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-                   kPrivateFileMode);
-  if (log < 0) throw std::runtime_error("could not open server event log");
-  try {
-    verifyPrivateRegularFile(log, kMaximumEventLogBytes, "server event log");
-    struct stat status {};
-    if (fstat(log, &status) != 0) throw std::runtime_error("could not inspect server event log");
-    if (static_cast<std::size_t>(status.st_size) + record.size() > kMaximumEventLogBytes) {
-      close(log);
-      log = -1;
-      rotateEvents(events);
-      log = openat(events, "events.log", O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                    kPrivateFileMode);
-      if (log < 0) throw std::runtime_error("could not create rotated server event log");
+  finishEventRotation(events);
+  struct stat status {};
+  if (fstatat(events, "events.log", &status, AT_SYMLINK_NOFOLLOW) == 0) {
+    repairEventLog(root, events, "events.log");
+    if (fstatat(events, "events.log", &status, AT_SYMLINK_NOFOLLOW) != 0) {
+      throw std::runtime_error("could not inspect server event log");
     }
+    if (static_cast<std::size_t>(status.st_size) + record.size() > kMaximumEventLogBytes) rotateEvents(events);
+  } else if (errno != ENOENT) {
+    throw std::runtime_error("could not inspect server event log");
+  }
+  const Descriptor log(openat(events, "events.log", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                              kPrivateFileMode));
+  if (log < 0) throw std::runtime_error("could not open server event log");
+  verifyPrivateRegularFile(log, kMaximumEventLogBytes, "server event log");
+  // The lock makes this the only writer, so the end stays where it is.
+  if (fstat(log, &status) != 0 || lseek(log, status.st_size, SEEK_SET) != status.st_size) {
+    throw std::runtime_error("could not inspect server event log");
+  }
+  try {
     writeAll(log, record);
     if (fsync(log) != 0 || fsync(events) != 0) throw std::runtime_error("could not sync server event log");
-    close(log);
   } catch (...) {
-    if (log >= 0) close(log);
+    // All or nothing: the caller is told that the event was not recorded, so
+    // no part of it may stay. Should even this fail, the next append cuts the
+    // unfinished line off before it writes.
+    if (ftruncate(log, status.st_size) == 0) fsync(log);
     throw;
   }
 }
@@ -655,6 +789,12 @@ void removeProjectMetadata(const std::filesystem::path& state_root,
   const Descriptor events(openPrivateDirectoryAt(root, "events", &missing));
   std::vector<std::string> replacements;
   if (!missing) {
+    if (!dry_run) {
+      finishEventRotation(events);
+      // Settled first, so that rewriting a log below drops this project's
+      // events and nothing that a repair would have kept a record of.
+      for (const auto& name : eventLogNames(events)) repairEventLog(root, events, name);
+    }
     // Validate every archive before making any destructive change.
     for (const auto& name : eventLogNames(events)) {
       const auto content = readPrivateFileAt(events, name, kMaximumEventLogBytes, "server event log");
@@ -693,6 +833,60 @@ void removeProjectMetadata(const std::filesystem::path& state_root,
   }
   if (events >= 0 && fsync(events) != 0) throw std::runtime_error("could not sync project event cleanup");
   if (fsync(root) != 0) throw std::runtime_error("could not sync project metadata cleanup");
+}
+
+std::size_t repairStateMetadata(const std::filesystem::path& state_root) {
+  const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
+  lockMetadata(root, LOCK_EX);
+  bool missing = false;
+  std::size_t damaged = 0;
+  const Descriptor events(openPrivateDirectoryAt(root, "events", &missing));
+  if (!missing) {
+    removeStagingFiles(events);
+    finishEventRotation(events);
+    for (const auto& name : eventLogNames(events)) damaged += repairEventLog(root, events, name);
+  }
+  const Descriptor checkouts(openPrivateDirectoryAt(root, "checkouts", &missing));
+  if (!missing) {
+    for (const auto& name : directoryNames(checkouts)) {
+      if (!isValidProjectName(name)) continue;
+      bool gone = false;
+      const Descriptor project(openPrivateDirectoryAt(checkouts, name, &gone));
+      if (!gone) removeStagingFiles(project);
+    }
+  }
+  return damaged;
+}
+
+MetadataDamage inspectStateMetadata(const std::filesystem::path& state_root) {
+  const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
+  lockMetadata(root, LOCK_SH);
+  MetadataDamage result;
+  bool missing = false;
+  const Descriptor events(openPrivateDirectoryAt(root, "events", &missing));
+  if (!missing) {
+    for (const auto& name : eventLogNames(events)) {
+      const auto lines = readEvents(readPrivateFileAt(events, name, kMaximumEventLogBytes, "server event log")).damaged;
+      if (!lines.empty()) result.event_logs.emplace_back(name, lines.size());
+    }
+  }
+  const Descriptor runtime(openPrivateDirectoryAt(root, "runtime", &missing));
+  struct stat status {};
+  if (!missing && fstatat(runtime, std::string(kEventRepairs).c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
+    const auto content = readPrivateFileAt(runtime, kEventRepairs, kMaximumRepairBytes, "event log repair record");
+    result.repaired_event_lines = static_cast<std::size_t>(std::count(content.begin(), content.end(), '\n'));
+  }
+  const Descriptor checkouts(openPrivateDirectoryAt(root, "checkouts", &missing));
+  if (!missing) {
+    for (const auto& name : directoryNames(checkouts)) {
+      if (!isValidProjectName(name)) continue;
+      std::vector<std::string> damaged;
+      static_cast<void>(loadCheckoutMetadataLocked(root, name, &damaged));
+      for (const auto& client : damaged) result.checkout_records.push_back(name + "/" + client);
+    }
+  }
+  std::sort(result.checkout_records.begin(), result.checkout_records.end());
+  return result;
 }
 
 }  // namespace ckgit

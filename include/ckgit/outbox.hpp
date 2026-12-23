@@ -115,6 +115,7 @@ struct OutboxStatus {
   std::vector<OutboxResult> results;
   std::size_t set_aside = 0;   // damaged records, kept for a week
   std::size_t unreadable = 0;  // damaged records the service has not seen yet
+  bool served = false;         // a running service works on this queue
 };
 
 // Reads a queue without changing anything. A queue nobody used is empty.

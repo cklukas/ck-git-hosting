@@ -37,6 +37,7 @@
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/control_rpc.hpp"
+#include "ckgit/notify.hpp"
 #include "ckgit/recovery.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/server_doctor.hpp"
@@ -84,6 +85,8 @@ void usage(std::ostream& output) {
          << "  ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] (--config FILE | --repo-root ROOT) [--dry-run] [--yes]\n"
          << "  ckgit-admin restore-project ENTRY [--name NAME] [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin doctor (--config FILE | --repo-root ROOT --state-root ROOT) [--json]\n"
+         << "  ckgit-admin notify test [--target NAME] --config FILE\n"
+         << "  ckgit-admin notify status [--json] --config FILE\n"
          << "  ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n"
          << "  ckgit-admin ci (enable|disable|status) NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT) [--json]\n"
@@ -278,7 +281,8 @@ int doctorCommand(int argc, char* argv[]) {
   }
   const auto report = ckgit::runServerDoctor(opts);
   std::cout << (json ? ckgit::renderServerDoctorJson(report) : ckgit::renderServerDoctorText(report));
-  return report.healthy() ? 0 : 1;
+  // 2 is a usage error in this program, so monitoring can tell all four apart.
+  return report.hasErrors() ? 3 : report.hasWarnings() ? 1 : 0;
 }
 
 int keysCommand(int argc, char* argv[]) {
@@ -1800,6 +1804,9 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 2 && std::string(argv[1]) == "doctor") {
       return doctorCommand(argc, argv);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "notify") {
+      return ckgit::notifyCommand({argv + 2, argv + argc}, std::cout, std::cerr);
     }
     if (argc >= 2 && std::string(argv[1]) == "keys") {
       return keysCommand(argc, argv);

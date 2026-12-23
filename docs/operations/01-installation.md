@@ -84,6 +84,10 @@ The CI runner and Pages server read further optional keys from the same file;
 fresh install sets `ci_build_root`. See the full key table, including
 `pages_public_url`, in [Configure the runner](ci-runner.md#configure-the-runner).
 
+`server.ini` has no keys for messages about failures. Their addresses and tokens
+are secrets, so everything about them is in a file of its own that only the
+service account can read: see [Messages when something is wrong](messages.md).
+
 Validate the hardening profile on the target before relying on it:
 
 ```text
@@ -97,7 +101,8 @@ sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
 (`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, active or
 expired CI leases, registered runners, and free disk headroom (pass `--json` for
 machine-readable output; exits `0` when healthy and `1` when warnings or errors
-are found).
+are found). The server can run this check by itself and
+[tell you what it finds](messages.md).
 
 The unit denies every address except localhost. If you front the dashboard or
 Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy

@@ -63,6 +63,8 @@ ckgit-admin trash list --config SERVER-CONFIG [--json]
 ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin doctor --config SERVER-CONFIG [--json]
+ckgit-admin notify test [--target NAME] --config SERVER-CONFIG
+ckgit-admin notify status [--json] --config SERVER-CONFIG
 ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--json]
 ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
@@ -117,7 +119,7 @@ without fetching or pushing. `--json` is available on `ckgit status`,
 `ckgit branches`, `ckgit checkout list`, `ckgit sync --dry-run`, `ckgit doctor`,
 `ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
 `ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
-`keys list|audit`, `trash list`, `runner list`, and `ci runs`.
+`keys list|audit`, `trash list`, `runner list`, `notify status`, and `ci runs`.
 `ckgit release download --output PATH` writes the verified tarball to an exact
 destination path (mutually exclusive with `--into DIR`).
 

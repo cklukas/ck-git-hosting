@@ -177,7 +177,8 @@ void testDeletion() {
     privateDirectory(state / "projects" / "orphan");
     std::filesystem::create_directory_symlink(outside, state / "projects" / "orphan" / "link");
     std::filesystem::create_directory_symlink(outside, state / "checkouts" / "linked");
-    const auto swept = ckgit::sweepOrphanProjectMetadata(repos, state);
+    ckgit::adoptRepositoryRoot(repos, state);
+    const auto swept = ckgit::sweepOrphanProjectMetadata(repos, state).removed;
     require(std::find(swept.begin(), swept.end(), "orphan") != swept.end() &&
                 std::find(swept.begin(), swept.end(), "old") != swept.end(), "sweep missed directory or archived-only orphan");
     require(readFile(outside / "keep") == "untouched", "metadata cleanup followed a symlink");

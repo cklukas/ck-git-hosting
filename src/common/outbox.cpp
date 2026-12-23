@@ -331,6 +331,10 @@ OutboxStatus readOutboxStatus(const std::filesystem::path& state_root, std::stri
   load("given-up", [&](const auto& content, const auto& key) { status.given_up.push_back(parseRecord(content, key)); });
   load("results", [&](const auto& content, const auto& key) { status.results.push_back(parseResult(content, key)); });
   if (const auto set_aside = directory->find("set-aside")) status.set_aside = set_aside->names().size();
+  // The worker takes this lock while it holds the queue's, so that looking here
+  // never makes a service believe that another one is running.
+  status.served = std::find(entries.begin(), entries.end(), kWorkerLockName) != entries.end() &&
+                  !PrivateLock::tryShared(*directory, kWorkerLockName).has_value();
   return status;
 }
 
@@ -369,8 +373,11 @@ OutboxWorker::OutboxWorker(const std::filesystem::path& state_root, OutboxLane l
       active_(queue_.ensure("active")),
       given_up_(queue_.ensure("given-up")),
       results_(queue_.ensure("results")),
-      set_aside_(queue_.ensure("set-aside")),
-      owner_(PrivateLock::tryExclusive(queue_, kWorkerLockName)) {
+      set_aside_(queue_.ensure("set-aside")) {
+  {
+    const PrivateLock lock(queue_, kLockName);
+    if (auto owner = PrivateLock::tryExclusive(queue_, kWorkerLockName)) owner_.emplace(std::move(*owner));
+  }
   if (!owner_) {
     throw std::runtime_error("another ck-outboxd already works on the queue " + lane_.queue + " in " +
                              queue_.path().string());

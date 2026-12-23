@@ -77,10 +77,32 @@ std::filesystem::path removeProject(const std::filesystem::path& repo_root,
                                     const std::filesystem::path& state_root,
                                     std::string_view project_name, bool dry_run = false);
 
+// Whether the directory at repo_root is the one this server keeps its
+// repositories in. A disk that is not mounted leaves an empty directory at the
+// same path, and every project then looks deleted. The repository root therefore
+// carries a marker file (.ckgit-root) with a random identity, and the state
+// directory remembers that identity.
+struct RepositoryRootIdentity {
+  bool confirmed{};    // the marker is there and is the remembered one
+  std::string doubt;   // otherwise: what is wrong, one sentence
+};
+RepositoryRootIdentity inspectRepositoryRoot(const std::filesystem::path& repo_root,
+                                             const std::filesystem::path& state_root);
+// Gives repo_root a new identity and remembers it. For an administrator who
+// knows that this is the right directory although projects are missing from it.
+void adoptRepositoryRoot(const std::filesystem::path& repo_root, const std::filesystem::path& state_root);
+
+struct MetadataSweep {
+  std::vector<std::string> removed;  // projects whose metadata was cleaned
+  std::vector<std::string> kept;     // projects without a repository, left alone because of `doubt`
+  std::string doubt;
+};
 // Cleans metadata for repositories deleted outside the administrator command.
-// Called by the index sweep; returns the project names that were cleaned.
-std::vector<std::string> sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
-                                                    const std::filesystem::path& state_root);
+// Called by the index sweep. It removes nothing unless the repository root is
+// confirmed; a root without the right marker is adopted only when every project
+// the server knows is present in it, because then nothing can be lost.
+MetadataSweep sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
+                                         const std::filesystem::path& state_root);
 
 // Register and record the event while holding the repository lifecycle lock.
 // The repository is rechecked inside that lock, so removal/sweep cannot race

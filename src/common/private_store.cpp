@@ -272,8 +272,16 @@ PrivateLock::PrivateLock(const PrivateDirectory& directory, std::string_view nam
 }
 
 std::optional<PrivateLock> PrivateLock::tryExclusive(const PrivateDirectory& directory, std::string_view name) {
+  return tryLock(directory, name, Mode::kExclusive);
+}
+
+std::optional<PrivateLock> PrivateLock::tryShared(const PrivateDirectory& directory, std::string_view name) {
+  return tryLock(directory, name, Mode::kShared);
+}
+
+std::optional<PrivateLock> PrivateLock::tryLock(const PrivateDirectory& directory, std::string_view name, Mode mode) {
   PrivateLock lock(openLockFile(directory.descriptor_, name, directory.path()));
-  while (::flock(lock.descriptor_, LOCK_EX | LOCK_NB) != 0) {
+  while (::flock(lock.descriptor_, (mode == Mode::kShared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
     if (errno == EINTR) continue;
     if (errno == EWOULDBLOCK) return std::nullopt;
     fail("lock", directory.path() / std::string(name), errno);

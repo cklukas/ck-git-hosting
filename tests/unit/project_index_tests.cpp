@@ -344,16 +344,18 @@ void testProjectIndex() {
   requireIndex(sample.checkouts.size() == 1 && !sample.events.empty() && sample.fingerprint == fingerprint,
                "metadata refresh publishes immediately without changing the Git fingerprint");
   const auto log_path = fixture.state / "events" / "events.log";
-  std::ifstream log_stream(log_path, std::ios::binary);
-  const std::string original_log{std::istreambuf_iterator<char>(log_stream), std::istreambuf_iterator<char>()};
-  log_stream.close();
   std::ofstream(log_path, std::ios::app) << "malformed event\n";
+  index.refreshMetadata("sample");
+  requireIndex(requireProject(index, "sample").index_error.empty() &&
+                   requireProject(index, "sample").events.size() == sample.events.size(),
+               "a damaged event line costs that line, not the project page");
+  requireIndex(chmod(log_path.c_str(), 0644) == 0, "could not expose the event log");
   index.refreshMetadata("sample");
   const auto failed_metadata = requireProject(index, "sample");
   requireIndex(!failed_metadata.index_error.empty() && failed_metadata.checkouts.size() == 1 &&
                    failed_metadata.events.size() == sample.events.size(),
                "a derived metadata read failure preserves the snapshot without failing its caller");
-  std::ofstream(log_path, std::ios::binary | std::ios::trunc) << original_log;
+  requireIndex(chmod(log_path.c_str(), 0600) == 0, "could not protect the event log");
 
   const std::string dependency_hash(64, 'a');
   const std::string dependency_lock =
