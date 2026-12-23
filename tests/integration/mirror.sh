@@ -116,6 +116,12 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 MaxStartups 100
 END
+    # This test logs in with refused keys on purpose. Since OpenSSH 9.8 a few of
+    # them close the door for some seconds for everybody from this address, so
+    # the result would depend on how fast they follow each other.
+    cp "$root/ssh/sshd_config" "$root/ssh/sshd_config.new"
+    echo 'PerSourcePenalties no' >>"$root/ssh/sshd_config.new"
+    if "$sshd" -t -f "$root/ssh/sshd_config.new" 2>/dev/null; then mv "$root/ssh/sshd_config.new" "$root/ssh/sshd_config"; fi
     "$sshd" -D -e -f "$root/ssh/sshd_config" >>"$root/sshd.log" 2>&1 &
     sshd_pid=$!
     if eventually 5 sh -c "ssh-keyscan -T 2 -t ed25519 -p $port 127.0.0.1 2>/dev/null | grep -q ed25519"; then return 0; fi
