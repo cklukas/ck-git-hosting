@@ -10,6 +10,7 @@
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_doctor.hpp"
 
+#include <fcntl.h>
 #include <optional>
 
 #include "test_support.hpp"
@@ -98,9 +99,16 @@ void testRepositories(const Server& server) {
   server.expect("repos.durability", Warn, "alpha");
   git(alpha, {"config", "core.fsync", "all"});
 
+  const auto made = [&](std::uint64_t time) {
+    const struct timespec times[2] = {{static_cast<time_t>(time), 0}, {static_cast<time_t>(time), 0}};
+    require(utimensat(AT_FDCWD, (alpha / "config").c_str(), times, 0) == 0, "cannot set a time");
+  };
+  made(kNow - kDay);
+  server.expect("integrity", Ok, "checked for damage yet");
+  made(kNow - 60 * kDay);
   server.expect("integrity", Warn, "alpha");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 3600, 5, true, {}}}});
-  server.expect("integrity", Ok, "intact");
+  server.expect("integrity", Ok, "no damage");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 3600, 5, false, "missing blob 1234"}}});
   server.expect("integrity", Error, "missing blob 1234", "alpha");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 60 * kDay, 5, true, {}}}});

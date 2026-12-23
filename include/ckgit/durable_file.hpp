@@ -48,4 +48,8 @@ void replaceFileDurably(const std::filesystem::path& directory, std::string_view
 // Reads a regular, non-symlink file of at most `maximum` bytes.
 std::string readBoundedFile(const std::filesystem::path& path, std::size_t maximum);
 
+// 32 random hexadecimal digits: the identity a directory carries in a marker
+// file, by which it is told from the empty mount point of a missing disk.
+std::string newIdentity();
+
 }  // namespace ckgit

@@ -32,4 +32,7 @@ std::string hexEncode(std::string_view bytes);
 // most `maximum_bytes` decoded bytes. std::nullopt for anything else.
 std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_bytes);
 
+// The content of a JSON string, without the quotation marks around it.
+std::string escapeJson(std::string_view value);
+
 }  // namespace ckgit

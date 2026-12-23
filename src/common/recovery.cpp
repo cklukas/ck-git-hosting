@@ -5,7 +5,8 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
+#include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -24,10 +25,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ckgit/durable_file.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/process.hpp"
+#include "ckgit/repository_settings.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
 namespace ckgit {
@@ -35,12 +39,23 @@ namespace {
 namespace fs = std::filesystem;
 constexpr std::size_t kManifestLimit = 64 * 1024 * 1024;
 constexpr std::size_t kEntryLimit = 1000000;
-constexpr std::chrono::hours kRecoveryTimeout{4};
+// For one Git command. The first copy of a repository of tens of gigabytes on
+// a small computer takes hours.
+constexpr std::chrono::hours kRecoveryTimeout{12};
+constexpr std::string_view kManifestHeader = "CKGIT-BACKUP ";
+constexpr std::string_view kManifestHash = "\nHASH SHA256\n";
+
+// What belongs to this machine and not to the hosted data: the status of the
+// running services, queued work for other machines, and the credentials for
+// it, which must not travel with a backup.
+bool isMachineState(const fs::path& name) { return name == "runtime" || name == "outbox" || name == "secrets"; }
 
 class DirectoryLock {
  public:
-  explicit DirectoryLock(const fs::path& path) {
-    fd_ = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  // An `inherited` lock is also held by the programs this one starts, and so
+  // for as long as any of them still works in the directory.
+  explicit DirectoryLock(const fs::path& path, bool inherited = false) {
+    fd_ = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | (inherited ? 0 : O_CLOEXEC));
     if (fd_ < 0) throw std::runtime_error("could not open recovery lifecycle lock: " + path.string());
     while (flock(fd_, LOCK_EX) != 0) {
       if (errno == EINTR) continue;
@@ -103,22 +118,30 @@ RecoveryPaths validatedPaths(const RecoveryPaths& paths) {
   return result;
 }
 
+constexpr std::string_view kStagePrefix = ".ckgit-recovery-";
+
 class Stage {
  public:
   explicit Stage(const fs::path& parent) {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     for (unsigned sequence = 0; sequence < 1000; ++sequence) {
-      path_ = parent / (".ckgit-recovery-" + std::to_string(getpid()) + "-" + std::to_string(stamp) + "-" + std::to_string(sequence));
-      if (mkdir(path_.c_str(), 0700) == 0) return;
+      path_ = parent / (std::string(kStagePrefix) + std::to_string(getpid()) + "-" + std::to_string(stamp) + "-" + std::to_string(sequence));
+      if (mkdir(path_.c_str(), 0700) == 0) {
+        lock_ = std::make_unique<DirectoryLock>(path_, true);  // see removeAbandonedRecoveryStages()
+        return;
+      }
       if (errno != EEXIST) break;
     }
-    throw std::runtime_error("could not create private recovery staging directory");
+    throw std::runtime_error("could not create a private directory in " + parent.string() + ": " + std::strerror(errno));
   }
   ~Stage() { if (!keep_) { std::error_code error; fs::remove_all(path_, error); } }
+  Stage(const Stage&) = delete;
+  Stage& operator=(const Stage&) = delete;
   const fs::path& path() const { return path_; }
   void keep() { keep_ = true; }
  private:
   fs::path path_;
+  std::unique_ptr<DirectoryLock> lock_;
   bool keep_{false};
 };
 
@@ -161,104 +184,63 @@ void writeFile(const fs::path& path, const std::string& content) {
   if (synced != 0) throw std::runtime_error("could not sync " + path.string());
 }
 
-std::string hexPath(std::string_view path) {
-  constexpr char digits[]="0123456789abcdef";
-  std::string result;
-  for (const unsigned char byte : path) { result += digits[byte >> 4]; result += digits[byte & 15]; }
-  return result;
-}
-
 void setModeOrThrow(const fs::path& path, mode_t mode) {
   if (chmod(path.c_str(), mode) != 0) {
     throw std::runtime_error("could not set permissions on " + path.string() + ": " + std::strerror(errno));
   }
 }
 
-std::vector<fs::path> treeEntries(const fs::path& root, bool skip_runtime = false) {
+std::vector<fs::path> treeEntries(const fs::path& root) {
   directory(root);
   std::vector<fs::path> result;
   for (auto iterator = fs::recursive_directory_iterator(root);
        iterator != fs::recursive_directory_iterator(); ++iterator) {
-    const auto relative = iterator->path().lexically_relative(root);
-    if (skip_runtime && relative == "runtime") {
-      if (fs::is_directory(iterator->symlink_status())) iterator.disable_recursion_pending();
-      continue;
-    }
     const auto status = iterator->symlink_status();
     if ((!fs::is_regular_file(status) && !fs::is_directory(status)) || iterator->path().string().size() > 8192) {
       throw std::runtime_error("recovery rejects symlinks and special files: " + iterator->path().string());
     }
-    result.push_back(relative);
+    result.push_back(iterator->path().lexically_relative(root));
     if (result.size() > kEntryLimit) throw std::runtime_error("recovery file count exceeds its safety limit");
   }
   std::sort(result.begin(), result.end());
   return result;
 }
 
-void requirePrivateTree(const fs::path& root, bool skip_runtime = false) {
-  auto entries = treeEntries(root, skip_runtime);
+void requirePrivate(const fs::path& path, const struct stat& status) {
+  if (status.st_uid != geteuid() || (status.st_mode & 0077) != 0) {
+    throw std::runtime_error("private recovery data must be owned by this user with no group or other access: " + path.string());
+  }
+}
+
+void requirePrivateTree(const fs::path& root) {
+  auto entries = treeEntries(root);
   entries.emplace_back();
   for (const auto& relative : entries) {
     struct stat status {};
     const auto path = relative.empty() ? root : root / relative;
-    if (lstat(path.c_str(), &status) != 0 || status.st_uid != geteuid() || (status.st_mode & 0077) != 0) {
-      throw std::runtime_error("private recovery data must be owned by this user with no group or other access: " + path.string());
-    }
+    if (lstat(path.c_str(), &status) != 0) throw std::runtime_error("cannot inspect " + path.string());
+    requirePrivate(path, status);
   }
 }
 
-void copyTree(const fs::path& source, const fs::path& destination, bool skip_runtime = false) {
-  const auto entries = treeEntries(source, skip_runtime);
-  fs::create_directory(destination);
-  setModeOrThrow(destination, 0700);
+void privateDirectory(const fs::path& path) {
+  if (mkdir(path.c_str(), 0700) != 0) {
+    throw std::runtime_error("could not create " + path.string() + ": " + std::strerror(errno));
+  }
+  setModeOrThrow(path, 0700);
+}
+
+void copyTree(const fs::path& source, const fs::path& destination) {
+  const auto entries = treeEntries(source);
+  privateDirectory(destination);
   for (const auto& relative : entries) {
     const auto from = source / relative, to = destination / relative;
-    if (fs::is_directory(fs::symlink_status(from))) {
-      fs::create_directory(to);
-      setModeOrThrow(to, 0700);
-    } else {
-      // Not fs::copy_file: its libstdc++ implementation always creates the
-      // destination at a deliberately restrictive intermediate mode (no
-      // owner-read bit) before widening it once the data is written. Some
-      // FUSE-backed mounts (observed with virtiofs) deny creating a file
-      // with no read bit at all, even to its owner, which makes that
-      // implementation detail fail unconditionally on such a mount. A plain
-      // ofstream creates the file at an ordinary, readable mode instead;
-      // the chmod below locks it down to private regardless.
-      std::error_code size_error;
-      const bool empty = fs::is_empty(from, size_error);
-      std::ifstream in(from, std::ios::binary);
-      std::ofstream out(to, std::ios::binary | std::ios::trunc);
-      if (size_error || !empty) out << in.rdbuf();
-      if (!in || !out) throw std::runtime_error("could not copy recovery file: " + to.string());
-      setModeOrThrow(to, 0600);
-    }
+    if (fs::is_directory(fs::symlink_status(from))) privateDirectory(to);
+    else copyRegularFile(from, to, 0600, true);
   }
 }
 
-void syncDirectory(const fs::path& path) {
-  const int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("could not open recovery directory for sync");
-  const auto result = fsync(fd);
-  close(fd);
-  if (result != 0) throw std::runtime_error("could not sync recovery directory");
-}
-
-void syncTree(const fs::path& root) {
-  auto entries = treeEntries(root);
-  for (auto iterator = entries.rbegin(); iterator != entries.rend(); ++iterator) {
-    const auto path = root / *iterator;
-    if (fs::is_directory(path)) { syncDirectory(path); continue; }
-    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error("could not open recovery file for sync");
-    const auto result = fsync(fd);
-    close(fd);
-    if (result != 0) throw std::runtime_error("could not sync recovery file");
-  }
-  syncDirectory(root);
-}
-
-std::string git(const fs::path& repository, std::initializer_list<std::string> arguments) {
+std::string git(const fs::path& repository, const std::vector<std::string>& arguments) {
   std::vector<std::string> command{"git", "--no-replace-objects", "--no-optional-locks", "-C", repository.string(),
       "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0"};
   command.insert(command.end(), arguments.begin(), arguments.end());
@@ -278,104 +260,444 @@ std::string safeConfig(std::string_view format) {
       "[receive]\n\tdenyDeletes = true\n\tdenyNonFastForwards = true\n\tadvertisePushOptions = false\n";
 }
 
-void configure(const fs::path& repository, const std::optional<fs::path>& hooks = std::nullopt) {
+// Makes a verified copy a hosted repository again.
+void configureHosted(const fs::path& repository, const std::optional<fs::path>& hooks) {
   const auto format = git(repository, {"rev-parse", "--show-object-format"});
   fs::remove(repository / "config");
   writeFile(repository / "config", safeConfig(format));
   if (hooks.has_value()) git(repository, {"config", "core.hooksPath", hooks->string()});
+  applyRepositorySettings(repository);
 }
 
-std::string fingerprint(const fs::path& repository) {
+// Every ref of a repository and its HEAD at one moment.
+struct RefSnapshot {
+  std::string head;                             // the content of HEAD
+  std::map<std::string, std::string> objects;   // ref -> object
+  std::map<std::string, std::string> symbolic;  // ref -> ref it stands for
+  bool operator==(const RefSnapshot&) const = default;
+
+  // The objects that everything in the repository hangs on.
+  std::set<std::string> tips() const {
+    std::set<std::string> result;
+    for (const auto& [name, object] : objects) result.insert(object);
+    // A detached HEAD can be the only thing that holds its commit.
+    if (!head.starts_with("ref: ")) result.insert(head.substr(0, head.find('\n')));
+    return result;
+  }
+};
+
+RefSnapshot readRefs(const fs::path& repository) {
+  RefSnapshot snapshot;
+  snapshot.head = readFile(repository / "HEAD", 4096);
+  while (!snapshot.head.empty() && std::isspace(static_cast<unsigned char>(snapshot.head.back())) != 0) snapshot.head.pop_back();
+  snapshot.head += '\n';
+  if (!snapshot.head.starts_with("ref: refs/") && !isValidObjectId(std::string_view(snapshot.head).substr(0, snapshot.head.size() - 1))) {
+    throw std::runtime_error("the HEAD of " + repository.string() + " is neither a branch nor a commit");
+  }
+  std::istringstream lines(git(repository, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)"}));
+  for (std::string line; std::getline(lines, line);) {
+    std::istringstream fields(line);
+    std::string name, object, target;
+    fields >> name >> object >> target;
+    // Git leaves a ref out that it cannot read and says so on a line of its
+    // own. A copy without that ref would not be a copy.
+    if (!name.starts_with("refs/") || !isValidObjectId(object)) {
+      throw std::runtime_error("Git cannot read every ref of " + repository.string() + ": " + line.substr(0, 1024));
+    }
+    if (target.empty()) snapshot.objects.emplace(name, object);
+    else snapshot.symbolic.emplace(name, target);
+  }
+  return snapshot;
+}
+
+// Git reads refs one after the other. Two equal readings in a row mean that
+// nothing moved while they were read. A repository that is pushed to all the
+// time never gets there; every single value is then still one the ref had, and
+// all of them are kept by the repository.
+RefSnapshot snapshotRefs(const fs::path& repository) {
+  auto snapshot = readRefs(repository);
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    auto again = readRefs(repository);
+    if (again == snapshot) break;
+    snapshot = std::move(again);
+  }
+  return snapshot;
+}
+
+void requireBare(const fs::path& repository) {
   if (git(repository, {"rev-parse", "--is-bare-repository"}) != "true") {
     throw std::runtime_error("hosted repository must be bare: " + repository.string());
   }
-  return readFile(repository / "HEAD", 4096) + "\n" + sha256HexOfFile(repository / "config") + "\n" +
-         git(repository, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)"});
+}
+
+// A list of lines handed to Git through a file, which has no length limit.
+class GitInput {
+ public:
+  explicit GitInput(const fs::path& directory)
+      : path_(directory / (".git-input-" + std::to_string(getpid()) + "-" + std::to_string(++sequence_))) {}
+  ~GitInput() { unlink(path_.c_str()); }
+  GitInput(const GitInput&) = delete;
+  GitInput& operator=(const GitInput&) = delete;
+  std::string run(const fs::path& repository, const std::vector<std::string>& arguments, const std::string& content) {
+    unlink(path_.c_str());
+    writeFile(path_, content);
+    ProcessOptions options;
+    options.timeout = kRecoveryTimeout;
+    options.output_limit = 64 * 1024 * 1024;
+    options.input_file = path_;
+    // One thread and little memory: this runs beside a server on a small
+    // computer. Finished deltas are taken over from the source as they are.
+    std::vector<std::string> command{"git", "--no-replace-objects", "--no-optional-locks", "-C", repository.string(),
+                                     "-c", "core.hooksPath=/dev/null", "-c", "pack.threads=1",
+                                     "-c", "pack.windowMemory=128m", "-c", "pack.deltaCacheSize=64m",
+                                     "-c", "pack.writeReverseIndex=false"};
+    command.insert(command.end(), arguments.begin(), arguments.end());
+    const auto result = runProcess(command, options);
+    if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
+      throw std::runtime_error("Git could not copy " + repository.string() + ": " + result.output.substr(0, 4096));
+    }
+    return result.output;
+  }
+
+ private:
+  static inline std::atomic<unsigned long> sequence_{0};
+  fs::path path_;
+};
+
+std::string lines(const std::set<std::string>& items, std::string_view prefix = {}) {
+  std::string text;
+  for (const auto& item : items) text += std::string(prefix) + item + "\n";
+  return text;
+}
+
+// Brings everything `wanted` hangs on into `destination`, which already holds
+// everything `held` hangs on, and checks what was brought: the hash of every
+// new object, and that nothing is missing between the new tips and the old.
+void copyObjects(const fs::path& source, const fs::path& destination, const std::set<std::string>& wanted,
+                 const std::set<std::string>& held, const fs::path& scratch) {
+  std::set<std::string> missing;
+  std::set_difference(wanted.begin(), wanted.end(), held.begin(), held.end(), std::inserter(missing, missing.end()));
+  if (missing.empty()) return;
+  GitInput input(scratch);
+  // An object that only the earlier copy still has cannot be named to the
+  // source.
+  std::set<std::string> common;
+  std::istringstream known(input.run(source, {"cat-file", "--batch-check=%(objectname) %(objecttype)"}, lines(held)));
+  for (std::string line; std::getline(known, line);) {
+    if (!line.ends_with(" missing")) common.insert(line.substr(0, line.find(' ')));
+  }
+  const auto packs = destination / "objects" / "pack";
+  const auto pack = input.run(source, {"pack-objects", "--revs", "--window=0", "--delta-base-offset", "--non-empty", "-q",
+                                       (packs / "pack").string()},
+                              lines(missing) + lines(common, "^"));
+  const auto id = pack.substr(0, pack.find('\n'));
+  if (!id.empty()) {
+    if (!isValidObjectId(id)) throw std::runtime_error("unexpected answer from git pack-objects: " + pack.substr(0, 1024));
+    for (const char* suffix : {".pack", ".idx"}) setModeOrThrow(packs / ("pack-" + id + suffix), 0600);
+    git(destination, {"verify-pack", (packs / ("pack-" + id + ".idx")).string()});
+  }
+  input.run(destination, {"rev-list", "--objects", "--quiet", "--stdin"}, lines(missing) + lines(common, "^"));
+}
+
+void writeRefs(const fs::path& repository, const RefSnapshot& snapshot, const fs::path& scratch) {
+  fs::remove_all(repository / "refs");
+  fs::remove(repository / "packed-refs");
+  fs::remove(repository / "HEAD");
+  for (const char* name : {"refs", "refs/heads", "refs/tags"}) privateDirectory(repository / name);
+  writeFile(repository / "HEAD", snapshot.head);
+  std::string commands;
+  for (const auto& [name, object] : snapshot.objects) commands += "create " + name + " " + object + "\n";
+  if (!commands.empty()) {
+    GitInput(scratch).run(repository, {"update-ref", "--stdin"}, commands);
+    git(repository, {"pack-refs", "--all"});
+  }
+  for (const auto& [name, target] : snapshot.symbolic) git(repository, {"symbolic-ref", name, target});
+  if (readRefs(repository) != snapshot) throw std::runtime_error("the copied refs of " + repository.string() + " differ from the original");
 }
 
 void fsckRepository(const fs::path& repository, bool allow_legacy_fsck) {
+  requireBare(repository);
   if (!allow_legacy_fsck) {
     git(repository, {"fsck", "--full", "--strict", "--no-reflogs"});
     return;
   }
-  git(repository, {"-c", "fsck.zeroPaddedFilemode=warn",
-                   "-c", "fsck.badTimezone=warn",
-                   "-c", "fsck.missingSpaceBeforeDate=warn",
-                   "-c", "fsck.badName=warn",
-                   "-c", "fsck.badEmail=warn",
-                   "-c", "fsck.duplicateEntries=warn",
-                   "fsck", "--full", "--no-reflogs"});
+  // Flaws in how old or foreign programs wrote a commit, a tag or a tree, and
+  // in the content of special files. A damaged or missing object is none of
+  // them and stays an error.
+  std::vector<std::string> tolerated{
+      "zeroPaddedFilemode", "badTimezone", "missingSpaceBeforeDate", "badName", "badEmail", "duplicateEntries",
+      "badDate", "badDateOverflow", "zeroPaddedDate", "missingEmail", "missingNameBeforeEmail",
+      "missingSpaceBeforeEmail", "multipleAuthors", "treeNotSorted"};
+  // Git refuses a name that it does not know.
+  if (gitVersionAtLeast(2, 25)) {
+    tolerated.insert(tolerated.end(), {"gitmodulesBlob", "gitmodulesParse", "gitmodulesName", "gitmodulesSymlink",
+                                       "gitmodulesUrl", "gitmodulesPath", "gitmodulesUpdate", "gitmodulesLarge"});
+  }
+  std::vector<std::string> arguments;
+  for (const auto& name : tolerated) arguments.insert(arguments.end(), {"-c", "fsck." + name + "=warn"});
+  arguments.insert(arguments.end(), {"fsck", "--full", "--no-reflogs"});
+  git(repository, arguments);
 }
 
-void mirror(const fs::path& source, const fs::path& destination, bool allow_legacy_fsck) {
-  const auto before = fingerprint(source);
-  fsckRepository(source, allow_legacy_fsck);
-  git(source, {"clone", "--mirror", "--no-local", "--no-hardlinks", "--no-recurse-submodules", "--", source.string(), destination.string()});
-  // Git's transport transfers symbolic refs as their resolved tips. Preserve
-  // their names and link targets explicitly in the independent mirror too.
-  std::istringstream symbolic(git(source, {"for-each-ref", "--format=%(refname)%09%(symref)"}));
-  for (std::string line; std::getline(symbolic, line);) {
-    const auto separator = line.find('\t');
-    if (separator == std::string::npos) throw std::runtime_error("could not inspect symbolic hosted refs");
-    if (separator + 1 < line.size()) {
-      git(destination, {"symbolic-ref", line.substr(0, separator), line.substr(separator + 1)});
+// Gives a file of an earlier backup a second name in this one, or copies it
+// where the filesystem has no hard links. Nobody writes to either afterwards.
+bool linkFile(const fs::path& from, const fs::path& to) {
+  if (link(from.c_str(), to.c_str()) == 0) return true;
+  if (errno != EXDEV && errno != EPERM && errno != EOPNOTSUPP && errno != EMLINK && errno != ENOTSUP) {
+    throw std::runtime_error("could not link " + to.string() + ": " + std::strerror(errno));
+  }
+  return false;
+}
+
+// More packs than this make every later Git command in the copy slower.
+constexpr std::size_t kMaximumPacks = 30;
+
+// An independent bare repository in the format every version reads: the exact
+// safe configuration, objects in packs, and the refs of `snapshot`.
+class RepositoryCopy {
+ public:
+  // `previous` is the same project in an earlier backup, or empty.
+  RepositoryCopy(const fs::path& source, const fs::path& destination, const fs::path& previous, const fs::path& scratch)
+      : source_(source), destination_(destination), scratch_(scratch) {
+    requireBare(source);
+    const auto format = git(source, {"rev-parse", "--show-object-format"});
+    privateDirectory(destination);
+    // Git takes a directory for a repository only when these are there.
+    for (const char* name : {"refs", "objects", "objects/info", "objects/pack"}) privateDirectory(destination / name);
+    writeFile(destination / "HEAD", "ref: refs/heads/main\n");
+    writeFile(destination / "config", safeConfig(format));
+    if (!previous.empty() && fs::is_directory(fs::symlink_status(previous / "objects" / "pack")) &&
+        readFile(previous / "config") == safeConfig(format)) {
+      previous_ = previous;
+      takeOver();
     }
+    update(snapshotRefs(source));
   }
-  const auto head = readFile(source / "HEAD", 4096);
-  if (!head.starts_with("ref: ")) {
-    // A detached HEAD can be reachable only from HEAD itself, outside refs/*.
-    // Fetch its advertised object explicitly before restoring that HEAD file.
-    git(destination, {"fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--no-write-fetch-head",
-        "--no-recurse-submodules", "--refmap=", "--", source.string(), "HEAD"});
-  }
-  fs::remove(destination / "HEAD");
-  writeFile(destination / "HEAD", head);
-  if (git(source, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)"}) !=
-      git(destination, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)"}) || before != fingerprint(source)) {
-    throw std::runtime_error("repository changed or some hosted refs were hidden during backup; retry with Git writes stopped");
-  }
-  configure(destination);
-  fsckRepository(destination, allow_legacy_fsck);
-  for (const auto& relative : treeEntries(destination)) {
-    const auto path = destination / relative;
-    setModeOrThrow(path, fs::is_directory(path) ? 0700 : 0600);
-  }
-  setModeOrThrow(destination, 0700);
-}
 
-std::vector<std::string> projects(const fs::path& root) {
+  const RefSnapshot& snapshot() const { return snapshot_; }
+
+  // Brings the copy to a later state of the source.
+  void update(const RefSnapshot& snapshot) {
+    copyObjects(source_, destination_, snapshot.tips(), held_, scratch_);
+    writeRefs(destination_, snapshot, scratch_);
+    snapshot_ = snapshot;
+    held_.merge(snapshot.tips());
+  }
+
+  // Joins the small packs that daily backups leave, but not the largest one,
+  // which holds almost everything and would have to be written again.
+  void consolidate() {
+    std::vector<std::pair<std::uintmax_t, std::string>> packs;
+    for (const auto& entry : fs::directory_iterator(destination_ / "objects" / "pack")) {
+      if (entry.path().extension() == ".pack") packs.emplace_back(entry.file_size(), entry.path().filename().string());
+    }
+    if (packs.size() <= kMaximumPacks) return;
+    const auto largest = std::max_element(packs.begin(), packs.end())->second;
+    git(destination_, {"-c", "pack.threads=1", "-c", "pack.windowMemory=128m", "-c", "repack.writeBitmaps=false",
+                       "-c", "repack.updateServerInfo=false", "-c", "pack.writeReverseIndex=false",
+                       "repack", "-a", "-d", "-q", "--keep-pack=" + largest});
+    for (const auto& entry : fs::directory_iterator(destination_ / "objects" / "pack")) setModeOrThrow(entry.path(), 0600);
+  }
+
+ private:
+  void takeOver() {
+    for (const auto& relative : treeEntries(previous_ / "objects")) {
+      const auto from = previous_ / "objects" / relative, to = destination_ / "objects" / relative;
+      if (fs::is_directory(fs::symlink_status(from))) {
+        if (!fs::exists(to)) privateDirectory(to);
+        continue;
+      }
+      // Derived files describe the packs of their own directory only.
+      const auto extension = relative.extension();
+      if (extension != ".pack" && extension != ".idx" && relative.begin()->string().size() != 2) continue;
+      if (!linkFile(from, to)) copyRegularFile(from, to, 0600, true);
+    }
+    held_ = readRefs(previous_).tips();
+  }
+
+  fs::path source_;
+  fs::path destination_;
+  fs::path scratch_;
+  fs::path previous_;
+  RefSnapshot snapshot_;
+  std::set<std::string> held_;
+};
+
+// The server's metadata, copied while the server goes on writing. A first pass
+// takes its time without a lock; the last one, which sees a state in which no
+// writer is active, only has to look at every file and copy the few that
+// changed in between.
+class StateCopy {
+ public:
+  // Files of `previous` named in `unlinked` are not taken from there.
+  StateCopy(const fs::path& source, const fs::path& destination, const fs::path& previous, std::set<fs::path> unlinked)
+      : source_(source), destination_(destination), previous_(previous), unlinked_(std::move(unlinked)) {
+    privateDirectory(destination);
+  }
+
+  // Walks over everything once and returns the number of files that were new,
+  // changed or gone. complete() then says whether anything vanished under it.
+  std::size_t pass() {
+    std::set<fs::path> seen;
+    std::size_t changes = 0;
+    complete_ = true;
+    for (auto entry = fs::recursive_directory_iterator(source_); entry != fs::recursive_directory_iterator(); ) {
+      const auto path = entry->path();
+      const auto relative = path.lexically_relative(source_);
+      struct stat status {};
+      const bool present = lstat(path.c_str(), &status) == 0;
+      const bool left_out = isMachineState(relative) || path.filename().string().starts_with(".staging-");
+      if (left_out || !present || !S_ISDIR(status.st_mode)) entry.disable_recursion_pending();
+      complete_ = complete_ && (present || left_out);
+      if (present && !left_out) {
+        requirePrivate(path, status);
+        if (seen.insert(relative).second && seen.size() > kEntryLimit) throw std::runtime_error("recovery file count exceeds its safety limit");
+        if (S_ISDIR(status.st_mode)) takeDirectory(relative);
+        else if (S_ISREG(status.st_mode)) changes += takeFile(relative, status) ? 1 : 0;
+        else throw std::runtime_error("recovery rejects symlinks and special files: " + path.string());
+      }
+      std::error_code error;
+      entry.increment(error);
+      // A directory that was removed while it was being read ends this pass
+      // early; the next one starts again from the top.
+      if (error) {
+        complete_ = false;
+        return changes + 1;
+      }
+    }
+    for (auto item = copied_.rbegin(); item != copied_.rend();) {
+      if (seen.contains(item->first)) { ++item; continue; }
+      fs::remove_all(destination_ / item->first);
+      item = std::make_reverse_iterator(copied_.erase(std::next(item).base()));
+      ++changes;
+    }
+    return changes;
+  }
+
+  // The state as it is while the caller keeps its writers away. A running CI
+  // job still writes its log and its record, each file for itself; one that is
+  // replaced at the wrong moment makes another look necessary.
+  void settle() {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      pass();
+      if (complete_) return;
+    }
+    throw std::runtime_error("the files in " + source_.string() + " keep disappearing while they are read");
+  }
+
+ private:
+  struct Stamp {
+    ino_t inode{};
+    off_t size{};
+    std::int64_t modified{};
+    std::int64_t changed{};
+    bool directory{};
+    bool operator==(const Stamp&) const = default;
+  };
+
+  static Stamp stampOf(const struct stat& status) {
+#ifdef __APPLE__
+    const auto modified = status.st_mtimespec, changed = status.st_ctimespec;
+#else
+    const auto modified = status.st_mtim, changed = status.st_ctim;
+#endif
+    const auto nanoseconds = [](const struct timespec& time) {
+      return static_cast<std::int64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
+    };
+    return {status.st_ino, status.st_size, nanoseconds(modified), nanoseconds(changed), S_ISDIR(status.st_mode)};
+  }
+
+  void takeDirectory(const fs::path& relative) {
+    const auto found = copied_.find(relative);
+    if (found != copied_.end() && found->second.directory) return;
+    if (found != copied_.end()) fs::remove(destination_ / relative);
+    privateDirectory(destination_ / relative);
+    Stamp stamp;
+    stamp.directory = true;
+    copied_[relative] = stamp;
+  }
+
+  bool takeFile(const fs::path& relative, const struct stat& status) {
+    const auto stamp = stampOf(status);
+    const auto found = copied_.find(relative);
+    if (found != copied_.end() && found->second == stamp) return false;
+    const auto to = destination_ / relative;
+    if (found != copied_.end()) {
+      fs::remove_all(to);
+      copied_.erase(found);
+    }
+    // Same name, same size and the same time to the nanosecond: the file the
+    // earlier backup has. Copies keep the time for this comparison.
+    struct stat earlier {};
+    const bool unchanged = !previous_.empty() && !unlinked_.contains(relative) && lstat((previous_ / relative).c_str(), &earlier) == 0 &&
+                           S_ISREG(earlier.st_mode) && earlier.st_size == stamp.size &&
+                           stampOf(earlier).modified == stamp.modified;
+    if (!unchanged || !linkFile(previous_ / relative, to)) {
+      // The clock of a filesystem moves in steps, so a file written a moment
+      // ago may change once more without a new time. Its copy gets a time of
+      // its own and is not taken for the same file next time.
+      const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+      try {
+        copyRegularFile(source_ / relative, to, 0600, stamp.modified < now - 2000000000);
+      } catch (const std::exception&) {
+        // Another file took its place while it was read, or none did.
+        struct stat now {};
+        if (lstat((source_ / relative).c_str(), &now) == 0 && stampOf(now) == stamp) throw;
+        fs::remove(to);
+        complete_ = false;
+        return true;
+      }
+    }
+    // The stamp from before the copy: a change during it shows as a difference
+    // in the next pass.
+    copied_[relative] = stamp;
+    return true;
+  }
+
+  fs::path source_;
+  fs::path destination_;
+  fs::path previous_;
+  std::set<fs::path> unlinked_;
+  std::map<fs::path, Stamp> copied_;
+  bool complete_{false};
+};
+
+// Hosted project names. An entry that looks like a repository but cannot be one
+// is an error, or is put on a list for the caller to report.
+std::vector<std::string> projects(const fs::path& root, std::vector<std::string>* unsafe = nullptr) {
   std::vector<std::string> names;
   for (const auto& entry : fs::directory_iterator(root)) {
     const auto filename = entry.path().filename().string();
     if (!filename.ends_with(".git")) continue;
     const auto name = filename.substr(0, filename.size() - 4);
-    if (!isValidProjectName(name) || !fs::is_directory(entry.symlink_status())) {
-      throw std::runtime_error("unsafe hosted repository entry: " + filename);
-    }
-    names.push_back(name);
+    if (isValidProjectName(name) && fs::is_directory(entry.symlink_status())) names.push_back(name);
+    else if (unsafe != nullptr) unsafe->push_back(filename);
+    else throw std::runtime_error("unsafe hosted repository entry: " + filename);
   }
   std::sort(names.begin(), names.end());
   return names;
 }
 
-void validateState(const fs::path& state, const std::vector<std::string>& names, bool allow_runtime = false) {
-  requirePrivateTree(state, allow_runtime);
+// Checks the metadata of a backup. Its directories are listed by name only
+// where their names mean something: a newer server may keep more in here, and a
+// backup must not stop working because of that.
+void validateState(const fs::path& state, const std::vector<std::string>& names) {
+  requirePrivateTree(state);
   for (const auto& entry : fs::directory_iterator(state)) {
-    const auto name = entry.path().filename().string();
-    if (allow_runtime && name == "runtime" && fs::is_directory(entry.symlink_status())) {
-      continue;
-    }
-    if ((name != "checkouts" && name != "projects" && name != "events" && name != "ci" &&
-         name != "releases") ||
-        !fs::is_directory(entry.symlink_status())) {
-      throw std::runtime_error("unsupported metadata entry in recovery: " + name);
+    const auto name = entry.path().filename();
+    if (isMachineState(name) || !fs::is_directory(entry.symlink_status())) {
+      throw std::runtime_error("unsupported metadata entry in recovery: " + name.string());
     }
   }
   for (const auto& project : listProjectMetadataNames(state)) {
     if (std::find(names.begin(), names.end(), project) == names.end()) {
       throw std::runtime_error("metadata has no matching hosted project: " + project);
     }
-    static_cast<void>(loadCheckoutMetadata(state, project));
+  }
+  if (const auto damage = inspectStateMetadata(state); !damage.event_logs.empty() || !damage.checkout_records.empty()) {
+    throw std::runtime_error("damaged metadata in " + state.string() + ": " +
+                             (damage.event_logs.empty() ? "checkout report " + damage.checkout_records.front()
+                                                        : "event log " + damage.event_logs.front().first));
   }
   const auto checkouts = state / "checkouts";
   if (entryExists(checkouts)) for (const auto& project : fs::directory_iterator(checkouts)) {
@@ -398,46 +720,59 @@ void validateState(const fs::path& state, const std::vector<std::string>& names,
       throw std::runtime_error("unsupported server event metadata record");
     }
   }
-  const auto ci = state / "ci";
-  if (entryExists(ci)) for (const auto& entry : fs::directory_iterator(ci)) {
-    const auto name = entry.path().filename().string();
-    if (!fs::is_directory(entry.symlink_status()) ||
-        (name != "spool" && name != "working" && name != "runs" && name != "projects" && name != "leases" &&
-         name != "runners" && name != "groups" && name != "dependencies" && name != "permits")) {
-      throw std::runtime_error("unsupported CI metadata entry: " + name);
-    }
-  }
   const auto releases = state / "releases";
   if (entryExists(releases)) for (const auto& project : fs::directory_iterator(releases)) {
     if (!fs::is_directory(project.symlink_status()) || !isValidProjectName(project.path().filename().string())) {
       throw std::runtime_error("unsupported release project directory");
     }
-    for (const auto& tag : fs::directory_iterator(project.path())) {
-      if (!fs::is_directory(tag.symlink_status())) throw std::runtime_error("unsupported release tag entry");
-      for (const auto& asset : fs::directory_iterator(tag.path())) {
-        if (!fs::is_regular_file(asset.symlink_status())) {
-          throw std::runtime_error("unsupported release asset entry");
-        }
-      }
-    }
   }
 }
 
-std::string manifest(const fs::path& root, BackupSummary* summary) {
-  std::string result = "CKGIT-BACKUP 1\nHASH SHA256\n";
+// Lists every file with its size and digest. `known` can answer for a file whose
+// digest need not be made from what the disk returns.
+using KnownDigest = std::function<std::string(const std::string& name, const fs::path& path, const struct stat& status)>;
+
+std::string manifest(const fs::path& root, int format, const KnownDigest& known, BackupSummary* summary) {
+  std::string result = std::string(kManifestHeader) + std::to_string(format) + std::string(kManifestHash);
   for (const auto& relative : treeEntries(root)) {
     if (relative == "manifest.sha256") continue;
     const auto path = root / relative;
-    if (fs::is_directory(path)) result += "D " + hexPath(relative.generic_string()) + "\n";
-    else {
-      const auto bytes = fs::file_size(path);
-      result += "F " + hexPath(relative.generic_string()) + " " + std::to_string(bytes) + " " + sha256HexOfFile(path) + "\n";
+    const auto name = relative.generic_string();
+    struct stat status {};
+    if (lstat(path.c_str(), &status) != 0) throw std::runtime_error("cannot inspect " + path.string());
+    if (S_ISDIR(status.st_mode)) {
+      result += "D " + hexEncode(name) + "\n";
+    } else {
+      const auto bytes = static_cast<std::uintmax_t>(status.st_size);
+      auto digest = known ? known(name, path, status) : std::string{};
+      if (digest.empty()) {
+        digest = sha256HexOfFile(path);
+        summary->new_bytes += bytes;
+      }
+      result += "F " + hexEncode(name) + " " + std::to_string(bytes) + " " + digest + "\n";
       ++summary->files;
       summary->bytes += bytes;
     }
     if (result.size() > kManifestLimit) throw std::runtime_error("backup manifest exceeds its safety limit");
   }
+  summary->bytes += result.size();
+  summary->new_bytes += result.size();
   return result;
+}
+
+// For a file that is the very file of `previous`, the digest from there is
+// carried over: a later check then notices when the shared file has gone bad.
+KnownDigest digestsOf(const fs::path& previous) {
+  if (previous.empty()) return {};
+  auto manifest = std::make_shared<BackupManifest>(readBackupManifest(readFile(previous / "manifest.sha256")));
+  return [previous, manifest](const std::string& name, const fs::path&, const struct stat& status) {
+    struct stat earlier {};
+    const auto carried = manifest->files.find(name);
+    const bool same = carried != manifest->files.end() && carried->second.bytes == static_cast<std::uint64_t>(status.st_size) &&
+                      lstat((previous / name).c_str(), &earlier) == 0 && earlier.st_dev == status.st_dev &&
+                      earlier.st_ino == status.st_ino;
+    return same ? carried->second.sha256 : std::string{};
+  };
 }
 
 void absentDestination(const fs::path& path) {
@@ -536,85 +871,383 @@ std::optional<std::string> trashProject(std::string_view entry) {
 }
 }  // namespace
 
+BackupManifest readBackupManifest(std::string_view text) {
+  BackupManifest manifest;
+  for (const int format : {1, 2}) {
+    if (text.starts_with(std::string(kManifestHeader) + std::to_string(format) + std::string(kManifestHash))) manifest.format = format;
+  }
+  if (manifest.format == 0 && text.starts_with(kManifestHeader)) {
+    throw std::runtime_error("this backup has a format that this version of ckgit-admin does not know; use a newer one");
+  }
+  if (manifest.format == 0) throw std::runtime_error("this is not a backup: its manifest has no valid first line");
+  // A path here must not lead out of the backup; everything else is compared
+  // with what is really there.
+  const auto safe = [](const fs::path& path) {
+    return path.is_relative() && !path.empty() &&
+           std::none_of(path.begin(), path.end(), [](const fs::path& part) { return part == ".." || part == "." || part.empty(); });
+  };
+  std::istringstream input{std::string(text.substr(text.find(kManifestHash) + kManifestHash.size()))};
+  for (std::string line; std::getline(input, line);) {
+    std::istringstream fields(line);
+    std::string kind, encoded, rest;
+    BackupFile file;
+    fields >> kind >> encoded;
+    const auto name = hexDecode(encoded, 8192);
+    const bool valid = name.has_value() && safe(*name) &&
+                       (kind == "D" || (kind == "F" && fields >> file.bytes >> file.sha256 && isValidSha256Hex(file.sha256))) &&
+                       !(fields >> rest);
+    if (!valid) throw std::runtime_error("the manifest of the backup has an invalid line");
+    if (kind == "D") manifest.directories.push_back(*name);
+    else manifest.files[*name] = file;
+  }
+  return manifest;
+}
+
+std::vector<std::string> damagedBackupFiles(const fs::path& requested) {
+  const auto root = directory(requested);
+  std::vector<std::string> damaged;
+  for (const auto& [name, file] : readBackupManifest(readFile(root / "manifest.sha256")).files) {
+    try {
+      if (fs::is_regular_file(fs::symlink_status(root / name)) && fs::file_size(root / name) == file.bytes &&
+          sha256HexOfFile(root / name) == file.sha256) continue;
+    } catch (const std::exception&) {
+      // A file that cannot be read is damaged.
+    }
+    damaged.push_back(name);
+  }
+  return damaged;
+}
+
+void removeBackupDirectory(const fs::path& requested) {
+  const auto root = directory(requested);
+  const Stage stage(root.parent_path());
+  fs::rename(root, stage.path() / "removed");
+  syncDirectory(root.parent_path());
+  fs::remove_all(stage.path() / "removed");
+}
+
+std::size_t removeAbandonedRecoveryStages(const fs::path& parent) {
+  std::vector<fs::path> abandoned;
+  for (const auto& entry : fs::directory_iterator(parent)) {
+    if (!entry.path().filename().string().starts_with(kStagePrefix) || !fs::is_directory(entry.symlink_status())) continue;
+    // Its owner and the Git commands it started hold a lock on it for as long
+    // as they run.
+    const int descriptor = open(entry.path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0) continue;
+    if (flock(descriptor, LOCK_EX | LOCK_NB) == 0) abandoned.push_back(entry.path());
+    close(descriptor);
+  }
+  for (const auto& path : abandoned) fs::remove_all(path);
+  return abandoned.size();
+}
+
+struct RecoveryScratch::State { Stage stage; };
+RecoveryScratch::RecoveryScratch(const fs::path& parent) : state_(new State{Stage(directory(parent))}) {}
+RecoveryScratch::~RecoveryScratch() = default;
+const fs::path& RecoveryScratch::path() const { return state_->stage.path(); }
+
+void checkRepository(const fs::path& repository, bool allow_legacy_fsck) { fsckRepository(directory(repository), allow_legacy_fsck); }
+
+namespace {
+
+// Every writer of metadata waits for one of these. They are held for the moment
+// in which the last changes are collected, never while something large is read.
+class MetadataStandstill {
+ public:
+  explicit MetadataStandstill(const RecoveryPaths& paths) {
+    hold(paths.repo_root);
+    hold(paths.state_root);
+    // Live CI queue and workflow writers, and dependency review writers.
+    if (const auto spool = paths.state_root / "ci" / "spool"; fs::is_directory(fs::symlink_status(spool))) hold(spool);
+    if (const auto reviews = paths.state_root / "ci" / "dependencies"; fs::is_directory(fs::symlink_status(reviews))) {
+      std::set<fs::path> directories;
+      for (const auto& entry : fs::directory_iterator(reviews)) {
+        if (fs::is_directory(entry.symlink_status())) directories.insert(entry.path());
+      }
+      for (const auto& path : directories) hold(path);
+    }
+  }
+
+ private:
+  void hold(const fs::path& path) { locks_.push_back(std::make_unique<DirectoryLock>(path)); }
+  std::vector<std::unique_ptr<DirectoryLock>> locks_;
+};
+
+// Projects the server knows but does not find. In the right directory they were
+// deleted; anywhere else a backup would record an empty server, and rotation
+// would in the end leave only such backups.
+void requireRepositoriesPresent(const RecoveryPaths& paths, const fs::path& state, const std::vector<std::string>& names) {
+  for (const auto& project : listProjectMetadataNames(state)) {
+    if (std::binary_search(names.begin(), names.end(), project)) continue;
+    const auto identity = inspectRepositoryRoot(paths.repo_root, paths.state_root);
+    if (identity.confirmed) return;
+    throw std::runtime_error("the repository of " + project + " is missing, and " + identity.doubt +
+                             "; check that the disk with the repositories is mounted");
+  }
+}
+
+class BackupRun {
+ public:
+  BackupRun(const RecoveryPaths& paths, const fs::path& stage, const BackupOptions& options)
+      : paths_(paths), stage_(stage), options_(options), previous_(options.previous) {
+    for (const char* name : {"repositories", "configs"}) privateDirectory(stage_ / name);
+    std::set<fs::path> unlinked;
+    for (const auto& name : options_.distrusted) {
+      const fs::path path(name);
+      auto part = path.begin();
+      if (part == path.end()) continue;
+      if (*part == "state") unlinked.insert(path.lexically_relative("state"));
+      if (*part == "repositories" && ++part != path.end()) distrusted_.insert(part->string());
+    }
+    state_ = std::make_unique<StateCopy>(paths_.state_root, stage_ / "state",
+                                         previous_.empty() ? fs::path{} : previous_ / "state", std::move(unlinked));
+  }
+
+  BackupSummary run() {
+    // Everything large, while the server works on.
+    std::vector<std::string> unsafe;
+    for (const auto& name : list(unsafe)) copyProject(name);
+    for (int pass = 0; pass < 3 && state_->pass() > 100; ++pass) {}
+    // Then what changed in the meantime. A project that is removed between the
+    // two steps of one round leaves a hole; the next round knows about it.
+    for (int round = 0; !collect(unsafe); ++round) {
+      if (round == 5) throw std::runtime_error("projects were removed again and again while the backup ran");
+    }
+    std::erase_if(summary_.failures, [this](const auto& failure) { return !std::binary_search(names_.begin(), names_.end(), failure.first); });
+    for (const auto& entry : unsafe) fail(entry, "it is not a repository directory with a valid project name");
+    finish();
+    return std::move(summary_);
+  }
+
+ private:
+  fs::path source(const std::string& name) const { return paths_.repo_root / (name + ".git"); }
+  fs::path target(const std::string& name) const { return stage_ / "repositories" / (name + ".git"); }
+
+  std::vector<std::string> list(std::vector<std::string>& unsafe) const {
+    unsafe.clear();
+    return projects(paths_.repo_root, options_.keep_going ? &unsafe : nullptr);
+  }
+
+  void fail(const std::string& name, const std::string& reason) {
+    if (!options_.keep_going) throw std::runtime_error(name + ": " + reason);
+    summary_.failures.emplace(name, reason);
+  }
+
+  // Returns false when the project no longer exists.
+  bool attempt(const std::string& name, const std::function<void()>& action) {
+    try {
+      action();
+    } catch (const std::exception& error) {
+      if (!entryExists(source(name))) return false;
+      copies_.erase(name);
+      fs::remove_all(target(name));
+      fail(name, error.what());
+    }
+    return true;
+  }
+
+  bool copyProject(const std::string& name) {
+    if (options_.progress) options_.progress("copying " + name);
+    return attempt(name, [&] {
+      // One bad pack can hide in any object that hangs on it, so nothing of
+      // such a repository is taken over.
+      auto earlier = previous_.empty() ? fs::path{} : previous_ / "repositories" / (name + ".git");
+      if (!earlier.empty() && (distrusted_.contains(name + ".git") || !entryExists(earlier))) earlier.clear();
+      if (earlier.empty()) copies_[name] = std::make_unique<RepositoryCopy>(source(name), target(name), earlier, stage_);
+      else orAnew(name, [&] { copies_[name] = std::make_unique<RepositoryCopy>(source(name), target(name), earlier, stage_); });
+    });
+  }
+
+  // What was taken over from the earlier backup may have gone bad there. The
+  // repository itself decides: if it can be copied without it, nothing is lost.
+  void orAnew(const std::string& name, const std::function<void()>& action) {
+    std::string reason;
+    try {
+      action();
+      return;
+    } catch (const std::exception& error) {
+      reason = error.what();
+    }
+    copies_.erase(name);
+    fs::remove_all(target(name));
+    copies_[name] = std::make_unique<RepositoryCopy>(source(name), target(name), fs::path{}, stage_);
+    summary_.notes.push_back("the earlier copy of " + name + " could not be used and all of it was copied again; "
+                             "check the health of the backup disk: " + reason.substr(0, 500));
+  }
+
+  bool collect(std::vector<std::string>& unsafe) {
+    std::map<std::string, RefSnapshot> snapshots;
+    {
+      const MetadataStandstill standstill(paths_);
+      names_ = list(unsafe);
+      configs_.clear();
+      for (const auto& name : names_) {
+        const bool exists = attempt(name, [&] {
+          configs_[name] = readFile(source(name) / "config");
+          const auto copy = copies_.find(name);
+          if (copy == copies_.end()) return;
+          auto refs = readRefs(source(name));
+          if (refs != copy->second->snapshot()) refs = snapshotRefs(source(name));
+          snapshots[name] = std::move(refs);
+        });
+        if (!exists) return false;
+      }
+      state_->settle();
+    }
+    requireRepositoriesPresent(paths_, stage_ / "state", names_);
+    for (const auto& name : names_) {
+      if (summary_.failures.contains(name)) continue;
+      if (!copies_.contains(name)) {
+        if (!copyProject(name)) return false;
+      } else if (const auto& snapshot = snapshots.at(name); snapshot != copies_[name]->snapshot()) {
+        if (!attempt(name, [&] { orAnew(name, [&] { copies_[name]->update(snapshot); }); })) return false;
+      }
+    }
+    return true;
+  }
+
+  void finish() {
+    for (auto copy = copies_.begin(); copy != copies_.end();) {
+      if (std::binary_search(names_.begin(), names_.end(), copy->first)) {
+        copy->second->consolidate();
+        ++copy;
+      } else {
+        fs::remove_all(target(copy->first));
+        copy = copies_.erase(copy);
+      }
+    }
+    const auto state = stage_ / "state";
+    if (const auto damaged = repairStateMetadata(state); damaged != 0) {
+      summary_.notes.push_back(std::to_string(damaged) + " damaged line(s) of the event log were left out");
+    }
+    for (const auto& record : inspectStateMetadata(state).checkout_records) {
+      fs::remove(state / "checkouts" / (record + ".ini"));
+      summary_.notes.push_back("the damaged checkout report " + record + " was left out");
+    }
+    for (const auto& name : names_) {
+      if (copies_.contains(name)) {
+        writeFile(stage_ / "configs" / (name + ".config"), configs_.at(name));
+        summary_.projects.push_back(name);
+      } else if (keepEarlierCopy(name)) {
+        summary_.projects.push_back(name);
+      }
+    }
+    for (const auto& project : listProjectMetadataNames(state)) {
+      if (!std::binary_search(summary_.projects.begin(), summary_.projects.end(), project)) {
+        removeProjectMetadata(state, project);
+      }
+    }
+    // The notes of the repair above belong to this run, not to the server.
+    fs::remove_all(state / "runtime");
+  }
+
+  // A project that cannot be read today is likely to be the one somebody will
+  // need from a backup. Its last good copy moves on with every new backup.
+  bool keepEarlierCopy(const std::string& name) {
+    if (previous_.empty() || distrusted_.contains(name + ".git")) return false;
+    const auto repository = previous_ / "repositories" / (name + ".git");
+    if (!entryExists(repository)) return false;
+    privateDirectory(target(name));
+    for (const auto& relative : treeEntries(repository)) {
+      const auto from = repository / relative, to = target(name) / relative;
+      if (fs::is_directory(fs::symlink_status(from))) privateDirectory(to);
+      else if (!linkFile(from, to)) copyRegularFile(from, to, 0600, true);
+    }
+    const auto config = fs::path("configs") / (name + ".config");
+    if (!linkFile(previous_ / config, stage_ / config)) copyRegularFile(previous_ / config, stage_ / config, 0600, true);
+    summary_.failures[name] += "; its copy from the previous backup was kept";
+    return true;
+  }
+
+  const RecoveryPaths& paths_;
+  fs::path stage_;
+  const BackupOptions& options_;
+  fs::path previous_;
+  std::unique_ptr<StateCopy> state_;
+  std::map<std::string, std::unique_ptr<RepositoryCopy>> copies_;
+  std::vector<std::string> names_;
+  std::map<std::string, std::string> configs_;
+  std::set<std::string> distrusted_;
+  BackupSummary summary_;
+};
+
+}  // namespace
+
 BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs::path& output,
-                                       bool dry_run, bool allow_legacy_fsck) {
+                                       const BackupOptions& options) {
   const auto paths = validatedPaths(requested);
   const auto parent = directory(output.has_parent_path() ? output.parent_path() : fs::path("."));
   if (output.filename().empty() || output.filename() == "." || output.filename() == "..") throw std::runtime_error("backup output must name a new directory");
   const auto destination = parent / output.filename();
   if (below(destination, paths.repo_root) || below(destination, paths.state_root)) throw std::runtime_error("backup output must be outside repository and metadata roots");
   absentDestination(destination);
-  const DirectoryLock lifecycle(paths.repo_root);
-  const auto names = projects(paths.repo_root);
-  if (dry_run) {
-    // Public readers take their own state locks; do not hold a second state
-    // descriptor's exclusive lock while invoking them during read-only preview.
-    validateState(paths.state_root, names, /*allow_runtime=*/true);
-    for (const auto& name : names) {
-      fingerprint(paths.repo_root / (name + ".git"));
-      fsckRepository(paths.repo_root / (name + ".git"), allow_legacy_fsck);
+  std::vector<std::string> unsafe;
+  const auto names = projects(paths.repo_root, options.keep_going ? &unsafe : nullptr);
+  requireRepositoriesPresent(paths, paths.state_root, names);
+  if (options.dry_run) {
+    if (options.check == BackupCheck::kFull) {
+      for (const auto& name : names) fsckRepository(paths.repo_root / (name + ".git"), options.allow_legacy_fsck);
     }
-    return {names, 0, 0};
-  }
-  const DirectoryLock state_lock(paths.state_root);
-  // Also serialize against live CI queue/workflow and dependency review writers
-  // whose locks live on ci/spool and ci/dependencies/<project>.
-  std::optional<DirectoryLock> ci_spool_lock;
-  const auto ci_spool = paths.state_root / "ci" / "spool";
-  if (entryExists(ci_spool) && fs::is_directory(fs::symlink_status(ci_spool))) {
-    ci_spool_lock.emplace(ci_spool);
-  }
-  std::vector<std::unique_ptr<DirectoryLock>> ci_dep_locks;
-  const auto ci_deps = paths.state_root / "ci" / "dependencies";
-  if (entryExists(ci_deps) && fs::is_directory(fs::symlink_status(ci_deps))) {
-    std::vector<fs::path> dep_projects;
-    for (const auto& entry : fs::directory_iterator(ci_deps)) {
-      if (fs::is_directory(entry.symlink_status())) dep_projects.push_back(entry.path());
-    }
-    std::sort(dep_projects.begin(), dep_projects.end());
-    for (const auto& project_dir : dep_projects) {
-      ci_dep_locks.push_back(std::make_unique<DirectoryLock>(project_dir));
-    }
+    BackupSummary summary;
+    summary.projects = names;
+    return summary;
   }
   const PrivateMask mask;
   Stage stage(parent);
-  fs::create_directory(stage.path() / "repositories");
-  fs::create_directory(stage.path() / "configs");
-  std::map<std::string,std::string> before;
-  for (const auto& name : names) before.emplace(name, fingerprint(paths.repo_root / (name + ".git")));
-  requirePrivateTree(paths.state_root, /*skip_runtime=*/true);
-  copyTree(paths.state_root, stage.path() / "state", /*skip_runtime=*/true);
-  validateState(stage.path() / "state", names, /*allow_runtime=*/false);
-  for (const auto& name : names) {
-    const auto source = paths.repo_root / (name + ".git");
-    writeFile(stage.path() / "configs" / (name + ".config"), readFile(source / "config"));
-    mirror(source, stage.path() / "repositories" / (name + ".git"), allow_legacy_fsck);
+  auto summary = BackupRun(paths, stage.path(), options).run();
+  for (const auto& [name, path] : options.server_files) {
+    if (!fs::exists(stage.path() / "server")) privateDirectory(stage.path() / "server");
+    copyRegularFile(path, stage.path() / "server" / name, 0600, true);
   }
-  for (const auto& [name, snapshot] : before) {
-    if (fingerprint(paths.repo_root / (name + ".git")) != snapshot) throw std::runtime_error("hosted refs, HEAD, or config changed during backup; retry with Git writes stopped");
-  }
-  BackupSummary result{names, 0, 0};
-  writeFile(stage.path() / "manifest.sha256", manifest(stage.path(), &result));
-  static_cast<void>(verifyBackup(stage.path(), allow_legacy_fsck));
+  writeFile(stage.path() / "manifest.sha256",
+            manifest(stage.path(), options.server_files.empty() ? 1 : 2, digestsOf(options.previous), &summary));
+  // On the disk first, so that the check reads what will still be there later.
   syncTree(stage.path());
+  if (options.progress) options.progress("checking the backup");
+  static_cast<void>(verifyBackup(stage.path(), options.check, options.allow_legacy_fsck));
   publishDirectory(stage.path(), destination);
   stage.keep();
   syncDirectory(parent);
-  return result;
+  return summary;
+}
+
+BackupSummary backupHostedRepositories(const RecoveryPaths& paths, const fs::path& output, bool dry_run,
+                                       bool allow_legacy_fsck) {
+  BackupOptions options;
+  options.dry_run = dry_run;
+  options.allow_legacy_fsck = allow_legacy_fsck;
+  return backupHostedRepositories(paths, output, options);
 }
 
 BackupSummary verifyBackup(const fs::path& requested, bool allow_legacy_fsck) {
+  return verifyBackup(requested, BackupCheck::kFull, allow_legacy_fsck);
+}
+
+BackupSummary verifyBackup(const fs::path& requested, BackupCheck check, bool allow_legacy_fsck) {
   const auto root = directory(requested);
   requirePrivateTree(root);
+  const auto recorded = readFile(root / "manifest.sha256");
+  const auto listed = readBackupManifest(recorded);
+  const int format = listed.format;
   for (const auto& entry : fs::directory_iterator(root)) {
     const auto name = entry.path().filename().string();
-    if (name != "repositories" && name != "configs" && name != "state" && name != "manifest.sha256") throw std::runtime_error("unknown backup entry: " + name);
+    if (name != "repositories" && name != "configs" && name != "state" && name != "manifest.sha256" &&
+        (format < 2 || name != "server")) {
+      throw std::runtime_error("unknown backup entry: " + name);
+    }
   }
   directory(root / "repositories");
   directory(root / "configs");
+  if (format >= 2) directory(root / "server");
   validatedMetadataRoot(root / "state");
   BackupSummary result;
-  if (readFile(root / "manifest.sha256") != manifest(root, &result)) throw std::runtime_error("backup manifest checksum or file inventory does not match");
+  KnownDigest known;
+  if (check == BackupCheck::kInventory) known = [&](const std::string& name, const fs::path&, const struct stat&) {
+    const auto found = listed.files.find(name);
+    return found == listed.files.end() ? std::string("unknown") : found->second.sha256;
+  };
+  if (recorded != manifest(root, format, known, &result)) throw std::runtime_error("backup manifest checksum or file inventory does not match");
+  result.new_bytes = 0;
   result.projects = projects(root / "repositories");
   if (std::distance(fs::directory_iterator(root / "repositories"), fs::directory_iterator{}) != static_cast<std::ptrdiff_t>(result.projects.size())) throw std::runtime_error("unknown entry in backed-up repositories");
   std::set<std::string> configs;
@@ -629,17 +1262,34 @@ BackupSummary verifyBackup(const fs::path& requested, bool allow_legacy_fsck) {
     for (const auto* unsafe : {"commondir", "gitdir", "shallow", "objects/info/alternates", "objects/info/http-alternates", "info/grafts"}) {
       if (entryExists(repository / unsafe)) throw std::runtime_error("backup mirror depends on external, shallow, or grafted history");
     }
-    fingerprint(repository);
-    fsckRepository(repository, allow_legacy_fsck);
+    static_cast<void>(readRefs(repository));
+    if (check == BackupCheck::kFull) fsckRepository(repository, allow_legacy_fsck);
   }
   if (!configs.empty()) throw std::runtime_error("backup contains unmatched original configurations");
   validateState(root / "state", result.projects);
   return result;
 }
 
+namespace {
+
+// A server that was started once has directories, but no records, in its state
+// directory. They hold nothing, and a restore may take their place.
+bool holdsNoRecords(const fs::path& state) {
+  for (auto entry = fs::recursive_directory_iterator(state); entry != fs::recursive_directory_iterator(); ++entry) {
+    const auto relative = entry->path().lexically_relative(state);
+    if (isMachineState(relative) && fs::is_directory(entry->symlink_status())) entry.disable_recursion_pending();
+    else if (!fs::is_directory(entry->symlink_status())) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs::path& backup,
-                                       bool dry_run, bool allow_legacy_fsck) {
-  const auto summary = verifyBackup(backup, allow_legacy_fsck);
+                                       bool dry_run, bool allow_legacy_fsck, BackupCheck preview) {
+  // Without a preview only the inventory is looked at here: the copy below is
+  // read back completely before any of it is installed.
+  const auto summary = verifyBackup(backup, dry_run ? preview : BackupCheck::kInventory, allow_legacy_fsck);
   const auto paths = validatedPaths(requested);
   const auto source = directory(backup);
   if (below(paths.repo_root, source) || below(paths.state_root, source)) {
@@ -647,27 +1297,25 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   }
   const DirectoryLock lifecycle(paths.repo_root);
   const DirectoryLock state_lock(paths.state_root);
-  if (!fs::is_empty(paths.state_root)) throw std::runtime_error("full restore requires an empty target metadata directory; existing metadata is never overwritten");
+  if (!holdsNoRecords(paths.state_root)) throw std::runtime_error("full restore requires a target metadata directory without records; existing metadata is never overwritten");
   for (const auto& name : summary.projects) absentDestination(paths.repo_root / (name + ".git"));
   if (dry_run) return summary.projects;
   const PrivateMask mask;
   Stage stage(paths.repo_root);
-  copyTree(directory(backup) / "repositories", stage.path() / "repositories");
-  copyTree(directory(backup) / "state", stage.path() / "state");
-  copyTree(directory(backup) / "configs", stage.path() / "configs");
-  writeFile(stage.path() / "manifest.sha256", readFile(directory(backup) / "manifest.sha256"));
-  if (verifyBackup(stage.path(), allow_legacy_fsck).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
-  for (const auto& name : summary.projects) {
-    const auto repository = stage.path() / "repositories" / (name + ".git");
-    configure(repository, paths.hook_directory);
-    fsckRepository(repository, allow_legacy_fsck);
-  }
+  for (const char* part : {"repositories", "state", "configs"}) copyTree(source / part, stage.path() / part);
+  if (entryExists(source / "server")) copyTree(source / "server", stage.path() / "server");
+  writeFile(stage.path() / "manifest.sha256", readFile(source / "manifest.sha256"));
+  if (verifyBackup(stage.path(), BackupCheck::kFull, allow_legacy_fsck).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
+  for (const auto& name : summary.projects) configureHosted(stage.path() / "repositories" / (name + ".git"), paths.hook_directory);
   syncTree(stage.path());
   // Metadata may reside on a different filesystem from repositories. Its
   // publication must use a same-filesystem staging directory as well.
   Stage state_stage(paths.state_root);
   copyTree(stage.path() / "state", state_stage.path() / "state");
   syncTree(state_stage.path());
+  for (const auto& entry : fs::directory_iterator(paths.state_root)) {
+    if (!isMachineState(entry.path().filename()) && entry.path() != state_stage.path()) fs::remove_all(entry.path());
+  }
   install(paths, stage, summary.projects, state_stage.path() / "state", &state_stage);
   return summary.projects;
 }
@@ -705,14 +1353,14 @@ fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_vi
   const auto existing_metadata = listProjectMetadataNames(paths.state_root);
   if (std::find(existing_metadata.begin(), existing_metadata.end(), project) != existing_metadata.end()) throw std::runtime_error("restored name already has metadata; resolve that collision before restoring Git");
   const DirectoryLock state_lock(paths.state_root);
-  fingerprint(source);
   fsckRepository(source, allow_legacy_fsck);
   if (dry_run) return destination;
   const PrivateMask mask;
   Stage stage(paths.repo_root);
   fs::create_directory(stage.path() / "repositories");
-  mirror(source, stage.path() / "repositories" / (project + ".git"), allow_legacy_fsck);
-  configure(stage.path() / "repositories" / (project + ".git"), paths.hook_directory);
+  const auto copy = stage.path() / "repositories" / (project + ".git");
+  static_cast<void>(RepositoryCopy(source, copy, {}, stage.path()));
+  configureHosted(copy, paths.hook_directory);
   syncTree(stage.path());
   install(paths, stage, {project}, std::nullopt);
   return destination;
