@@ -572,9 +572,22 @@ void testOtherNames(const Fixture& fixture, const std::filesystem::path& first, 
   git(second, {"worktree", "remove", "--force", pathToUtf8(tree)});
   fixture.client("two", {"update"});
 
-  // Two names in one file, where the disk ignores case. Packed references
-  // keep them apart until one of them is written.
+  // Two names in one file, where the disk ignores case. HEAD keeps the letters
+  // a branch was checked out with.
   if (ckgit::runProcess({"git", "-C", pathToUtf8(second), "config", "--type=bool", "core.ignorecase"}).output.rfind("true", 0) == 0) {
+    publishNewer("checked out in other letters\n");
+    main = tip(second, "main");
+    git(second, {"checkout", "MAIN"});
+    require(git(second, {"symbolic-ref", "HEAD"}) == "refs/heads/MAIN", "the fixture's branch is checked out in other letters");
+    writeFile(second / "file.txt", "precious\n");
+    work = status(second);
+    requireContains(fixture.client("two", {"update"}, 3), "main was not updated: it is checked out in ");
+    require(tip(second, "HEAD") == main && status(second) == work, "a branch checked out in other letters was moved");
+    git(second, {"checkout", "--", "file.txt"});
+    git(second, {"checkout", "main"});
+    fixture.client("two", {"update"});
+
+    // Packed references keep two names apart until one of them is written.
     main = tip(second, "main");
     git(second, {"pack-refs", "--all"});
     git(second, {"update-ref", "refs/heads/MAIN", main});
