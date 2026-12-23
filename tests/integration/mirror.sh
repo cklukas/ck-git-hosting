@@ -256,6 +256,50 @@ contains "$output" "$last"; contains "$output" 'Preview only'
 capture mirror overwrite demo main --yes; expect_status 0
 [ "$(there refs/heads/main)" = "$rewritten" ] || fail "a confirmed overwrite did not happen"
 
+# --- A tag moved outside the mirror: an order does not publish its history
+
+git -C "$root/work-demo" checkout -q -b hidden
+hidden=$(commit demo 'hidden work')
+git -C "$root/work-demo" tag -f v1 >/dev/null
+git -C "$root/work-demo" checkout -q main
+push demo hidden +refs/tags/v1
+capture mirror push demo; expect_status 1
+contains "$output" 'its commit is in no mirrored branch'; contains "$output" '--add-branch BRANCH'
+capture mirror overwrite demo tags/v1 --yes; expect_status 1
+contains "$output" 'is in no mirrored branch'; contains "$output" 'mirror change demo'
+[ "$(there refs/tags/v1)" = "$first" ] || fail "a tag outside the mirror was overwritten"
+if git --git-dir "$root/dest/demo.git" cat-file -e "$hidden" 2>/dev/null; then fail "an order published an unselected commit"; fi
+git -C "$root/work-demo" tag -f v1 main >/dev/null
+push demo +refs/tags/v1
+capture mirror overwrite demo tags/v1 --yes; expect_status 0
+[ "$(there refs/tags/v1)" = "$rewritten" ] || fail "a tag inside the mirror was not overwritten"
+
+# --- A branch deleted here by the administrator, and a new one below its name
+
+capture mirror change demo --add-branch 'topic*' --yes; expect_status 0
+push demo main:refs/heads/topic
+capture mirror push demo; expect_status 0
+[ "$(there refs/heads/topic)" = "$rewritten" ] || fail "a branch that matches a pattern was not published"
+"$CKGIT_ADMIN" delete-ref demo --branch topic --config "$root/server.ini" --yes >/dev/null
+eventually 30 sh -c "'$CKGIT_ADMIN' mirror status demo --config '$root/server.ini' | grep -q 'was removed here'" || fail "the mirror was not told about a deleted branch"
+push demo main:refs/heads/topic/one
+capture mirror push demo; expect_status 1
+contains "$output" 'the destination has heads/topic'; contains "$output" 'mirror delete demo heads/topic'
+capture mirror delete demo heads/topic --yes; expect_status 0
+[ "$(there refs/heads/topic/one)" = "$rewritten" ] || fail "the name was free, but its branch did not follow"
+
+# --- The destination answers as if it had only lost a race
+
+mkdir -p "$root/dest/demo.git/refs/heads"
+: >"$root/dest/demo.git/refs/heads/main.lock"
+raced=$(commit demo 'behind a lock')
+push demo main
+capture mirror push demo; expect_status 1
+contains "$output" 'The first attempt failed: main: '; contains "$output" 'tries again by itself'
+rm "$root/dest/demo.git/refs/heads/main.lock"
+capture mirror push demo; expect_status 0
+[ "$(there refs/heads/main)" = "$raced" ] || fail "the push after the lock did not arrive"
+
 # --- The service is killed in the middle of a push, then runs again
 
 : >"$root/stall"
@@ -265,7 +309,7 @@ eventually 30 test -e "$root/stalled" || fail "the push did not begin"
 kill -KILL "$service_pid"; wait "$service_pid" 2>/dev/null || true
 break_connections
 rm "$root/stall" "$root/stalled"
-[ "$(there refs/heads/main)" = "$rewritten" ] || fail "the stalled push arrived"
+[ "$(there refs/heads/main)" = "$raced" ] || fail "the stalled push arrived"
 capture mirror status demo; expect_status 0
 lacks "$output" 'Pushing now'
 start_service
@@ -358,8 +402,19 @@ sleep 7
 [ "$(there refs/heads/main)" = "$both" ] || fail "a new project inherited the mirror of an old one"
 capture mirror status demo; expect_status 0
 contains "$output" 'has no mirror'
+# Somebody waits for an order while the mirror is removed.
+commit other 'never published' >/dev/null
+push other main
+: >"$root/stall"
+mirror push other >"$root/waiting.log" 2>&1 &
+waiting_pid=$!
+eventually 30 test -e "$root/stalled" || fail "the push did not begin"
 capture mirror remove other --yes; expect_status 0
 contains "$output" 'deploy key'
+rm "$root/stall" "$root/stalled"
+eventually 20 sh -c "! kill -0 $waiting_pid 2>/dev/null" || fail "a command waits for ever for a removed mirror"
+wait "$waiting_pid" && fail "an order that was not carried out counts as done"
+contains "$(cat "$root/waiting.log")" 'The mirror was removed'
 [ ! -e "$root/state/secrets/mirror-other.key" ] || fail "the key outlived its mirror"
 process_running "$service_pid" || fail "the service ended"
 if grep -q 'PRIVATE KEY' "$root/service.log"; then fail "a key was logged"; fi

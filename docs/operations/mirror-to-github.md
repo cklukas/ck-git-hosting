@@ -25,6 +25,8 @@ not help: others may have copied it, and the provider may keep it. Check first:
   author and committer. `mirror add` lists the addresses it finds.
 - **Tags.** A tag is mirrored only when its commit is in a mirrored branch. Any
   other tag would publish more than you confirmed; it is held back and named.
+  No command makes an exception. To publish such a tag, add a branch that
+  contains it: `mirror change` shows what that publishes and asks.
 - **Workflows.** A push to GitHub starts GitHub Actions when the project
   contains `.github/workflows`. Such a job can publish packages or commit to the
   branch. Switch Actions off in the repository settings if you do not want that,
@@ -114,7 +116,7 @@ day it compares every mirror with its destination, even if nothing was pushed.
 | `not-started` | Waiting for the key at the destination and the first `mirror push`. |
 | `waiting`, `transferring` | The service will push, or is pushing now. |
 | `review` | Manual mode: something waits for your order. |
-| `retrying` | The destination cannot be reached; the service tries again. |
+| `retrying` | The destination cannot be reached or was busy; the service tries again. |
 | `decision` | Some branches or tags are stopped, see below. The rest works. |
 | `failed` | Nothing gets through until you act, for example because the key was refused. |
 | `unreadable` | The records of the mirror are damaged. Nothing is pushed. |
@@ -143,8 +145,10 @@ the one at the destination once:
 mirror overwrite PROJECT heads/NAME
 ```
 
-It shows the commit there and the commit here, and asks. If the destination
-changes in between, nothing happens. For a branch that is rewritten regularly,
+It shows the commit there and the commit here, lists the commits this would
+newly publish, and asks. If either side changes in between, nothing happens. A
+tag that now names a commit outside the mirrored branches is refused; mirror a
+branch that contains it first. For a branch that is rewritten regularly,
 such as a generated one, allow it for good:
 
 ```sh
@@ -154,11 +158,25 @@ mirror change PROJECT --allow-rewrite NAME
 Commits that others pushed to that branch are still never overwritten.
 
 **A branch or tag was deleted here.** It stays at the destination.
-`mirror delete PROJECT heads/NAME` removes it there.
+`mirror delete PROJECT heads/NAME` removes it there. Until then no branch below
+that name can be created there: Git cannot keep both `feature` and `feature/x`.
+The status names the one in the way.
 
 **The destination refused it.** The status repeats the reason: a protected
 branch, a file above the size limit, or a password found in the history. The
-same commit is not sent again until you run `mirror push PROJECT`.
+same commit is not sent again until you run `mirror push PROJECT`. If the
+destination only says that it could not update the branch, the service tries five
+times, over a quarter of an hour, before it counts as refused.
+
+**The name is too long.** A branch or tag with a name of more than 1024 bytes is
+left out, and `mirror status` says so. The others are mirrored.
+
+## If you published too much
+
+Take it back here at once: reset or delete the branch or tag on this server. A
+transfer that is under way looks every two seconds whether this server still has
+what is being sent, and stops otherwise. What has already arrived stays at the
+destination; replace every password in it, and delete it there by hand.
 
 ## Change or end a mirror
 
