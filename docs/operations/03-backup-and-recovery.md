@@ -33,7 +33,9 @@ proving who supplied a backup. Keep backups private and use a trusted copy.
 Backups contain objects reachable from refs and HEAD. They do **not** preserve
 reflogs, unreachable or deleted Git objects, repository trash, SSH keys,
 `authorized_keys`, operating-system configuration, service definitions, or
-credentials. Back up those items separately using your normal system backup.
+credentials: the addresses and tokens in `state/secrets` are left out, and so is
+work for other machines that still waits in `state/outbox`. Back up those items
+separately using your normal system backup.
 The exact original Git config may contain private values, which is another reason
 to protect the backup directory. Empty repositories are included.
 

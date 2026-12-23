@@ -64,16 +64,21 @@ bool DirectoryWatch::add(const std::filesystem::path& directory) {
 
 bool DirectoryWatch::active() const { return active_; }
 
-bool DirectoryWatch::wait(std::chrono::milliseconds timeout) {
+bool DirectoryWatch::wait(std::chrono::milliseconds timeout, int interrupt_descriptor) {
   if (timeout < std::chrono::milliseconds::zero()) timeout = std::chrono::milliseconds::zero();
   if (!active_) {
-    std::this_thread::sleep_for(timeout);
+    if (interrupt_descriptor < 0) {
+      std::this_thread::sleep_for(timeout);
+    } else {
+      pollfd interrupt{interrupt_descriptor, POLLIN, 0};
+      ::poll(&interrupt, 1, static_cast<int>(timeout.count()));
+    }
     return false;
   }
 #if defined(__linux__)
-  pollfd watch{descriptor_, POLLIN, 0};
-  const int ready = ::poll(&watch, 1, static_cast<int>(timeout.count()));
-  if (ready <= 0) return false;
+  pollfd watch[2] = {{descriptor_, POLLIN, 0}, {interrupt_descriptor, POLLIN, 0}};
+  const int ready = ::poll(watch, interrupt_descriptor < 0 ? 1 : 2, static_cast<int>(timeout.count()));
+  if (ready <= 0 || watch[0].revents == 0) return false;
   // Drain everything queued, so a burst of renames wakes the caller once. The
   // content of the events does not matter (see the header): any event,
   // including IN_Q_OVERFLOW, means "rescan".
@@ -93,12 +98,18 @@ bool DirectoryWatch::wait(std::chrono::milliseconds timeout) {
   timespec wait_for{static_cast<time_t>(timeout.count() / 1000),
                     static_cast<long>((timeout.count() % 1000) * 1000000)};
   struct kevent events[16];
-  int ready = ::kevent(descriptor_, nullptr, 0, events, 16, &wait_for);
-  if (ready <= 0) return false;
-  const timespec immediately{0, 0};
-  while (::kevent(descriptor_, nullptr, 0, events, 16, &immediately) > 0) {
+  struct kevent interrupt;
+  if (interrupt_descriptor >= 0) {
+    EV_SET(&interrupt, static_cast<uintptr_t>(interrupt_descriptor), EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
   }
-  return true;
+  const timespec immediately{0, 0};
+  bool changed = false;
+  int ready = ::kevent(descriptor_, &interrupt, interrupt_descriptor >= 0 ? 1 : 0, events, 16, &wait_for);
+  while (ready > 0) {
+    for (int index = 0; index < ready; ++index) changed = changed || events[index].filter == EVFILT_VNODE;
+    ready = ::kevent(descriptor_, nullptr, 0, events, 16, &immediately);
+  }
+  return changed;
 #else
   std::this_thread::sleep_for(timeout);
   return false;

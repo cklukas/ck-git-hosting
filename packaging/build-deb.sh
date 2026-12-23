@@ -149,6 +149,7 @@ install -d -m 0755 "$server_root/usr/lib/systemd/system"
 mv "$server_root/etc/systemd/system/ck-git-hosting.service" "$server_root/usr/lib/systemd/system/ck-git-hosting.service"
 mv "$server_root/etc/systemd/system/ck-ci-runner.service" "$server_root/usr/lib/systemd/system/ck-ci-runner.service"
 mv "$server_root/etc/systemd/system/ck-pages.service" "$server_root/usr/lib/systemd/system/ck-pages.service"
+mv "$server_root/etc/systemd/system/ck-outbox.service" "$server_root/usr/lib/systemd/system/ck-outbox.service"
 mv "$server_root/etc/systemd/system/ck-git-hosting-deploy.service" "$server_root/usr/lib/systemd/system/ck-git-hosting-deploy.service"
 mv "$server_root/etc/systemd/system/ck-git-hosting-deploy.timer" "$server_root/usr/lib/systemd/system/ck-git-hosting-deploy.timer"
 rmdir "$server_root/etc/systemd/system" "$server_root/etc/systemd"
@@ -190,6 +191,9 @@ case "$1" in
     # Each daemon records its running version here at startup. Pre-create it so
     # ck-pagesd, whose sandbox grants write to only this one directory, can too.
     install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
+    # The outbox is all ck-outboxd may write; secrets holds the credentials it
+    # uses, below the state root because that is what CI builds cannot see.
+    install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/secrets
     chown root:ckgit /etc/ck-git-hosting/server.ini
     chmod 0640 /etc/ck-git-hosting/server.ini
     if [ ! -e /etc/ck-git-hosting/authorized_keys ]; then
@@ -199,7 +203,7 @@ case "$1" in
     fi
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
-      for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service; do
+      for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service; do
         systemctl enable "$unit" >/dev/null 2>&1 || true
         if systemctl is-active --quiet "$unit"; then
           systemctl restart "$unit" || true
@@ -236,6 +240,7 @@ case "$1" in
       # only masks a real failure from set -e -- disable-then-remove the
       # timer alone, whether or not an administrator ever enabled it.
       systemctl disable --now ck-git-hosting-deploy.timer >/dev/null 2>&1 || true
+      systemctl disable --now ck-outbox.service >/dev/null 2>&1 || true
       systemctl disable --now ck-pages.service >/dev/null 2>&1 || true
       systemctl disable --now ck-ci-runner.service >/dev/null 2>&1 || true
       systemctl disable --now ck-git-hosting.service >/dev/null 2>&1 || true

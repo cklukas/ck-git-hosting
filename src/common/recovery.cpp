@@ -174,13 +174,18 @@ void setModeOrThrow(const fs::path& path, mode_t mode) {
   }
 }
 
+// What belongs to this machine and not to the hosted data: the status of the
+// running services, queued work for other machines, and the credentials for
+// it, which must not travel with a backup.
+bool isMachineState(const fs::path& name) { return name == "runtime" || name == "outbox" || name == "secrets"; }
+
 std::vector<fs::path> treeEntries(const fs::path& root, bool skip_runtime = false) {
   directory(root);
   std::vector<fs::path> result;
   for (auto iterator = fs::recursive_directory_iterator(root);
        iterator != fs::recursive_directory_iterator(); ++iterator) {
     const auto relative = iterator->path().lexically_relative(root);
-    if (skip_runtime && relative == "runtime") {
+    if (skip_runtime && isMachineState(relative)) {
       if (fs::is_directory(iterator->symlink_status())) iterator.disable_recursion_pending();
       continue;
     }
@@ -362,7 +367,7 @@ void validateState(const fs::path& state, const std::vector<std::string>& names,
   requirePrivateTree(state, allow_runtime);
   for (const auto& entry : fs::directory_iterator(state)) {
     const auto name = entry.path().filename().string();
-    if (allow_runtime && name == "runtime" && fs::is_directory(entry.symlink_status())) {
+    if (allow_runtime && isMachineState(name) && fs::is_directory(entry.symlink_status())) {
       continue;
     }
     if ((name != "checkouts" && name != "projects" && name != "events" && name != "ci" &&

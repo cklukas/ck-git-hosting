@@ -77,8 +77,8 @@ through the self-hosted channel described below; that is precisely the
    asset's sha256 against its own sidecar record before printing anything,
    and changes nothing. The real run installs the `.deb` with
    `dpkg -i --force-confold` (see [Upgrade notes](#upgrade-notes) below),
-   restarts `ck-git-hosting`, `ck-ci-runner`, and -- when `pages_http_port` is
-   set -- `ck-pages`, clearing each unit's failed-start count first so a
+   restarts `ck-git-hosting`, `ck-ci-runner`, -- when `pages_http_port` is
+   set -- `ck-pages`, and `ck-outbox` where it was running, clearing each unit's failed-start count first so a
    deliberately broken previous deploy can never block this one via
    systemd's `StartLimitBurst`.
 

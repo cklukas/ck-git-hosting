@@ -52,7 +52,7 @@ std::filesystem::path runtimeDir(const std::filesystem::path& state_root) {
 // A fixed order so the operator always reads the suite top-down; anything not
 // named here (a future daemon) follows, alphabetically.
 int suiteRank(const std::string& name) {
-  static const std::array<const char*, 3> kOrder = {"ck-git-hostingd", "ck-ci-runnerd", "ck-pagesd"};
+  static const std::array<const char*, 4> kOrder = {"ck-git-hostingd", "ck-ci-runnerd", "ck-pagesd", "ck-outboxd"};
   for (std::size_t i = 0; i < kOrder.size(); ++i) {
     if (name == kOrder[i]) return static_cast<int>(i);
   }

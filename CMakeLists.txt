@@ -139,7 +139,8 @@ if(NOT WIN32)
   add_library(ckgit_host STATIC ${HOST_SOURCES})
   target_link_libraries(ckgit_host PUBLIC ckgit_docs ckgit_remote)
   foreach(pair "ckgit|client" "ckgit-admin|admin" "ck-git-shell|ssh-dispatcher"
-      "post-receive|receive-hook" "ck-git-hostingd|server" "ck-ci-runnerd|ci-runner" "ck-pagesd|pages-server")
+      "post-receive|receive-hook" "ck-git-hostingd|server" "ck-ci-runnerd|ci-runner" "ck-pagesd|pages-server"
+      "ck-outboxd|outbox")
     string(REPLACE "|" ";" parts "${pair}")
     list(GET parts 0 name)
     list(GET parts 1 directory)
@@ -214,7 +215,7 @@ if(NOT WIN32)
     endif()
   endif()
   set_target_properties(post-receive PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/hooks")
-  install(TARGETS ckgit ckgit-admin ck-git-shell ck-git-hostingd ck-ci-runnerd ck-pagesd
+  install(TARGETS ckgit ckgit-admin ck-git-shell ck-git-hostingd ck-ci-runnerd ck-pagesd ck-outboxd
     RUNTIME DESTINATION bin)
   install(TARGETS post-receive RUNTIME DESTINATION libexec/ck-git-hosting/hooks)
   if(BUILD_TESTING)

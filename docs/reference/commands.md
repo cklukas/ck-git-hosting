@@ -87,6 +87,8 @@ ck-git-runner check --config /etc/ck-git-hosting/runner.ini
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
 ck-pagesd serve --config /etc/ck-git-hosting/server.ini
 ck-pagesd check --config /etc/ck-git-hosting/server.ini
+ck-outboxd serve --config /etc/ck-git-hosting/server.ini [--once]
+ck-outboxd check --config /etc/ck-git-hosting/server.ini
 
 ckdocs build [--root DIR] [--source DIR] [--site-url URL] [--config FILE] [--ref-tree REF=DIR]... [--out DIR] [--clean] [--drafts] [--strict] [--quiet]
 ckdocs check [--root DIR] [--source DIR] [--site-url URL] [--config FILE] [--ref-tree REF=DIR]... [--drafts] [--quiet]

@@ -45,6 +45,17 @@ Check `journalctl -u ck-pages.service -n 50` if it still fails to bind — commo
 causes are a port conflict or wrong ownership/mode on `pages_root` (must be
 owned by `ckgit`).
 
+## `ck-outbox.service` is inactive
+
+`ck-outboxd` does the server's work that reaches other machines. It stays
+inactive until something is configured that sends anything, and says what it
+found:
+
+```sh
+sudo -u ckgit ck-outboxd check --config /etc/ck-git-hosting/server.ini
+sudo systemctl restart ck-outbox.service
+```
+
 ## CI runs report degraded mode or stay `Pending`
 
 - **Degraded mode warning in CI logs:** Unprivileged Linux user namespaces are
