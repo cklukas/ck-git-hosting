@@ -311,7 +311,8 @@ void testCliHelp() {
           "ci --project status should report missing option value rather than treating status as value");
   const auto zsh_comp = ckgit::prepareClientInvocation({"completion", "zsh"});
   require(zsh_comp.standard_output.find("if ((in_help)); then") != std::string::npos &&
-              zsh_comp.standard_output.find("if [[ $PREFIX != -* && $in_help == 0 ]]; then _files; fi") != std::string::npos,
+              zsh_comp.standard_output.find("if [[ $PREFIX != -* && $in_help == 0 ]]; then") != std::string::npos &&
+              zsh_comp.standard_output.find("else _files; fi") != std::string::npos,
           "zsh completion should restrict help completion to subcommands and guard _files");
 
   // CLI-13: branch validation & shared SSH target validator.

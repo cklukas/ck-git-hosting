@@ -353,6 +353,7 @@ for name in beta gamma; do
   commit "$test_root/two/w/$name" file.txt "$name"
   expect 0 two publish --yes "$test_root/two/w/$name"
 done
+expect 0 two sync  # brings the server's record of alpha up to date
 for command in status sync fetch update; do
   : >"$test_root/ssh-calls"
   expect 0 two "$command"

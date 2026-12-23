@@ -33,6 +33,7 @@ unset GIT_SSH GIT_SSH_COMMAND
 
 fail() { echo "incoming updates: $*" >&2; exit 1; }
 contains() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in: $1" ;; esac; }
+lacks() { case "$1" in *"$2"*) fail "did not expect '$2' in: $1" ;; esac; }
 capture() {
   set +e
   "$@" >"$test_root/command.out" 2>"$test_root/command.err"
@@ -331,8 +332,9 @@ git -C "$alpha" add ahead.txt
 commit "$alpha" 'Local branch ahead of its hosted counterpart'
 ahead=$(head "$alpha")
 capture client update --repo "$alpha"
-succeeded
-contains "$command_output" 'Local branch is ahead'
+refused  # because of main, which is still diverged
+contains "$command_output" 'Local branch is ahead: ahead'
+lacks "$command_output" 'branches ahead have diverged'
 [ "$(head "$alpha")" = "$ahead" ] || fail 'ahead branch was moved backwards'
 git -C "$alpha" checkout -q main
 
