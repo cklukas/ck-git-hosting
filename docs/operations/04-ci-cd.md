@@ -119,9 +119,10 @@ workflow well under 64 KiB, 64 jobs, and 128 steps per job.
 
 Check a workflow before pushing it: `ckgit ci lint` parses `.ckgit/ci.yml`
 from the working tree (or a file, or a commit with `--rev REV`) with the
-runner's own parser, and prints a summary of its triggers and jobs or the
-first error with its line. It works offline, so it cannot know the server's
-default branch, whether sister projects exist, or the server's limits.
+runner's own parser, and prints a summary of its triggers (with the next times
+of each schedule) and jobs, or the first error with its line. It works offline,
+so it cannot know the server's default branch, whether sister projects exist, or
+the server's limits.
 
 ## Next steps
 
