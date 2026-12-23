@@ -1194,7 +1194,7 @@ void testFeat07And08Runner() {
               glob_rec.steps[2].name == "cleanup",
           "on_failure and always steps ran while on_success step was skipped");
 
-  // 2. Manual workflow_dispatch + scheduled cron trigger + rerun.
+  // 2. Manual workflow_dispatch + rerun (on.schedule: see ci_schedule_tests.cpp).
   const std::filesystem::path git_dir = fixture.repo / ".git";
   const std::string dispatched_id =
       ckgit::triggerCiWorkflow(fixture.state, git_dir, "demo", "main");
@@ -1220,37 +1220,6 @@ void testFeat07And08Runner() {
               rerun_claim->job.client_id == "admin-rerun",
           "rerun job queued with admin-rerun client_id");
   ckgit::releaseCiClaim(fixture.state, rerun_claim->job.job_id, rerun_claim->lease.token);
-
-  // Schedule check at 2026-01-05 03:15:00 UTC (Monday) vs 03:16:00 UTC.
-  const std::filesystem::path sched_repos = fixture.root / "sched-repos";
-  std::filesystem::create_directories(sched_repos);
-  const auto clone_res = ckgit::runProcess(
-      {"git", "clone", "--bare", "-q", fixture.repo.string(), (sched_repos / "demo.git").string()},
-      std::chrono::seconds(20));
-  require(clone_res.exit_code == 0, "bare clone for schedule scan");
-  const std::uint64_t mon_0315 = 1767582900ULL;
-  const auto sched_none = ckgit::enqueueScheduledCiWorkflows(fixture.state, sched_repos, mon_0315 + 60);
-  require(sched_none.empty(), "non-matching minute queues no scheduled runs");
-  const auto sched_hit = ckgit::enqueueScheduledCiWorkflows(fixture.state, sched_repos, mon_0315);
-  require(sched_hit.size() == 1 && sched_hit[0].first == "demo", "matching cron minute queues scheduled run");
-
-  // Idle cron wakeup capping: always wake at the next UTC minute boundary (1..60s)
-  // rather than sleeping through rescan (300s), and return 0 if the minute already rolled over.
-  const std::uint64_t minute_mark = mon_0315 / 60;
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315, minute_mark) == 60,
-          "at exact minute boundary, next cron wakeup is 60s");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 + 1, minute_mark) == 59,
-          "at +1s into minute, next cron wakeup is 59s");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 + 42, minute_mark) == 18,
-          "mid-minute, next cron wakeup is 60 - (now % 60)");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 + 59, minute_mark) == 1,
-          "at +59s into minute, next cron wakeup is 1s");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 + 60, minute_mark) == 0,
-          "after minute rollover during sweep/claim, cron wakeup is immediate (0s)");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 + 125, minute_mark) == 0,
-          "multi-minute rollover wakes immediately (0s)");
-  require(ckgit::secondsUntilNextCiScheduleMinute(mon_0315 - 15, minute_mark) == 15,
-          "backward clock jump still caps wakeup at the next UTC minute boundary");
 
   // 3. Cross-job needs_artifacts in a v2 workflow.
   const std::string v2_commit = fixture.commit(

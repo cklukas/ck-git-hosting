@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -71,6 +72,9 @@ inline constexpr std::size_t kMaximumCiCacheEnv = 8;
 // A parser sanity bound on a workflow's retention_days; the runner clamps the
 // effective value to the server's configured maximum.
 inline constexpr unsigned kMaximumCiRetentionDaysCap = 3650;
+// The longest `timeout_minutes` a job or step may ask for: one day, the most a
+// server's own limit (ci_timeout_seconds) can allow.
+inline constexpr unsigned kMaximumCiTimeoutMinutes = 1440;
 // The deepest finite history a checkout may ask for (0 means full history).
 inline constexpr unsigned kMaximumCiCheckoutDepth = 100000;
 
@@ -97,8 +101,17 @@ inline constexpr YamlDialect kCiWorkflowYamlDialect{kCiWorkflowYamlBounds, "ci w
 // never expands `$VAR` or any other reference when applying them.
 using CiEnv = std::vector<std::pair<std::string, std::string>>;
 
-// When a step executes relative to earlier step outcomes in the same job.
+// When a step executes, or an artifact is packed, relative to the outcome of
+// the steps before it in the same job.
 enum class CiStepCondition { OnSuccess, OnFailure, Always };
+
+// Whether something under `condition` happens in a job that has (or has not)
+// failed so far. Every executor asks here, so a workflow means the same thing
+// on every kind of runner.
+constexpr bool ciConditionHolds(CiStepCondition condition, bool job_failed) {
+  return condition == CiStepCondition::Always ||
+         (condition == CiStepCondition::OnFailure) == job_failed;
+}
 
 // One step of a job. Exactly one execution form is set:
 //   - `argv` non-empty: run this exact argument vector, without a shell.
@@ -113,19 +126,25 @@ struct CiStep {
 
   CiStepCondition condition = CiStepCondition::OnSuccess;
 
+  // `timeout_minutes:`; 0 leaves the step to the job's and the server's limit.
+  unsigned timeout_minutes = 0;
+
   bool usesShell() const { return argv.empty(); }
 };
 
 // An optional bundle of build outputs a job publishes when all its steps
-// succeed. `paths` are relative to the checkout, validated to stay within it;
-// `retention_days` of 0 means "use the server default", and the runner clamps
-// any value to the server's maximum. `name` defaults to the job's name, and
-// may not be "release" (reserved for the tag-build release record; see
-// ci_store.hpp).
+// succeed, or as `condition` (`when:`) says otherwise: a failed job can keep its
+// test reports, say. What a failed job publishes is always an ordinary CI
+// artifact, never part of a release. `paths` are relative to the checkout,
+// validated to stay within it; `retention_days` of 0 means "use the server
+// default", and the runner clamps any value to the server's maximum. `name`
+// defaults to the job's name, and may not be "release" (reserved for the
+// tag-build release record; see ci_store.hpp).
 struct CiArtifact {
   std::string name;
   std::vector<std::string> paths;
   unsigned retention_days = 0;
+  CiStepCondition condition = CiStepCondition::OnSuccess;
 };
 
 struct CiJob {
@@ -146,6 +165,9 @@ struct CiJob {
   // matching runner is live. Matrix variants inherit it. A required job may
   // not need an optional one, and the Pages job may not be optional.
   bool optional = false;
+  // `timeout_minutes:`, for all of the job's steps together; 0 sets no such
+  // limit. Checkout, caches and packing do not count.
+  unsigned timeout_minutes = 0;
 };
 
 // How much Git history a checkout carries. Every checkout is a shallow Git
@@ -239,11 +261,88 @@ CiWorkflow selectCiWorkflowJob(CiWorkflow workflow, std::string_view name);
 // branch and tag trigger patterns (for example "release/*", "v*").
 bool ciPatternMatches(std::string_view value, std::string_view pattern);
 
+// A parsed `on.schedule` cron expression: "minute hour day-of-month month
+// day-of-week", evaluated in UTC, in the notation of cron(8).
+//
+//   - Each field is a comma-separated list of `*`, a value, or a range `a-b`,
+//     each with an optional step: `*/n`, `a-b/n`, or `a/n` (from a to the end).
+//   - Months may be named JAN to DEC and days of the week SUN to SAT, in any
+//     case; 0 and 7 are both Sunday.
+//   - When both day fields are restricted, a day matching either one is enough
+//     ("0 3 1 * MON" is the first of the month and every Monday). A day field
+//     that starts with `*` is not restricted; then both must match.
+class CiCron {
+ public:
+  // std::nullopt when the expression is malformed or a value is out of range.
+  static std::optional<CiCron> parse(std::string_view expression);
+  // Whether the minute that contains `epoch_seconds` is one of the schedule's.
+  bool matches(std::uint64_t epoch_seconds) const;
+  // The first `count` minutes of the schedule after `epoch_seconds`, as epoch
+  // seconds. Fewer, or none, when the schedule has no more ("0 0 31 2 *").
+  std::vector<std::uint64_t> next(std::uint64_t epoch_seconds, std::size_t count) const;
+  // The last minute of the schedule in (after, until], if there is one.
+  std::optional<std::uint64_t> latest(std::uint64_t after_epoch_seconds, std::uint64_t until_epoch_seconds) const;
+
+ private:
+  bool matchesDay(std::uint64_t day) const;  // days since the epoch
+  // Bit n stands for the value n.
+  std::uint64_t minutes_ = 0, hours_ = 0, days_ = 0, months_ = 0, weekdays_ = 0;
+  bool any_day_ = false, any_weekday_ = false;
+};
+
 // Validates a standard 5-field UTC cron expression ("min hour dom month dow").
 bool isValidCiCron(std::string_view expr);
 
 // True when the UTC timestamp (epoch seconds, evaluated at minute granularity)
 // satisfies a valid 5-field cron expression.
 bool ciCronMatches(std::string_view expr, std::uint64_t epoch_seconds);
+
+// The order in which the steps of a workflow run, given how each one ended:
+// after a failure only the steps of the same job that ask for it (`when:`), and
+// no further job. For a host that checks what a guest reports.
+class CiStepOrder {
+ public:
+  explicit CiStepOrder(const CiWorkflow& workflow) : workflow_(workflow) { advance(); }
+  // The job and step that run next; nullptr when none is left.
+  const CiJob* job() const { return step_ == nullptr ? nullptr : &workflow_.jobs[job_index_]; }
+  const CiStep* step() const { return step_; }
+  // The step that runs next has run.
+  void ended(bool failed);
+  // Whether the job failed; std::nullopt while steps of it are still to run.
+  std::optional<bool> outcome(std::size_t job) const;
+  // Every job has run, and none failed.
+  bool succeeded() const { return outcomes_.size() == workflow_.jobs.size() && !failed_; }
+
+ private:
+  void advance();
+  const CiWorkflow& workflow_;
+  std::size_t job_index_ = 0, step_index_ = 0;
+  const CiStep* step_ = nullptr;
+  bool failed_ = false;
+  std::vector<bool> outcomes_;  // of the jobs whose steps have all run
+};
+
+// The wall-clock limits of one job, shared by every executor: the runner's own
+// limit applies to each step, a step's timeout_minutes to that step, and the
+// job's timeout_minutes to all of its steps together. The limit that is
+// smallest when a step starts is the one that can strike.
+class CiJobClock {
+ public:
+  using Clock = std::chrono::steady_clock;
+  CiJobClock(const CiJob& job, unsigned runner_limit_seconds) : job_(job), runner_limit_(runner_limit_seconds) {}
+
+  // The seconds `step` may take when it starts at `now`; 0 when the job's time
+  // is used up and the step must not start.
+  unsigned limitFor(const CiStep& step, Clock::time_point now = Clock::now());
+  // Which limit limitFor() last applied, to say after "step 'x' exceeded ":
+  // "its 1800s budget", "its timeout_minutes: 5", ...
+  std::string description() const { return description_; }
+
+ private:
+  const CiJob& job_;
+  unsigned runner_limit_;
+  std::optional<Clock::time_point> started_;
+  std::string description_;
+};
 
 }  // namespace ckgit

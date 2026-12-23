@@ -1225,6 +1225,19 @@ std::string joined(const std::vector<std::string>& values) {
   return text;
 }
 
+// "2026-12-24 03:15" of an epoch time, in UTC as schedules are.
+std::string scheduleTime(std::uint64_t epoch_seconds) {
+  const std::chrono::sys_seconds time{std::chrono::seconds(epoch_seconds)};
+  const auto day = std::chrono::floor<std::chrono::days>(time);
+  const std::chrono::year_month_day date(day);
+  const std::chrono::hh_mm_ss clock(time - day);
+  char text[64];
+  std::snprintf(text, sizeof(text), "%04d-%02u-%02u %02d:%02d", static_cast<int>(date.year()),
+                static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
+                static_cast<int>(clock.hours().count()), static_cast<int>(clock.minutes().count()));
+  return text;
+}
+
 int ciLintCommand(const CiOptions& options) {
   std::string content;
   std::string source;
@@ -1254,6 +1267,13 @@ int ciLintCommand(const CiOptions& options) {
               : workflow.tags == std::vector<std::string>{"*"} ? "; every tag (a release)"
                                                               : "; tags " + joined(workflow.tags) + " (releases)";
   std::cout << "  triggers: " << terminalText(triggers) << "\n";
+  const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+  for (const auto& expression : workflow.schedules) {
+    std::vector<std::string> times;
+    for (const auto time : ckgit::CiCron::parse(expression)->next(now, 3)) times.push_back(scheduleTime(time));
+    std::cout << "  schedule: " << terminalText(expression) << " (next: "
+              << (times.empty() ? "never; no such date exists" : joined(times) + " UTC") << ")\n";
+  }
   if (!workflow.runs_on.empty()) {
     std::cout << "  runs on: a runner labelled " << ckgit::formatCiLabelList(workflow.runs_on) << "\n";
   }
@@ -1261,10 +1281,14 @@ int ciLintCommand(const CiOptions& options) {
   for (const auto& job : workflow.jobs) {
     std::cout << "    " << terminalText(job.name) << (job.optional ? " [optional]" : "") << ": " << job.steps.size()
               << (job.steps.size() == 1 ? " step" : " steps");
+    if (job.timeout_minutes != 0) std::cout << ", at most " << job.timeout_minutes << " min";
     if (job.artifact.has_value()) {
       const unsigned days = job.artifact->retention_days;
       std::cout << "; artifact " << terminalText(job.artifact->name) << " ("
                 << terminalText(joined(job.artifact->paths)) << (days != 0 ? "; " + std::to_string(days) + " days" : "")
+                << (job.artifact->condition == ckgit::CiStepCondition::OnFailure ? "; when the job failed"
+                    : job.artifact->condition == ckgit::CiStepCondition::Always ? "; also when the job failed"
+                                                                                : "")
                 << ")";
     }
     std::cout << "\n";

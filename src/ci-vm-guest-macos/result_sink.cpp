@@ -79,7 +79,8 @@ void CiVmGuestSink::upload(std::string_view header, const std::filesystem::path&
 }
 CiArtifactRecord CiVmGuestSink::putArtifact(const CiArtifact& artifact, const std::filesystem::path& bundle,
                                            const std::string& note, bool release) {
-  if (release != assignment_.is_release) throw std::invalid_argument("invalid VM artifact release mode");
+  // In a tag build only a job that failed has an artifact that is no release.
+  if (release && !assignment_.is_release) throw std::invalid_argument("invalid VM artifact release mode");
   std::size_t index = 0;
   for (; index < artifacts_.size(); ++index) {
     const auto& declared = assignment_.workflow.jobs[index].artifact;

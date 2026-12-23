@@ -3290,7 +3290,10 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     bool evicted = false;   // already removed this sweep
   };
   std::vector<Entry> entries;
-  std::map<std::string, std::string> newest_run;  // project -> newest run id holding artifacts
+  // project -> whether it succeeded, and the id, of the run whose artifacts
+  // `keep_latest` protects. The newest success goes before any newer failure:
+  // the logs that a failed run keeps must not cost the last good build.
+  std::map<std::string, std::pair<bool, std::string>> newest_run;
 
   for (const auto& project_entry : std::filesystem::directory_iterator(runs_root, ec)) {
     if (!project_entry.is_directory(ec)) continue;
@@ -3320,6 +3323,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     std::map<std::string, std::string> group_of;
     std::set<std::string> active_groups;
     std::set<std::string> release_groups;
+    std::set<std::string> good_groups;
     for (const auto& id : ids) {
       settleOrphanRun(root, ci_fd, project, id, queueHolds(id), options.now_epoch_seconds);
       if (bool absent = false; true) {
@@ -3330,6 +3334,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
       const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
       groups[group].push_back(id);
       group_of[id] = group;
+      if (record && group == id && record->status == CiRunStatus::Success) good_groups.insert(group);
       if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
       if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
       const auto parent_dir = project_entry.path() / group;
@@ -3449,8 +3454,9 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
           // collects it.
           entry.kept = active_groups.count(entry.run_id) != 0;
           entries.push_back(std::move(entry));
-          const auto existing = newest_run.find(project);
-          if (existing == newest_run.end() || group_of.at(id) > existing->second) newest_run[project] = group_of.at(id);
+          const std::pair candidate(good_groups.count(entry.run_id) != 0, entry.run_id);
+          const auto protected_run = newest_run.try_emplace(project, candidate).first;
+          protected_run->second = std::max(protected_run->second, candidate);
         } catch (const std::exception&) {
         }
       }
@@ -3467,7 +3473,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   if (options.keep_latest) {
     for (Entry& entry : entries) {
       const auto newest = newest_run.find(entry.project);
-      if (newest != newest_run.end() && entry.run_id == newest->second) entry.kept = true;
+      if (newest != newest_run.end() && entry.run_id == newest->second.second) entry.kept = true;
     }
   }
 
@@ -3485,6 +3491,13 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
                          entry.expires <= options.now_epoch_seconds;
     if (expired && !entry.kept) deleteEntry(entry);
   }
+
+  // Budget eviction, oldest first, protected artifacts never evicted. Sorted
+  // before anything points at an entry.
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    if (a.created != b.created) return a.created < b.created;
+    return a.run_id < b.run_id;
+  });
 
   // The names of one bundle (a job's artifact and its workflow's are the same
   // file) count once and go together. Bytes that a release also holds are not
@@ -3507,11 +3520,6 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     for (Entry* other : names->second) deleteEntry(*other);
   };
 
-  // Budget eviction, oldest first, protected artifacts never evicted.
-  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-    if (a.created != b.created) return a.created < b.created;
-    return a.run_id < b.run_id;
-  });
   const auto liveTotal = [&entries](const std::string* project) {
     std::uint64_t total = 0;
     for (const Entry& entry : entries) {

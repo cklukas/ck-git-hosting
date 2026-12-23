@@ -79,6 +79,8 @@ COMMON_SOURCES := \
 	src/common/ci_health.cpp \
 	src/common/ci_rerun.cpp \
 	src/common/ci_runner.cpp \
+	src/common/ci_schedule.cpp \
+	src/common/ci_step.cpp \
 	src/common/ci_checkout.cpp \
 	src/common/ci_runner_protocol.cpp \
 	src/common/ci_store.cpp \
@@ -225,7 +227,7 @@ MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
 # floating point without contraction: ARM fuses a*b+c into one rounded FMA by
 # default and x86 does not. ckplots' own CMake build sets the same flag.
 CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
-TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_lifecycle_tests.cpp tests/unit/ci_rerun_tests.cpp tests/unit/ci_wait_tests.cpp tests/unit/ci_artifact_fetch_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
+TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_step_tests.cpp tests/unit/ci_schedule_tests.cpp tests/unit/ci_job_policy_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_lifecycle_tests.cpp tests/unit/ci_rerun_tests.cpp tests/unit/ci_wait_tests.cpp tests/unit/ci_artifact_fetch_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
 TEST_SOURCES += tests/unit/state_damage_tests.cpp tests/unit/server_doctor_tests.cpp
 TEST_SOURCES += tests/unit/outbox_tests.cpp tests/unit/notify_tests.cpp
 
@@ -337,6 +339,7 @@ test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/dashboard.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_runner.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_remote_runner.sh
+	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_schedule.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_runners_shared.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CK_PAGES=$(CK_PAGES) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/pages.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CK_OUTBOX=$(CK_OUTBOX) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/notify.sh

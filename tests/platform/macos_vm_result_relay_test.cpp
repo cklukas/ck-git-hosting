@@ -18,7 +18,7 @@ namespace {
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 struct Sink : ckgit::CiResultSink {
   std::string log, artifact, pages;
-  bool finished = false;
+  bool finished = false, released = false;
   bool cancel_on_log = false, cancelled = false;
   std::atomic<bool> cancel_on_tick{false}, lose_on_tick{false}, lost{false};
   void runStarted(const ckgit::CiRunRecord&) override {}
@@ -31,7 +31,8 @@ struct Sink : ckgit::CiResultSink {
   bool cancelRequested() override { return cancelled; }
   bool leaseLost() override { return lost.load(); }
   ckgit::CiArtifactRecord putArtifact(const ckgit::CiArtifact& declared, const fs::path& file,
-                                       const std::string& note, bool) override {
+                                       const std::string& note, bool release) override {
+    released = release;
     std::ifstream input(file); artifact.assign(std::istreambuf_iterator<char>(input), {});
     ckgit::CiArtifactRecord result; result.name = declared.name; result.note = note; return result;
   }
@@ -168,6 +169,46 @@ int main() {
     require(early_rejected && early_host.failed() && early_sink.artifact.empty() && !early_sink.finished,
             "host accepted an artifact before its job ran");
     close(early_pair[0]); close(early_pair[1]);
+    // After a failure the steps that ask for it run, the others do not, and the
+    // artifact of a failed tag build is no release.
+    ckgit::CiPreparedJob failing = job;
+    failing.is_release = true; failing.is_default_branch = false; failing.workflow.pages_path.reset();
+    auto& steps = failing.workflow.jobs[0].steps; steps.assign(4, {});
+    steps[0].name = "test"; steps[1].name = "publish"; steps[2].name = "collect"; steps[3].name = "clean";
+    steps[2].condition = ckgit::CiStepCondition::OnFailure; steps[3].condition = ckgit::CiStepCondition::Always;
+    failing.workflow.jobs[0].artifact->condition = ckgit::CiStepCondition::OnFailure;
+    policy.max_log_bytes = 1000;
+    for (bool obey : {true, false}) {
+      int failing_pair[2]; require(socketpair(AF_UNIX, SOCK_STREAM, 0, failing_pair) == 0, "cannot create failing pair");
+      ckgit::CiVmChannel failing_host(failing_pair[0]), failing_guest(failing_pair[1]);
+      Sink failing_sink; failing_sink.released = true; ckgit::CiRunRecord result; std::string failing_error;
+      std::jthread failing_server([&] {
+        try { result = ckgit::relayCiVmResults(failing_host, failing, policy, failing_sink, root); }
+        catch (const std::exception& error) { failing_error = error.what(); shutdown(failing_pair[0], SHUT_RDWR); }
+      });
+      ckgit::CiVmGuestSink failing_relay(failing_guest, failing, policy, root);
+      ckgit::CiRunRecord failed; failed.started_epoch_seconds = 1; failing_relay.runStarted(failed);
+      const auto step = [&](const char* name, int code) {
+        failing_relay.stepStarted(failed, failed.steps.size());
+        failed.steps.push_back({name, code, false, false}); failing_relay.stepFinished(failed, failed.steps.size() - 1);
+      };
+      step("test", 2);
+      if (!obey) {
+        bool refused = false;
+        try { step("publish", 0); } catch (const std::exception&) { refused = true; }
+        failing_server.join();
+        require(refused && !failing_error.empty(), "host accepted a step that a failure excludes");
+      } else {
+        step("collect", 0); step("clean", 0);
+        failing_relay.putArtifact(*failing.workflow.jobs[0].artifact, root / "bundle", {}, false);
+        failed.status = ckgit::CiRunStatus::Failure; failing_relay.finish(failed);
+        failing_server.join();
+        require(failing_error.empty(), failing_error.c_str());
+        require(result.status == ckgit::CiRunStatus::Failure && result.steps.size() == 3 &&
+                failing_sink.artifact == "data" && !failing_sink.released, "a failed VM job lost its artifact");
+      }
+      close(failing_pair[0]); close(failing_pair[1]);
+    }
     std::cout << "VM result relay passed\n"; return 0;
   } catch (const std::exception& e) { close(pair[0]); close(pair[1]); std::cerr << e.what() << '\n'; return 1; }
 }

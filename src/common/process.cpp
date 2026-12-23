@@ -247,6 +247,7 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   bool pipe_open = true;
   bool child_reaped = false;
   int child_status = 0;
+  std::optional<std::chrono::steady_clock::time_point> last_read;  // with end_with_leader
   std::array<char, 4096> buffer{};
 
   const auto abandon = [&](const std::string& message, int saved_errno) {
@@ -256,6 +257,12 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
   try {
     while (pipe_open || !child_reaped) {
       const auto now = std::chrono::steady_clock::now();
+      if (last_read && now >= *last_read) {
+        // Something that left the session still holds the pipe.
+        close(pipe_fds[0]);
+        pipe_open = false;
+        break;
+      }
       const bool cancelled = options.should_continue && !options.should_continue();
       if (cancelled || now >= deadline) {
         result.cancelled = cancelled;
@@ -307,6 +314,14 @@ ProcessResult runProcess(const std::vector<std::string>& requested, const Proces
         }
       } else {
         sleepBriefly();  // Output is finished; only the exit status is pending.
+      }
+      if (!child_reaped && options.end_with_leader) {
+        // While the leader is not reaped, its group ID cannot be anyone else's.
+        siginfo_t ended{};
+        if (waitid(P_PID, static_cast<id_t>(child), &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid == child) {
+          signalProcessTree(child, SIGKILL, false);
+          last_read = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        }
       }
       if (!child_reaped) {
         const pid_t wait_result = waitpid(child, &child_status, WNOHANG);

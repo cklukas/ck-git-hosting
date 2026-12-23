@@ -349,14 +349,16 @@ void testEarlierResultsAreKeptForARerun() {
 }  // namespace
 
 void testCiRerun() {
-  cilab::runTest("testWholeRunAgain", testWholeRunAgain);
-  cilab::runTest("testFailedJobsAgain", testFailedJobsAgain);
-  cilab::runTest("testFailedJobsTakeTheirDependentsAlong", testFailedJobsTakeTheirDependentsAlong);
-  cilab::runTest("testExpiredArtifactIsBuiltAgain", testExpiredArtifactIsBuiltAgain);
-  cilab::runTest("testOneJobAgain", testOneJobAgain);
-  cilab::runTest("testPagesOfReruns", testPagesOfReruns);
-  cilab::runTest("testReleasesOfReruns", testReleasesOfReruns);
-  cilab::runTest("testSistersAreFixedWhenQueued", testSistersAreFixedWhenQueued);
-  cilab::runTest("testPublicationNeedsNoTriggerAndNoSister", testPublicationNeedsNoTriggerAndNoSister);
-  cilab::runTest("testEarlierResultsAreKeptForARerun", testEarlierResultsAreKeptForARerun);
+  cilab::runTests({
+      {"testWholeRunAgain", testWholeRunAgain},
+      {"testFailedJobsAgain", testFailedJobsAgain},
+      {"testFailedJobsTakeTheirDependentsAlong", testFailedJobsTakeTheirDependentsAlong},
+      {"testExpiredArtifactIsBuiltAgain", testExpiredArtifactIsBuiltAgain},
+      {"testOneJobAgain", testOneJobAgain},
+      {"testPagesOfReruns", testPagesOfReruns},
+      {"testReleasesOfReruns", testReleasesOfReruns},
+      {"testSistersAreFixedWhenQueued", testSistersAreFixedWhenQueued},
+      {"testPublicationNeedsNoTriggerAndNoSister", testPublicationNeedsNoTriggerAndNoSister},
+      {"testEarlierResultsAreKeptForARerun", testEarlierResultsAreKeptForARerun},
+  });
 }
