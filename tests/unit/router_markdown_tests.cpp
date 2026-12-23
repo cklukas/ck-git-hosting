@@ -91,6 +91,15 @@ void testRouterMarkdown() {
       std::string("\xf4\x90\x80\x80"), std::string("\x80"), std::string("\xe2\x82")}) {
     check(!isValidUtf8(invalid), "invalid, overlong, surrogate, truncated UTF-8 rejected");
   }
+  // Text is cut between characters, whatever their length and wherever the
+  // limit falls.
+  const std::string mixed = "a\xc3\xbc\xe2\x82\xac\xf0\x9f\x98\x80z";  // a, ü, €, 😀, z: 11 bytes
+  const std::size_t lengths[] = {0, 1, 1, 3, 3, 3, 6, 6, 6, 6, 10, 11, 11};
+  for (std::size_t limit = 0; limit < std::size(lengths); ++limit) {
+    const auto cut = ckgit::utf8Prefix(mixed, limit);
+    check(cut.size() == lengths[limit] && isValidUtf8(cut) && mixed.starts_with(cut), "text is never cut inside a character");
+  }
+  check(ckgit::utf8Prefix("\x80\x80\x80", 2).empty(), "bytes that are no text are cut without reading outside them");
   const std::string filename = "docs/Gr\xc3\xbc\xc3\x9f\x65 image:#?.svg";
   const auto encoded = encodePathSegment(filename);
   check(encoded == "docs/Gr%C3%BC%C3%9Fe%20image%3A%23%3F.svg", "canonical byte encoding keeps slash");
