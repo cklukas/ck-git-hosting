@@ -402,9 +402,14 @@ void testWaitingAndUnpublishedRunPage() {
   page.info.publication->next_epoch_seconds = 1700000200;
   page.info.rerun_of = "00000000001726000000-abcd1234";
   page.info.linked = {{page.info.rerun_of, ckgit::CiRunStatus::Failure}};
+  ckgit::setPageActions(std::nullopt);
   html = ckgit::renderCiRunDetail(project, run, page);
   require(html.find("Attempt 2 of 6 failed: branch &lt;gone&gt;") != std::string::npos,
           "a run whose results cannot be published says so and why");
+  require(html.find("/cancel\"") == std::string::npos, "only a reader who may act can cancel it");
+  ckgit::setPageActions("form-token");
+  html = ckgit::renderCiRunDetail(project, run, page);
+  ckgit::setPageActions(std::nullopt);
   require(html.find("/cancel\"") != std::string::npos, "and can still be cancelled");
   require(html.find("<dt>Repeats</dt><dd><a href=\"/project/demo/ci/00000000001726000000-abcd1234\">") !=
               std::string::npos,
