@@ -43,8 +43,9 @@ The one path that may go through a link is the root itself: the directory
 A build executes nothing from the repository: there are no plugins, no
 build hooks and no scripts. Mermaid diagrams and TeX math are rendered by
 ckdocs itself, at build time. Markdown may carry only a few attribute-free
-inline HTML tags ([the list](markdown.md)); any other HTML is shown as text,
-so a page cannot bring scripts, styles or event handlers of its own.
+inline HTML tags and plain `<img>` tags, whose source is checked like any
+image's ([the list](markdown.md)); any other HTML is shown as text, so a page
+cannot bring scripts, styles or event handlers of its own.
 
 ## Bounded everywhere
 

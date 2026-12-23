@@ -1,24 +1,30 @@
 ---
-description: The Markdown ckdocs renders — containers, tabs, footnotes, definition lists, emoji, math, includes — the inline HTML it allows, and how links, images, and files are resolved and checked.
+description: The Markdown ckdocs renders — CommonMark, tables, containers, tabs, footnotes, definition lists, emoji, math, includes — image sizes and captions, the HTML it allows, and how links, images, and files are resolved and checked.
 ---
 # Markdown, links, and assets
 
 ## Markdown
 
-The renderer is a bounded CommonMark subset with the GitHub extensions and
-the documentation extensions below. The read-only dashboard uses the same
+The renderer reads Markdown by the rules of CommonMark, with GitHub's
+extensions and the documentation extensions below; it differs in a few places
+[on purpose](#differences-from-commonmark). The read-only dashboard uses the same
 renderer for READMEs and Markdown files, so a page looks the same wherever it
 is read. The dashboard has no include reader, so `<<<` and
 `<!--@include:-->` are the only constructs that stay text there.
 
 | Construct | Syntax | Notes |
 |---|---|---|
-| Headings, paragraphs, emphasis, inline code, links, images, autolinks | as in CommonMark | Every heading gets a GitHub-style slug `id`, deduplicated (`install`, `install-1`, …); emoji, other pictographs and formula sources are left out of it. |
+| Headings | `# Title`, or a line underlined with `===` or `---` | Every heading gets a GitHub-style slug `id`, deduplicated (`install`, `install-1`, …); emoji, other pictographs and formula sources are left out of it. |
+| Paragraphs, emphasis, inline code, line breaks, thematic breaks | as in CommonMark | |
+| Links and images | `[text](page.md "title")`, `[text][label]`, `[label][]`, `[label]` with `[label]: page.md "title"` | Labels ignore case, and the first definition of a label counts; see [Links and assets](#links-and-assets). |
+| Addresses | `<https://example.org>`, `<name@example.org>`, or bare: `https://…`, `http://…`, `ftp://…`, `www.…`, `name@example.org` | A bare address ends before white space, `<`, or the punctuation that ends the sentence around it, as on GitHub. |
+| Image size and caption | `![alt](plot.svg){width=400 caption="…"}` | See [Images](#images). |
+| Character references | `&copy;`, `&#169;`, `&#xA9;` | All of HTML's names; also in link targets and titles. |
 | Linked images | `[![alt text](image.svg "title")](page.md)` | An image as a link's label, in a paragraph or a table cell, with or without a title: a clickable `<img>`. Both targets resolve as described below. |
-| Blockquotes, lists | as in CommonMark | Ordered, unordered, nested, loose or tight. |
+| Blockquotes, lists | as in CommonMark | Ordered, unordered, nested, loose or tight. Only a list that starts with 1 can follow a paragraph without a blank line, so a wrapped line may begin with `1986.` |
 | Fenced and indented code | ` ``` ` / four-space indent | Syntax highlighting for 73 languages, titles, line numbers, highlighted lines, and diff and focus markers; see [Code blocks](code.md). |
 | Mermaid diagrams | ` ```mermaid ` | Native SVG rendering; see the [complete gallery](mermaid.md#mermaid-diagrams). |
-| Tables | GFM pipe tables | With `:---`/`---:`/`:---:` alignment. |
+| Tables | GFM pipe tables | With `:---`/`---:`/`:---:` alignment. Every `\|` separates cells, in code and formulas too: write `\\|` for one inside a cell, and so `\\\|` for the `\\|` of a formula. A row with more cells than the header is reported, and so is a table that stays text because its first two lines do not have the same number of cells. |
 | Alerts | a blockquote whose first line is exactly `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, or `[!CAUTION]` | Renders as a titled, coloured callout; a marker with trailing text, in lowercase, or with nothing below it stays an ordinary blockquote. |
 | Containers | `::: tip [title]` … `:::` | Callouts with an optional title, and collapsible details; see [Containers](#containers). |
 | Tabs | `::: tabs` with `== Label` lines; `::: code-group` | Switch between panels without a script; see [Tabs and code groups](#tabs-and-code-groups). |
@@ -30,13 +36,24 @@ is read. The dashboard has no include reader, so `<<<` and
 | Task lists | `- [ ] text` / `- [x] text` | A disabled checkbox; the list gets a distinct class for styling. |
 | Strikethrough | `~~text~~` | Exactly two tildes; one or three are literal. |
 | Inline HTML | `<kbd>`, `<sub>`, `<sup>`, `<mark>`, `<ins>`, `<small>`, `<br>`, `<wbr>` | Lowercase and without attributes only. A closing tag with no matching open tag stays text, and a tag still open at the end of its paragraph is closed there. |
-| Disclosures | `<details>` (or `<details open>`) alone on a line, an optional `<summary>…</summary>` line, Markdown blocks, then `</details>` alone on a line | Nests; a fenced `</details>` does not close it. Without its closing line the opener stays text. |
+| Disclosures | `<details>` (or `<details open>`) on a line, an optional `<summary>…</summary>` on the same or the next line, Markdown blocks, then `</details>` alone on a line | Nests; a fenced `</details>` does not close it. Without its closing line the opener stays text. |
+| Images as HTML | `<img src="plot.svg" alt="…" width="400">` | With `src`, `alt`, `title`, `width` and `height` only; see [Images](#images). |
+| Comments | `<!-- … -->` | Omitted; see below. |
 
 **Unsupported:** any other raw HTML, and components (MDX or Vue). Other HTML,
-including an allowed tag with attributes, is displayed as escaped text; HTML
-comments outside code blocks are omitted. Because no allowed tag takes
-attributes, none can carry a link, a style, or a script, so the same Markdown
-is safe on the dashboard and on a docs site.
+including an allowed tag with an attribute it may not have, is displayed as
+escaped text. No allowed tag can carry a style or a script, and an image's
+source is checked like any other, so the same Markdown is safe on the
+dashboard and on a docs site.
+
+HTML that starts a line follows CommonMark's rules for HTML blocks: the lines
+up to the next blank line belong to it (to the closing tag for `<pre>`,
+`<script>`, `<style>` and `<textarea>`), and Markdown inside them is not
+read. A comment that starts a line may span blank lines and ends at `-->`;
+one that starts inside a paragraph has to end in the same paragraph, or it is
+text. A comment or another block that is never closed reaches to the end of
+the page: `ckdocs` reports the line it starts on, as it does for a code block
+or a container without its closing line.
 
 ```markdown
 Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop. H<sub>2</sub>O, x<sup>2</sup>.
@@ -48,6 +65,30 @@ Collapsed **Markdown** content.
 
 </details>
 ```
+
+## Images
+
+An image takes a size and a caption in braces right after it:
+
+```markdown
+![Requests per second](plot.svg){width=400}
+![Requests per second](plot.svg){width=60% caption="Load over a week, *peak on Monday*"}
+<img src="plot.svg" alt="Requests per second" width="400">
+```
+
+- `width` is in pixels (`400` or `400px`) or a percentage of the text's width
+  (`60%`), `height` in pixels. Give one of them: the other follows the image's
+  proportions. An image never grows wider than the text.
+- `caption` is Markdown in quotation marks (`\"` for one inside it). The image
+  has to be alone in its paragraph, by itself or as the label of a link, and
+  becomes a `<figure>` with the caption below it.
+- Braces that name none of the three stay text. A value that cannot be used,
+  or another attribute beside one of the three, leaves the braces visible and
+  is reported.
+- An `<img>` tag does the same for pages that already have one. It may have
+  `src`, `alt`, `title`, `width`, `height` and `loading`; with any other
+  attribute (`style`, `onerror`, `srcset`, …) it is shown as text and
+  reported.
 
 ## Containers
 
@@ -80,9 +121,10 @@ This is a `tip` container; the other callout kinds differ only in colour.
 :::
 
 Containers nest. Give the outer one more colons (`::::`) to keep the source
-readable; a line of colons always closes the innermost open container, and a
-`:::` line inside fenced code is code. An unknown kind is ordinary text, and a
-container that is never closed runs to the end of the block it is in.
+readable; a line of at least as many colons as its opening line has closes the
+innermost open container, and a `:::` line inside fenced code is code. An
+unknown kind is ordinary text, and a container that is never closed runs to
+the end of the block it is in; both are reported.
 
 ## Tabs and code groups
 
@@ -240,8 +282,15 @@ Inside a page, an ordinary link's `[label]` and `(destination)`, or an
 image's `![alt text]` and `(destination)` — both of them in a linked image,
 `[![alt text](figure.svg)](page.md)`:
 
-- `http://`, `https://`, `mailto:`, and a pure `#fragment` pass through
-  unchanged.
+- A full address with one of the schemes `http`, `https`, `mailto`, `tel`,
+  `sms`, `ftp`, `ftps`, `sftp`, `irc`, `ircs` and `xmpp` (for an image, `http`
+  and `https`), and a pure `#fragment`, pass through unchanged. Any other
+  scheme (`javascript:`, `data:`, `file:`, …) is refused, as are an empty
+  target, one that starts with `//`, and one with a backslash, a control
+  character or a broken `%` escape: the link stays visible as it was written,
+  and is reported with the reason.
+- A `?query` on a relative target stays on the link, and the file is looked
+  up without it. The dashboard drops it: a file of a repository has none.
 - Anything else is resolved relative to the *linking page's own source
   path* (or the repository root, with a leading `/`):
   - a target naming another page — `other.md`, or a directory whose
@@ -290,3 +339,24 @@ path. Existing repository-relative targets take precedence. This lets a
 VitePress documentation tree retain its page and image links while moving
 to ckdocs. Missing targets and traversal outside the repository still fail
 strict validation.
+
+## Differences from CommonMark
+
+Where a page renders differently from what the CommonMark specification says,
+it is for one of these reasons:
+
+- **Raw HTML is text**, apart from the tags listed [above](#markdown); the
+  lines of an HTML block are shown as a paragraph.
+- **Link targets are checked.** A refused one leaves the link as text, where
+  CommonMark would write any target into the page. So do an empty target,
+  `[text]()`, and an address in angle brackets with a scheme that is not
+  allowed, so `<std::string>` and `<host:port>` stay as they are.
+- **Bare addresses are links**, as on GitHub.
+- **Nothing in a link's label is a link**: an address there is its text.
+- **Extensions take their syntax first:** a `$` pair, a `:name:`, a `:::`
+  line, a `: ` line under a paragraph and an `== Label` line in a tab set mean
+  what this page says; a backslash (`\$`, `\:`) keeps the character.
+- **Nesting is bounded** at 8 levels of quotes, lists, containers and notes;
+  what is deeper is shown as its source.
+
+Strikethrough takes exactly two tildes, where GitHub also accepts one.

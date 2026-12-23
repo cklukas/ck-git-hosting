@@ -1223,6 +1223,7 @@ void testMarkdownExtensions();
 void testHighlight();
 void testMath();
 void testMarkdownFeatures();
+void testMarkdownSyntax();
 void testEmoji();
 void testDocsI18n();
 void testDocsSite();
@@ -1273,6 +1274,7 @@ int main(int argc, char** argv) {
     testHighlight();
     testMath();
     testMarkdownFeatures();
+    testMarkdownSyntax();
     testEmoji();
     testDocsI18n();
     testDocsSite();

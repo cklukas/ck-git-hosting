@@ -342,13 +342,14 @@ void testRouterMarkdown() {
   check(renderMarkdown("<!-- header comment -->\n\nbefore <!-- hidden -->after", root_context) ==
             "<p>before after</p>\n", "HTML comments disappear without creating empty paragraphs");
   const auto comment_blocks = renderMarkdown(
-      "visible <!-- hidden\n\n# hidden heading\n\n```\nhidden fence\n\n--> recovered\n\n# End\n",
+      "<!-- hidden\n\n# hidden heading\n\n```\nhidden fence\n\n--> recovered\n\n# End\n",
       root_context);
-  check(contains(comment_blocks, "visible") && contains(comment_blocks, "recovered") &&
+  check(contains(comment_blocks, "recovered") &&
         contains(comment_blocks, "id=\"end\"") && !contains(comment_blocks, "hidden") &&
         !contains(comment_blocks, "<pre>"), "multiline comments suppress Markdown-looking blocks until closing");
-  check(renderMarkdown("before <!-- not closed\n\n# hidden", root_context) == "<p>before </p>\n",
-        "unterminated comments hide their remaining content safely");
+  check(renderMarkdown("before <!-- not closed\n\n# shown", root_context) ==
+            "<p>before &lt;!-- not closed</p>\n<h1 id=\"shown\">shown</h1>\n",
+        "a comment that does not end in its paragraph is text and hides nothing after it");
   const auto comment_code = renderMarkdown(
       "`<!-- inline -->` and ``a ` <!-- long --> b``\n\n"
       "```html\n<!-- fenced -->\n```\n\n"
@@ -381,8 +382,10 @@ void testRouterMarkdown() {
   check(contains(renderMarkdown("[guide](docs/guide.md#install)", tag_context),
                  "href=\"/project/example/blob/tags/release/v1:docs/guide.md#install\""),
         "relative documentation links preserve an explicit tag identity and heading fragment");
-  check(!contains(renderMarkdown("[bad](//evil.test/a) [bad](a?b=c)", root_context), "<a "), "unsupported relative URL forms remain text");
-  const auto table = renderMarkdown("| Name | Value |\n| :--- | ---: |\n| **one** | `x|y` |\n| a\\|b | 2 |\n", root_context);
+  check(!contains(renderMarkdown("[bad](//evil.test/a) [bad](?b=c)", root_context), "<a "), "a target with no path of its own remains text");
+  check(contains(renderMarkdown("[page](a.md?plain=1#b)", root_context), "href=\"/project/example/blob/" + sha + ":a.md#b\""),
+        "a file of the repository is linked without the query it was written with");
+  const auto table = renderMarkdown("| Name | Value |\n| :--- | ---: |\n| **one** | `x\\|y` |\n| a\\|b | 2 |\n", root_context);
   check(contains(table, "<table><thead>") && contains(table, "class=\"align-right\"") &&
         contains(table, "<code>x|y</code>") && contains(table, "a|b"), "pipe table cells, alignment, code and escaped pipes");
 
@@ -401,10 +404,8 @@ void testRouterMarkdown() {
   try { static_cast<void>(renderMarkdown(large_output, root_context)); }
   catch (const std::length_error&) { output_limited = true; }
   check(output_limited, "output size cap is enforced");
-  bool work_limited = false;
-  try { static_cast<void>(renderMarkdown(std::string(10000, '['), root_context)); }
-  catch (const std::length_error&) { work_limited = true; }
-  check(work_limited, "pathological delimiter scans have a work cap");
+  check(renderMarkdown(std::string(10000, '['), root_context) == "<p>" + std::string(10000, '[') + "</p>\n",
+        "delimiters that never match cost no more than other text");
   check(renderMarkdown(std::string(kMaximumMarkdownInputBytes, 'a'), root_context).size() <= kMaximumMarkdownOutputBytes,
         "maximum-size ordinary Markdown remains renderable");
 }
@@ -560,11 +561,13 @@ void testMarkdownExtensions() {
   check(contains(resolved, "href=\"https://example.test/x\"") && contains(resolved, "href=\"#only\"") &&
             contains(resolved, "href=\"https://auto.test/\"") && contains(resolved, "href=\"mailto:a@example.test\""),
         "absolute URLs, pure fragments, autolinks and mail links bypass the resolver");
-  check(contains(resolved, "[bad](a\\b)") && contains(resolved, "[q](a?b)") && contains(resolved, "[s](//x)") &&
+  check(contains(resolved, "[bad](a\\b)") && contains(resolved, "[s](//x)") &&
             contains(resolved, "![g](#frag)") && contains(resolved, "[j](javascript:x)"),
         "unsafe targets are rejected before the resolver sees them");
-  check(seen.size() == 3 && seen[0] == std::pair<std::string, bool>{"a/b.md", false} &&
-            seen[1] == std::pair<std::string, bool>{"img/p q.png", true} && seen[2] == std::pair<std::string, bool>{"missing.md", false},
+  check(contains(resolved, "<a href=\"A?b\">q</a>"), "a query is kept behind the resolver's answer");
+  check(seen.size() == 4 && seen[0] == std::pair<std::string, bool>{"a/b.md", false} &&
+            seen[1] == std::pair<std::string, bool>{"img/p q.png", true} && seen[2] == std::pair<std::string, bool>{"missing.md", false} &&
+            seen[3] == std::pair<std::string, bool>{"a", false},
         "exactly the sanitised relative targets reach the resolver, in order");
   LinkContext standalone{};
   standalone.resolver = [](std::string_view target, bool, std::size_t) -> std::optional<std::string> {
@@ -595,8 +598,8 @@ void testMarkdownExtensions() {
         "an unsafe link around an image stays text, image included");
   check(contains(unsafe_linked, "title=\"q&quot;&gt;&lt;b&gt;\" alt=\"c&quot;&gt;&lt;script&gt;\"") && !contains(unsafe_linked, "<script>"),
         "a linked image's title and alternative text are escaped");
-  check(!contains(unsafe_linked, "q.md.html") && !contains(unsafe_linked, "href=\"https://auto.test/"),
-        "links and autolinks still do not nest inside a link's label");
+  check(contains(unsafe_linked, "[<a href=\"q.md.html\">inner</a>](p.md) <a href=\"p.md.html\">https://auto.test/</a>"),
+        "links do not nest: an inner link wins over the one around it, an address in a label is its text");
   check(contains(renderMarkdown("# [![Logo](logo.svg)](index.md) Home\n", standalone), "<h1 id=\"logo-home\">"),
         "a heading's id uses a linked image's alternative text");
   check(contains(renderMarkdown("[g](guide.md)", ctx), "href=\"/project/example/blob/" + std::string(40, 'a') + ":guide.md\""),

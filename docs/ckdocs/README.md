@@ -59,8 +59,8 @@ prefix, and on any static host.
   to download: the binary is the whole tool, so it runs the same on a laptop,
   in a CI sandbox, or on a Raspberry Pi.
 - **Safe by construction.** Pages are only what Git tracks, files ship only
-  when a page links to them, and raw HTML is limited to a few attribute-free
-  tags, so a site can never carry a script you did not mean to publish.
+  when a page links to them, and raw HTML is limited to images and a few
+  attribute-free tags, so a site can never carry a script you did not mean to publish.
 - **Familiar syntax.** Pages written for GitHub, VitePress or Docusaurus —
   their alerts, containers, code-block options, front matter and home pages —
   carry over largely unchanged.

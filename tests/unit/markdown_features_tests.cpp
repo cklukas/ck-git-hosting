@@ -140,7 +140,7 @@ void testContainers() {
         "containers nest");
   check(contains(fixture.render("::: tip\nA\n```md\n:::\n```\nB\n:::\n"), "<pre><code class=\"language-md\">:::\n</code></pre>\n<p>B</p>"),
         "a ::: line inside fenced code closes nothing");
-  check(fixture.render("::: unknown\nx\n:::\n") == "<p>::: unknown\nx</p>\n<p>:::</p>\n", "an unknown kind is text");
+  check(fixture.render("::: unknown\nx\n:::\n") == "<p>::: unknown\nx\n:::</p>\n", "an unknown kind is text");
   check(fixture.render("::: tip\nNever closed\n") == "<div class=\"alert alert-tip\"><p class=\"alert-title\">Tip</p>\n<p>Never closed</p>\n</div>\n",
         "an unclosed container runs to the end");
   check(fixture.render("Text\n::: tip\nx\n:::\n") == "<p>Text</p>\n<div class=\"alert alert-tip\"><p class=\"alert-title\">Tip</p>\n<p>x</p>\n</div>\n",
