@@ -32,4 +32,9 @@ std::string hexEncode(std::string_view bytes);
 // most `maximum_bytes` decoded bytes. std::nullopt for anything else.
 std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_bytes);
 
+// `text` without the byte order mark (U+FEFF as EF BB BF) some editors write
+// at the start of a UTF-8 file. The mark says how the file is encoded and is
+// no part of its text, so whatever reads a file's first line drops it first.
+std::string_view withoutByteOrderMark(std::string_view text);
+
 }  // namespace ckgit

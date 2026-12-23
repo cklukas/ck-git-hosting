@@ -93,6 +93,11 @@ std::optional<std::string> hexDecode(std::string_view hex, std::size_t maximum_b
   return decoded;
 }
 
+std::string_view withoutByteOrderMark(std::string_view text) {
+  if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
+  return text;
+}
+
 bool hasControlCharacter(std::string_view value) {
   return std::any_of(value.begin(), value.end(), [](unsigned char character) {
     return character < 0x20 || character == 0x7f;
