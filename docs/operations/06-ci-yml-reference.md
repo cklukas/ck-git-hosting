@@ -136,7 +136,7 @@ exact same subset — one syntax, two schemas.
 | `on.branches` | list of strings | no | none | exact branch name or glob pattern using `*` (for example `release/*`); see [trigger matrix](#trigger-matrix) |
 | `on.tags` | list of strings | no | none | exact tag name, or a name ending in a single trailing `*` wildcard (for example `v*` or `*`) |
 | `on.workflow_dispatch` | boolean or `{}` | no | `true` when `on:` is absent, else `false` | `true`, `false`, or empty mapping `{}`; allows manual runs via `ckgit-admin ci trigger` |
-| `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch |
+| `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch; see [Cron expressions](#cron-expressions) |
 | `env` (top level) | mapping | no | empty | keys: `[A-Za-z_][A-Za-z0-9_]*`; values: any scalar |
 | `sisters[]` | list of a bare name or a `{name, ref, depth, since, tags}` mapping | no | empty | `name`: a valid project name (same rule as a hosted project's own name); `ref` (optional): a branch, tag, or commit-like ref, not starting with `-`/`/`, no `..`; each name at most once; the project's own name only with a `ref`; `depth`/`since`/`tags` as for `checkout` below, for the history of the sister's commit |
 | `checkout.depth` | integer | no | `1` | `0` (full history) to `100000`; the number of commits the checkout carries, ending at the commit under build |
@@ -157,6 +157,7 @@ exact same subset — one syntax, two schemas.
 | `jobs[].needs_artifacts` | list of job names | no; version 2 only | empty | subset of `needs` whose jobs declare `artifacts:`; extracted into `$CKGIT_NEEDS_DIR/<job>` and exported as `CKGIT_NEED_<JOB>` on the primary runner |
 | `jobs[].optional` | boolean | no; version 2 only | `false` | `true` or `false`; inherited by matrix variants; a required job may not `needs:` an optional one, `pages.job` may not be optional, and at least one job must stay required (see [Optional jobs](#optional-jobs-optional)) |
 | `jobs[].dependency_lock` | string | no; version 2 only | empty | safe relative path to a committed dependency lock file; requires approved `permit-v1` admission before execution |
+| `jobs[].timeout_minutes` | integer | no | none | 1–1440; all steps of the job together; can only shorten the server's limit (see [Time limits](#time-limits)) |
 | `jobs[].steps` | list of mappings | required, non-empty | — | — |
 | `jobs[].artifacts` | mapping | no | none | see below |
 | `steps[].name` | string | no | falls back to the job's name | no charset restriction, just a length cap |
@@ -164,10 +165,12 @@ exact same subset — one syntax, two schemas.
 | `steps[].run` (scalar form) | string | (same) | — | executed with the selected shell |
 | `steps[].script` | string, typically a `\|` block | (same) | — | executed with the selected shell |
 | `steps[].when` / `steps[].if` | string | no | `on_success` | `on_success` (`success`), `on_failure` (`failure`), or `always`; give at most one of `when` or `if` |
+| `steps[].timeout_minutes` | integer | no | none | 1–1440; this step alone; can only shorten the server's limit (see [Time limits](#time-limits)) |
 | `jobs[].shell` | string | no; version 2 only | runner default | Job default for script steps: `sh`, `pwsh`, or explicitly `powershell` |
 | `steps[].shell` | string | no; version 2 only | job shell, then runner default | Overrides the job shell; forbidden with an argv list |
 | `artifacts.name` | string | no | the owning job's name | valid CI name; **must not be `release`** — that name is reserved for the tag build's own release record |
 | `artifacts.paths` | list of strings | required, non-empty | — | each a safe relative path under the checkout |
+| `artifacts.when` | string | no | `on_success` | `on_success` (`success`), `on_failure` (`failure`), or `always`; see [Artifacts of a failed job](#artifacts-of-a-failed-job) |
 | `artifacts.retention_days` | integer | no | `0` (use the server default) | `0` is rejected if written explicitly; capped to the server's configured maximum; **ignored entirely on a tag/release build**, which is always durable regardless of this value |
 
 **Reserved names**, enforced at different times:
@@ -206,12 +209,29 @@ single trailing `*` wildcard (for example `v*` or bare `*`).
 - `on.workflow_dispatch` (`true` or `{}`) enables manual triggers via
   `ckgit-admin ci trigger NAME [--ref REF]` on the server, bypassing branch
   filters for the chosen ref.
-- `on.schedule` accepts up to 16 standard 5-field UTC cron expressions
-  (`minute hour day-of-month month day-of-week`, supporting `*`, `*/step`,
-  ranges `a-b`, `a-b/step`, and comma lists), either as bare strings or
-  `{ cron: "15 3 * * 1-5" }` mappings. `ck-ci-runnerd serve` evaluates matching
-  cron entries once per UTC minute against each CI-enabled project's default
-  branch (with `auto_cancel: false` and `client_id="schedule"`).
+- `on.schedule` accepts up to 16 [cron expressions](#cron-expressions), either
+  as bare strings or `{ cron: "15 3 * * 1-5" }` mappings. The server's runner
+  evaluates them once per UTC minute against each CI-enabled project's default
+  branch, also while it runs a job (with `auto_cancel: false` and
+  `client_id="schedule"`). Times missed while it was stopped lead to at most
+  one catch-up run; see [Scheduled runs](ci-runner.md#scheduled-runs).
+
+### Cron expressions
+
+An expression has five fields, `minute hour day-of-month month day-of-week`, all
+in UTC. It means what it means to `cron`:
+
+- A field is `*`, a value, a range `a-b`, or a comma-separated list of these.
+  Each may have a step: `*/15`, `10-40/10`, or `5/20` (from 5 to the end of the
+  field).
+- Months may be written `JAN` to `DEC` and weekdays `SUN` to `SAT`, in any case.
+  Both `0` and `7` are Sunday, and `FRI-SUN` is Friday to Sunday.
+- **When both the day of the month and the day of the week are restricted, a day
+  that matches either is enough**: `0 3 1 * MON` runs on the first of the month
+  *and* on every Monday. A field that starts with `*` is not a restriction.
+
+`ckgit ci lint` shows the next times of each expression, and warns about one that
+never comes (`0 0 31 2 *`).
 
 Branch **deletions** queue no CI job at all — no run record of any kind.
 Tag **deletions** also queue no job, but do delete that tag's release record
@@ -324,6 +344,33 @@ For Pages in version 2, select exactly one producer with
 `pages: { job: linux, path: public }`. A successful tag workflow combines its
 jobs' release outputs; it does not publish a successful release while another
 required job remains pending or has failed.
+
+### Time limits
+
+The server limits each step to `ci_timeout_seconds` (30 minutes unless it is
+configured otherwise). A workflow can set shorter limits, so a hanging test does
+not occupy a runner until then:
+
+```yaml
+jobs:
+  - name: test
+    timeout_minutes: 20
+    steps:
+      - run: [make, all]
+      - run: [make, check]
+        timeout_minutes: 5
+```
+
+`timeout_minutes` on a step limits that step. On a job it limits all its steps
+together, counted from the start of the first one; the checkout before and the
+packing of artifacts afterwards are not included. Whichever limit is reached
+first ends the step and the run with the status `timeout`, and the run's details
+name it: `step 'check' exceeded its timeout_minutes: 5`. A value above the
+server's limit has no effect.
+
+Steps with `when: on_failure` or `when: always` still run after a step exceeded
+its limit, within what is left of the job's. When the job's own limit is used up,
+no further step of it starts.
 
 ### Optional jobs: `optional`
 
@@ -487,6 +534,7 @@ the runner acts on the parsed workflow.
 | Caches | 8 | `cache:` |
 | `env:` names per cache | 8 | `cache[].env:` |
 | `retention_days` | 3650 (10 years) | `artifacts.retention_days`, as an upper cap |
+| `timeout_minutes` | 1440 (a day) | `jobs[].timeout_minutes`, `steps[].timeout_minutes` |
 | Flow/block nesting | 16 levels | any nested mapping or sequence |
 
 Two further, server-configured bounds are not part of the workflow schema
