@@ -440,6 +440,25 @@ if "$CKGIT" ci lint "$test_root/broken.yml" 2>"$test_root/lint.err"; then fail "
 grep -q "unknown key 'stepz' (line 3)" "$test_root/lint.err" || { cat "$test_root/lint.err" >&2; fail "ci lint did not name the error"; }
 grep -q '^> 3 ' "$test_root/lint.err" || fail "ci lint did not show the failing line"
 
+cat > "$test_root/schedules.yml" <<'YML'
+version: 1
+on:
+  schedule: ['15 3 1 JAN *', '0 0 31 2 *']
+jobs:
+  - name: build
+    timeout_minutes: 20
+    steps:
+      - run: [true]
+    artifacts:
+      paths: [out]
+      when: on_failure
+YML
+lint_output=$("$CKGIT" ci lint "$test_root/schedules.yml") || fail "ci lint refused schedules"
+case "$lint_output" in
+  *'schedule: 15 3 1 JAN * (next: 2'*'-01-01 03:15, 2'*'-01-01 03:15, 2'*'-01-01 03:15 UTC)'*'schedule: 0 0 31 2 * (next: never'*'build: 1 step, at most 20 min; artifact build (out; when the job failed)'*) ;;
+  *) echo "$lint_output" >&2; fail "ci lint did not show the next scheduled times and limits" ;;
+esac
+
 # Deleting the tag drops its release and every asset.
 printf '%s %s refs/tags/v1.0.0\n' "$tag_id" "$(printf '0%.0s' $(seq 1 40))" | \
   env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=demo \

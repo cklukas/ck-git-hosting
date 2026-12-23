@@ -140,7 +140,7 @@ exact same subset — one syntax, two schemas.
 | `on.branches` | list of strings | no | none | exact branch name or glob pattern using `*` (for example `release/*`); see [trigger matrix](#trigger-matrix) |
 | `on.tags` | list of strings | no | none | exact tag name, or a name ending in a single trailing `*` wildcard (for example `v*` or `*`) |
 | `on.workflow_dispatch` | boolean or `{}` | no | `true` when `on:` is absent, else `false` | `true`, `false`, or empty mapping `{}`; allows manual runs via `ckgit-admin ci trigger` |
-| `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch |
+| `on.schedule` | list of cron strings or `{cron}` mappings | no | empty | up to 16 standard 5-field UTC cron expressions (`min hour dom month dow`) evaluated against the default branch; see [Cron expressions](#cron-expressions) |
 | `env` (top level) | mapping | no | empty | keys: `[A-Za-z_][A-Za-z0-9_]*`; values: any scalar |
 | `sisters[]` | list of a bare name or a `{name, ref, depth, since, tags}` mapping | no | empty | `name`: a valid project name (same rule as a hosted project's own name); `ref` (optional): a branch, tag, or commit-like ref, not starting with `-`/`/`, no `..`; each name at most once; the project's own name only with a `ref`; `depth`/`since`/`tags` as for `checkout` below, for the history of the sister's commit |
 | `checkout.depth` | integer | no | `1` | `0` (full history) to `100000`; the number of commits the checkout carries, ending at the commit under build |
@@ -158,9 +158,10 @@ exact same subset — one syntax, two schemas.
 | `jobs[].matrix` | mapping of `AXIS: [values...]` | no | none | up to 8 valid env-name axes with non-empty scalar lists; expands the job into `name-<val1>-<val2>` variants with axis values merged into `env` (and suffixed artifact names), capped at 64 total jobs |
 | `jobs[].runs_on` | label or non-empty label list | required in version 2; forbidden in version 1 | — | runner must carry every label; no workflow-level default |
 | `jobs[].needs` | list of job names | no; version 2 only | empty | existing distinct jobs (naming a matrix job's base name expands to all of its variants); no self-dependency or cycles |
-| `jobs[].needs_artifacts` | list of job names | no; version 2 only | empty | subset of `needs` whose jobs declare `artifacts:`; extracted into `$CKGIT_NEEDS_DIR/<job>` and exported as `CKGIT_NEED_<JOB>` on the primary runner |
+| `jobs[].needs_artifacts` | list of job names | no; version 2 only | empty | subset of `needs` whose jobs declare `artifacts:`; extracted into `$CKGIT_NEEDS_DIR/<job>` and exported as `CKGIT_NEED_<JOB>` |
 | `jobs[].optional` | boolean | no; version 2 only | `false` | `true` or `false`; inherited by matrix variants; a required job may not `needs:` an optional one, `pages.job` may not be optional, and at least one job must stay required (see [Optional jobs](#optional-jobs-optional)) |
 | `jobs[].dependency_lock` | string | no; version 2 only | empty | safe relative path to a committed dependency lock file; requires approved `permit-v1` admission before execution |
+| `jobs[].timeout_minutes` | integer | no | none | 1–1440; all steps of the job together; can only shorten the server's limit (see [Time limits](#time-limits)) |
 | `jobs[].steps` | list of mappings | required, non-empty | — | — |
 | `jobs[].artifacts` | mapping | no | none | see below |
 | `steps[].name` | string | no | falls back to the job's name | no charset restriction, just a length cap |
@@ -168,10 +169,12 @@ exact same subset — one syntax, two schemas.
 | `steps[].run` (scalar form) | string | (same) | — | executed with the selected shell |
 | `steps[].script` | string, typically a `\|` block | (same) | — | executed with the selected shell |
 | `steps[].when` / `steps[].if` | string | no | `on_success` | `on_success` (`success`), `on_failure` (`failure`), or `always`; give at most one of `when` or `if` |
+| `steps[].timeout_minutes` | integer | no | none | 1–1440; this step alone; can only shorten the server's limit (see [Time limits](#time-limits)) |
 | `jobs[].shell` | string | no; version 2 only | runner default | Job default for script steps: `sh`, `pwsh`, or explicitly `powershell` |
 | `steps[].shell` | string | no; version 2 only | job shell, then runner default | Overrides the job shell; forbidden with an argv list |
 | `artifacts.name` | string | no | the owning job's name | valid CI name; **must not be `release`** — that name is reserved for the tag build's own release record |
 | `artifacts.paths` | list of strings | required, non-empty | — | each a safe relative path under the checkout |
+| `artifacts.when` | string | no | `on_success` | `on_success` (`success`), `on_failure` (`failure`), or `always`; see [Artifacts of a failed job](#artifacts-of-a-failed-job) |
 | `artifacts.retention_days` | integer | no | `0` (use the server default) | `0` is rejected if written explicitly; capped to the server's configured maximum; **ignored entirely on a tag/release build**, which is always durable regardless of this value |
 
 **Reserved names**, enforced at different times:
@@ -210,12 +213,29 @@ single trailing `*` wildcard (for example `v*` or bare `*`).
 - `on.workflow_dispatch` (`true` or `{}`) enables manual triggers via
   `ckgit-admin ci trigger NAME [--ref REF]` on the server, bypassing branch
   filters for the chosen ref.
-- `on.schedule` accepts up to 16 standard 5-field UTC cron expressions
-  (`minute hour day-of-month month day-of-week`, supporting `*`, `*/step`,
-  ranges `a-b`, `a-b/step`, and comma lists), either as bare strings or
-  `{ cron: "15 3 * * 1-5" }` mappings. `ck-ci-runnerd serve` evaluates matching
-  cron entries once per UTC minute against each CI-enabled project's default
-  branch (with `auto_cancel: false` and `client_id="schedule"`).
+- `on.schedule` accepts up to 16 [cron expressions](#cron-expressions), either
+  as bare strings or `{ cron: "15 3 * * 1-5" }` mappings. The server's runner
+  evaluates them once per UTC minute against each CI-enabled project's default
+  branch, also while it runs a job (with `auto_cancel: false` and
+  `client_id="schedule"`). Times missed while it was stopped lead to at most
+  one catch-up run; see [Scheduled runs](ci-runner.md#scheduled-runs).
+
+### Cron expressions
+
+An expression has five fields, `minute hour day-of-month month day-of-week`, all
+in UTC. It means what it means to `cron`:
+
+- A field is `*`, a value, a range `a-b`, or a comma-separated list of these.
+  Each may have a step: `*/15`, `10-40/10`, or `5/20` (from 5 to the end of the
+  field).
+- Months may be written `JAN` to `DEC` and weekdays `SUN` to `SAT`, in any case.
+  Both `0` and `7` are Sunday, and `FRI-SUN` is Friday to Sunday.
+- **When both the day of the month and the day of the week are restricted, a day
+  that matches either is enough**: `0 3 1 * MON` runs on the first of the month
+  *and* on every Monday. A field that starts with `*` is not a restriction.
+
+`ckgit ci lint` shows the next times of each expression, and warns about one that
+never comes (`0 0 31 2 *`).
 
 Branch **deletions** queue no CI job at all — no run record of any kind.
 Tag **deletions** also queue no job, but do delete that tag's release record
@@ -281,9 +301,10 @@ Version 2 creates one parent run and a separate child run for each job. Jobs
 without dependencies can run concurrently on different machines. Each gets its
 own checkout of the same pushed commit. `needs: [build]` waits for that job to
 succeed without transferring its working directory; add `needs_artifacts:
-[build]` (a subset of `needs:`) on jobs running on the primary host to extract
-that job's published artifact tarball into `$CKGIT_NEEDS_DIR/build` and export
-`$CKGIT_NEED_BUILD`. Dependency cycles and unknown names are rejected. Jobs can
+[build]` (a subset of `needs:`) to extract that job's published artifact
+tarball into `$CKGIT_NEEDS_DIR/build` and export `$CKGIT_NEED_BUILD`; a remote
+runner fetches it from the server first (see
+[Remote runners](ci-remote-runners.md)). Dependency cycles and unknown names are rejected. Jobs can
 also define `matrix:` axes (expanding into `name-<val1>-<val2>` variants with
 axis values in `env`), steps can set `when:`/`if:` (`on_success`, `on_failure`,
 or `always`), and jobs needing operator-reviewed toolchains can declare
@@ -328,6 +349,33 @@ For Pages in version 2, select exactly one producer with
 `pages: { job: linux, path: public }`. A successful tag workflow combines its
 jobs' release outputs; it does not publish a successful release while another
 required job remains pending or has failed.
+
+### Time limits
+
+The server limits each step to `ci_timeout_seconds` (30 minutes unless it is
+configured otherwise). A workflow can set shorter limits, so a hanging test does
+not occupy a runner until then:
+
+```yaml
+jobs:
+  - name: test
+    timeout_minutes: 20
+    steps:
+      - run: [make, all]
+      - run: [make, check]
+        timeout_minutes: 5
+```
+
+`timeout_minutes` on a step limits that step. On a job it limits all its steps
+together, counted from the start of the first one; the checkout before and the
+packing of artifacts afterwards are not included. Whichever limit is reached
+first ends the step and the run with the status `timeout`, and the run's details
+name it: `step 'check' exceeded its timeout_minutes: 5`. A value above the
+server's limit has no effect.
+
+Steps with `when: on_failure` or `when: always` still run after a step exceeded
+its limit, within what is left of the job's. When the job's own limit is used up,
+no further step of it starts.
 
 ### Optional jobs: `optional`
 
@@ -420,15 +468,16 @@ sisters:
 
 ## Artifacts, releases, and Pages
 
-**Packing.** An `artifacts:` block is packed only after **every** step in
-its job has succeeded — a job with any failed step never has its artifact
-packed, not even partially. Packing runs `tar` over the declared `paths`,
+**Packing.** An `artifacts:` block is packed after **every** step in its job
+has succeeded; unless it says otherwise with
+[`when:`](#artifacts-of-a-failed-job), a job with any failed step never has its
+artifact packed, not even partially. Packing runs `tar` over the declared `paths`,
 relative to the checkout, outside the sandbox (it is the runner's own
 scratch tree being packed, not untrusted step execution), capped at the
 server's configured artifact-bundle byte limit. A bundle over the cap, or a
 `tar` failure (for example a declared path that does not exist), is
 recorded as a failed artifact and nothing is stored — the run itself is
-unaffected by an artifact failure, since it already succeeded.
+unaffected by an artifact failure, since its steps already decided it.
 
 **Branch build vs. tag/release build** — the same `artifacts:` block
 behaves differently depending on what triggered the run:
@@ -438,7 +487,7 @@ behaves differently depending on what triggered the run:
 | Where it lands | the run's own artifact store, alongside its logs | the project's durable release store, under the pushed tag |
 | Expiry | `retention_days` (the workflow's value, or the server default; always capped to the server's maximum) | never — a release asset has no expiry at all |
 | Removed by | the periodic retention sweep (age, per-project or global byte budget, or run-count pruning) | only an explicit tag deletion, or removing the project |
-| A failed run | nothing is packed | publishes nothing. A release the same tag already has stays as it is, so a failed or cancelled repetition never takes a good release away. Only when the tag was moved to another commit is the release of the old commit removed: it is no longer what the tag names |
+| A failed run | nothing is packed, except with [`when:`](#artifacts-of-a-failed-job) | publishes nothing. A release the same tag already has stays as it is, so a failed or cancelled repetition never takes a good release away. Only when the tag was moved to another commit is the release of the old commit removed: it is no longer what the tag names |
 
 A tag build additionally writes a release record (the tag, its commit, when
 it was created, and the annotated tag's message as release notes — empty
@@ -452,7 +501,28 @@ A release is published in one step, with all of its assets, and only while the
 tag still names the commit the run built. A run that was overtaken by a moved
 or deleted tag succeeds without a release and says so in its detail.
 
-**Pages.** A `pages: { path: ... }` block publishes only when **all** of
+### Artifacts of a failed job
+
+`when:` in an `artifacts:` block says for which outcome of the job it is packed:
+`on_success` (the default), `on_failure`, or `always`. This keeps the logs or
+core files of a failing test:
+
+```yaml
+    artifacts:
+      name: test-logs
+      paths: [build/test-logs]
+      when: on_failure
+```
+
+A job that timed out counts as failed; of a cancelled one nothing is packed. The
+artifact is an ordinary one of that run, with `retention_days`, also in a tag
+build: what a failed job leaves is never a release asset or a Pages site. The
+declared paths must exist, so create the directory in the first step. A job that
+other jobs name in `needs_artifacts:` cannot use `on_failure`.
+
+### Pages
+
+A `pages: { path: ... }` block publishes only when **all** of
 these hold for a given run: every job's every step succeeded; the build was
 **not** a tag/release build (a tag never publishes Pages, regardless of
 which branch it points at); the server has Pages storage configured at all;
@@ -502,6 +572,7 @@ the runner acts on the parsed workflow.
 | Caches | 8 | `cache:` |
 | `env:` names per cache | 8 | `cache[].env:` |
 | `retention_days` | 3650 (10 years) | `artifacts.retention_days`, as an upper cap |
+| `timeout_minutes` | 1440 (a day) | `jobs[].timeout_minutes`, `steps[].timeout_minutes` |
 | Flow/block nesting | 16 levels | any nested mapping or sequence |
 
 Two further, server-configured bounds are not part of the workflow schema
@@ -522,5 +593,7 @@ entries.
 | Run is `error` before any step | The workflow is malformed, or over one of the bounds in [Bounds table](#bounds-table); the run's own detail names the reason (`ckgit ci show RUN`). `ckgit ci lint` finds the same parse errors before a push. |
 | A step cannot reach the network | Expected: the sandbox denies the network beyond loopback by default. Set `ci_allow_network=true` and restart the runner if a build genuinely needs it — see the networking note in [Filesystem](../reference/ci-runtime.md#filesystem) for exactly what that changes. |
 | A `sisters:`/`cache:` entry with extra fields is rejected as an unsupported key | The single-line `- { name: ..., ref: ... }` form does not parse — see the syntax note in [Syntax](#syntax); use the two-line block form instead. |
-| Log warns about missing isolation, or that filesystem masking could not be confirmed | Unprivileged user namespaces are disabled or unavailable on this host — see degraded mode in [Filesystem](../reference/ci-runtime.md#filesystem). A step still ran, but without network or filesystem isolation from the rest of the server. |
+| A run is `error`: "the step sandbox is unavailable on this runner" | The host refuses a part of the [sandbox](ci-runner.md#the-sandbox-and-its-requirements), which the message names; most often unprivileged user namespaces are disabled. With `ci_allow_degraded=true` steps run there without network or filesystem isolation from the rest of the server, and the runner's log warns of it. |
+| A log ends with "it left 1 background process running, which was ended" | A step ends with its main process; see [What ends with a step](ci-runner.md#what-ends-with-a-step). Start a server in the step that uses it. |
+| `timeout_minutes` or `artifacts.when` is rejected as an unsupported key | The server or the runner that took the job is older than the key; upgrade both. |
 | `ckgit-admin ci ...` errors about state, or reports that the metadata state directory is not private and daemon-owned | Pass `--config /etc/ck-git-hosting/server.ini` (or `--state-root`) so it can find the state root, and run it as the `ckgit` service account that owns that directory: `sudo -u ckgit ckgit-admin ci ...`. Plain `sudo` runs it as root, which the private-state check refuses. |

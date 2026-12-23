@@ -121,10 +121,10 @@ int serve(const fs::path& config_path, bool once, bool check_only, const std::fu
     ckgit::CiRunnerCommand claim;
     claim.op = ckgit::CiRunnerOp::kClaim;
     claim.isolation = hcs ? "hyperv-hcs" : "lpac";
-    // Bound shutdown latency while idle, without requiring a second thread to
-    // terminate a request while it owns the shared transport.
-    claim.wait_seconds = once ? 0 : std::min(config.claim_wait_seconds, 5u);
-    const auto answer = negotiated ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 30), [] { return !stop_requested.load(); })
+    // Every request is a connection of its own here, so an idle runner waits as
+    // long as it may in one. A stop ends the wait at once.
+    claim.wait_seconds = once ? 0 : config.claim_wait_seconds;
+    const auto answer = negotiated ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60), [] { return !stop_requested.load(); })
                                    : ckgit::CiRemoteTransport::Result{};
     if (answer.output == "error runner isolation does not match its registered labels\n")
       throw std::runtime_error("configured Windows isolation conflicts with server runner labels; correct the registration");

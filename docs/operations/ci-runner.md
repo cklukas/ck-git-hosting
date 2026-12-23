@@ -19,10 +19,13 @@ Run records and logs live under the private state root
 
 The runner unit runs as `ckgit`, the same account as the daemon, so it can read
 the job spool the receive hook writes. Unlike the daemon it is allowed to create
-the unprivileged user, mount, network, and PID namespaces that confine each build
-step; that is why its unit carries `RestrictNamespaces=user mnt net pid` and, unlike
-the daemon, sets no system-call allow-list (a build runs arbitrary tools whose
-syscall surface is open-ended).
+the unprivileged user, mount, network, IPC, and PID namespaces that confine each
+build step; that is why its unit carries `RestrictNamespaces=user mnt net pid ipc`
+and, unlike the daemon, sets no system-call allow-list (a build runs arbitrary
+tools whose syscall surface is open-ended). Under this unit steps run without a
+PID namespace of their own, because its hardened `/proc` keeps one from getting a
+`/proc` that matches it; [what ends with a step](#what-ends-with-a-step) does not
+depend on it.
 
 ## Configure the runner
 
@@ -49,7 +52,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # ci_artifact_max_bytes=268435456    # per-artifact bundle cap (>=1024); larger is dropped
 # ci_artifact_max_project_bytes=2147483648   # per-project budget; 0 disables (evict oldest)
 # ci_artifact_max_total_bytes=10737418240     # global budget; 0 disables (evict oldest)
-# ci_artifact_keep_latest=true       # keep each project's newest run's artifacts
+# ci_artifact_keep_latest=true       # keep the artifacts of each project's newest successful run
 # ci_runs_keep=200                   # keep this many run directories per project (0 = all); alias: ci_retain_runs
 # ci_cleanup_interval_seconds=3600   # how often the sweep runs (60..86400)
 # --- pages hosting (served by ck-pagesd, a separate origin; see the Pages hosting guide) ---
@@ -79,9 +82,30 @@ sudo ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
 polls the spool but is woken by a change notification on it (inotify), with a
 slow `ci_rescan_seconds` rescan behind it; only where notifications are
 unavailable does it fall back to rescanning every `ci_poll_seconds` (default 5).
-In daemon mode (`serve` without `--once`), the idle wait is also capped at the
-next UTC minute boundary so `on.schedule` cron expressions on CI-enabled
-projects are evaluated every minute without missing scheduled triggers.
+
+### Scheduled runs
+
+In daemon mode (`serve` without `--once`) the runner evaluates `on.schedule` of
+every CI-enabled project's default branch once a minute, in UTC, also while it is
+running a job. The last evaluated minute is kept in
+`<state_root>/ci/schedule.ini`, together with the runs that are being queued, so
+a scheduled time leads to one run, whenever the runner is stopped or restarted:
+
+- **After a pause of up to 24 hours** (the runner or the machine was off, or the
+  clock was set forward), a project with at least one scheduled time in the pause
+  gets one catch-up run, not one per missed time.
+- **After a longer pause** nothing is made up for; schedules go on with their
+  next time. The first start on a new state root, and a damaged `schedule.ini`,
+  also only set the starting point.
+- **When the clock is set back**, nothing runs until it has passed the last
+  evaluated minute again, so no time is run twice. A clock that stays more than
+  24 hours behind for 15 minutes is taken as the right one, and the schedules go
+  on from there.
+- **A project that cannot be read or queued** at its time is tried again every
+  minute, for as long as a missed run is made up for; the log names it once.
+
+If several schedules of one project fall into the same minute or pause, they
+share one run.
 
 ### Leases, dependency admission, and requeueing
 
@@ -173,49 +197,84 @@ combined output would otherwise be truncated; this server runs with
 Each step runs with a wall-clock timeout, an output-size cap, a scrubbed
 environment, and no core dumps or single file over 4 GiB (`RLIMIT_CORE` and
 `RLIMIT_FSIZE`; the timeout and output cap are the operative bounds on CPU and
-memory use, not a `setrlimit` on either). On Linux it is additionally placed in
-its own user and mount namespace, and, unless `ci_allow_network=true`, its own
-network namespace too: it has no network beyond loopback, and cannot see the
-host's mount table. `ci_allow_network=true` skips the network namespace
-entirely rather than granting the step an isolated one of its own, so a step
-run that way sees the host's real interfaces and the LAN, not a sandboxed copy.
+memory use, not a `setrlimit` on either). On Linux it additionally runs in user,
+mount, and IPC namespaces of its own and, unless `ci_allow_network=true`, in a
+network namespace of its own: it has no network beyond loopback.
+`ci_allow_network=true` skips the network namespace entirely rather than granting
+the step an isolated one of its own, so a step run that way sees the host's real
+interfaces and the LAN, not a sandboxed copy.
 
-On Linux the mount namespace also **masks the service tree**: the private
-state root, the CI build root (other runs' scratch), the cache root (other
-projects' caches), Pages, and the bare-repository root are each covered with
-an empty, private `tmpfs`, so a step can see and write only its own checkout
-and its own declared caches — not the CI spool or run records, not another
-project's release or cache, not the repositories directly (a `sisters` entry
-is the sanctioned, read-only way to reach another hosted project's source).
+The mount namespace gives a step its own checkout and declared caches, and
+private, initially empty `/tmp`, `/var/tmp`, `/run`, and `/dev/shm`. `/tmp` and
+`/var/tmp` lie beside the run's scratch checkout under `ci_build_root`, so a large
+build fills that disk rather than memory; every step of a run sees the same ones,
+and they are removed with the run. It also **masks the service tree**: the
+private state root, the CI build root (other runs' scratch), the cache root
+(other projects' caches), Pages, and the bare-repository root are each covered
+with an empty, read-only `tmpfs`, and so is the directory of the daemon's control
+socket, which should therefore hold nothing a build needs. A step can see and write only what is its own — not the CI spool or run
+records, not another project's release or cache, not the repositories directly (a
+`sisters` entry is the sanctioned, read-only way to reach another hosted
+project's source). The rest of the host's file system stays visible as far as the
+runner's account may read it, so toolchains work wherever they are installed.
+
+The runner arranges these mounts in one pair of user and mount namespaces and
+runs the step in a second pair below it. The kernel locks mounts that a mount
+namespace inherits from one that belongs to another user namespace: although a
+step appears as root and may mount what it likes on top, it cannot unmount, move,
+or remount a cover, nor see beneath it. The step is also given no open file, no
+terminal, and no way into the namespaces of the runner or of other processes. On
+Linux 6.12 and later it can neither signal processes outside the sandbox nor
+connect to their abstract Unix sockets. On an older kernel without a PID
+namespace, signals to other processes *of the runner's own account* remain
+possible, as do abstract sockets for a step with network access.
 
 A step may build sandboxes of its own inside this one, for example with
-bubblewrap to confine code it compiles and runs: the unit allows the mount API
-such tools need (it does not set `RestrictSUIDSGID`, whose seccomp filter would
-refuse it; `NoNewPrivileges` already makes set-user-ID files harmless). Such a
-nested sandbox cannot create a network namespace of its own, because the unit
-admits only `AF_UNIX`, `AF_INET` and `AF_INET6` sockets and bringing up its
-loopback needs netlink; the step's own network namespace isolates it instead.
+bubblewrap to confine code it compiles and runs, with or without a network
+namespace (`bwrap --unshare-net`): the unit allows the mount API and the netlink
+socket such tools need (it does not set `RestrictSUIDSGID`, whose seccomp filter
+would refuse the former; `NoNewPrivileges` already makes set-user-ID files
+harmless). Where steps have no PID namespace, a nested sandbox cannot mount a new
+`/proc` either; bind the existing one (`--ro-bind /proc /proc`).
 
-The network and mount isolation, and the masking above, need **unprivileged
-user namespaces** enabled on the host. On Debian they are on by default;
-confirm with:
+### What ends with a step
+
+A step ends when its main process ends, and its result is that process's exit
+code. If the step left background processes that still hold its output, the
+runner goes on recording for up to 2 seconds; then, or at once if none of them
+does, it ends every process the step started. This includes processes that moved
+to a session of their own or lost their parent. The log and the run's details
+note how many there were. Nothing a step starts is therefore available to the
+next step: start a server in the step that uses it. On Linux a supervisor
+process keeps hold of them; on macOS, where runs are not sandboxed unless the
+[native service](runner-macos-native.md) is used, the runner follows the
+processes by their ancestry. [Windows runners](runner-windows.md) use job
+objects, which end the remaining processes at once.
+
+### Requirements
+
+The sandbox needs **unprivileged user namespaces** enabled on the host. On Debian
+they are on by default; confirm with:
 
 ```text
 sysctl kernel.unprivileged_userns_clone   # 1 means enabled (if the key exists)
 cat /proc/sys/user/max_user_namespaces    # a non-zero value
 ```
 
-If they are disabled, the runner still enforces the timeout, output cap, and
-rlimits, and the working directory is still the scratch checkout, but there is
-no network or mount isolation at all: a step then sees the whole host
-filesystem exactly as the runner account does, and `ck-ci-runnerd` logs a
-warning to that effect. When namespaces are available but the mount masking
-itself could not be established (a restrictive LSM, say), a separate warning
-names that specifically, since the namespace warning above does not fire in
-that case. Enable user namespaces, or do not enable CI for untrusted work, if
-that isolation matters to you. For native isolation on non-Linux remote
-runners, use the platform-specific sandboxes: [Windows LPAC / Hyper-V HCS](runner-windows.md),
-[macOS native Seatbelt](runner-macos-native.md), or [macOS Virtualization.framework VMs](runner-macos-development.md).
+The runner builds the complete sandbox once before each run, and checks that its
+covers hold. It is applied as a whole or not at all: if any part cannot be
+established (user namespaces are disabled, or a security module refuses the
+mounts), `ck-ci-runnerd` names the part and refuses to start, and a run on a
+runner already started ends as an error. `ci_allow_degraded=true` accepts such a
+host. The runner then still enforces the timeout, output cap, and rlimits, and
+the working directory is still the scratch checkout, but there is no network or
+mount isolation at all: a step sees the whole host file system exactly as the
+runner account does, and shares its `/tmp`. Enable user namespaces, or do not
+enable CI for untrusted work, if that isolation matters to you. For native
+isolation on non-Linux remote runners, use the platform-specific sandboxes:
+[Windows LPAC / Hyper-V HCS](runner-windows.md),
+[macOS native Seatbelt](runner-macos-native.md), or
+[macOS Virtualization.framework VMs](runner-macos-development.md).
 
 ## Operate the service
 

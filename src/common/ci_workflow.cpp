@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
-#include <ctime>
+#include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -187,10 +189,32 @@ CiEnv interpretEnv(const Node& node) {
 // (validation.hpp); the workflow's own path bound is the same number.
 static_assert(kMaximumCiPathBytes == kMaximumSafeRelativePathBytes);
 
+CiStepCondition interpretCondition(const Node& node, const char* what) {
+  const std::string& value = requireKind(node, Node::Kind::Scalar, "a condition to be a scalar").scalar;
+  if (value == "on_success" || value == "success") return CiStepCondition::OnSuccess;
+  if (value == "on_failure" || value == "failure") return CiStepCondition::OnFailure;
+  if (value == "always") return CiStepCondition::Always;
+  malformed(std::string(what) + " condition must be on_success, on_failure, or always", node.line);
+}
+
+// `timeout_minutes` of a job or step; 0 when it is not given.
+unsigned interpretTimeout(const Node& mapping) {
+  const Node* timeout = findEntry(mapping, "timeout_minutes");
+  if (timeout == nullptr) return 0;
+  const std::string& text = requireKind(*timeout, Node::Kind::Scalar, "timeout_minutes to be a number").scalar;
+  unsigned value = 0;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size() || value == 0 || value > kMaximumCiTimeoutMinutes) {
+    malformed("timeout_minutes must be 1 to " + std::to_string(kMaximumCiTimeoutMinutes), timeout->line);
+  }
+  return value;
+}
+
 CiArtifact interpretArtifact(const Node& node, const std::string& job_name) {
   requireKind(node, Node::Kind::Mapping, "artifacts to be a mapping");
-  rejectUnknownKeys(node, {"paths", "name", "retention_days"});
+  rejectUnknownKeys(node, {"paths", "name", "retention_days", "when"});
   CiArtifact artifact;
+  if (const Node* when = findEntry(node, "when")) artifact.condition = interpretCondition(*when, "artifact");
   artifact.name = job_name;
   if (const Node* name = findEntry(node, "name")) {
     artifact.name = requireKind(*name, Node::Kind::Scalar, "an artifact name to be a scalar").scalar;
@@ -270,20 +294,17 @@ CiStepCondition interpretStepCondition(const Node& node) {
   }
   const Node* cond = when_node ? when_node : if_node;
   if (cond == nullptr) return CiStepCondition::OnSuccess;
-  const std::string& val = requireKind(*cond, Node::Kind::Scalar, "step condition to be a scalar").scalar;
-  if (val == "on_success" || val == "success") return CiStepCondition::OnSuccess;
-  if (val == "on_failure" || val == "failure") return CiStepCondition::OnFailure;
-  if (val == "always") return CiStepCondition::Always;
-  malformed("step condition must be on_success, on_failure, or always", cond->line);
+  return interpretCondition(*cond, "step");
 }
 
 CiStep interpretStep(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "a step to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "run", "script", "when", "if"});
-  else rejectUnknownKeys(node, {"name", "run", "script", "shell", "when", "if"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "run", "script", "when", "if", "timeout_minutes"});
+  else rejectUnknownKeys(node, {"name", "run", "script", "shell", "when", "if", "timeout_minutes"});
   CiStep step;
   step.shell = interpretShell(findEntry(node, "shell"));
   step.condition = interpretStepCondition(node);
+  step.timeout_minutes = interpretTimeout(node);
   if (const Node* name = findEntry(node, "name")) {
     step.name = requireKind(*name, Node::Kind::Scalar, "a step name to be a scalar").scalar;
     if (step.name.empty() || step.name.size() > kMaximumCiNameBytes) {
@@ -336,9 +357,10 @@ std::string sanitizeMatrixToken(std::string_view token) {
 
 std::vector<CiJob> interpretJob(const Node& node, int version) {
   requireKind(node, Node::Kind::Mapping, "each job to be a mapping");
-  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix"});
-  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix", "dependency_lock", "optional"});
+  if (version == 1) rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "matrix", "timeout_minutes"});
+  else rejectUnknownKeys(node, {"name", "env", "steps", "artifacts", "runs_on", "needs", "needs_artifacts", "shell", "matrix", "dependency_lock", "optional", "timeout_minutes"});
   CiJob job;
+  job.timeout_minutes = interpretTimeout(node);
   if (const Node* optional = findEntry(node, "optional")) {
     job.optional = interpretBoolean(*optional, "optional must be a boolean");
   }
@@ -659,11 +681,13 @@ CiWorkflow interpret(const Node& root) {
       malformed("pages names an unknown producing job", jobs->line);
     std::set<std::string> artifacts;
     std::set<std::string> jobs_with_artifacts;
+    std::set<std::string> jobs_with_failure_artifacts;
     for (const auto& job : workflow.jobs) {
       if (job.artifact) {
         if (!artifacts.insert(job.artifact->name).second)
           malformed("distributed jobs must use unique artifact names", jobs->line);
         jobs_with_artifacts.insert(job.name);
+        if (job.artifact->condition == CiStepCondition::OnFailure) jobs_with_failure_artifacts.insert(job.name);
       }
     }
     for (const auto& job : workflow.jobs) {
@@ -673,6 +697,12 @@ CiWorkflow interpret(const Node& root) {
         }
         if (!jobs_with_artifacts.count(need_art)) {
           malformed("needs_artifacts '" + need_art + "' in job '" + job.name + "' does not publish an artifact", jobs->line);
+        }
+        // A job starts only after the jobs it needs succeeded.
+        if (jobs_with_failure_artifacts.count(need_art)) {
+          malformed("needs_artifacts '" + need_art + "' in job '" + job.name +
+                        "' publishes its artifact only with when: on_failure",
+                    jobs->line);
         }
       }
     }
@@ -760,57 +790,70 @@ bool ciPatternMatches(std::string_view value, std::string_view pattern) {
 
 namespace {
 
-bool parseCronField(std::string_view field, int min_val, int max_val, bool wrap_sunday, int test_value, bool* matched) {
-  if (field.empty()) return false;
-  bool any_match = false;
-  std::size_t pos = 0;
-  while (pos <= field.size()) {
-    const std::size_t comma = field.find(',', pos);
-    const std::string_view part =
-        field.substr(pos, comma == std::string_view::npos ? field.size() - pos : comma - pos);
-    if (part.empty()) return false;
+constexpr std::uint64_t kMinuteSeconds = 60;
+constexpr std::uint64_t kDaySeconds = 24 * 60 * 60;
+// Every combination of a date and a day of the week that exists at all comes
+// round within 40 years (29 February on one day of the week, across a century
+// without a leap year).
+constexpr std::uint64_t kCronHorizonDays = 41 * 366;
+
+using CronNames = std::initializer_list<std::string_view>;
+constexpr CronNames kCronMonths{"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+constexpr CronNames kCronWeekdays{"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+
+// One value of a cron field: a number, or a name where `names` lists them (the
+// first one standing for `first`).
+std::optional<int> parseCronValue(std::string_view text, CronNames names, int first) {
+  int value = 0;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (!text.empty() && text.front() != '-' && error == std::errc{} && end == text.data() + text.size()) return value;
+  int index = first;
+  for (const std::string_view name : names) {
+    if (text.size() == name.size() &&
+        std::equal(text.begin(), text.end(), name.begin(),
+                   [](char a, char b) { return a == b || (a >= 'a' && a <= 'z' && a - 'a' + 'A' == b); })) {
+      return index;
+    }
+    ++index;
+  }
+  return std::nullopt;
+}
+
+// Parses one field into the set of its values (bit n for the value n).
+bool parseCronField(std::string_view field, int minimum, int maximum, CronNames names, std::uint64_t& values) {
+  values = 0;
+  for (std::size_t position = 0;;) {
+    const std::size_t comma = field.find(',', position);
+    const std::string_view part = field.substr(position, comma == std::string_view::npos ? comma : comma - position);
     const std::size_t slash = part.find('/');
-    const std::string_view range_part = slash == std::string_view::npos ? part : part.substr(0, slash);
+    const std::string_view range = part.substr(0, slash);
     int step = 1;
     if (slash != std::string_view::npos) {
-      const std::string_view step_sv = part.substr(slash + 1);
-      if (step_sv.empty() || part.find('/', slash + 1) != std::string_view::npos) return false;
-      const auto [end, ec] = std::from_chars(step_sv.data(), step_sv.data() + step_sv.size(), step);
-      if (ec != std::errc{} || end != step_sv.data() + step_sv.size() || step <= 0 || step > max_val - min_val + 1) {
-        return false;
-      }
+      const auto value = parseCronValue(part.substr(slash + 1), {}, 0);
+      if (!value || *value < 1 || *value > maximum - minimum + 1) return false;
+      step = *value;
     }
-    int lo = min_val, hi = max_val;
-    if (range_part != "*") {
-      const std::size_t dash = range_part.find('-');
-      const auto parseNum = [](std::string_view s, int& out) {
-        if (s.empty()) return false;
-        const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
-        return ec == std::errc{} && end == s.data() + s.size();
-      };
-      if (dash == std::string_view::npos) {
-        if (!parseNum(range_part, lo)) return false;
-        hi = slash != std::string_view::npos ? max_val : lo;
-      } else {
-        if (range_part.find('-', dash + 1) != std::string_view::npos) return false;
-        if (!parseNum(range_part.substr(0, dash), lo) || !parseNum(range_part.substr(dash + 1), hi)) return false;
+    int low = minimum, high = maximum;
+    if (range != "*") {
+      const std::size_t dash = range.find('-');
+      const auto from = parseCronValue(range.substr(0, dash), names, minimum);
+      if (!from) return false;
+      low = *from;
+      if (dash != std::string_view::npos) {
+        const auto to = parseCronValue(range.substr(dash + 1), names, minimum);
+        if (!to) return false;
+        // By name, Sunday may also end a week: FRI-SUN is 5-7.
+        const bool ends_on_sunday = *to == 0 && maximum == 7 && low > 0 && (range.back() < '0' || range.back() > '9');
+        high = ends_on_sunday ? 7 : *to;
+      } else if (slash == std::string_view::npos) {
+        high = low;
       }
-      if (lo < min_val || hi > max_val || lo > hi) return false;
+      if (low < minimum || high > maximum || low > high) return false;
     }
-    if (matched) {
-      for (int v = lo; v <= hi; v += step) {
-        const int normalized = (wrap_sunday && v == 7) ? 0 : v;
-        if (normalized == test_value) {
-          any_match = true;
-          break;
-        }
-      }
-    }
-    if (comma == std::string_view::npos) break;
-    pos = comma + 1;
+    for (int value = low; value <= high; value += step) values |= std::uint64_t{1} << value;
+    if (comma == std::string_view::npos) return true;
+    position = comma + 1;
   }
-  if (matched) *matched = any_match;
-  return true;
 }
 
 bool splitCronFields(std::string_view expr, std::vector<std::string_view>& out) {
@@ -827,37 +870,115 @@ bool splitCronFields(std::string_view expr, std::vector<std::string_view>& out) 
   return out.size() == 5;
 }
 
+bool hasBit(std::uint64_t bits, unsigned value) { return ((bits >> value) & 1U) != 0; }
+
 }  // namespace
 
-bool isValidCiCron(std::string_view expr) {
+std::optional<CiCron> CiCron::parse(std::string_view expression) {
   std::vector<std::string_view> fields;
-  if (!splitCronFields(expr, fields)) return false;
-  return parseCronField(fields[0], 0, 59, false, 0, nullptr) &&
-         parseCronField(fields[1], 0, 23, false, 0, nullptr) &&
-         parseCronField(fields[2], 1, 31, false, 0, nullptr) &&
-         parseCronField(fields[3], 1, 12, false, 0, nullptr) &&
-         parseCronField(fields[4], 0, 7, true, 0, nullptr);
+  CiCron cron;
+  if (!splitCronFields(expression, fields) || !parseCronField(fields[0], 0, 59, {}, cron.minutes_) ||
+      !parseCronField(fields[1], 0, 23, {}, cron.hours_) || !parseCronField(fields[2], 1, 31, {}, cron.days_) ||
+      !parseCronField(fields[3], 1, 12, kCronMonths, cron.months_) ||
+      !parseCronField(fields[4], 0, 7, kCronWeekdays, cron.weekdays_)) {
+    return std::nullopt;
+  }
+  if (hasBit(cron.weekdays_, 7)) cron.weekdays_ |= 1;
+  cron.any_day_ = fields[2].front() == '*';
+  cron.any_weekday_ = fields[4].front() == '*';
+  return cron;
 }
 
-bool ciCronMatches(std::string_view expr, std::uint64_t epoch_seconds) {
-  std::vector<std::string_view> fields;
-  if (!splitCronFields(expr, fields)) return false;
-  const std::time_t ts = static_cast<std::time_t>(epoch_seconds);
-  std::tm utc{};
-#ifdef _WIN32
-  if (gmtime_s(&utc, &ts) != 0) return false;
-#else
-  if (gmtime_r(&ts, &utc) == nullptr) return false;
-#endif
-  bool m0 = false, m1 = false, m2 = false, m3 = false, m4 = false;
-  if (!parseCronField(fields[0], 0, 59, false, utc.tm_min, &m0) ||
-      !parseCronField(fields[1], 0, 23, false, utc.tm_hour, &m1) ||
-      !parseCronField(fields[2], 1, 31, false, utc.tm_mday, &m2) ||
-      !parseCronField(fields[3], 1, 12, false, utc.tm_mon + 1, &m3) ||
-      !parseCronField(fields[4], 0, 7, true, utc.tm_wday, &m4)) {
-    return false;
+bool CiCron::matchesDay(std::uint64_t day) const {
+  const std::chrono::sys_days date{std::chrono::days{static_cast<std::int64_t>(day)}};
+  const std::chrono::year_month_day civil{date};
+  if (!hasBit(months_, static_cast<unsigned>(civil.month()))) return false;
+  const bool day_matches = hasBit(days_, static_cast<unsigned>(civil.day()));
+  const bool weekday_matches = hasBit(weekdays_, std::chrono::weekday{date}.c_encoding());
+  return any_day_ || any_weekday_ ? day_matches && weekday_matches : day_matches || weekday_matches;
+}
+
+bool CiCron::matches(std::uint64_t epoch_seconds) const {
+  const auto minute = static_cast<unsigned>(epoch_seconds % kDaySeconds / kMinuteSeconds);
+  return hasBit(minutes_, minute % 60) && hasBit(hours_, minute / 60) && matchesDay(epoch_seconds / kDaySeconds);
+}
+
+std::vector<std::uint64_t> CiCron::next(std::uint64_t epoch_seconds, std::size_t count) const {
+  std::vector<std::uint64_t> times;
+  const std::uint64_t first = epoch_seconds / kMinuteSeconds + 1;  // the next whole minute
+  const std::uint64_t first_day = first / (24 * 60);
+  for (std::uint64_t day = first_day; day <= first_day + kCronHorizonDays && times.size() < count; ++day) {
+    if (!matchesDay(day)) continue;
+    for (unsigned minute = 0; minute < 24 * 60 && times.size() < count; ++minute) {
+      const std::uint64_t absolute = day * 24 * 60 + minute;
+      if (absolute >= first && hasBit(hours_, minute / 60) && hasBit(minutes_, minute % 60)) {
+        times.push_back(absolute * kMinuteSeconds);
+      }
+    }
   }
-  return m0 && m1 && m2 && m3 && m4;
+  return times;
+}
+
+std::optional<std::uint64_t> CiCron::latest(std::uint64_t after_epoch_seconds, std::uint64_t until_epoch_seconds) const {
+  for (std::uint64_t minute = until_epoch_seconds / kMinuteSeconds; minute > after_epoch_seconds / kMinuteSeconds; --minute) {
+    if (matches(minute * kMinuteSeconds)) return minute * kMinuteSeconds;
+  }
+  return std::nullopt;
+}
+
+bool isValidCiCron(std::string_view expr) { return CiCron::parse(expr).has_value(); }
+
+bool ciCronMatches(std::string_view expr, std::uint64_t epoch_seconds) {
+  const auto cron = CiCron::parse(expr);
+  return cron && cron->matches(epoch_seconds);
+}
+
+void CiStepOrder::advance() {
+  step_ = nullptr;
+  while (!failed_ || outcomes_.size() == job_index_) {
+    if (job_index_ == workflow_.jobs.size()) return;
+    const auto& steps = workflow_.jobs[job_index_].steps;
+    for (; step_index_ < steps.size(); ++step_index_) {
+      if (!ciConditionHolds(steps[step_index_].condition, failed_)) continue;
+      step_ = &steps[step_index_];
+      return;
+    }
+    outcomes_.push_back(failed_);
+    ++job_index_;
+    step_index_ = 0;
+  }
+}
+
+void CiStepOrder::ended(bool failed) {
+  if (step_ == nullptr) return;
+  failed_ = failed_ || failed;
+  ++step_index_;
+  advance();
+}
+
+std::optional<bool> CiStepOrder::outcome(std::size_t job) const {
+  if (job >= outcomes_.size()) return std::nullopt;
+  return outcomes_[job];
+}
+
+unsigned CiJobClock::limitFor(const CiStep& step, Clock::time_point now) {
+  if (!started_) started_ = now;
+  unsigned limit = runner_limit_;
+  description_ = "its " + std::to_string(limit) + "s budget";
+  if (step.timeout_minutes != 0 && step.timeout_minutes * 60 < limit) {
+    limit = step.timeout_minutes * 60;
+    description_ = "its timeout_minutes: " + std::to_string(step.timeout_minutes);
+  }
+  if (job_.timeout_minutes != 0) {
+    const auto used = std::chrono::ceil<std::chrono::seconds>(now - *started_).count();
+    const auto total = static_cast<std::int64_t>(job_.timeout_minutes) * 60;
+    const auto left = static_cast<unsigned>(std::max<std::int64_t>(total - used, 0));
+    if (left < limit) {
+      limit = left;
+      description_ = "the timeout_minutes: " + std::to_string(job_.timeout_minutes) + " of job '" + job_.name + "'";
+    }
+  }
+  return limit;
 }
 
 }  // namespace ckgit

@@ -322,6 +322,11 @@ std::vector<CiStagedUpload> listCiStagedUploads(const std::filesystem::path& sta
   return uploads;
 }
 
+// The job itself failed, as opposed to being cancelled or never having run.
+static bool isFailedJob(CiRunStatus status) {
+  return status == CiRunStatus::Failure || status == CiRunStatus::Timeout;
+}
+
 void discardCiStagedUploads(const std::filesystem::path& state_root, std::string_view project,
                             std::string_view run_id) {
   std::error_code error;
@@ -428,14 +433,19 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
   const bool success = record.status == CiRunStatus::Success;
   record.artifacts.clear();
 
-  // CI artifacts: each was the output of a job whose steps all passed, so it
-  // is kept whatever a later job did.
+  // CI artifacts: each was the output of a job that ended the way its artifact
+  // is kept for, so it is kept whatever a later job did. What a failed job left
+  // is never part of a release.
+  const bool failed = isFailedJob(record.status);
   for (const CiDeclaredOutput& output : outputs) {
-    if ((output.release && !child) || (child && !success) ||
+    if ((output.release && !child) || (child && !success && !failed) ||
         !isValidCiArtifactName(output.name) || output.name == "release") continue;
     if (child) {
       const auto& artifact = prepared.workflow.jobs.front().artifact;
-      if (!artifact || artifact->name != output.name || output.release != prepared.is_release)
+      // A failed job's output that the workflow does not keep, or that claims
+      // to be a release asset, is left out; its result still counts.
+      if (failed && (!artifact || !ciConditionHolds(artifact->condition, failed) || output.release)) continue;
+      if (!artifact || artifact->name != output.name || output.release != (prepared.is_release && !failed))
         fail("child reported an undeclared output");
     }
     try {
@@ -755,13 +765,17 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
     const auto found = results.find(job.name);
     if (found == results.end()) continue;
     const auto& child = found->second;
-    if (!job.artifact || child.status != CiRunStatus::Success) continue;
+    const bool failed = isFailedJob(child.status);
+    if (!job.artifact || (child.status != CiRunStatus::Success && !failed) ||
+        !ciConditionHolds(job.artifact->condition, failed)) continue;
     CiDeclaredOutput output;
     output.name = job.artifact->name;
-    output.release = parent.is_release;
+    output.release = parent.is_release && !failed;
     output.retention_days = job.artifact->retention_days;
     const auto artifact = std::find_if(child.artifacts.begin(), child.artifacts.end(),
                                      [&](const auto& item) { return item.name == output.name; });
+    // A job that failed may well have failed before there was anything to keep.
+    if (failed && artifact == child.artifacts.end()) continue;
     if (artifact == child.artifacts.end()) output.note = "child did not produce its declared artifact";
     else if (!artifact->note.empty()) output.note = artifact->note;
     else {
@@ -784,7 +798,7 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
     // can be collected intact and is left out (not listed) when it cannot.
     // Nor does an earlier artifact that has expired where nothing needs it.
     if (!output.note.empty() && (job.optional || (!parent.is_release && child.parent_run_id != id))) continue;
-    if (parent.is_release && !output.note.empty()) inputFailure("incomplete release: " + output.note);
+    if (output.release && !output.note.empty()) inputFailure("incomplete release: " + output.note);
     outputs.push_back(std::move(output));
   }
   if (!parent.is_release && parent.is_default_branch && parent.workflow.pages_path &&
