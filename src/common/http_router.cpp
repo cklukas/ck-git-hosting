@@ -97,6 +97,12 @@ bool validRef(std::string_view value) {
   return true;
 }
 
+bool validRunId(std::string_view run) {
+  return !run.empty() && run.size() <= 64 && std::all_of(run.begin(), run.end(), [](unsigned char byte) {
+    return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-';
+  });
+}
+
 bool parseDecimal(std::string_view text, std::size_t width, int minimum, int maximum, int& value) {
   if (text.size() != width || !std::all_of(text.begin(), text.end(), [](unsigned char byte) {
         return byte >= '0' && byte <= '9';
@@ -116,12 +122,13 @@ bool validDate(int year, int month, int day) {
 
 bool isActionRoute(RouteKind kind) {
   switch (kind) {  // no default: the compiler reports a kind that is missing
-    case RouteKind::kCiCancel:
+    case RouteKind::kCiCancel: case RouteKind::kCiStart: case RouteKind::kCiRerun:
       return true;
     case RouteKind::kNotFound: case RouteKind::kTable: case RouteKind::kOverview: case RouteKind::kCommits:
     case RouteKind::kCommit: case RouteKind::kTree: case RouteKind::kBlob: case RouteKind::kSource:
     case RouteKind::kRaw: case RouteKind::kHistory: case RouteKind::kBlame: case RouteKind::kCompare:
     case RouteKind::kSearch: case RouteKind::kArchive: case RouteKind::kCalendar: case RouteKind::kDay:
+    case RouteKind::kCiNew: case RouteKind::kCiRequest:
     case RouteKind::kGraph: case RouteKind::kCiRuns: case RouteKind::kCiRun: case RouteKind::kCiLog:
     case RouteKind::kCiLogStream: case RouteKind::kCiArtifact: case RouteKind::kReleases:
     case RouteKind::kReleaseAsset: case RouteKind::kCiRunners: case RouteKind::kSearchAll:
@@ -291,6 +298,13 @@ Route parseHttpRoute(std::string_view target) {
     route.kind = RouteKind::kCiRunners;
     return route;
   }
+  if (constexpr std::string_view requests = "/ci/requests/"; target.starts_with(requests)) {
+    // Not below the project: the answer may be that the project is gone.
+    if (!validRunId(target.substr(requests.size()))) return {};
+    route.kind = RouteKind::kCiRequest;
+    route.run_id = target.substr(requests.size());
+    return route;
+  }
   if (!target.starts_with("/project/")) return {};
   target.remove_prefix(9);
   const auto project_end = target.find('/');
@@ -325,26 +339,29 @@ Route parseHttpRoute(std::string_view target) {
     return route;
   }
   if (operation == "ci") {
+    // /project/<id>/ci/new                          — choose what to start a run for
+    // /project/<id>/ci/start                        — POST: start it
     // /project/<id>/ci/<run-id>                     — the live run status page
+    // /project/<id>/ci/<run-id>/rerun               — POST: repeat the run or some of its jobs
     // /project/<id>/ci/<run-id>/cancel              — POST: request cancellation
     // /project/<id>/ci/<run-id>/<step>.log          — a single step's captured log
     // /project/<id>/ci/<run-id>/<step>.stream       — that step's log as a live SSE tail
     // /project/<id>/ci/<run-id>/artifacts/<name>    — an artifact bundle download
+    if (target == "new" || target == "start") {
+      route.kind = target == "new" ? RouteKind::kCiNew : RouteKind::kCiStart;
+      return route;
+    }
     const auto slash = target.find('/');
     const auto run = slash == std::string_view::npos ? target : target.substr(0, slash);
     const auto tail = slash == std::string_view::npos ? std::string_view{} : target.substr(slash + 1);
-    if (run.empty() || run.size() > 64 ||
-        !std::all_of(run.begin(), run.end(), [](unsigned char byte) {
-          return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
-                 (byte >= '0' && byte <= '9') || byte == '-';
-        })) return {};
+    if (!validRunId(run)) return {};
     route.run_id = std::string(run);
     if (tail.empty()) {
       route.kind = RouteKind::kCiRun;
       return route;
     }
-    if (tail == "cancel") {
-      route.kind = RouteKind::kCiCancel;
+    if (tail == "cancel" || tail == "rerun") {
+      route.kind = tail == "cancel" ? RouteKind::kCiCancel : RouteKind::kCiRerun;
       return route;
     }
     if (tail.starts_with("artifacts/")) {

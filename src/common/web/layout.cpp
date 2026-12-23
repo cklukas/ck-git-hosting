@@ -52,6 +52,8 @@ void setAboutServerComponents(std::vector<RuntimeComponent> components) {
 
 void setPageActions(std::optional<std::string> form_token) { t_form_token = std::move(form_token); }
 
+bool pageActionsOffered() { return t_form_token.has_value(); }
+
 std::string actionForm(std::string_view action, std::string_view fields) {
   if (!t_form_token) {
     return "<p class=\"muted\">Actions are available on the server's loopback address only, "
@@ -184,6 +186,6 @@ std::string pageLayout(std::string_view title, std::string_view body, const Proj
         "\" target=\"_blank\" rel=\"noopener\">Docs</a>";
   }
   out += "<button type=\"button\" class=\"about-trigger\" popovertarget=\"about-dialog\" popovertargetaction=\"show\" aria-haspopup=\"dialog\">About</button></header>";
-  return out + aboutDialog() + "<main id=\"main-content\">" + std::string(body) + "</main><footer>Read-only Git dashboard · All dates in UTC</footer></body></html>";
+  return out + aboutDialog() + "<main id=\"main-content\">" + std::string(body) + "</main><footer>Git dashboard · All dates in UTC</footer></body></html>";
 }
 }  // namespace ckgit

@@ -45,6 +45,7 @@
 #include "ckgit/dashboard.hpp"
 #include "ckgit/project_index.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/ci_manual.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/git_repository.hpp"
@@ -56,6 +57,7 @@
 #include "ckgit/validation.hpp"
 #include "ckgit/project_summary.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/web_ci_actions.hpp"
 #include "ckgit/web_renderer.hpp"
 
 namespace {
@@ -77,6 +79,7 @@ struct Options {
   std::optional<std::filesystem::path> hook_directory;
   std::optional<unsigned short> http_port;
   std::vector<std::string> http_hosts;
+  bool http_public_actions{false};
   std::optional<std::string> ssh_clone_target;
   // Read from the shared config so the dashboard can link a project's published
   // Pages site: pages_root to tell whether a site exists, pages_http_port to
@@ -172,6 +175,7 @@ void applyServerConfig(Options* options) {
   options->hook_directory = config.hook_directory;
   options->http_port = config.http_port;
   options->http_hosts = config.http_hosts;
+  options->http_public_actions = config.http_public_actions;
   options->ssh_clone_target = config.ssh_clone_target;
   options->pages_root = config.pages_root;
   options->pages_http_port = config.pages_http_port;
@@ -188,6 +192,7 @@ ckgit::ServerConfig effectiveConfig(const Options& options) {
   config.hook_directory = options.hook_directory;
   config.http_port = options.http_port;
   config.http_hosts = options.http_hosts;
+  config.http_public_actions = options.http_public_actions;
   config.ssh_clone_target = options.ssh_clone_target;
   config.pages_root = options.pages_root;
   config.pages_http_port = options.pages_http_port;
@@ -1199,7 +1204,7 @@ std::string storedFileTag(const ckgit::CiStoredFile& file) {
 // Everything the dashboard can change. Reached only with a request that
 // RequestGuard admitted as an action.
 ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route& route,
-                                       const ckgit::ProjectSummary& project) {
+                                       const ckgit::ProjectSummary& project, std::string_view form) {
   ckgit::DashboardResponse response;
   if (route.kind == ckgit::RouteKind::kCiCancel) {
     // Drops a cancel marker (via the index) that the runner honours; the browser
@@ -1216,11 +1221,107 @@ ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route&
     response.location = "/project/" + route.project + "/ci/" + route.run_id;
     response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
         ckgit::htmlEscape(response.location) + "\">Return to the run</a></p>", &project);
+  } else if ((route.kind == ckgit::RouteKind::kCiStart || route.kind == ckgit::RouteKind::kCiRerun) && service.state_root) {
+    // Leaves a request for the CI service, the only one that queues runs. The
+    // page behind the redirect waits for its answer.
+    const auto field = [&](std::string_view name) { return ckgit::parseQueryParameter(form, name).value_or(std::string()); };
+    ckgit::CiManualRequest request;
+    request.key = field("key");
+    request.project_name = route.project;
+    if (route.kind == ckgit::RouteKind::kCiStart) {
+      request.ref = field("ref");
+    } else {
+      const std::string scope = field("scope");
+      request.action = scope == "all"      ? ckgit::CiManualAction::kRerun
+                       : scope == "failed" ? ckgit::CiManualAction::kRerunFailed
+                                           : ckgit::CiManualAction::kRerunJob;
+      request.run_id = route.run_id;
+      if (request.action == ckgit::CiManualAction::kRerunJob) request.job = field("job");
+    }
+    const auto submission = ckgit::submitCiManualRequest(*service.state_root, std::move(request));
+    if (!submission.request) throw ckgit::WebError(400, submission.problem);
+    response.location = "/ci/requests/" + submission.request->key;
+    response.body = ckgit::pageLayout("CI request", "<p><a href=\"" + ckgit::htmlEscape(response.location) +
+        "\">Continue</a></p>", &project);
   } else {
     throw ckgit::WebError(404, "Page was not found.");
   }
   response.status = 303;
   return response;
+}
+
+// What became of a request: on to the run as soon as there is one.
+ckgit::DashboardResponse answerCiRequest(HttpService& service, const std::string& key) {
+  // Usually the CI service answers at once; then the reader never sees this page.
+  constexpr auto kPatience = std::chrono::milliseconds(1500);
+  const auto give_up = std::chrono::steady_clock::now() + kPatience;
+  std::optional<ckgit::CiManualRequest> request;
+  while (true) {
+    if (service.state_root) request = ckgit::loadCiManualRequest(*service.state_root, key);
+    if (!request) throw ckgit::WebError(404, "This request is not known any more. Answers are kept for three days.");
+    if (!ckgit::ciManualRequestIsOpen(*request) || std::chrono::steady_clock::now() >= give_up) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+  const auto project = service.index.find(request->project_name);
+  ckgit::PageContext context{{}, {}, "ci", {}, 0, 0};
+  ckgit::DashboardResponse response;
+  response.body = ckgit::pageLayout("CI request", ckgit::renderCiRequestPage(*request), project ? &*project : nullptr,
+                                    &context, ckgit::ciManualRequestIsOpen(*request) ? 2u : 0u);
+  if (!request->result_run_id.empty() && !ckgit::ciManualRequestIsOpen(*request)) {
+    service.index.refreshMetadata(request->project_name);
+    response.status = 303;
+    response.location = "/project/" + request->project_name + "/ci/" + request->result_run_id;
+    if (request->state == ckgit::CiManualState::kActive) response.location += "?request=" + key;
+  }
+  return response;
+}
+
+// "Start a run": what the chosen branch or tag would build.
+ckgit::DashboardResponse chooseCiStart(HttpService& service, const ckgit::ProjectSummary& project,
+                                       const std::filesystem::path& repository, std::string_view query) {
+  if (!service.state_root) throw ckgit::WebError(404, "CI is not set up on this server.");
+  // A name typed by hand comes before the list, which always has a choice.
+  std::string ref = ckgit::parseQueryParameter(query, "name").value_or(std::string());
+  if (ref.empty()) ref = ckgit::parseQueryParameter(query, "ref").value_or(std::string());
+  if (ref.empty() && !project.default_branch.empty()) ref = "refs/heads/" + project.default_branch;
+  ckgit::CiRunPlan plan;
+  std::string active;
+  if (!ref.empty() && ckgit::pageActionsOffered()) {
+    plan = ckgit::planCiStart(*service.state_root, repository, project.name, ref);
+    plan.publishes_site = plan.publishes_site && service.options.pages_root.has_value();
+    if (plan.problem.empty()) active = ckgit::activeCiRunFor(*service.state_root, project.name, plan);
+  }
+  ckgit::PageContext context{{}, {}, "ci", {}, 0, 0};
+  ckgit::DashboardResponse response;
+  response.body = ckgit::pageLayout(project.name + " \xc2\xb7 Start a CI run",
+                                    ckgit::renderCiStartPage(project, plan, active), &project, &context);
+  return response;
+}
+
+// What repeating a finished run would do, and why the reader was sent here.
+void aroundCiRun(HttpService& service, const ckgit::CiRunRecord& run, const std::filesystem::path& repository,
+                 std::string_view query, ckgit::CiRunPage& page) {
+  if (!service.state_root) return;
+  const auto& state_root = *service.state_root;
+  if (!ckgit::ciRunStatusIsActive(run.status) && ckgit::pageActionsOffered()) {
+    const auto plan = [&](const ckgit::CiRunRecord& whole, ckgit::CiManualAction action, std::string_view job) {
+      auto result = ckgit::planCiRepeat(state_root, repository, whole, action, job);
+      result.publishes_site = result.publishes_site && service.options.pages_root.has_value();
+      return result;
+    };
+    if (run.parent_run_id.empty()) {
+      page.again = plan(run, ckgit::CiManualAction::kRerun, {});
+      if (!page.jobs.empty() && run.status != ckgit::CiRunStatus::Success)
+        page.failed_again = plan(run, ckgit::CiManualAction::kRerunFailed, {});
+    } else if (const auto whole = ckgit::loadCiRun(state_root, run.project_name, run.parent_run_id)) {
+      page.again = plan(*whole, ckgit::CiManualAction::kRerunJob, run.workflow_job);
+    }
+  }
+  if (const auto key = ckgit::parseQueryParameter(query, "request")) {
+    const auto request = ckgit::loadCiManualRequest(state_root, *key);
+    if (request && request->state == ckgit::CiManualState::kActive && request->result_run_id == run.run_id)
+      page.notice = "This commit was already waiting or running, so no second run was started. This is that run.";
+  }
 }
 
 void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
@@ -1295,6 +1396,8 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
       response.body = ckgit::pageLayout(
           "CI runners",
           ckgit::renderCiRunners(runners, claims, static_cast<std::uint64_t>(std::time(nullptr)), service.options.ci_runner_labels));
+    } else if (route.kind == ckgit::RouteKind::kCiRequest) {
+      response = answerCiRequest(service, route.run_id);
     } else {
       if (route.kind == ckgit::RouteKind::kNotFound) throw ckgit::WebError(404, "There is no page at this address.");
       project = index.find(route.project);
@@ -1340,7 +1443,9 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
       const auto status = std::filesystem::symlink_status(repository);
       if (!std::filesystem::is_directory(status) || std::filesystem::is_symlink(status)) throw ckgit::WebError(404, "Repository was not found.");
       if (admission.action) {
-        response = performAction(service, route, *project);
+        response = performAction(service, route, *project, form);
+      } else if (route.kind == ckgit::RouteKind::kCiNew) {
+        response = chooseCiStart(service, *project, repository, parsed->query_string);
       } else if (route.kind == ckgit::RouteKind::kCiLogStream) {
         // A live Server-Sent-Events tail of one step's log. GET only; verify the
         // run exists, then stream directly (the stream writes its own response)
@@ -1397,6 +1502,7 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
             page.live_log = tail->bytes;
           }
         }
+        aroundCiRun(service, *run, repository, parsed->query_string, page);
         const bool has_sse_script = page.live_log.has_value();
         if (has_sse_script) page.nonce = generateNonce();
         ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
@@ -1593,7 +1699,7 @@ int serve(const Options& options) {
   const int http_listener = options.http_port.has_value() ? bindHttpSocket(*options.http_port, &bound_http_port) : -1;
   std::cout << "ck-git-hostingd: control socket ready\n" << std::flush;
   HttpService http_service{repository_root, state_root, index, options,
-                           ckgit::RequestGuard(ckgit::HttpHostPolicy(options.http_hosts))};
+                           ckgit::RequestGuard(ckgit::HttpHostPolicy(options.http_hosts), options.http_public_actions)};
   std::thread http_thread;
   if (http_listener >= 0) {
     std::cout << "ck-git-hostingd: loopback HTTP ready on " << bound_http_port << "\n" << std::flush;

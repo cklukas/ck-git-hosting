@@ -93,6 +93,13 @@ a.ci-status:hover{text-decoration:none;border-color:var(--accent)}
 .ci-cancel-button{font:inherit;font-weight:600;color:#fff;background:#c0392b;border:1px solid #a93226;border-radius:.4rem;padding:.45rem .9rem;cursor:pointer}
 .ci-cancel-button:hover{background:#a93226}
 .ci-cancel-cli summary{cursor:pointer;color:var(--muted)}.ci-cancel-cli pre{margin:.4rem 0 0;padding:.6rem .8rem;border:1px solid var(--line);border-radius:.3rem;background:var(--bg)}
+.ci-actions{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin:1rem 0}
+.ci-button{display:inline-block;font:inherit;font-weight:600;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:.4rem;padding:.45rem .9rem;cursor:pointer}.ci-button:hover{background:var(--tint);border-color:var(--accent);text-decoration:none}
+.ci-button-main{color:#fff;background:#145ea8;border-color:#0f4b87}.ci-button-main:hover{background:#0f4b87}.ci-button-small{padding:.2rem .6rem;font-size:.85rem}
+.ci-start-form{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin:1rem 0}.ci-start-form label{font-weight:600}.ci-start-form select,.ci-start-form input{font:inherit;min-width:0;max-width:100%;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:.4rem;padding:.45rem .6rem}
+.ci-plan-jobs{margin:0;padding-left:1.2rem}button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(max-width:700px){.ci-start-form{display:grid}.ci-start-form .ci-button,.ci-actions form,.ci-actions .ci-button{width:100%;text-align:center}}
 .ci-log-controls{display:flex;gap:.6rem;align-items:center;margin:.5rem 0}
 #ci-follow-btn,#ci-live-btn{font:inherit;font-weight:600;color:var(--text);border:1px solid var(--line);background:var(--panel);padding:.35rem .8rem;border-radius:.4rem;cursor:pointer}
 #ci-follow-btn:hover,#ci-live-btn:hover{background:var(--tint);border-color:var(--accent)}

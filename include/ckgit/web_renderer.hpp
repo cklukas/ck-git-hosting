@@ -11,6 +11,7 @@
 
 #include "ckgit/project_summary.hpp"
 #include "ckgit/ci_control.hpp"
+#include "ckgit/ci_manual.hpp"
 
 namespace ckgit {
 
@@ -59,6 +60,11 @@ struct CiRunPage {
   std::optional<std::string> live_log;
   std::size_t live_step = 0;
   std::string nonce;
+  // What running a finished run again would do (planCiRepeat): all of it, or
+  // the one job the page is about; and, when it failed, only its failed jobs.
+  std::optional<CiRunPlan> again;
+  std::optional<CiRunPlan> failed_again;
+  std::string notice;  // why the reader was sent here, if that needs saying
 };
 // The live status page for one run: overall status with building and waiting
 // time, what failed or what it waits for, its jobs or steps, the running step's
@@ -117,6 +123,7 @@ void setAboutServerComponents(std::vector<RuntimeComponent> components);
 // their forms carry (see RequestGuard), or std::nullopt for a reader who may
 // not act. The hosting daemon calls this per request.
 void setPageActions(std::optional<std::string> form_token);
+bool pageActionsOffered();
 // A form that posts to an action route, complete with the token; `fields` is
 // its HTML content including the button. A reader who may not act sees a note
 // where actions are available instead.

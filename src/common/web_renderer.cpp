@@ -96,6 +96,8 @@ std::string renderEventList(const ckgit::ProjectSummary& project) {
     const std::string label = event.kind == "project-created" ? "Project created"
                             : event.kind == "checkout-registered" ? "Checkout registered"
                             : event.kind == "git-push" ? "Git push"
+                            : event.kind == "ci-start" ? "CI run started"
+                            : event.kind == "ci-rerun" ? "CI run repeated"
                             : event.kind == "ci-cancel-requested" ? "CI cancel requested"
                             : event.kind == "ci-claimed" ? "CI job claimed by a remote runner"
                             : event.kind == "ci-finished" ? "CI job finished on a remote runner"

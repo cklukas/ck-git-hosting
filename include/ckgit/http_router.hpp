@@ -19,6 +19,7 @@ inline constexpr std::size_t kMaximumRoutePathDepth = 32;
 enum class RouteKind {
   kNotFound, kTable, kOverview, kCommits, kCommit, kTree, kBlob, kSource, kRaw,
   kHistory, kBlame, kCompare, kSearch, kArchive,
+  kCiNew, kCiStart, kCiRerun, kCiRequest,
   kCalendar, kDay, kGraph, kCiRuns, kCiRun, kCiCancel, kCiLog, kCiLogStream, kCiArtifact, kReleases, kReleaseAsset,
   kCiRunners, kSearchAll, kHealth
 };
@@ -46,7 +47,8 @@ struct Route {
   bool sort_by_name = false;
   // From the query string, see applyRouteQuery(); 0 when none was asked for.
   std::size_t page = 0;
-  // CI log route: which run and which step's log to serve.
+  // CI log route: which run and which step's log to serve. For kCiRequest the
+  // key of the request (see ci_manual.hpp).
   std::string run_id;
   int step = -1;
 };
