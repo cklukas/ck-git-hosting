@@ -161,6 +161,26 @@ ckgit::HttpHostPolicy hostPolicy(const ckgit::ServerConfig& config) {
   return policy;
 }
 
+// Files that ckdocs names after what they contain: another content always has
+// another address, so a browser may keep them. Only these; a file that the
+// project named itself can change under its name.
+bool hasContentName(std::string_view path) {
+  const auto inside = [&](std::string_view directory) {
+    const auto at = path.find(directory);
+    return at != std::string_view::npos && (at == 0 || path[at - 1] == '/') ? path.substr(at + directory.size())
+                                                                            : std::string_view{};
+  };
+  // The parts of the search index lie in a directory named after their digest;
+  // index.js beside it says which one is current.
+  return !inside("_ckdocs-mermaid/").empty() || inside("_ckdocs-search/").find('/') != std::string_view::npos;
+}
+
+// Large files may take hours to a slow reader. They never hold all workers, so
+// every site stays reachable meanwhile.
+constexpr std::size_t kPagesWorkerCount = 16;
+constexpr int kMaximumDownloads = 8;
+std::atomic<int> g_downloads{0};
+
 struct Site {
   std::filesystem::path pages_root;
   ckgit::HttpHostPolicy hosts;
@@ -240,19 +260,29 @@ void handle(int fd, Site& site) {
       continue;
     }
     const std::string_view cache_control =
-        (path.find("_ckdocs-mermaid/") != std::string_view::npos ||
-         path.find("assets/diagram-") != std::string_view::npos)
-            ? "public, max-age=31536000, immutable"
-            : "no-cache";
+        hasContentName(path) ? "public, max-age=31536000, immutable" : "no-cache";
     // Single open+fstat path: streamCurrentPageRange delivers metadata in `begin`
     // before reading any bytes, allowing 304, 206, 416, and HEAD without wasted I/O.
     bool handled = false;
     bool headers_sent = false;
     bool write_ok = true;
+    std::optional<ckgit::HttpWorkerSlot> download;
+    // Before the head of an answer with `bytes` of content: whether it may start.
+    const auto admit = [&](std::uintmax_t bytes) {
+      connection.allow(ckgit::httpAnswerLimit(bytes));
+      if (head_only || bytes <= ckgit::kHttpLargeAnswerBytes) return true;
+      download.emplace(g_downloads, kMaximumDownloads);
+      if (download->taken()) return true;
+      headers_sent = true;
+      handled = true;
+      write_ok = sendError(connection, 503, "Too many downloads are running. Try again shortly.", head_only,
+                           "Retry-After: 10\r\n", keep_alive);
+      return false;
+    };
     const bool streamed = ckgit::streamCurrentPageRange(
         pages_root, project, path, kMaximumServedBytes,
         [&](const ckgit::PageFileMeta& opened, std::uintmax_t* offset, std::uintmax_t* length) {
-          connection.allow(ckgit::httpAnswerLimit(opened.size));
+          connection.allow(ckgit::httpAnswerLimit(0));
           if (!opened.etag.empty() && ckgit::httpEtagMatches(request->if_none_match, opened.etag)) {
             const std::string not_modified = "HTTP/1.1 304 Not Modified\r\nETag: " + opened.etag +
                                              "\r\nX-Content-Type-Options: nosniff"
@@ -278,6 +308,7 @@ void handle(int fd, Site& site) {
               }
               *offset = range->start;
               *length = range->end - range->start + 1;
+              if (!admit(*length)) return false;
               headers_sent = true;
               const std::string extra = "Accept-Ranges: bytes\r\nContent-Range: bytes " +
                                         std::to_string(range->start) + "-" + std::to_string(range->end) + "/" +
@@ -292,6 +323,7 @@ void handle(int fd, Site& site) {
               return true;
             }
           }
+          if (!admit(opened.size)) return false;
           headers_sent = true;
           write_ok = connection.send(
               responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control,
@@ -399,7 +431,6 @@ int serve(const std::filesystem::path& config_path) {
     bound_port = ntohs(bound.sin_port);
   }
   std::cout << "ck-pagesd: pages ready on " << bound_port << "\n" << std::flush;
-  constexpr std::size_t kPagesWorkerCount = 16;
   constexpr std::size_t kMaximumQueuedClients = 128;
   std::deque<int> queue;
   std::mutex mutex;
@@ -426,15 +457,19 @@ int serve(const std::filesystem::path& config_path) {
       }
     });
   }
+  bool failed = false;
   while (!g_stop) {
     pollfd pending{listener, POLLIN, 0};
     if (::poll(&pending, 1, 250) <= 0) continue;
-    const int client = ::accept(listener, nullptr, nullptr);
-    if (client < 0) {
-      if (errno == EINTR) continue;
+    int client = -1;
+    try {
+      client = ckgit::acceptHttpClient(listener);
+    } catch (const std::exception& error) {
+      std::cerr << "ck-pagesd: " + std::string(error.what()) + "\n" << std::flush;
+      failed = true;  // the service manager starts the service again
       break;
     }
-    ::fcntl(client, F_SETFD, FD_CLOEXEC);
+    if (client < 0) continue;
     {
       std::lock_guard lock(mutex);
       if (queue.size() >= kMaximumQueuedClients) {
@@ -454,7 +489,7 @@ int serve(const std::filesystem::path& config_path) {
   ready.notify_all();
   for (auto& worker : workers) worker.join();
   ::close(listener);
-  return 0;
+  return failed ? 1 : 0;
 }
 
 }  // namespace

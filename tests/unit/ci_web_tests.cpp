@@ -147,6 +147,10 @@ void testReleaseRender() {
   require(html.find("v1.0.0") != std::string::npos, "shows the tag");
   require(html.find("/project/demo/releases/v1.0.0/app") != std::string::npos, "links the asset download");
   require(html.find("app.tar") != std::string::npos, "shows the asset filename");
+  const auto heading = html.find("<h2><a href=\"") + 13;
+  const auto files = ckgit::parseHttpRoute(html.substr(heading, html.find('"', heading) - heading));
+  require(files.kind == ckgit::RouteKind::kTree && files.project == "demo" && files.ref == "tags/v1.0.0",
+          "the heading leads to the files of the tag");
   require(html.find("<b>notes</b>") == std::string::npos && html.find("&lt;b&gt;notes&lt;/b&gt;") != std::string::npos,
           "release notes are HTML-escaped");
 }

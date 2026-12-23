@@ -419,6 +419,16 @@ void testDashboard() {
       ckgit::parseHttpRoute("/project/demo/commit/" + dup_commit), with_pages, demo_repo);
   require(blob_a_pages.etag != blob_a.etag && commit_with_pages.etag != commit_no_pages.etag,
           "blob and commit ETags change when layout pages_site_url changes");
+  auto with_branch = *dup_project;
+  with_branch.refs.push_back(with_branch.refs.front());
+  with_branch.refs.back().name = "another-branch";
+  for (const std::string kind : {"blob", "source", "blame"}) {
+    const auto route = ckgit::parseHttpRoute("/project/demo/" + kind + "/" + dup_commit + ":dup-a.txt");
+    const auto before = ckgit::renderDashboard(route, *dup_project, demo_repo);
+    const auto after = ckgit::renderDashboard(route, with_branch, demo_repo, std::chrono::steady_clock::now() + std::chrono::seconds(25), before.etag);
+    require(after.status == 200 && after.body.find("another-branch") != std::string::npos && after.etag != before.etag,
+            "a new branch shows up in the list beside a " + kind + " page");
+  }
   ckgit::ActivityData data;
   require(ckgit::renderCalendarGrid("demo", resolved.id, 2023, 2, data).find("2023-02-29") == std::string::npos, "ordinary February");
   auto binary_readme = ckgit::renderReadme(*project, resolved.id, "README.md", std::string("a\0b",3));

@@ -193,6 +193,14 @@ grep -q "/project/demo/releases/v1.0.0/build" "$test_root/rel.html" || fail "rel
 curl --path-as-is --max-time 60 --silent -o "$test_root/rel.tar" \
   "$base/project/demo/releases/v1.0.0/build" || fail "curl release asset"
 tar -tf "$test_root/rel.tar" | grep -q 'out/artifact.txt' || fail "release asset is not the expected bundle"
+# Building the tag again replaces the file under this address: a browser has to
+# ask each time, and is told when its copy is still the current one.
+curl --path-as-is --max-time 60 --silent -I -o "$test_root/rel.hdr" "$base/project/demo/releases/v1.0.0/build" || fail "head release asset"
+tr -d '\r' <"$test_root/rel.hdr" | grep -Fixq 'Cache-Control: private, no-cache' || { cat "$test_root/rel.hdr"; fail "a release asset may be kept unchecked"; }
+rel_etag=$(tr -d '\r' <"$test_root/rel.hdr" | sed -n 's/^[Ee][Tt]ag: //p')
+code=$(curl --path-as-is --max-time 60 --silent -H "If-None-Match: $rel_etag" -o /dev/null -w '%{http_code}:%{size_download}' \
+  "$base/project/demo/releases/v1.0.0/build")
+[ "$code" = 304:0 ] || fail "an unchanged release asset was sent again ($code)"
 
 # WP7: `ckgit release list|download`. list goes over the SSH control RPC; a
 # stub ssh hands the forced command straight to ck-git-shell against the same

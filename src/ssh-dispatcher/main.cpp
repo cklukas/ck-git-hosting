@@ -1,6 +1,7 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include <chrono>
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -260,10 +261,14 @@ int dispatch(const Options& options) {
       std::cout << " for " << options.client_id << "\n";
       return 0;
     }
+    // The client waits 60 seconds for its answer. Giving up much earlier here
+    // would report a failure for something that then succeeds: on a slow or busy
+    // disk, creating a project alone can take longer than the usual 10 seconds.
+    constexpr std::chrono::seconds kAnswerLimit{50};
     std::string response;
     const bool success = ckgit::forwardControlRpc(options.control_socket, options.client_id,
                                                   command->rpc_operation, command->rpc_arguments,
-                                                  &response);
+                                                  &response, kAnswerLimit);
     std::cout << response;
     return success ? 0 : 1;
   }

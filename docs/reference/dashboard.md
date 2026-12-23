@@ -267,7 +267,7 @@ control: ok
 | --- | --- |
 | `status` | `ok` with HTTP `200`, or `failing` with `503` when one of the others is |
 | `index` | `ok`; `building` while projects are read for the first time (still `200`); `failing` when the repository folder cannot be read or indexing has made no progress for four minutes |
-| `control` | `ok`, or `failing` when the control socket that `ckgit`, hooks, and the CI runner use does not answer a `ping` within three seconds; asked at most every five seconds |
+| `control` | `ok`, or `failing` when the control socket that `ckgit`, hooks, and the CI runner use does not answer a `ping` within ten seconds; asked at most every five seconds |
 
 The request needs one of the [host names](#host-names-and-actions) the server
 answers to, as every other one: `curl -fsS http://127.0.0.1:<http_port>/healthz`

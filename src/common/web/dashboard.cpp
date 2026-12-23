@@ -130,6 +130,18 @@ std::pair<std::size_t, std::size_t> parseHunkStart(std::string_view line) {
   if (plus != std::string_view::npos) new_start = parseNum(line.substr(plus + 1));
   return {old_start, new_start};
 }
+// What a page with a list of branches and tags shows of them, for its tag: the
+// file at a commit never changes, the list beside it does.
+std::string refNames(const ProjectSummary& project) {
+  std::string names;
+  for (const auto& ref : project.refs) {
+    if (!ref.is_commit) continue;
+    names += ref.is_tag ? 't' : 'b';
+    names += ref.name;
+    names.push_back('\0');
+  }
+  return names;
+}
 bool etagMatches(std::string_view header, std::string_view etag) {
   return httpEtagMatches(header, etag);
 }
@@ -584,6 +596,7 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
         key.push_back('\0');
         key += project.pages_site_url;
         key.push_back('\0');
+        key += refNames(project);
         key += buildVersion();
         response.etag = std::string("\"") + (route.kind == RouteKind::kSource ? "source-" : "blob-") +
             sha256Hex(key).substr(0, 32) + "\"";
@@ -622,7 +635,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
       key.push_back('\0'); key += route.path;
       key.push_back('\0'); key += project.head_id;
       key.push_back('\0'); key += project.pages_site_url;
-      key.push_back('\0'); key += buildVersion();
+      key.push_back('\0'); key += refNames(project);
+      key += buildVersion();
       response.etag = "\"blame-" + sha256Hex(key).substr(0, 32) + "\"";
       if (etagMatches(if_none_match, response.etag)) {
         response.status = 304;

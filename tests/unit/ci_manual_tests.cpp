@@ -6,8 +6,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <ctime>
 #include <thread>
+
+#include <sys/resource.h>
+#include <sys/stat.h>
 
 #include "ci_lab.hpp"
 #include "ckgit/ci_manual.hpp"
@@ -425,6 +429,49 @@ void testService() {
   require(answers == 1, "and reported once");
 }
 
+// The service writes its answers into the directory it watches. When that
+// fails, its own attempt must not be what wakes it for the next one.
+void testServiceOnAFullDisk() {
+  const Server server(kSingleJob);
+  const auto directory = ckgit::ensureCiManualDirectory(server.state);
+  server.submit(server.start("refs/heads/main"));
+  const auto changed = [&] {
+    struct stat status {};
+    require(::stat(directory.c_str(), &status) == 0, "stat");
+#ifdef __APPLE__
+    return std::pair(status.st_mtimespec.tv_sec, status.st_mtimespec.tv_nsec);
+#else
+    return std::pair(status.st_mtim.tv_sec, status.st_mtim.tv_nsec);
+#endif
+  };
+  // A file-size limit of nothing refuses every write, as a full disk does.
+  const auto earlier = std::signal(SIGXFSZ, SIG_IGN);
+  rlimit limit{};
+  require(::getrlimit(RLIMIT_FSIZE, &limit) == 0, "getrlimit");
+  const rlimit nothing{0, limit.rlim_max};
+  require(::setrlimit(RLIMIT_FSIZE, &nothing) == 0, "setrlimit");
+  int attempts = 0;
+  std::atomic<int> failures{0};
+  {
+    ckgit::CiManualService service(server.state, server.repositories, [](const CiManualRequest&) {},
+                                   [&](const std::string&) { ++failures; });
+    auto last = changed();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (const auto now = changed(); now != last) {
+        ++attempts;
+        last = now;
+      }
+    }
+  }
+  const bool restored = ::setrlimit(RLIMIT_FSIZE, &limit) == 0;
+  std::signal(SIGXFSZ, earlier);
+  require(restored, "setrlimit back");
+  require(failures == 1 && attempts <= 4, "a failed pass is followed by a pause, not by the next at once: " +
+                                              std::to_string(attempts) + " changes, " + std::to_string(failures) + " reports");
+}
+
 void testDamagedRequests() {
   const Server server(kSingleJob);
   const auto directory = ckgit::ensureCiManualDirectory(server.state);
@@ -456,6 +503,13 @@ void testDamagedRequests() {
   std::filesystem::create_symlink("/etc/hosts", directory / (request.key + ".ini"));
   require(ckgit::handleCiManualRequests(server.state, server.repositories).empty() && server.queuedJobs() == 0,
           "a link is not followed");
+  const auto unreadable = ckgit::newCiManualKey() + ".ini";
+  place(unreadable, content);
+  require(chmod((directory / unreadable).c_str(), 0666) == 0, "chmod");
+  place(ckgit::newCiManualKey() + ".ini", std::string(64 * 1024, 'x'));
+  const auto next = server.submit(server.start("refs/heads/main"));
+  require(ckgit::ciManualRequestIsOpen(next) && ckgit::handleCiManualRequests(server.state, server.repositories).size() == 1 &&
+              server.queuedJobs() == 1, "damaged files keep nobody from starting a run");
 }
 
 }  // namespace
@@ -470,5 +524,6 @@ void testCiManual() {
   testRepeats();
   testRepeatsRefused();
   testService();
+  testServiceOnAFullDisk();
   testDamagedRequests();
 }
