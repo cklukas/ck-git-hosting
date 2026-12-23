@@ -2561,6 +2561,22 @@ std::string renderSourceLine(const DocsSiteModel& model, const DocsPage& page) {
   return out.empty() ? out : "<p class=\"page-source\">" + out + "</p>";
 }
 
+// The interface text the page's script needs, as attributes of `<body>`.
+std::string scriptLabels(const DocsUiText& ui) {
+  const std::pair<const char*, const std::string&> labels[] = {
+      {"copy-label", ui.copy_code},
+      {"copied-label", ui.copied},
+      {"diagram-expand", ui.diagram_expand},
+      {"diagram-close", ui.diagram_close},
+      {"diagram-zoom-out", ui.diagram_zoom_out},
+      {"diagram-zoom-reset", ui.diagram_zoom_reset},
+      {"diagram-zoom-in", ui.diagram_zoom_in},
+  };
+  std::string out;
+  for (const auto& [name, text] : labels) out += std::string(" data-") + name + "=\"" + escapeHtml(text) + "\"";
+  return out;
+}
+
 std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const DocsSiteModel& model = *context.model;
   const DocsUiText& ui = model.ui;
@@ -2631,11 +2647,8 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const bool landing = page != nullptr && page->landing.has_value();
   std::string body_class = "layout-" + layout;
   if (page != nullptr && !page->page_class.empty()) body_class += " " + page->page_class;
-  out += "</head><body class=\"" + escapeHtml(body_class) + "\" data-copy-label=\"" + escapeHtml(ui.copy_code) +
-         "\" data-copied-label=\"" + escapeHtml(ui.copied) + "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) +
-         "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\" data-diagram-zoom-out=\"" + escapeHtml(ui.diagram_zoom_out) +
-         "\" data-diagram-zoom-reset=\"" + escapeHtml(ui.diagram_zoom_reset) + "\" data-diagram-zoom-in=\"" + escapeHtml(ui.diagram_zoom_in) +
-         "\"><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
+  out += "</head><body class=\"" + escapeHtml(body_class) + "\"" + scriptLabels(ui) +
+         "><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
 
   // Header: brand (the portal's, in a portal), the site selector, tabs, links.
   if (portal != nullptr) {
@@ -3772,9 +3785,7 @@ std::string renderPortalPage(const DocsPortalModel& portal, const PortalShell& s
   out += "</style>";
   if (!shell.stylesheet_output.empty()) out += "<link rel=\"stylesheet\" href=\"" + url(shell.stylesheet_output) + "\">";
   const bool has_code = page.article.find("<pre") != std::string::npos;
-  out += "</head><body data-copy-label=\"" + escapeHtml(ui.copy_code) + "\" data-copied-label=\"" + escapeHtml(ui.copied) +
-         "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) + "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\">"
-         "<a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
+  out += "</head><body" + scriptLabels(ui) + "><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
   out += "<header class=\"site\"><a class=\"brand\" href=\"" + url("index.html") + "\">";
   if (!shell.logo_output.empty()) out += "<img src=\"" + url(shell.logo_output) + "\" alt=\"\">";
   out += escapeHtml(config.brand.empty() ? config.title : config.brand) + "</a>";

@@ -204,8 +204,29 @@ void testPortalIntro() {
           "a fragment into a site is checked: " + joined(built.report.broken_anchors));
 }
 
+// The pages of a portal and of its sites give their script the same texts.
+void testScriptLabels() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  write(root / "ckdocs.yml", "version: 1\nsite:\n  title: Portal\n  lang: de\n  url: https://example.org/\nui:\n  diagram_zoom_in: Näher \"heran\"\n"
+                             "sites:\n  - id: one\n    config: one.yml\n    title: One\n");
+  write(root / "one.yml", "version: 1\nsite:\n  title: One\n  lang: de\nui:\n  diagram_zoom_in: Näher \"heran\"\n");
+  write(root / "README.md", "# One\n");
+  const auto out = scratch.root / "site";
+  build(root, out);
+  const auto labels = [&](const std::string& page) {
+    const auto html = slurp(out / page);
+    const auto body = html.find("<body");
+    const auto begin = html.find(" data-", body);
+    return html.substr(begin, html.find('>', body) - begin);
+  };
+  const auto expected = labels("one/index.html");
+  require(contains(expected, "data-diagram-zoom-in=\"Näher &quot;heran&quot;\"") && occurrences(expected, " data-") == 7, "a page has them all: " + expected);
+  for (const auto* page : {"index.html", "404.html"}) require(labels(page) == expected, std::string(page) + " has: " + labels(page));
+}
+
 }  // namespace
 
 void testDocsLinks() {
-  runEach({testTranslations, testFragments, testBannerLinks, testTitles, testFrontMatterTitle, testUnlisted, testPortalIntro});
+  runEach({testScriptLabels, testTranslations, testFragments, testBannerLinks, testTitles, testFrontMatterTitle, testUnlisted, testPortalIntro});
 }
