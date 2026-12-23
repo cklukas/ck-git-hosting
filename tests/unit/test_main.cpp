@@ -1228,6 +1228,8 @@ void testDocsI18n();
 void testDocsSite();
 void testDocsFeatures();
 void testV1Compatibility();
+void testStateDamage();
+void testServerDoctor();
 void testDeletion();
 void testDashboard();
 void testBulkPublishDiscovery();
@@ -1330,6 +1332,8 @@ int main(int argc, char** argv) {
     testDefaultBranch();
     testDiscoveryAndAudit();
     testV1Compatibility();
+    testStateDamage();
+    testServerDoctor();
   } catch (const std::exception& error) {
     ++failures;
     std::cerr << "FAIL: unexpected exception: " << error.what() << "\n";

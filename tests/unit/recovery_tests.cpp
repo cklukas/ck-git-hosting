@@ -357,10 +357,10 @@ int testRecovery() {
   const auto record = source.state_root / "checkouts/alpha/mac.ini";
   const auto original_record = readFile(record);
   writeFile(record, "schema_version=9\n");
-  rejected([&] { ckgit::backupHostedRepositories(source, fixture.root / "invalid-state-backup"); },
-           "copied state must pass its strict metadata schema before backup succeeds");
+  require(ckgit::backupHostedRepositories(source, fixture.root / "damaged-state-backup").projects == projects,
+          "one damaged checkout report does not keep everything else from being backed up");
   writeFile(record, original_record);
-  require(contents(source.state_root) == original_state_with_runtime, "rejected backups do not rewrite source metadata");
+  require(contents(source.state_root) == original_state_with_runtime, "backups do not rewrite source metadata");
 
   const auto overlap_target = destination(fixture.root / "overlap-target", target_hooks);
   const auto backup_before_overlap = contents(backup);

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <ctime>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -98,6 +99,31 @@ NotifyMonitor::NotifyMonitor(NotifyMonitorOptions options) : options_(std::move(
   if (!options_.clock) options_.clock = systemClock;
 }
 
+// The CI state that cannot be read must not keep the owner from hearing of
+// everything else, least of all of the disk that is the reason for it.
+void NotifyMonitor::observeCi(const NotifySettings& settings, const NotifyState& known, std::uint64_t now,
+                              NotifyObservation& observation) {
+  NotifyObservation found;
+  try {
+    observeNotifyCi(options_.state_root, options_.repo_root, settings, known, now, found);
+    ci_error_.clear();
+  } catch (const std::exception& error) {
+    if (ci_error_ != error.what()) std::cerr << ("ck-outboxd: the state of the CI cannot be read: " + std::string(error.what()) + "\n") << std::flush;
+    ci_error_ = error.what();
+    found = {};
+    for (const auto& [key, entry] : known.entries) {
+      if (!key.starts_with("server:") && entry.over == 0) found.problems.push_back(entry.problem);
+    }
+    NotifyProblem problem;
+    problem.key = "server:ci-state";
+    problem.kind = "ci-state";
+    problem.title = "The state of the CI cannot be read";
+    if (!settings.ignored.contains(problem.kind)) found.problems.push_back(std::move(problem));
+  }
+  std::move(found.problems.begin(), found.problems.end(), std::back_inserter(observation.problems));
+  observation.forgotten.merge(found.forgotten);
+}
+
 seconds NotifyMonitor::look() {
   constexpr seconds kUnusable{300};
   std::string content;
@@ -157,7 +183,7 @@ seconds NotifyMonitor::look() {
   }
   NotifyObservation observation;
   observation.problems = notifyProblemsOfDoctor(*report_, settings);
-  observeNotifyCi(options_.state_root, options_.repo_root, settings, state, now, observation);
+  observeCi(settings, state, now, observation);
   const std::uint64_t again = updateNotifyState(state, observation, targets, rules, now);
   again_ = again == 0 ? 0 : now + again;
   store();

@@ -38,7 +38,68 @@ bool isAbsoluteConfiguredPath(std::string_view value) {
                            std::to_string(line) + ": " + std::string(message));
 }
 
+// Reads one backup_* key; returns what is wrong with it, or nothing.
+std::string readBackupSetting(ServerConfig::Backup& backup, const std::string& key, const std::string& value) {
+  if (key == "backup_root" || key == "backup_copy_key") {
+    if (!isAbsoluteConfiguredPath(value)) return key + " must be an absolute path";
+    (key == "backup_root" ? backup.root : backup.copy_key).emplace(value);
+    return {};
+  }
+  if (key == "backup_copy_to") {
+    if (!parseBackupCopyDestination(value).has_value()) {
+      return "backup_copy_to must be an absolute path or USER@HOST:/DIRECTORY";
+    }
+    backup.copy_to = value;
+    return {};
+  }
+  struct Range { std::string_view key; unsigned minimum; unsigned maximum; };
+  for (const Range& range : {Range{"backup_keep_daily", 1, 366}, Range{"backup_keep_weekly", 0, 520},
+                             Range{"backup_verify_days", 1, 366}, Range{"backup_max_age_hours", 1, 8784},
+                             Range{"backup_copy_port", 1, 65535}}) {
+    if (key != range.key) continue;
+    unsigned number = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+    if (value.empty() || error != std::errc{} || end != value.data() + value.size() || number < range.minimum ||
+        number > range.maximum) {
+      return key + " must be " + std::to_string(range.minimum) + " to " + std::to_string(range.maximum);
+    }
+    if (key == "backup_keep_daily") backup.keep_daily = number;
+    else if (key == "backup_keep_weekly") backup.keep_weekly = number;
+    else if (key == "backup_verify_days") backup.verify_days = number;
+    else if (key == "backup_max_age_hours") backup.max_age_hours = number;
+    else backup.copy_port = static_cast<unsigned short>(number);
+    return {};
+  }
+  return "unknown field";
+}
+
+std::string renderBackupSettings(const ServerConfig::Backup& backup) {
+  if (!backup.root.has_value()) return {};
+  std::string rendered = "backup_root=" + backup.root->string() +
+                         "\nbackup_keep_daily=" + std::to_string(backup.keep_daily) +
+                         "\nbackup_keep_weekly=" + std::to_string(backup.keep_weekly) +
+                         "\nbackup_verify_days=" + std::to_string(backup.verify_days) +
+                         "\nbackup_max_age_hours=" + std::to_string(backup.max_age_hours) + "\n";
+  if (backup.copy_to.has_value()) rendered += "backup_copy_to=" + *backup.copy_to + "\n";
+  if (backup.copy_key.has_value()) rendered += "backup_copy_key=" + backup.copy_key->string() + "\n";
+  if (backup.copy_port.has_value()) rendered += "backup_copy_port=" + std::to_string(*backup.copy_port) + "\n";
+  return rendered;
+}
+
 }  // namespace
+
+std::optional<BackupCopyDestination> parseBackupCopyDestination(std::string_view value) {
+  BackupCopyDestination result;
+  std::string_view directory = value;
+  if (const auto colon = value.find(':'); !value.starts_with('/') && colon != std::string_view::npos) {
+    if (!isValidSshTarget(value.substr(0, colon))) return std::nullopt;
+    result.target = value.substr(0, colon);
+    directory = value.substr(colon + 1);
+  }
+  if (!isAbsoluteConfiguredPath(directory) || directory == "/") return std::nullopt;
+  result.directory = directory;
+  return result;
+}
 
 // A public base URL safe to embed verbatim in an href: an http(s) scheme and no
 // whitespace, control characters, or markup-significant bytes.
@@ -215,6 +276,10 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         configError(path, line_number, "pages_public_url must be an http(s):// URL without spaces or control characters");
       }
       config.pages_public_url = value;
+    } else if (key.starts_with("backup_")) {
+      if (const auto problem = readBackupSetting(config.backup, key, value); !problem.empty()) {
+        configError(path, line_number, problem);
+      }
     } else if (key == "http_port" || key == "pages_http_port") {
       unsigned int port = 0;
       const auto [end, parse_error] = std::from_chars(value.data(), value.data() + value.size(), port);
@@ -230,6 +295,10 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
   }
   if (!file.eof()) {
     throw std::runtime_error("could not read server configuration: " + path.string());
+  }
+  if (!config.backup.root.has_value() && (config.backup.copy_to.has_value() || config.backup.copy_key.has_value() ||
+                                          config.backup.copy_port.has_value())) {
+    throw std::runtime_error("server configuration sets backup_copy_* without backup_root: " + path.string());
   }
   if (!has_schema || config.repo_root.empty() || config.control_socket.empty()) {
     throw std::runtime_error("server configuration is missing schema_version, repo_root, or control_socket: " +
@@ -325,6 +394,7 @@ std::string renderServerConfig(const ServerConfig& config) {
   if (config.pages_keep_versions.has_value()) {
     rendered += "pages_keep_versions=" + std::to_string(*config.pages_keep_versions) + "\n";
   }
+  rendered += renderBackupSettings(config.backup);
   return rendered;
 }
 

@@ -31,13 +31,17 @@ constexpr std::string_view kTagPrefix = "refs/tags/";
 // one. `kind` joins findings that are one problem to the owner: one full disk
 // is seen in several directories.
 struct Finding {
-  std::string_view id;  // with a dot at the end: everything that begins like this
+  // With a dot at the end: everything that begins like this. With an
+  // exclamation mark: only an error of this check, where it means another thing
+  // than a warning.
+  std::string_view id;
   std::string_view kind;
   std::string_view title;
 };
-constexpr std::array<Finding, 32> kFindings = {{
+constexpr std::array<Finding, 35> kFindings = {{
     {"config", "config", "The server configuration cannot be used"},
     {"repo_root", "repositories", "The directory with the repositories cannot be used"},
+    {"repos", "repositories", "The repositories cannot be inspected"},
     {"state_root", "state", "The directory with the server's records cannot be used"},
     {"state_root.", "state", "The directory with the server's records cannot be used"},
     {"pages_root", "pages", "The directory with the published sites cannot be used"},
@@ -49,10 +53,12 @@ constexpr std::array<Finding, 32> kFindings = {{
     {"repos.durability", "durability", "A power cut could lose confirmed pushes"},
     {"metadata.consistency", "missing-repositories", "Repositories the server knows are missing"},
     {"metadata.", "damaged-records", "Records of the server are damaged"},
-    {"integrity", "integrity", "The check of the repositories for damage needs attention"},
+    {"integrity", "integrity", "The repositories were not checked for damage for a long time"},
+    {"integrity!", "damaged-repository", "Git found damage in a repository"},
     {"ci.leases", "ci-stuck", "A CI job is stuck: its runner no longer reports"},
     {"ci.runner_versions", "runner-version", "A CI runner is older than the server"},
     {"daemon", "daemon", "The main service of the server does not answer"},
+    {"services", "services", "The state of the server's services cannot be read"},
     {"runner", "runner", "The server's own CI runner has a problem"},
     {"pages", "pages", "The service for published sites has a problem"},
     {"backup", "backup", "The backup failed, is too old, or was never made"},
@@ -70,10 +76,13 @@ constexpr std::array<Finding, 32> kFindings = {{
     {"control_socket", "daemon", "The main service of the server does not answer"},
 }};
 
-const Finding* findingFor(std::string_view id) {
+const Finding* findingFor(const ServerDoctorCheck& check) {
   const Finding* best = nullptr;
+  const std::string error_id = check.id + "!";
   for (const Finding& finding : kFindings) {
-    const bool fits = finding.id.ends_with('.') ? id.starts_with(finding.id) : id == finding.id;
+    const bool fits = finding.id.ends_with('.') ? check.id.starts_with(finding.id)
+                                                : finding.id == check.id || (check.severity == DoctorSeverity::Error &&
+                                                                             finding.id == error_id);
     if (fits && (best == nullptr || finding.id.size() > best->id.size())) best = &finding;
   }
   return best;
@@ -211,7 +220,7 @@ std::vector<NotifyProblem> notifyProblemsOfDoctor(const ServerDoctorReport& repo
   std::map<std::string, NotifyProblem> problems;
   for (const ServerDoctorCheck& check : report.checks) {
     if (check.severity == DoctorSeverity::Ok) continue;
-    const Finding* const finding = findingFor(check.id);
+    const Finding* const finding = findingFor(check);
     NotifyProblem problem;
     problem.kind = finding != nullptr ? std::string(finding->kind) : notifyLine(check.id, 64);
     if (settings.ignored.contains(problem.kind) || settings.ignored.contains(check.id)) continue;

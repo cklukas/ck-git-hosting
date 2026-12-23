@@ -13,6 +13,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -26,6 +27,7 @@
 
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/process.hpp"
+#include "ckgit/repository_settings.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
 
@@ -998,6 +1000,7 @@ class ProjectIndex::Impl {
       std::lock_guard lock(mutex_);
       for (auto iterator = records_.begin(); iterator != records_.end();) {
         if (!names.contains(iterator->first)) {
+          settled_.erase(iterator->first);
           fs_fingerprints_.erase(iterator->first);
           metadata_revisions_.erase(iterator->first);
           iterator = records_.erase(iterator);
@@ -1015,7 +1018,19 @@ class ProjectIndex::Impl {
       }
     }
     if (state_root_) {
-      sweepOrphanProjectMetadata(root_, *state_root_);
+      const auto swept = sweepOrphanProjectMetadata(root_, *state_root_);
+      for (const auto& name : swept.removed) {
+        std::cerr << "ckgit: removed the metadata of " << name << ": its repository no longer exists\n";
+      }
+      // Once per reason, not once per minute.
+      if (swept.doubt != sweep_doubt_) {
+        sweep_doubt_ = swept.doubt;
+        if (!swept.doubt.empty()) {
+          std::cerr << "ckgit: " << swept.kept.size() << " project(s) have metadata but no repository, and "
+                    << swept.doubt << "; nothing was removed. Check that the disk with the repositories is mounted, "
+                    << "then see ckgit-admin doctor\n";
+        }
+      }
     }
     for (const auto& name : names) {
       if (background && stopping()) {
@@ -1086,6 +1101,27 @@ class ProjectIndex::Impl {
     }
   }
 
+  // Brings what an older or interrupted server left on the disk up to date, once
+  // per process and before anything is read from it. Caller holds work_mutex_.
+  // A failure must not keep a project from being served; it is said once.
+  void settle(const std::string& name, const std::filesystem::path& repository) {
+    if (!settled_.insert(name).second) return;
+    try {
+      if (state_root_ && !state_settled_) {
+        state_settled_ = true;
+        if (const auto damaged = repairStateMetadata(*state_root_); damaged != 0) {
+          std::cerr << "ckgit: repaired " << damaged << " damaged line(s) in the server event log; the originals are in "
+                    << (*state_root_ / "runtime" / "event-log-repairs.log").string() << "\n";
+        }
+      }
+      if (applyRepositorySettings(repository)) {
+        std::cerr << "ckgit: updated the repository settings of " << name << "\n";
+      }
+    } catch (const std::exception& error) {
+      std::cerr << "ckgit: could not update " << name << ": " << error.what() << "\n";
+    }
+  }
+
   // Caller holds work_mutex_. Git work never holds the snapshot mutex.
   void rebuild(const std::string& name, bool force) {
     const auto repository = root_ / (name + ".git");
@@ -1093,6 +1129,7 @@ class ProjectIndex::Impl {
       erase(name);
       return;
     }
+    settle(name, repository);
     ProjectSummary summary;
     summary.name = name;
     std::uint64_t metadata_revision{};
@@ -1243,6 +1280,10 @@ class ProjectIndex::Impl {
   std::set<std::string> urgent_;
   std::deque<std::string> urgent_order_;
   bool stopping_{false};
+  // Guarded by work_mutex_.
+  std::set<std::string> settled_;
+  bool state_settled_{false};
+  std::string sweep_doubt_;
   std::thread worker_;
 };
 

@@ -18,6 +18,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -851,7 +852,8 @@ void testDoctorProblems() {
   for (const auto& one : problems) {
     require(!contains(one.title + one.detail, "SECRET"), "a message has no path");
     if (one.kind == "disk") require(one.error, "the worst finding counts");
-    if (one.kind == "integrity") require(one.project == "demo" && contains(one.title, "(demo)"), "the project is named");
+    require(one.kind != "integrity", "damage is not told as a check that was missed");
+    if (one.kind == "damaged-repository") require(one.project == "demo" && contains(one.title, "damage in a repository (demo)"), "the project is named");
     if (one.kind == "something.new") require(contains(one.title, "something.new"), "an unknown check is named");
   }
 }
@@ -901,6 +903,26 @@ void testMonitor() {
   now += 120;
   static_cast<void>(monitor.look());
   require(waitingEvents(fixture.state, "a").size() == 2, "what a target has not received yet is joined");
+  // The disk with the repositories is gone: that is told, although nobody can
+  // say any more how the CI is, and the failed run is not taken as repaired.
+  fs::rename(fixture.repos, fixture.root / "elsewhere");
+  findings = {"disk.repo_root", "repo_root"};
+  now += 600;
+  static_cast<void>(monitor.look());
+  now += 120;
+  static_cast<void>(monitor.look());
+  std::set<std::string> kinds;
+  for (const auto& one : waitingEvents(fixture.state, "a")) {
+    require(one.change == NotifyChange::kStarted, "nothing is over");
+    kinds.insert(one.problem.kind);
+  }
+  require(kinds == std::set<std::string>({"ci-failed", "ci-state", "disk", "repositories"}), "all of it is told");
+  fs::rename(fixture.root / "elsewhere", fixture.repos);
+  findings = {"disk.repo_root"};
+  for (const std::uint64_t pause : {600, 900}) {
+    now += pause;
+    static_cast<void>(monitor.look());
+  }
   // A broken file stops everything and changes nothing.
   fixture.settings("nonsense");
   static_cast<void>(monitor.look());

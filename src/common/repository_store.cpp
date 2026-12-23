@@ -9,14 +9,19 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "ckgit/backup_status.hpp"
+#include "ckgit/durable_file.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/repository_settings.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
 namespace ckgit {
@@ -210,7 +215,11 @@ std::filesystem::path createBareRepository(const std::filesystem::path& root,
     runGitOrThrow({"git", "-C", staged.path.string(), "config", "core.hooksPath", hooks->string()},
                   "configure post-receive hook path");
   }
+  applyRepositorySettings(staged.path);
   applyHostedRepositoryModes(staged.path);
+  // Complete on the disk before it gets its name: a power cut may otherwise
+  // leave a hosted project with empty files.
+  syncTree(staged.path);
   const int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (parent_fd < 0) {
     throw std::runtime_error("could not open repository root for publication");
@@ -391,21 +400,86 @@ std::filesystem::path removeProject(const std::filesystem::path& repo_root,
   return destination;
 }
 
-std::vector<std::string> sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
-                                                    const std::filesystem::path& state_root) {
+namespace {
+
+constexpr std::string_view kRootMarker = ".ckgit-root";
+constexpr std::string_view kRootRecord = "repo-root.ini";
+constexpr std::string_view kRootMarkerPrefix = "ckgit repository root, do not remove\nid=";
+
+// The identity the marker in `root` names; empty when there is no marker.
+std::string markedIdentity(const std::filesystem::path& root) {
+  const auto marker = root / std::string(kRootMarker);
+  struct stat status {};
+  if (lstat(marker.c_str(), &status) != 0) {
+    if (errno == ENOENT) return {};
+    throw std::runtime_error("could not inspect " + marker.string() + ": " + std::strerror(errno));
+  }
+  std::string content = readBoundedFile(marker, 4096);
+  while (!content.empty() && content.back() == '\n') content.pop_back();
+  return content.starts_with(kRootMarkerPrefix) ? content.substr(kRootMarkerPrefix.size()) : std::string{};
+}
+
+std::string rememberedIdentity(const std::filesystem::path& state_root) {
+  auto record = loadRuntimeRecord(state_root, kRootRecord);
+  return record["id"];
+}
+
+RepositoryRootIdentity inspectIdentity(const std::filesystem::path& root, const std::filesystem::path& state_root) {
+  const auto marked = markedIdentity(root);
+  const auto remembered = rememberedIdentity(state_root);
+  if (!marked.empty() && marked == remembered) return {true, {}};
+  if (remembered.empty()) {
+    return {false, "this server has not yet recorded which directory holds its repositories"};
+  }
+  return {false, marked.empty() ? root.string() + " does not carry the marker of this server's repository root"
+                                : root.string() + " carries the marker of another repository root"};
+}
+
+// A new identity each time: a stale marker, for instance in the directory below
+// a mount point, can then never be mistaken for the current one.
+void adoptIdentity(const std::filesystem::path& root, const std::filesystem::path& state_root) {
+  std::random_device random;
+  std::string bytes;
+  while (bytes.size() < 16) bytes += static_cast<char>(random() & 0xff);
+  const std::string identity = hexEncode(bytes);
+  replaceFileDurably(root, kRootMarker, std::string(kRootMarkerPrefix) + identity + "\n", 0640);
+  saveRuntimeRecord(state_root, kRootRecord, {{"id", identity}, {"path", root.string()}});
+}
+
+}  // namespace
+
+RepositoryRootIdentity inspectRepositoryRoot(const std::filesystem::path& repo_root,
+                                             const std::filesystem::path& state_root) {
+  return inspectIdentity(validatedRepositoryRoot(repo_root), state_root);
+}
+
+void adoptRepositoryRoot(const std::filesystem::path& repo_root, const std::filesystem::path& state_root) {
   const auto root = validatedRepositoryRoot(repo_root);
   const RepositoryMutationLock lifecycle(root);
-  std::vector<std::string> removed;
+  adoptIdentity(root, state_root);
+}
+
+MetadataSweep sweepOrphanProjectMetadata(const std::filesystem::path& repo_root,
+                                         const std::filesystem::path& state_root) {
+  const auto root = validatedRepositoryRoot(repo_root);
+  const RepositoryMutationLock lifecycle(root);
+  std::vector<std::string> orphans;
   for (const auto& name : listProjectMetadataNames(state_root)) {
     struct stat status {};
-    const auto repository = bareRepositoryPath(root, name);
-    const int inspected = lstat(repository.c_str(), &status);
-    if (inspected == 0 && S_ISDIR(status.st_mode)) continue;
-    if (inspected != 0 && errno != ENOENT) throw std::runtime_error("could not inspect orphan repository");
-    removeProjectMetadata(state_root, name);
-    removed.push_back(name);
+    // Whatever stands at the repository's path, only its absence means that
+    // the project is gone.
+    if (lstat((root / (name + ".git")).c_str(), &status) == 0) continue;
+    if (errno != ENOENT) throw std::runtime_error("could not inspect orphan repository");
+    orphans.push_back(name);
   }
-  return removed;
+  const auto identity = inspectIdentity(root, state_root);
+  if (!identity.confirmed) {
+    if (!orphans.empty()) return {{}, orphans, identity.doubt};
+    adoptIdentity(root, state_root);
+    return {};
+  }
+  for (const auto& name : orphans) removeProjectMetadata(state_root, name);
+  return {orphans, {}, {}};
 }
 
 void registerHostedCheckout(const std::filesystem::path& repo_root,

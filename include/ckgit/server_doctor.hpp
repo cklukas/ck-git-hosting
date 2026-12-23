@@ -13,12 +13,15 @@ namespace ckgit {
 
 enum class DoctorSeverity { Ok, Warn, Error };
 
+// One finding. `id` and `project` together name what was looked at and stay the
+// same from run to run, whatever the outcome: a program that watches the server
+// keys on them. Several findings may share an id only with different projects.
 struct ServerDoctorCheck {
-  std::string id;
+  std::string id;           // stable, for example "backup" or "repos.head"
   DoctorSeverity severity = DoctorSeverity::Ok;
-  std::string message;
-  std::string remediation;
-  std::string project = {};  // the hosted project it is about, or empty
+  std::string message;      // what was found; may contain changing numbers
+  std::string remediation;  // what to do; empty when nothing is wrong
+  std::string project;      // the hosted project it is about, or empty
 };
 
 struct ServerDoctorOptions {
@@ -29,15 +32,27 @@ struct ServerDoctorOptions {
   std::optional<std::filesystem::path> hook_directory;
   std::optional<std::filesystem::path> control_socket;
   std::uint64_t now_epoch_seconds = 0;  // 0 = current wall-clock time
+  // Where the kernel describes the hardware, and whether it calls the clock
+  // synchronised (asked when not given). A test supplies its own.
+  std::filesystem::path sysfs_root = "/sys";
+  std::optional<bool> clock_synchronised;
 };
 
 struct ServerDoctorReport {
+  std::uint64_t checked_epoch_seconds = 0;
   std::vector<ServerDoctorCheck> checks;
   bool hasWarnings() const;
   bool hasErrors() const;
   bool healthy() const { return !hasWarnings() && !hasErrors(); }
 };
 
+// Looks at everything a server needs to work and to survive a fault, and
+// changes nothing. It never throws: a check that cannot be made is a finding.
+// It reads small files, takes shared locks for moments, asks the daemon one
+// question with a time limit of five seconds, and starts no process per
+// repository, so another process may call it every few minutes. It
+// must run as the service user. With `config_path` it also judges the running
+// server (daemon, runner, backup, power, clock); without, only the directories.
 ServerDoctorReport runServerDoctor(const ServerDoctorOptions& options);
 std::string renderServerDoctorText(const ServerDoctorReport& report);
 std::string renderServerDoctorJson(const ServerDoctorReport& report);

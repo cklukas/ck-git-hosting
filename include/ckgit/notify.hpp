@@ -45,9 +45,13 @@ class NotifyMonitor {
   std::chrono::seconds look();
 
  private:
+  void observeCi(const NotifySettings& settings, const NotifyState& known, std::uint64_t now,
+                 NotifyObservation& observation);
+
   NotifyMonitorOptions options_;
   std::string settings_digest_;
   std::string settings_error_;
+  std::string ci_error_;
   std::optional<ServerDoctorReport> report_;
   std::uint64_t reported_ = 0;  // when report_ was made
   std::uint64_t again_ = 0;     // when it has to be made again to be sure; 0: never
