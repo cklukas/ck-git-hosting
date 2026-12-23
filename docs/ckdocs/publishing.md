@@ -26,6 +26,14 @@ link stops publication. The [`docs_site.sh`](../../tests/integration/docs_site.s
 integration test checks the documentation links against this `ckdocs.yml` on
 every push.
 
+## Any other host, or a branch of its own
+
+The site is a directory of plain files: copy it to any web server. For a host
+that publishes a branch (`gh-pages`), check that branch out beside the project
+and build into it; ckdocs replaces its own files and keeps the branch's `.git`,
+`CNAME` and `.nojekyll`. See [The output
+directory](cli.md#the-output-directory).
+
 ## Several sites from several branches
 
 A [portal configuration](portals.md) can

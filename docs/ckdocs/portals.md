@@ -140,7 +140,7 @@ finds the tree in this order:
 
 1. The directory given with `--ref-tree REF=DIR` for exactly that ref. `DIR`
    is relative to the current directory and is read like any root: tracked
-   files if it is a Git work tree, a directory walk otherwise.
+   files if it is the top of a Git work tree, a directory walk otherwise.
 2. Inside a Git work tree, `<ref>` or else `origin/<ref>`, extracted with
    `git archive` into a private temporary directory that is removed after
    the build. The bundled archive library performs extraction; no external

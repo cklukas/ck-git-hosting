@@ -226,8 +226,8 @@ void testConfig() {
   std::string many_links = "version: 1\nsite:\n  title: x\n  links:\n";
   for (int index = 0; index < 9; ++index) many_links += "    - title: L" + std::to_string(index) + "\n      url: https://x/" + std::to_string(index) + "\n";
   require(contains(rejection(many_links), "site has too many links"), "at most 8 links");
-  require(contains(rejection(minimal + "exclude: ['*']\n"), "exclude pattern '*' must be"), "an exclude that matches everything");
-  require(contains(rejection(minimal + "exclude: ['../x']\n"), "exclude pattern '../x' must be"), "an exclude outside the tree");
+  require(contains(rejection(minimal + "exclude: ['*']\n"), "exclude pattern '*' matches everything"), "an exclude that matches everything");
+  require(contains(rejection(minimal + "exclude: ['../x']\n"), "exclude pattern '../x' must be a relative path"), "an exclude outside the tree");
   require(contains(rejection(minimal + "home: docs/x.txt\n"), "home must be a Markdown page"), "home must be Markdown");
   require(contains(rejection(minimal + "nav:\n  - title: A\n"), "a nav entry needs a 'page', 'pages' or both"),
           "a nav entry is a page, a group or a group with a page");
@@ -628,7 +628,7 @@ void testBuild() {
               contains(index, "href=\"a/01-x.html#install\">Install</a>") && contains(index, "href=\"b/deep/inner.html\">Inner</a>"),
           "the site index lists every tab, page, heading, and unlisted page");
   const auto marker = slurp(site / ".ckdocs");
-  require(contains(marker, "version=1\n") && contains(marker, "pages=8\n"), "the marker records the site");
+  require(contains(marker, "version=2\n") && contains(marker, "pages=8\n"), "the marker records the site");
 
   // Rebuilding: refused without --clean, replaced with it, never touching foreign directories.
   bool refused = false;
@@ -643,9 +643,10 @@ void testBuild() {
   ckgit::DocsBuildOptions clean;
   clean.clean = true;
   ckgit::buildDocsSite(model, site, clean, &report);
-  require(!fs::exists(site / "stale.html") && fs::is_regular_file(site / ".ckdocs") && report.pages_written == 8 &&
-              !hasTemporaryLeftovers(scratch.root, "site"),
-          "--clean replaces the previous site whole");
+  require(slurp(site / "stale.html") == "old" && report.kept == std::vector<std::string>{"stale.html"} &&
+              fs::is_regular_file(site / ".ckdocs") && report.pages_written == 8 && !hasTemporaryLeftovers(scratch.root, "site"),
+          "--clean replaces the previous site and keeps what ckdocs did not write");
+  fs::remove(site / "stale.html");
   fs::create_directories(scratch.root / "other");
   write(scratch.root / "other/x.txt", "keep");
   bool foreign = false;

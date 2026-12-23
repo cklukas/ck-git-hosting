@@ -1227,6 +1227,9 @@ void testEmoji();
 void testDocsI18n();
 void testDocsSite();
 void testDocsFeatures();
+void testDocsFiles();
+void testDocsMarkdown();
+void testDocsOutput();
 void testV1Compatibility();
 void testDeletion();
 void testDashboard();
@@ -1266,6 +1269,11 @@ int main(int argc, char** argv) {
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
+  if (argc > 1 && std::string(argv[1]) == "--docs-only") {
+    try { testDocsI18n(); testDocsSite(); testDocsFeatures(); testDocsFiles(); testDocsMarkdown(); testDocsOutput(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
   try {
     testProjectIndex();
     testRouterMarkdown();
@@ -1277,6 +1285,9 @@ int main(int argc, char** argv) {
     testDocsI18n();
     testDocsSite();
     testDocsFeatures();
+    testDocsFiles();
+    testDocsMarkdown();
+    testDocsOutput();
     testDeletion();
     testDashboard();
     testBulkPublishDiscovery();

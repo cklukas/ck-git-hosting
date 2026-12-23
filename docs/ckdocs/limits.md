@@ -21,7 +21,7 @@ read at all is covered under [Security](security.md).
 | Sites in a portal | 8 | A configuration error. |
 | Translations | 16 | A configuration error. |
 | Header links | 8 | A configuration error. |
-| `exclude` patterns | 64 | A configuration error. |
+| `exclude` patterns, `publish` patterns | 64 each | A configuration error. |
 | Whole output | 8 GiB, 100,000 files, 1 GiB per file | The build stops (the bounds of ck-git Pages). |
 
 ## Configuration and front matter
@@ -80,6 +80,7 @@ A diagram over a bound stays as its Mermaid source, with a warning.
 
 | Bound | Value |
 |---|---|
-| Request headers | 16 KiB |
+| Request headers | 16 KiB, within 10 seconds |
+| Connections at once | 256; a new one then takes the place of the oldest unfinished one |
 | Open pages receiving live updates | 64 |
 | Files listed as changed after a rebuild | 512 (beyond that, every open page refreshes its content) |

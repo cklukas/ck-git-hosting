@@ -13,7 +13,8 @@ description: How ckdocs finds pages, names and orders them, and builds the tabs,
   even though it exists on disk, so nothing you deliberately excluded from
   the repository leaks into a published site by accident. Outside a work
   tree (a release tarball, a CI sandbox's checkout), a plain directory walk
-  is used instead, skipping dotfiles, dot-directories, and symlinks.
+  is used instead, skipping dotfiles, dot-directories, symlinks, and any site
+  ckdocs wrote (a directory with a `.ckdocs` marker).
   [`exclude:` patterns](configuration.md) remove further candidates before anything
   else happens.
 - **Partials and drafts.** A file or directory whose name starts with `_`

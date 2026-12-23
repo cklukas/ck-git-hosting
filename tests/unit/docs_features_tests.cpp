@@ -238,10 +238,13 @@ void testBuild() {
                            "img/logo.svg", "search-index.json"}) {
     require(fs::is_regular_file(site / file), std::string("written: ") + file);
   }
+  // A watcher needs every file the build took something from, and those it
+  // looked for in vain: they may appear.
   std::string inputs;
-  for (const auto& input : report.inputs) inputs += " " + input;
-  require(report.inputs == std::vector<std::string>{"docs/_teile/gemeinsam.md", "src/code.cpp"},
-          "the included files are reported as inputs, once each:" + inputs);
+  for (const auto& input : report.inputs) inputs += " " + input.lexically_relative(root).generic_string();
+  for (const auto* file : {"docs/_teile/gemeinsam.md", "src/code.cpp", "src/fehlt.cpp", "docs/img/logo.svg"}) {
+    require(std::count(report.inputs.begin(), report.inputs.end(), root / file) == 1, std::string("an input, once: ") + file + " of" + inputs);
+  }
   require(report.broken_links.size() == 2 && anyContains(report.broken_links, "docs/guide/a.md:17: snippet '../../src/fehlt.cpp' does not exist") &&
               anyContains(report.broken_links, "docs/README.md: link target 'nirgends.md' is not a page of this site"),
           "a missing snippet and a broken feature link are reported:" + [&] {

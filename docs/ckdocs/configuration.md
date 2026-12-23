@@ -30,7 +30,8 @@ line can override two settings for one run: `--source` (the page tree) and
 | `site.url` | absolute `http://` or `https://` URL | none | Where the site is published, such as `https://example.github.io/project/`; a missing trailing `/` is added. With it, the build also writes `sitemap.xml`, and `llms.txt` links are absolute. See [sitemap.xml](search.md#sitemapxml). |
 | `source` | path | `docs/` if it exists, else the repository root | The page tree, relative to the repository root. |
 | `home` | path to a Markdown page | see [page discovery](pages.md#how-pages-are-found-named-and-ordered) | Overrides which page becomes the site's `index.html`. |
-| `exclude` | list of patterns | none | Each entry is a path (a whole subtree) or a prefix ending in one `*`; matched against both the repository-relative and the source-relative form of every candidate, so `docs/drafts` and, with `source: docs`, plain `drafts` both work. Up to 64 entries. |
+| `exclude` | list of [patterns](#patterns) | none | Files that are not pages. Matched against both the repository-relative and the source-relative form of every candidate, so `docs/drafts` and, with `source: docs`, plain `drafts` both work. Up to 64 entries. |
+| `publish` | list of [patterns](#patterns) | none | Files a page may show or link to although Git does not track them, or although they are hidden: generated images, `.well-known/security.txt`. See [What may be published](security.md#what-may-be-published). Relative to the repository root; up to 64 entries. |
 | `nav` | list of entries (below) | derived from pages | Names the tabs and groups explicitly. Nesting is bounded to 4 levels; every path named must be a page the site would otherwise build. |
 | `search` | `true`/`false` | `false` | Adds client-side search — see [Search](search.md#search). |
 | `llms` | `true`/`false` | `true` | Generates llms.txt and Markdown page versions, adds v2 discovery links and a footer Markdown link. Set `false` to disable all four together. In a portal this setting belongs to the portal and overrides each child site. See [llms.txt and Markdown versions](search.md#llmstxt-and-markdown-versions). |
@@ -69,6 +70,28 @@ its group's page.
 Every path is repository-root-relative and must name an existing page.
 Nesting depth counts a tab as level 1: a group may nest to level 3, so its
 pages can sit at level 4. The same limit applies to automatic navigation.
+
+## Patterns
+
+`exclude` and `publish` take patterns in the form `.gitignore` made familiar:
+
+| Pattern | Matches |
+|---|---|
+| `docs/drafts`, `docs/drafts/` | that file, or that directory and everything below it |
+| `docs/draft-*` | names beginning with `draft-` in `docs/`, and what lies below them |
+| `*.draft.md`, `**/internal` | the name at any depth: a pattern that begins with a wildcard and has no `/`, or `**/` |
+| `docs/**/old` | `old` in `docs/` or in any directory below it |
+| `page-?.md`, `part-[a-c].md` | one character; one of a range, or with `[!...]` one outside it |
+
+`*`, `?` and `[...]` stay within one name; `**` stands for any number of whole
+directories. A pattern without a wildcard is a path from the root, not a name
+to look for everywhere. A pattern that could never match, or not mean what it
+seems to, is a configuration error that says why: one that begins with `/`,
+`./` or `!`, contains `..`, `\` or `{a,b}`, or matches everything.
+
+In `publish`, a wildcard matches a hidden name only where the pattern spells
+out its dot (`.well-known/*`), and a pattern that begins with a wildcard finds
+tracked files only: name the directory of generated files, `build/images`.
 
 ## Interface text
 
