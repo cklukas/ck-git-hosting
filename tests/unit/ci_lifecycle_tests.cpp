@@ -5,6 +5,7 @@
 // nothing left behind by a crash, a race or an earlier version keeps later runs
 // waiting.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fcntl.h>
 #include <future>
@@ -371,6 +372,35 @@ void testOneUnusableRunDoesNotStopRetention() {
   check(!fs::exists(lab.runDirectory(runs[1])), "and removed once it can be read again");
 }
 
+// A release that is replaced is there at every moment, the old one or the new.
+void testReleaseIsReplacedInOneStep() {
+  Lab lab;
+  const auto commit = lab.commit(kOneJob);
+  const auto publish = [&](int number) {
+    const auto staging = lab.root / "staging";
+    fs::create_directory(staging);
+    check(::chmod(staging.c_str(), 0700) == 0, "could not make the staging directory private");
+    ckgit::CiReleaseRecord release;
+    release.tag = "v1";
+    release.commit_id = commit;
+    release.created_epoch_seconds = static_cast<std::uint64_t>(number);
+    check(ckgit::publishCiRelease(lab.state, "demo", release, staging, {}), "a release is published");
+  };
+  publish(1);
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> looked{0}, missed{0};
+  std::thread reader([&] {
+    while (!done) {
+      ++looked;
+      if (!fs::exists(lab.state / "releases/demo/v1")) ++missed;
+    }
+  });
+  for (int number = 2; number < 300; ++number) publish(number);
+  done = true;
+  reader.join();
+  check(looked > 1000 && missed == 0, "the release was missing " + std::to_string(missed) + " times of " + std::to_string(looked));
+}
+
 void testCancelEndsWhatNobodyRuns() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -699,6 +729,7 @@ void testCiLifecycle() {
       {"testPublicationDoesNotHoldTheQueue", testPublicationDoesNotHoldTheQueue},
       {"testInterruptedRemovalLeavesNoPart", testInterruptedRemovalLeavesNoPart},
       {"testOneUnusableRunDoesNotStopRetention", testOneUnusableRunDoesNotStopRetention},
+      {"testReleaseIsReplacedInOneStep", testReleaseIsReplacedInOneStep},
       {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
       {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
       {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},

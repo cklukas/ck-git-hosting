@@ -30,6 +30,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/ci_dependency_store.hpp"
@@ -700,8 +703,6 @@ int openRunDir(const std::filesystem::path& state_root, std::string_view project
                std::string_view run_id, bool* missing);
 CiRunRecord queuedRecord(const CiJobRequest& job);
 bool outputsCommitted(int run_fd);
-void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spool, int working);
-
 }
 
 void enqueueCiJob(const std::filesystem::path& state_root, const CiJobRequest& request) {
