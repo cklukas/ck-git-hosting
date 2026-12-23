@@ -125,6 +125,7 @@ ui:
 | `languages`, `not_translated`, `sites`, `documentation_sites`, `moved` | The language menu, a translation's fallback notice (`{language}`, `{default}`), a portal's site selector, and its redirect pages. |
 | `overview`, `features` | The label of a category's own page in its menu, and the accessible name of a landing page's feature cards. |
 | `search_open`, `search_close` | The search button's accessible names. |
+| `search_no_results`, `search_some_words`, `search_more`, `search_unavailable` | What the search says when no page matches, when none has every word, on the button for further results, and when its index cannot be loaded. |
 | `theme`, `theme_system`, `theme_light`, `theme_dark` | The colour theme picker and its three choices. |
 | `diagram_open`, `diagram_expand`, `diagram_close` | A diagram's buttons: open its SVG, show it full size, close that view. |
 | `markdown_version`, `llms_index` | The titles of the footer's links to the page's Markdown version and, on the site index, to `llms.txt`. |

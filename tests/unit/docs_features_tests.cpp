@@ -235,7 +235,7 @@ void testBuild() {
   ckgit::DocsBuildReport report;
   ckgit::buildDocsSite(model, site, ckgit::DocsBuildOptions{}, &report);
   for (const auto* file : {"index.html", "guide/a.html", "guide/b.html", "tags/index.html", "tags/einrichtung.html", "tags/c.html",
-                           "img/logo.svg", "search-index.json"}) {
+                           "img/logo.svg", "_ckdocs-search/index.js"}) {
     require(fs::is_regular_file(site / file), std::string("written: ") + file);
   }
   // A watcher needs every file the build took something from, and those it
@@ -291,8 +291,11 @@ void testBuild() {
   require(contains(slurp(site / "tags/index.html"), "<a href=\"c.html\">C++</a> <span class=\"tag-count\">1 Seite</span>") &&
               contains(slurp(site / "tags/index.html"), "<span class=\"tag-count\">2 Seiten</span>"),
           "the tag index counts pages in the site's language");
-  const auto search = slurp(site / "search-index.json");
-  require(contains(search, "\"tags\":[\"Einrichtung\",\"C++\"]") && !contains(search, "guide/b.html"),
+  std::string search;
+  for (const auto& entry : fs::recursive_directory_iterator(site / "_ckdocs-search")) {
+    if (entry.is_regular_file()) search += slurp(entry.path());
+  }
+  require(contains(search, "[\"A\",\"guide/a.html\",\"\",[\"Einrichtung\",\"C++\"],") && !contains(search, "guide/b.html"),
           "search knows tags and leaves out search: false pages");
 
   // A page whose output lies among the tag pages is an error.
@@ -501,7 +504,7 @@ void testDocsP1Regressions() {
                 contains(home, ".diagram-dialog img{margin:auto;"),
             "CKD-03: localized zoom labels and non-clipping dialog CSS");
     require(contains(home, "__ckdocsAbort") && contains(home, "role=\"listbox\"") &&
-                contains(home, "data-empty-label=") && contains(home, "encPath("),
+                contains(home, "data-empty-label=") && contains(home, "encodeURIComponent(section[0])"),
             "CKD-04 & CKD-06: AbortController and accessible encoded search");
   }
   // CKD-07: portal hreflang URLs use portal config.url without double-prefixing.

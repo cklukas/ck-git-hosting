@@ -56,7 +56,8 @@ endif()
 
 # What only ckdocs and its tests use; ckgit_docs below.
 set(DOCS_SOURCES
-  src/common/docs_files.cpp src/common/docs_markdown.cpp src/common/docs_output.cpp src/common/docs_site.cpp)
+  src/common/docs_article.cpp src/common/docs_files.cpp src/common/docs_markdown.cpp
+  src/common/docs_output.cpp src/common/docs_search.cpp src/common/docs_site.cpp)
 
 # Protocol grammars and rendering must not depend on the hosting store or
 # Unix socket transport. Windows builds this layer without POSIX headers.

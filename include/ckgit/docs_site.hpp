@@ -330,16 +330,11 @@ inline constexpr std::string_view kDocsSiteIndexPage = "site-index.html";
 inline constexpr std::string_view kDocsSitemapFile = "sitemap.xml";
 inline constexpr std::string_view kDocsLlmsFile = "llms.txt";
 
-// Opt-in search (`search: true` in ckdocs.yml): a generated index, read by a
-// small inline script the theme embeds. `kMaximumDocsSearchIndexBytes` bounds
-// the whole file; a site whose full index would exceed it keeps entries for
-// as many pages as fit (dropped from the end) rather than failing the build,
-// reported as a build warning. `kMaximumDocsSearchExcerptChars` bounds each
-// section's plain-text excerpt (bytes, cut at a UTF-8 boundary, not a strict
-// codepoint count).
-inline constexpr std::string_view kDocsSearchIndexPage = "search-index.json";
-inline constexpr std::size_t kMaximumDocsSearchIndexBytes = 2 * 1024 * 1024;
-inline constexpr std::size_t kMaximumDocsSearchExcerptChars = 200;
+// Everything ckdocs generates besides pages lies in a directory of its own
+// whose name begins with this: `_ckdocs-mermaid/` holds the diagrams,
+// `_ckdocs-search/` the index of the opt-in search (docs_search.hpp). No page
+// or asset may be written there.
+inline constexpr std::string_view kDocsReservedPrefix = "_ckdocs-";
 
 struct DocsDiagram {
   std::string light_svg;

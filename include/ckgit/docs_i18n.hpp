@@ -16,8 +16,8 @@ namespace ckgit {
 // in the page's language. Built in for the languages listed by
 // docsUiLanguages(); a site may override any of them per language with
 // `ui:` in ckdocs.yml, and a language without a built-in set starts from
-// English. `{language}`, `{default}`, `{tag}`, `{count}` and `{generator}`
-// in a text are placeholders the renderer fills in.
+// English. `{language}`, `{default}`, `{tag}`, `{count}`, `{date}` and
+// `{generator}` in a text are placeholders the renderer fills in.
 struct DocsUiText {
   std::string skip_to_content = "Skip to content";
   std::string menu = "Menu";
@@ -75,6 +75,12 @@ struct DocsUiText {
   std::string search_unavailable = "Search index unavailable";
   std::string markdown_version = "Read this page as plain Markdown";
   std::string llms_index = "Read the documentation index for agents";
+  std::string search_more = "More results";
+  std::string search_some_words = "No page has all of the words; these have some of them.";
+  std::string not_found = "Page not found";
+  std::string not_found_text = "There is no page at this address. It may have been moved or removed.";
+  std::string edit_page = "Edit this page";
+  std::string last_changed = "Last changed on {date}";
 };
 
 // The keys `ui:` accepts, in the order DocsUiText declares them.

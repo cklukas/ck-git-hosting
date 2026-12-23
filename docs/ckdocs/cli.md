@@ -87,8 +87,7 @@ A build finishes with warnings, and `--strict` or `check` fails, on any of:
   that does not parse;
 - a page an explicit `nav` does not mention;
 - a Markdown file left out because it is over the page limit, unreadable or
-  not UTF-8;
-- a search index that had to drop pages to stay within its bound.
+  not UTF-8.
 
 The site is written all the same (a broken link stays visible as text), so a
 warning never costs you the rest of the site; a configuration error, a

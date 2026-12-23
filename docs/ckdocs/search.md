@@ -8,32 +8,67 @@ description: How readers and machines find their way through a ckdocs site — s
 Without `search: true`, the [generated site index](pages.md#how-pages-are-found-named-and-ordered)
 is the answer to "how do I find something" — every page and heading, one
 plain list, no script needed. `search: true` adds a round search button to
-the header. Clicking it or pressing Cmd/Ctrl+K expands and focuses the input;
-Escape collapses it and returns focus to the button. Clicking outside also
-collapses it. Search is backed by a generated `search-index.json` (each page's title,
-URL, and one entry per top-level heading with a plain-text excerpt of that
-section, up to 200 bytes) and a small inline script — about 5 KiB, part of
-the site itself, never fetched from anywhere else — that fetches the index
-on first use, filters it client-side by whitespace-separated query tokens as you
-type, highlights matched terms with `<mark>`, supports `ArrowDown`, `ArrowUp`,
-and `Enter` keyboard navigation, and lists matching
-sections linking straight to their heading. A page whose title,
-[description](front-matter.md#page-descriptions) or
-[tags](front-matter.md#tags) match is listed itself first, with its
-description (or tags) as the summary. A page whose front matter says
-`search: false` (or `unlisted: true`) is left out of the index, and each
-[translation](translations.md) has an index of its own. It runs only on the page it
-ships with, the Pages origin, never the dashboard.
+the header and an index of every word of every page.
 
-The box starts hidden and only that script reveals it, so a visitor with
-scripting disabled never sees a non-functional input — they get the
-`<noscript>` fallback instead, a plain link back to the site index, exactly
-the no-script answer that already exists. The index itself is capped at
-2 MiB; a site large enough to exceed that keeps as many complete pages as
-fit and drops the rest from the end, reported as a build warning rather
-than failing the build — in practice, thousands of pages would be needed
-to get there.
+The button, or Cmd/Ctrl+K, opens a panel below the header with the input and,
+as you type, the results. The arrow keys choose one, Enter opens it (the first
+one if none is chosen), Escape closes the panel and returns the focus to the
+button. The first twenty pages are listed; **More results**, or the down key at
+the end of the list, brings the next twenty. A screen reader hears the number of
+pages found and each chosen result.
 
+### What it finds
+
+- **Every word**, wherever on a page it stands: in the text, code, tables,
+  image descriptions, footnotes, and what [snippets and
+  includes](markdown.md) bring in; also a page's title,
+  [description](front-matter.md#page-descriptions),
+  [tags](front-matter.md#tags), keywords and author.
+- **Pages with all words of the query**, not necessarily in one section. If no
+  page has them all, those with the most of them, and the panel says so.
+- **Beginnings of words**: `config` finds "configuration".
+- **Small typing errors**, when nothing matches as written: one wrong, missing,
+  additional or swapped letter in a word of four letters or more, two from
+  eight letters on. Letters inside a word are then found as well.
+- **Names in code**, whole or in part: `readTreeFile` is found by its full
+  name in any letter case, and by `tree`, `file` or `tree file`;
+  `max_item_count` by `item`; `sha256` by `sha`; `C++` and `C#` by themselves.
+- **Letters with accents**, with or without them: `ubersicht`, `uebersicht` and
+  `Übersicht` are one word, as are `strasse` and `Straße`.
+- **Chinese, Japanese, Thai** and other languages that put no spaces between
+  words, by any part of a sentence.
+
+Results are ordered by where the words stand (title first, then headings and
+tags, the description, the text), how often, how rare they are in the site, and
+whether they stand next to each other as in the query. A page appears once with
+its best place, and up to two more below it; each leads straight to its heading
+and shows the text around the words, which are marked.
+
+A page whose front matter says `search: false` (or `unlisted: true`) is left
+out. Each [translation](translations.md) and each site of a
+[portal](portals.md) has an index of its own.
+
+### How it works
+
+The build writes the index to `_ckdocs-search/`, in parts of about 32 KiB: a
+table of contents, the words in alphabetical order with the places they stand,
+and the text of the pages. Nothing of it is loaded before the search is opened;
+a query then loads the table of contents, the part or two its words are in, and
+the text of the pages it shows. The index of this manual, for example, takes
+about 170 KiB for its 41 pages, and a first search loads about 140 KiB of it,
+most of that the text of the pages it shows (half of it, if the web server
+compresses). There is no limit on the size of
+the site: more pages make more parts, not larger ones.
+
+The script that reads it is part of each page, never fetched from anywhere
+else. It works on any web server, under any address, and also for a page opened
+from the disk (`file://`), where the parts are loaded as scripts because
+browsers refuse to read them as data. A site served with a content security
+policy needs `script-src 'unsafe-inline'` for the scripts in its pages, and
+`connect-src 'self'` for the index.
+
+Without scripting, the page shows a link to the site index in place of the
+button.
 
 ## The site index
 
@@ -132,5 +167,5 @@ Without `site.url`, `llms.txt` links stay relative to the site root. They
 target the Markdown page versions, while the sitemap targets the HTML pages.
 A portal writes one `llms.txt` at its root, covering every site. A linked file
 that would be copied to one of the generated names (`llms.txt`,
-`sitemap.xml`, `search-index.json`, `site-index.html`, or a page's `.md`
-version) is reported as a broken link instead.
+`sitemap.xml`, `site-index.html`, anything in a directory whose name begins
+with `_ckdocs-`, or a page's `.md` version) is reported as a broken link instead.

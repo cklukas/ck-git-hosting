@@ -71,10 +71,14 @@ A diagram over a bound stays as its Mermaid source, with a warning.
 
 ## Search
 
-| Bound | Value | When reached |
-|---|---|---|
-| `search-index.json` | 2 MiB | The last pages are left out of the index, with a warning. |
-| Excerpt per section | 200 bytes | Cut at a character boundary. |
+The index has no limit of its own: it holds every word of every page, and its
+text, in parts of about 32 KiB that are loaded when a query needs them.
+
+| Bound | Value |
+|---|---|
+| Length of an indexed word | 48 characters; a longer one is found by its first 48 |
+| Words of a query | The first 12 |
+| Results shown at once | 20 pages, with up to 3 places each |
 
 ## The preview server
 

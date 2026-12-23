@@ -35,6 +35,7 @@
 
 #include "ckgit/ci_workflow.hpp"
 #include "ckgit/cli_help.hpp"
+#include "ckgit/docs_article.hpp"
 #include "ckgit/docs_files.hpp"
 #include "ckgit/docs_i18n.hpp"
 #include "ckgit/docs_html.hpp"
@@ -42,6 +43,8 @@
 #include "ckgit/docs_markdown.hpp"
 #include "ckgit/docs_output.hpp"
 #include "ckgit/docs_paths.hpp"
+#include "ckgit/docs_search.hpp"
+#include "ckgit/docs_search_script.hpp"
 #include "ckgit/emoji.hpp"
 #include "ckgit/docs_theme.hpp"
 #include "ckgit/hash.hpp"
@@ -1992,6 +1995,27 @@ std::string renderThemePicker(const DocsUiText& ui) {
          option("dark", ui.theme_dark, kDark, false) + "</div></details>";
 }
 
+// The scripts as a page carries them: without the indentation and the comments
+// their source has.
+std::string pageScript(std::initializer_list<std::string_view> scripts) {
+  std::string out;
+  for (auto script : scripts) {
+    while (!script.empty()) {
+      const auto end = std::min(script.find('\n'), script.size());
+      auto line = script.substr(0, end);
+      script.remove_prefix(std::min(end + 1, script.size()));
+      line.remove_prefix(std::min(line.find_first_not_of(' '), line.size()));
+      if (!line.empty() && !line.starts_with("//")) out.append(line).append("\n");
+    }
+  }
+  return out;
+}
+
+const std::string& searchScript() {
+  static const std::string script = pageScript({kDocsSearchEngineScript, kDocsSearchScript});
+  return script;
+}
+
 std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const DocsSiteModel& model = *context.model;
   const DocsUiText& ui = model.ui;
@@ -2097,22 +2121,31 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   }
   out += "</nav>";
   if (model.config.search) {
-    // The input starts hidden; kDocsSearchScript is the only thing that
-    // reveals it, so a visitor without scripting sees only the <noscript>
-    // link below, never a non-functional box.
+    // Only the script reveals the button, so a visitor without scripting
+    // sees the way to the site index and never a box that does nothing. The
+    // panel lies over the page, below the header, which keeps its height.
+    const auto label = [](std::string_view name, const std::string& text) {
+      return " data-" + std::string(name) + "-label=\"" + escapeHtml(text) + "\"";
+    };
     out += "<form class=\"search\" role=\"search\" onsubmit=\"return false\">"
            "<button type=\"button\" class=\"icon-button header-icon search-toggle\" aria-label=\"" + escapeHtml(ui.search_open) +
-           "\" title=\"" + escapeHtml(ui.search) + " (\xe2\x8c\x98/Ctrl+K)\" data-open-label=\"" + escapeHtml(ui.search_open) +
-           "\" data-close-label=\"" + escapeHtml(ui.search_close) +
-           "\" aria-expanded=\"false\" aria-controls=\"ckdocs-search\" hidden><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">"
+           "\" title=\"" + escapeHtml(ui.search) + " (\xe2\x8c\x98/Ctrl+K)\"" + label("open", ui.search_open) +
+           label("close", ui.search_close) +
+           " aria-expanded=\"false\" aria-controls=\"ckdocs-search-panel\" hidden><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\">"
            "<circle cx=\"10.5\" cy=\"10.5\" r=\"6.5\"/><path d=\"m16 16 5 5\"/></svg></button>"
+           "<div class=\"search-panel\" id=\"ckdocs-search-panel\" hidden>"
            "<input type=\"search\" id=\"ckdocs-search\" name=\"q\" placeholder=\"" + escapeHtml(ui.search) +
-           "\" aria-label=\"" + escapeHtml(ui.search_label) + "\" autocomplete=\"off\" spellcheck=\"false\" data-empty-label=\"" +
-           escapeHtml(ui.search_no_results) + "\" data-error-label=\"" + escapeHtml(ui.search_unavailable) + "\" hidden data-index=\"" +
-           url(std::string(kDocsSearchIndexPage)) + "\">"
-           "<div id=\"ckdocs-search-results\" class=\"search-results\" role=\"listbox\" aria-live=\"polite\" hidden></div>"
+           "\" aria-label=\"" + escapeHtml(ui.search_label) + "\" autocomplete=\"off\" spellcheck=\"false\" role=\"combobox\""
+           " aria-autocomplete=\"list\" aria-expanded=\"false\" aria-controls=\"ckdocs-search-results\"" +
+           label("one", ui.page_count_one) + label("count", ui.page_count) + label("some", ui.search_some_words) +
+           label("empty", ui.search_no_results) + label("error", ui.search_unavailable) + " data-index=\"" +
+           url(std::string(kDocsSearchIndexFile)) + "\">"
+           "<p class=\"search-status\" role=\"status\"></p>"
+           "<div id=\"ckdocs-search-results\" class=\"search-results\" role=\"listbox\" aria-label=\"" + escapeHtml(ui.search_label) +
+           "\" hidden></div>"
+           "<button type=\"button\" class=\"search-more\" hidden>" + escapeHtml(ui.search_more) + "</button></div>"
            "<noscript><a href=\"" + url(std::string(kDocsSiteIndexPage)) + "\">" + escapeHtml(ui.site_index) + "</a></noscript>"
-           "</form><script>" + std::string(kDocsSearchScript) + "</script>";
+           "</form><script>" + searchScript() + "</script>";
   }
   // A portal site without links of its own shows the portal's.
   out += renderHeaderLinks(!model.config.links.empty() || portal == nullptr ? model.config.links : portal->portal->config.links, ui);
@@ -2234,10 +2267,9 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     if (in.output == kDocsSiteIndexPage)
       out += "<a href=\"" + portalUrl(kDocsLlmsFile) + "\" title=\"" + escapeHtml(ui.llms_index) + "\">llms.txt</a>";
   }
-  out += "</footer><script>";
-  out += kDocsUiScript;
   // The copy buttons' script, only where there is code to copy.
-  if (in.article.find("<pre") != std::string::npos) out += kDocsCodeScript;
+  out += "</footer><script>";
+  out += pageScript({kDocsUiScript, in.article.find("<pre") != std::string::npos ? kDocsCodeScript : std::string_view()});
   return out + "</script></body></html>";
 }
 
@@ -2328,202 +2360,6 @@ void scanArticle(std::string_view html, std::set<std::string>& ids, std::vector<
   }
 }
 
-// ---- opt-in search (site.search) -------------------------------------------
-
-std::string jsonEscape(std::string_view value) {
-  std::string escaped;
-  escaped.reserve(value.size() + 8);
-  for (const unsigned char character : value) {
-    switch (character) {
-      case '"': escaped += "\\\""; break;
-      case '\\': escaped += "\\\\"; break;
-      case '\b': escaped += "\\b"; break;
-      case '\f': escaped += "\\f"; break;
-      case '\n': escaped += "\\n"; break;
-      case '\r': escaped += "\\r"; break;
-      case '\t': escaped += "\\t"; break;
-      default:
-        if (character < 0x20) {
-          constexpr char kHex[] = "0123456789abcdef";
-          escaped += "\\u00";
-          escaped += kHex[character >> 4];
-          escaped += kHex[character & 0x0f];
-        } else {
-          escaped += static_cast<char>(character);
-        }
-    }
-  }
-  return escaped;
-}
-
-// Every `<hN id="...">` tag in a rendered article whose id is one of the
-// page's own top-level headings (`outline`, from renderMarkdown) -- a
-// heading nested inside a quote or a list item still gets an id in the
-// markup but starts no search section of its own; its words simply count
-// toward whichever enclosing section contains it.
-struct HeadingMark {
-  std::size_t begin = 0;       // the opening tag's own start, "<hN ..."
-  std::size_t content_end = 0;  // just past the matching closing "</hN>", so a
-                                // section's own excerpt never repeats its heading's text
-  std::string id;
-};
-
-std::vector<HeadingMark> findSectionHeadings(std::string_view html, const std::vector<MarkdownHeading>& outline) {
-  std::set<std::string> known;
-  for (const auto& heading : outline) known.insert(heading.id);
-  std::vector<HeadingMark> marks;
-  for (std::size_t at = html.find("<h"); at != std::string_view::npos; at = html.find("<h", at)) {
-    if (at + 2 >= html.size() || html[at + 2] < '1' || html[at + 2] > '6' || html.substr(at + 3, 5) != " id=\"") {
-      at += 2;
-      continue;
-    }
-    const char level = html[at + 2];
-    const auto id_start = at + 8;
-    const auto id_end = html.find('"', id_start);
-    if (id_end == std::string_view::npos) break;
-    const auto tag_end = html.find('>', id_end);
-    if (tag_end == std::string_view::npos) break;
-    const std::string closing = std::string("</h") + level + ">";
-    auto content_end = html.find(closing, tag_end + 1);
-    content_end = content_end == std::string_view::npos ? tag_end + 1 : content_end + closing.size();
-    auto id = unescapeHtml(html.substr(id_start, id_end - id_start));
-    if (known.count(id) != 0) marks.push_back({at, content_end, std::move(id)});
-    at = content_end;
-  }
-  return marks;
-}
-
-// Strips tags (each becomes a space, so "a</p><p>b" reads "a b" rather than
-// "ab"), decodes entities, collapses whitespace runs to single spaces, trims,
-// and caps at kMaximumDocsSearchExcerptChars bytes without splitting a UTF-8
-// sequence (a byte-based bound, not a strict codepoint count).
-std::string plainTextExcerpt(std::string_view html) {
-  // Inline elements join their text to its neighbours ("<a>x</a>." reads
-  // "x."); every other tag separates. A footnote's number, a formula's TeX
-  // source, line numbers and the footnote list are not part of the text.
-  static constexpr std::array<std::string_view, 24> kInline{"a",    "abbr", "b",  "code",   "del",  "em",  "i",  "ins",
-                                                            "kbd",  "mark", "s",  "small",  "span", "strong", "sub", "sup",
-                                                            "time", "u",    "mi", "mn",     "mo",   "mtext", "mrow", "math"};
-  std::string raw;
-  raw.reserve(html.size());
-  for (std::size_t at = 0; at < html.size();) {
-    if (html[at] != '<') {
-      raw += html[at++];
-      continue;
-    }
-    const auto close = html.find('>', at);
-    if (close == std::string_view::npos) break;
-    const auto tag = html.substr(at, close + 1 - at);
-    const auto skipTo = [&](std::string_view ending) {
-      const auto stop = html.find(ending, close);
-      return stop == std::string_view::npos ? html.size() : stop + ending.size();
-    };
-    if (tag.starts_with("<sup class=\"footnote-ref\"")) { at = skipTo("</sup>"); continue; }
-    if (tag.starts_with("<annotation")) { at = skipTo("</annotation>"); continue; }
-    if (tag.starts_with("<span class=\"line-number\"")) { at = skipTo("</span>"); continue; }
-    if (tag.starts_with("<section class=\"footnotes\"")) { at = skipTo("</section>"); continue; }
-    auto name = tag.substr(tag.size() > 1 && tag[1] == '/' ? 2 : 1);
-    name = name.substr(0, name.find_first_of(" >/"));
-    if (std::find(kInline.begin(), kInline.end(), name) == kInline.end()) raw += ' ';
-    at = close + 1;
-  }
-  const std::string text = unescapeHtml(raw);
-  std::string collapsed;
-  collapsed.reserve(text.size());
-  bool space = true;  // trims leading whitespace too
-  for (const unsigned char byte : text) {
-    if (byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r') {
-      if (!space) collapsed += ' ';
-      space = true;
-    } else {
-      collapsed += static_cast<char>(byte);
-      space = false;
-    }
-  }
-  while (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
-  return std::string(utf8Prefix(collapsed, kMaximumDocsSearchExcerptChars));
-}
-
-struct SearchSection {
-  std::string heading;  // empty for the lead section (before the first heading)
-  std::string anchor;   // empty for the lead section
-  std::string excerpt;
-};
-
-// One page's sections: a lead section (the article's content before its
-// first top-level heading, omitted when it has no excerpt at all) plus one
-// section per top-level heading, in document order.
-std::vector<SearchSection> pageSearchSections(std::string_view article, const std::vector<MarkdownHeading>& outline) {
-  const auto marks = findSectionHeadings(article, outline);
-  std::vector<SearchSection> sections;
-  const auto headingText = [&](const std::string& id) -> std::string {
-    for (const auto& heading : outline) {
-      if (heading.id == id) return heading.text;
-    }
-    return {};
-  };
-  const std::size_t lead_end = marks.empty() ? article.size() : marks.front().begin;
-  if (auto excerpt = plainTextExcerpt(article.substr(0, lead_end)); !excerpt.empty()) {
-    sections.push_back({"", "", std::move(excerpt)});
-  }
-  for (std::size_t index = 0; index < marks.size(); ++index) {
-    const auto section_end = index + 1 < marks.size() ? marks[index + 1].begin : article.size();
-    sections.push_back({headingText(marks[index].id), marks[index].id,
-                        plainTextExcerpt(article.substr(marks[index].content_end, section_end - marks[index].content_end))});
-  }
-  return sections;
-}
-
-// One page's title/url/sections, serialized as one JSON object.
-std::string searchPageEntryJson(const std::string& title, const std::string& url, const std::string& description,
-                                const std::vector<std::string>& tags, const std::vector<SearchSection>& sections) {
-  std::string entry = "{\"title\":\"" + jsonEscape(title) + "\",\"url\":\"" + jsonEscape(url) + "\",";
-  if (!description.empty()) entry += "\"description\":\"" + jsonEscape(description) + "\",";
-  if (!tags.empty()) {
-    entry += "\"tags\":[";
-    for (std::size_t index = 0; index < tags.size(); ++index) entry += (index ? ",\"" : "\"") + jsonEscape(tags[index]) + "\"";
-    entry += "],";
-  }
-  entry += "\"sections\":[";
-  for (std::size_t index = 0; index < sections.size(); ++index) {
-    if (index) entry += ',';
-    entry += "{\"heading\":\"" + jsonEscape(sections[index].heading) + "\",\"anchor\":\"" +
-             jsonEscape(sections[index].anchor) + "\",\"excerpt\":\"" + jsonEscape(sections[index].excerpt) + "\"}";
-  }
-  entry += "]}";
-  return entry;
-}
-
-// Joins pre-serialized per-page JSON objects into the final index,
-// {"version":1,"pages":[...]}, dropping whole entries from the end (never a
-// partial one) until the whole file fits kMaximumDocsSearchIndexBytes.
-// *kept is the number of entries actually kept.
-std::string buildSearchIndexJson(const std::vector<std::string>& page_entries, std::size_t* kept) {
-  static constexpr std::string_view kPrefix = "{\"version\":1,\"pages\":[";
-  static constexpr std::string_view kSuffix = "]}";
-  std::size_t total = kPrefix.size() + kSuffix.size();
-  std::size_t count = 0;
-  for (const auto& entry : page_entries) {
-    const std::size_t extra = (count > 0 ? 1 : 0) + entry.size();
-    if (total + extra > kMaximumDocsSearchIndexBytes) break;
-    total += extra;
-    ++count;
-  }
-  std::string json;
-  json.reserve(total);
-  json.append(kPrefix);
-  for (std::size_t index = 0; index < count; ++index) {
-    if (index) json += ',';
-    json += page_entries[index];
-  }
-  json.append(kSuffix);
-  *kept = count;
-  return json;
-}
-
-// Renders one site's pages, site index, search index and assets into `tree`
-// below `prefix` ("" for a single site, "<id>/" in a portal), counting into
-// `result`.
 // A tag's file name: letters and digits lowercased, every other run of ASCII
 // characters one `-`; other scripts are kept (and percent-encoded in links).
 std::string tagSlug(std::string_view tag) {
@@ -2602,18 +2438,17 @@ std::optional<std::string> otherSitePage(const DocsPortalModel& portal, const Do
   return std::nullopt;
 }
 
-// The opening of a page's text for a listing that has no description for it:
-// the first sentence of its first non-empty section, else that excerpt as is.
-std::string pageLead(const std::vector<SearchSection>& sections) {
-  for (const auto& section : sections) {
-    if (section.excerpt.empty()) continue;
-    const auto stop = section.excerpt.find(". ");
-    return stop == std::string::npos ? section.excerpt : section.excerpt.substr(0, stop + 1);
-  }
-  return {};
-}
+// Whether an output path lies in one of ckdocs' own directories.
+bool reservedOutput(std::string_view path) { return path.starts_with(kDocsReservedPrefix); }
 
-// `leads`, when given, receives each page's opening text (pageLead), indexed
+// The opening sentence a listing shows for a page without a description.
+constexpr std::size_t kLeadBytes = 200;
+
+// Renders one site's pages, site index, search index and assets into the
+// build's output below `prefix` ("" for a single site, "<id>/" in a portal).
+//
+// `leads`, when given, receives each page's opening text (docsArticleLead),
+// indexed
 // like model.pages, for llms.txt entries of pages without a description.
 //
 // `languages` is the default-language site when `model` is it or one of its
@@ -2669,11 +2504,10 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     context.tag_outputs = tagOutputs(model);
   }
   std::map<std::string, std::string> assets;  // output path -> root-relative source
-  const auto diagramPath = [](std::string_view path) { return path == "_ckdocs-mermaid" || path.starts_with("_ckdocs-mermaid/"); };
-  if (options.mermaid_renderer) {
-    for (const auto& [output, index] : page_by_output) {
-      if (diagramPath(output)) siteError("page '" + model.pages[index].source + "' uses the reserved _ckdocs-mermaid output directory");
-    }
+  for (const auto& [output, index] : page_by_output) {
+    if (!reservedOutput(output)) continue;
+    siteError("page '" + model.pages[index].source + "' would be written to '" + output + "'; names beginning with '" +
+              std::string(kDocsReservedPrefix) + "' are reserved for what ckdocs generates");
   }
   // Copies a root-relative file into the site: its output path, or why it
   // cannot be copied (empty `output`).
@@ -2686,10 +2520,13 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     const std::string public_prefix = model.source.empty() ? "public/" : model.source + "/public/";
     const auto path = root_relative.starts_with(public_prefix) ? root_relative.substr(public_prefix.size())
                                                               : assetOutputPath(model, root_relative);
-    if (options.mermaid_renderer && diagramPath(path)) return "uses the reserved _ckdocs-mermaid output directory";
+    if (reservedOutput(path)) {
+      return "would be written to '" + path + "'; names beginning with '" + std::string(kDocsReservedPrefix) +
+             "' are reserved for what ckdocs generates";
+    }
     if (page_by_output.count(path) != 0) return "would overwrite the page '" + path + "'";
     if (markdown_outputs.count(path) != 0) return "would overwrite the generated Markdown page '" + path + "'";
-    if (path == kDocsSearchIndexPage || path == kDocsSiteIndexPage ||
+    if (path == kDocsSiteIndexPage ||
         (prefix.empty() && (path == kDocsSitemapFile || (llms_enabled && path == kDocsLlmsFile)))) {
       return "would overwrite the generated '" + path + "'";
     }
@@ -2731,11 +2568,10 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     if (const auto problem = placeAsset(file, output); !problem.empty()) siteError("publish: '" + file + "' " + problem);
   }
 
-  // Render and write every page; remember ids and links for the anchor check,
-  // and, when search is on, each page's own sections for the index below.
+  // Render and write every page; remember ids and links for the anchor check.
   std::vector<std::set<std::string>> ids(model.pages.size());
   std::vector<std::vector<std::pair<std::string, std::string>>> links(model.pages.size());
-  std::vector<std::string> search_entries;
+  DocsSearchIndex search_index;
   struct RenderedDiagram {
     std::string light_path, dark_path, alternative_text, error;
     std::vector<std::string> warnings;
@@ -2751,7 +2587,6 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     }
     return path;
   };
-  if (model.config.search) search_entries.reserve(model.pages.size());
   for (std::size_t index = 0; index < model.pages.size(); ++index) {
     build.continueOrStop();
     const DocsPage& page = model.pages[index];
@@ -2934,7 +2769,7 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
       siteError("'" + page.source + "' exceeds a rendering bound: " + bound.what());
     }
     if (page.hide_title) article = withoutTitle(std::move(article));
-    std::string banner;  // a home page's hero and features, kept out of its search text
+    std::string banner;  // a home page's hero and features
     if (page.landing) {
       banner = renderHome(*page.landing, link_context.resolver,
                           [&](const std::string& warning) { result.warnings.push_back(page.source + ": " + warning); },
@@ -2943,19 +2778,28 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     broken_links.appendTo(result.broken_links);
     scanArticle(banner, ids[index], links[index]);
     scanArticle(article, ids[index], links[index]);
+    const std::string& description = page.description.empty() && page.home ? model.config.description : page.description;
+    const auto sections = docsArticleSections(article, context.outlines[index]);
     if (leads != nullptr) {
       leads->resize(model.pages.size());
-      (*leads)[index] = pageLead(pageSearchSections(article, context.outlines[index]));
+      (*leads)[index] = docsArticleLead(sections, kLeadBytes);
     }
     if (model.config.search && page.search) {
-      search_entries.push_back(searchPageEntryJson(page.title, page.output,
-                                                   page.description.empty() && page.home ? model.config.description
-                                                                                         : page.description,
-                                                   page.tags, pageSearchSections(article, context.outlines[index])));
+      DocsSearchPage entry;
+      entry.title = page.title;
+      entry.url = encodePathSegment(page.output);
+      entry.description = description;
+      entry.author = page.author;
+      entry.tags = page.tags;
+      entry.keywords = page.keywords;
+      entry.sections = sections;
+      // What a landing page shows above its text is found with the page.
+      if (!banner.empty()) entry.sections.front().text = docsArticleText(banner) + " " + entry.sections.front().text;
+      search_index.add(entry);
     }
     ShellInput input;
     input.title = page.title;
-    input.description = page.description.empty() && page.home ? model.config.description : page.description;
+    input.description = description;
     input.output = page.output;
     input.article = banner + withByline(std::move(article), page);
     input.outline = &context.outlines[index];
@@ -2983,14 +2827,10 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   }
 
   if (model.config.search) {
-    std::size_t kept = 0;
-    const std::string json = buildSearchIndexJson(search_entries, &kept);
-    if (kept < search_entries.size()) {
-      result.warnings.push_back("search-index.json would exceed its 2 MiB bound with all " +
-                                std::to_string(search_entries.size()) + " page(s); kept the first " +
-                                std::to_string(kept) + " and dropped the rest");
+    for (const auto& [path, content] : search_index.files()) {
+      writeFile(path, content);
+      ++result.assets_generated;
     }
-    writeFile(std::string(kDocsSearchIndexPage), json);
   }
 
   // Fragments must name a heading on their target page.
@@ -3414,8 +3254,7 @@ std::string renderWelcomePage(const DocsPortalModel& portal, const PortalShell& 
   out += "<span>" + escapeHtml(fillDocsUiText(ui.built_with, {{"generator", "ckdocs " + version}})) + "</span>";
   if (config.llms) out += "<a href=\"index.html.md\" title=\"" + escapeHtml(ui.markdown_version) + "\">Markdown</a>";
   out += "</footer><script>";
-  out += kDocsUiScript;
-  if (has_code) out += kDocsCodeScript;
+  out += pageScript({kDocsUiScript, has_code ? kDocsCodeScript : std::string_view()});
   return out + "</script></body></html>";
 }
 

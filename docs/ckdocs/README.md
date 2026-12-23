@@ -39,7 +39,7 @@ features:
     link: translations.md
   - icon: ":mag:"
     title: Search and AI ready
-    details: Built-in search, a site index, sitemap.xml, llms.txt and a clean Markdown version of every page.
+    details: Full-text search, a site index, sitemap.xml, llms.txt and a clean Markdown version of every page.
     link: search.md
   - icon: ":white_check_mark:"
     title: Checked before it ships

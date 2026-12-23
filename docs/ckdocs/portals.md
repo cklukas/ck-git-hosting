@@ -76,7 +76,7 @@ its own, for example `docs/ckdocs.yml` with `source: docs`.
 | Path in `--out` | Content |
 |---|---|
 | `index.html` | The welcome page: the portal title, description, the `home` intro, then one card per site linking to its home page. |
-| `<id>/` | The site, laid out exactly as a single-site build would lay it out: its own `index.html`, `site-index.html`, `search-index.json` when its configuration turns search on, and its assets. |
+| `<id>/` | The site, laid out exactly as a single-site build would lay it out: its own `index.html`, `site-index.html`, its search index when its configuration turns search on, and its assets. |
 | the portal's logo, favicon, stylesheet, and files the intro references | At their path relative to the work tree root. |
 | redirect pages | At the old page paths of the `redirect_from_root` site. |
 | `.ckdocs` | One marker for the whole output. |

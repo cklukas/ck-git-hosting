@@ -68,9 +68,9 @@ sentence. ckdocs shows it in four places:
 
 - **Site index:** as a muted line under the page's link, so the index reads
   as an annotated table of contents.
-- **Search results:** with [search](search.md#search) on, a query that
-  matches a page's title, description or tags lists the page itself, with the
-  description as its summary, ahead of its matching sections.
+- **Search results:** with [search](search.md#search) on, it is searched like
+  the page's text but counts more, and it is what the page's result shows when
+  the query matches its title.
 - **`llms.txt`:** as the text after the page's link (see
   [llms.txt and Markdown versions](search.md#llmstxt-and-markdown-versions)).
 - **The page's `<meta name="description">`:** what search engines and link
