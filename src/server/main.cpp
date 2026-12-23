@@ -279,17 +279,38 @@ std::string listResponse(const std::filesystem::path& root) {
   return response;
 }
 
-std::string refsResponse(const std::filesystem::path& root, std::string_view project) {
-  const auto repository = ckgit::bareRepositoryPath(root, project);
+// A request the daemon understood but cannot satisfy, for a reason the client
+// may know: it is answered with this stable code and message. Any other
+// failure is answered "internal", because its text may hold paths.
+class RequestRefusal : public std::runtime_error {
+ public:
+  RequestRefusal(std::string code, const std::string& message) : std::runtime_error(message), code_(std::move(code)) {}
+  const std::string& code() const { return code_; }
+
+ private:
+  std::string code_;
+};
+
+// True when `project` names an existing, non-symlink hosted repository, so a
+// query about a mistyped or removed project is refused rather than answered
+// as an empty one.
+bool isHostedProject(const std::filesystem::path& root, std::string_view project) {
   std::error_code error;
-  const auto status = std::filesystem::symlink_status(repository, error);
-  if (error || !std::filesystem::is_directory(status) || std::filesystem::is_symlink(status)) {
-    throw std::runtime_error("requested repository is unavailable");
-  }
+  const auto status = std::filesystem::symlink_status(ckgit::bareRepositoryPath(root, project), error);
+  return !error && std::filesystem::is_directory(status) && !std::filesystem::is_symlink(status);
+}
+
+void requireHostedProject(const std::filesystem::path& root, std::string_view project) {
+  if (!isHostedProject(root, project)) throw RequestRefusal("noproject", "no such project");
+}
+
+std::vector<ckgit::RefTip> hostedRefs(const std::filesystem::path& root, std::string_view project,
+                                      std::chrono::milliseconds timeout) {
+  const auto repository = ckgit::bareRepositoryPath(root, project);
   const auto result = ckgit::runProcess(
       {"git", "--git-dir", repository.string(), "for-each-ref",
        "--format=%(refname)%09%(objectname)", "refs/heads", "refs/tags"},
-      std::chrono::seconds(30), kRefListingBytes);
+      timeout, kRefListingBytes);
   if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
     throw std::runtime_error("could not inspect repository refs");
   }
@@ -322,10 +343,16 @@ std::string refsResponse(const std::filesystem::path& root, std::string_view pro
     }
     start = newline + 1;
   }
+  return refs;
+}
+
+std::string refsResponse(const std::filesystem::path& root, std::string_view project) {
+  requireHostedProject(root, project);
+  const auto refs = hostedRefs(root, project, std::chrono::seconds(30));
   std::string response = "ok " + std::to_string(refs.size()) + "\n";
   for (const auto& ref : refs) {
     if (response.size() + ref.name.size() + ref.object_id.size() + 2 > kMaximumResponseBytes) {
-      throw std::runtime_error("ref list exceeds control response limit");
+      throw RequestRefusal("toolarge", "the project has more branches and tags than one reply can list");
     }
     response += ref.name;
     response += ' ';
@@ -353,13 +380,58 @@ std::uint64_t currentEpochSeconds() {
   return static_cast<std::uint64_t>(std::time(nullptr));
 }
 
-// True when `project` names an existing, non-symlink hosted repository, so a
-// CI query about a mistyped or removed project is refused rather than
-// answered as an empty history.
-bool isHostedProject(const std::filesystem::path& root, std::string_view project) {
-  std::error_code error;
-  const auto status = std::filesystem::symlink_status(ckgit::bareRepositoryPath(root, project), error);
-  return !error && std::filesystem::is_directory(status) && !std::filesystem::is_symlink(status);
+// Everything `ckgit status`, `sync`, `fetch`, and `update` need to know about
+// the requesting device's projects, in one reply: its registrations with what
+// it last reported, and each project's branches and tags. A project whose refs
+// do not fit the reply, or that would take the daemon's one control thread too
+// long, is marked "-" for the client to ask with `refs`.
+std::string checkoutRefsResponse(const std::filesystem::path& root, const std::filesystem::path& state_root,
+                                 std::string_view client_id) {
+  constexpr std::chrono::seconds kBudget{5};
+  const auto deadline = std::chrono::steady_clock::now() + kBudget;
+  const auto checkouts = ckgit::loadClientCheckouts(state_root, client_id);
+  std::string response = "ok " + std::to_string(currentEpochSeconds()) + " " + ckgit::buildVersion() + " " +
+                         std::to_string(checkouts.size()) + "\n";
+  std::vector<std::string> records;
+  std::size_t committed = response.size();
+  for (const auto& checkout : checkouts) {
+    records.push_back("checkout " + checkout.project_name + " " + ckgit::encodeCheckoutPath(checkout.reported_path) +
+                      " " + std::to_string(checkout.last_seen_epoch_seconds) + " " +
+                      (checkout.work.has_value() ? ckgit::encodeCheckoutWork(*checkout.work) : "-") + " ");
+    // The longest ending is a count of five digits and the line break.
+    committed += records.back().size() + 6;
+  }
+  if (committed > kMaximumResponseBytes) throw std::runtime_error("checkout list exceeds control response limit");
+  for (std::size_t index = 0; index < checkouts.size(); ++index) {
+    response += records[index];
+    const std::string& project = checkouts[index].project_name;
+    if (!isHostedProject(root, project)) {
+      response += "gone\n";
+      continue;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    std::string lines;
+    std::size_t count = 0;
+    bool listed = remaining > std::chrono::milliseconds(0);
+    if (listed) {
+      try {
+        for (const auto& ref : hostedRefs(root, project, remaining)) {
+          lines += ref.name + " " + ref.object_id + "\n";
+          ++count;
+        }
+      } catch (const std::exception&) {
+        listed = false;  // The client's own `refs` request reports the failure.
+      }
+    }
+    if (!listed || count > ckgit::kMaximumControlRefs || committed + lines.size() > kMaximumResponseBytes) {
+      response += "-\n";
+      continue;
+    }
+    committed += lines.size();
+    response += std::to_string(count) + "\n" + lines;
+  }
+  return response;
 }
 
 // `ci-status`: one project's opt-in and its newest runs, newest first.
@@ -568,7 +640,9 @@ void answerControlRequest(int client, const ckgit::ControlRequest& request,
   const std::string& operation = request.operation;
   const auto& arguments = request.arguments;
   const auto requireState = [&]() -> const std::filesystem::path& {
-    if (!state_root.has_value()) throw std::runtime_error("the state root is not configured");
+    if (!state_root.has_value()) {
+      throw RequestRefusal("nostate", "the server has no state_root configured, which this request needs");
+    }
     return *state_root;
   };
   if (operation == "ping") {
@@ -585,25 +659,33 @@ void answerControlRequest(int client, const ckgit::ControlRequest& request,
     index.refresh(arguments[0]);
     sendAll(client, "ok refreshed\n");
   } else if (operation == "create") {
-    static_cast<void>(ckgit::createBareRepository(repository_root, arguments[0], arguments[1], false, hook_directory));
+    try {
+      static_cast<void>(
+          ckgit::createBareRepository(repository_root, arguments[0], arguments[1], false, hook_directory));
+    } catch (const ckgit::RepositoryExistsError&) {
+      throw RequestRefusal("exists", "a project with this name already exists");
+    }
     recordStateEvent(repository_root, state_root, "project-created", arguments[0], request.client_id);
     index.refresh(arguments[0]);
     index.refreshMetadata(arguments[0]);
     sendAll(client, "ok created\n");
   } else if (operation == "default-branch" || operation == "set-default-branch") {
     answerDefaultBranchRequest(client, request, repository_root, state_root, index);
-  } else if (operation == "register" || operation == "replace-checkout") {
+  } else if (operation == "register" || operation == "replace-checkout" || operation == "report-checkout") {
     const auto& state = requireState();
-    if (!isHostedProject(repository_root, arguments[0])) throw std::runtime_error("cannot register a missing project");
+    requireHostedProject(repository_root, arguments[0]);
     try {
       ckgit::registerHostedCheckout(repository_root, state, arguments[0], request.client_id, arguments[1],
-                                    operation == "replace-checkout");
+                                    operation == "replace-checkout",
+                                    operation == "report-checkout" ? ckgit::decodeCheckoutWork(arguments[2])
+                                                                   : std::nullopt);
     } catch (const ckgit::CheckoutConflict&) {
       sendError(client, "conflict", "this host already registered a different checkout; use replace-checkout");
       return;
     }
     index.refreshMetadata(arguments[0]);
-    index.refresh(arguments[0]);
+    // A routine report changes no ref; only a registration may precede one.
+    if (operation != "report-checkout") index.refresh(arguments[0]);
     sendAll(client, "ok registered\n");
   } else if (operation == "forget-checkout") {
     ckgit::forgetHostedCheckout(repository_root, requireState(), arguments[0], request.client_id);
@@ -611,6 +693,8 @@ void answerControlRequest(int client, const ckgit::ControlRequest& request,
     sendAll(client, "ok forgotten\n");
   } else if (operation == "checkouts") {
     sendAll(client, checkoutsResponse(requireState(), request.client_id));
+  } else if (operation == "checkout-refs") {
+    sendAll(client, checkoutRefsResponse(repository_root, requireState(), request.client_id));
   } else if (operation == "releases") {
     sendAll(client, releasesResponse(requireState(), arguments[0]));
   } else if (operation == "ci-overview") {
@@ -1438,6 +1522,8 @@ int serve(const Options& options) {
           answerControlRequest(client, *request, repository_root, state_root, options.hook_directory, index);
         }
       }
+    } catch (const RequestRefusal& refusal) {
+      sendError(client, refusal.code(), refusal.what());
     } catch (const std::exception& error) {
       // The client only ever sees the generic "internal" code below -- sending
       // the real reason back over the control protocol would leak repository

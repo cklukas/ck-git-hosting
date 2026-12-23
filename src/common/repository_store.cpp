@@ -168,8 +168,11 @@ std::filesystem::path createBareRepository(const std::filesystem::path& root,
   const auto existing = std::filesystem::symlink_status(repository, error);
   const bool absent = existing.type() == std::filesystem::file_type::not_found ||
                       error == std::errc::no_such_file_or_directory;
+  if (!absent && !error) {
+    throw RepositoryExistsError("repository already exists: " + repository.string());
+  }
   if (!absent) {
-    throw std::runtime_error("repository already exists or cannot be inspected: " + repository.string());
+    throw std::runtime_error("repository cannot be inspected: " + repository.string() + ": " + error.message());
   }
   const auto hooks = validatedHookDirectory(hook_directory);
   if (dry_run) {
@@ -220,6 +223,9 @@ std::filesystem::path createBareRepository(const std::filesystem::path& root,
   if (!renameExclusiveAt(parent_fd, staged_name.c_str(), parent_fd, target_name.c_str())) {
     const int saved = errno;
     close(parent_fd);
+    if (saved == EEXIST || saved == ENOTEMPTY) {
+      throw RepositoryExistsError("repository already exists: " + repository.string());
+    }
     throw std::runtime_error("could not publish bare repository: " + std::string(std::strerror(saved)));
   }
   staged.published = true;
@@ -411,15 +417,18 @@ std::vector<std::string> sweepOrphanProjectMetadata(const std::filesystem::path&
 void registerHostedCheckout(const std::filesystem::path& repo_root,
                              const std::filesystem::path& state_root,
                              std::string_view project_name, std::string_view client_id,
-                             std::string_view encoded_path, bool replace) {
+                             std::string_view encoded_path, bool replace,
+                             const std::optional<CheckoutWorkReport>& work) {
   const auto repository = bareRepositoryPath(repo_root, project_name);
   const RepositoryMutationLock lifecycle(repository.parent_path());
   struct stat status {};
   if (lstat(repository.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) {
     throw std::runtime_error("cannot register a checkout for an unavailable repository");
   }
-  registerCheckout(state_root, project_name, client_id, encoded_path, replace);
-  appendStateEvent(state_root, "checkout-registered", project_name, client_id);
+  const bool changed = registerCheckout(state_root, project_name, client_id, encoded_path, replace, work);
+  if (changed || !work.has_value()) {
+    appendStateEvent(state_root, "checkout-registered", project_name, client_id);
+  }
 }
 
 bool forgetHostedCheckout(const std::filesystem::path& repo_root,

@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "ckgit/metadata_store.hpp"
+
 namespace ckgit {
 
 // Verifies a configured repository root without accepting a symlink root.
@@ -20,9 +22,16 @@ std::filesystem::path validatedRepositoryRoot(const std::filesystem::path& root)
 std::filesystem::path bareRepositoryPath(const std::filesystem::path& root,
                                          std::string_view project_name);
 
+// A project whose name is already taken, as opposed to a failed creation.
+class RepositoryExistsError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 // Creates a standard bare repository with the product's receive safety
 // settings.  The caller must provision the root with its service-account
 // ownership and mode.  A dry run validates and returns the proposed path only.
+// Throws RepositoryExistsError when the project already exists.
 std::filesystem::path createBareRepository(const std::filesystem::path& root,
                                            std::string_view project_name,
                                            std::string_view default_branch,
@@ -85,10 +94,13 @@ std::vector<std::string> sweepOrphanProjectMetadata(const std::filesystem::path&
 // Register and record the event while holding the repository lifecycle lock.
 // The repository is rechecked inside that lock, so removal/sweep cannot race
 // a successful registration into leaving or erasing metadata unexpectedly.
+// `work` is the device's report of work it has not uploaded. A repeated report
+// of the same folder that carries one is routine and records no event.
 void registerHostedCheckout(const std::filesystem::path& repo_root,
                              const std::filesystem::path& state_root,
                              std::string_view project_name, std::string_view client_id,
-                             std::string_view encoded_path, bool replace = false);
+                             std::string_view encoded_path, bool replace = false,
+                             const std::optional<CheckoutWorkReport>& work = std::nullopt);
 
 bool forgetHostedCheckout(const std::filesystem::path& repo_root,
                           const std::filesystem::path& state_root,

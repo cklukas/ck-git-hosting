@@ -14,10 +14,31 @@
 
 namespace ckgit {
 
+// What a device last reported about work in its checkout that the server does
+// not hold. Counts only: never a file name, a branch name, or content.
+struct CheckoutWorkReport {
+  std::uint32_t changed{};           // changed tracked files
+  std::uint32_t untracked{};
+  std::uint32_t stashes{};
+  std::uint32_t unpublished{};       // branches and tags the upload left behind
+  std::uint32_t detached_commits{};  // commits only a detached HEAD reaches
+  bool operation{};                  // an unfinished merge, rebase, ...
+
+  bool empty() const { return *this == CheckoutWorkReport{}; }
+  bool operator==(const CheckoutWorkReport&) const = default;
+};
+
+// The report's one spelling as a control-RPC token, "c3.u1.s0.l2.d0.o0".
+// Counts above 999999 are reported as 999999.
+std::string encodeCheckoutWork(const CheckoutWorkReport& work);
+std::optional<CheckoutWorkReport> decodeCheckoutWork(std::string_view token);
+
 struct CheckoutMetadata {
   std::string client_id;
   std::string reported_path;
   std::uint64_t last_seen_epoch_seconds{};
+  // Absent for a device whose client does not report it.
+  std::optional<CheckoutWorkReport> work{};
 };
 
 struct StateEvent {
@@ -31,6 +52,7 @@ struct RegisteredCheckout {
   std::string project_name;
   std::string reported_path;
   std::uint64_t last_seen_epoch_seconds{};
+  std::optional<CheckoutWorkReport> work{};
 };
 
 // Thrown when a host already registered a different checkout for a project
@@ -60,11 +82,15 @@ std::filesystem::path validatedMetadataRoot(const std::filesystem::path& root);
 // fsynced, atomic write. `encoded_path` must pass isValidCheckoutPathToken().
 // A host keeps one main checkout per project: when a record with a different
 // path exists, the call throws CheckoutConflict unless `replace` is set.
-void registerCheckout(const std::filesystem::path& state_root,
+// `work` also stores the device's report of work it has not uploaded; without
+// it an earlier report is dropped, because it no longer describes the folder.
+// Returns whether the registration is new or names another folder.
+bool registerCheckout(const std::filesystem::path& state_root,
                       std::string_view project_name,
                       std::string_view client_id,
                       std::string_view encoded_path,
-                      bool replace = false);
+                      bool replace = false,
+                      const std::optional<CheckoutWorkReport>& work = std::nullopt);
 
 // Removes only the authenticated client's report, idempotently. No checkout or
 // repository data is touched, and missing metadata is never created.

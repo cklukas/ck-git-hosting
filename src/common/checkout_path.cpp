@@ -3,6 +3,8 @@
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/text.hpp"
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <stdexcept>
 namespace ckgit {
 namespace {
@@ -85,6 +87,41 @@ bool sameReportedCheckout(std::string_view left, std::string_view right) {
   const bool a_is_name = a.find('/') == std::string_view::npos;
   const bool b_is_name = b.find('/') == std::string_view::npos;
   return (a_is_name != b_is_name) && !a.empty() && !b.empty() && final_component(a) == final_component(b);
+}
+
+
+namespace {
+constexpr std::uint32_t kMaximumWorkCount = 999999;
+constexpr std::string_view kWorkLetters{"cusldo"};
+}
+
+std::string encodeCheckoutWork(const CheckoutWorkReport& work) {
+  const std::array<std::uint32_t, 6> counts{work.changed, work.untracked, work.stashes, work.unpublished,
+                                            work.detached_commits, work.operation ? 1U : 0U};
+  std::string token;
+  for (std::size_t index = 0; index < counts.size(); ++index) {
+    if (index != 0) token += '.';
+    token += kWorkLetters[index];
+    token += std::to_string(std::min(counts[index], kMaximumWorkCount));
+  }
+  return token;
+}
+
+std::optional<CheckoutWorkReport> decodeCheckoutWork(std::string_view token) {
+  std::array<std::uint32_t, 6> counts{};
+  for (std::size_t index = 0; index < counts.size(); ++index) {
+    const auto end = index + 1 == counts.size() ? token.size() : token.find('.');
+    if (end == std::string_view::npos || end < 2 || end > 7 || token.front() != kWorkLetters[index]) return std::nullopt;
+    const auto digits = token.substr(1, end - 1);
+    const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), counts[index]);
+    // One spelling per number: no sign, and no leading zero unless it is 0.
+    if (error != std::errc{} || stop != digits.data() + digits.size() || (digits.size() > 1 && digits.front() == '0')) {
+      return std::nullopt;
+    }
+    token.remove_prefix(index + 1 == counts.size() ? end : end + 1);
+  }
+  if (counts[5] > 1) return std::nullopt;
+  return CheckoutWorkReport{counts[0], counts[1], counts[2], counts[3], counts[4], counts[5] == 1};
 }
 
 }

@@ -19,7 +19,7 @@ namespace ckgit {
 namespace {
 
 // The kinds of positional argument an operation takes, each with one validator.
-enum class ArgumentKind { kProject, kBranch, kCheckoutPath, kCiRunId, kStepIndex, kByteOffset };
+enum class ArgumentKind { kProject, kBranch, kCheckoutPath, kCheckoutWork, kCiRunId, kStepIndex, kByteOffset };
 
 struct OperationGrammar {
   std::string_view name;
@@ -38,6 +38,7 @@ constexpr std::array kOperations{
     OperationGrammar{"versions", 0, {}},
     OperationGrammar{"list-projects", 0, {}},
     OperationGrammar{"checkouts", 0, {}},
+    OperationGrammar{"checkout-refs", 0, {}},
     OperationGrammar{"ci-overview", 0, {}},
     OperationGrammar{"refs", 1, {kProject}},
     OperationGrammar{"refresh", 1, {kProject}},
@@ -49,6 +50,8 @@ constexpr std::array kOperations{
     OperationGrammar{"set-default-branch", 2, {kProject, ArgumentKind::kBranch}},
     OperationGrammar{"register", 2, {kProject, ArgumentKind::kCheckoutPath}},
     OperationGrammar{"replace-checkout", 2, {kProject, ArgumentKind::kCheckoutPath}},
+    OperationGrammar{"report-checkout", 3,
+                     {kProject, ArgumentKind::kCheckoutPath, ArgumentKind::kCheckoutWork}},
     OperationGrammar{"ci-run", 2, {kProject, kRunId}},
     OperationGrammar{"ci-cancel", 2, {kProject, kRunId}},
     OperationGrammar{"ci-placement", 2, {kProject, kRunId}},
@@ -72,6 +75,7 @@ bool isValidArgument(ArgumentKind kind, std::string_view value) {
     case ArgumentKind::kProject: return isValidProjectName(value);
     case ArgumentKind::kBranch: return isValidBranchName(value);
     case ArgumentKind::kCheckoutPath: return isValidCheckoutPathToken(value);
+    case ArgumentKind::kCheckoutWork: return decodeCheckoutWork(value).has_value();
     case ArgumentKind::kCiRunId: return isValidCiId(value);
     case ArgumentKind::kStepIndex: {
       std::size_t step = 0;

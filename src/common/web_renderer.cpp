@@ -26,9 +26,27 @@ std::string formatTimestamp(std::uint64_t epoch_seconds) {
              : std::string(buffer);
 }
 
+// What the device said it holds and the server does not, as of its report.
+std::string renderCheckoutWork(const ckgit::CheckoutWorkReport& work) {
+  std::string text;
+  const auto add = [&](std::uint32_t count, const char* singular, const char* plural) {
+    if (count != 0) text += (text.empty() ? "" : ", ") + std::to_string(count) + " " + (count == 1 ? singular : plural);
+  };
+  add(work.changed, "changed file", "changed files");
+  add(work.untracked, "untracked file", "untracked files");
+  add(work.stashes, "stash", "stashes");
+  add(work.unpublished, "unpublished branch or tag", "unpublished branches and tags");
+  add(work.detached_commits, "commit on no branch", "commits on no branch");
+  if (work.operation) text += text.empty() ? "an unfinished merge or rebase" : ", an unfinished merge or rebase";
+  return text;
+}
+
 std::string renderCheckout(const ckgit::CheckoutMetadata& checkout, bool include_timestamp) {
   std::string rendered = "<strong>" + ckgit::htmlEscape(checkout.client_id) + "</strong> · <code>" +
       ckgit::htmlEscape(checkout.reported_path) + "</code>";
+  if (checkout.work.has_value() && !checkout.work->empty()) {
+    rendered += " <span class=\"warn\">only there: " + renderCheckoutWork(*checkout.work) + "</span>";
+  }
   if (include_timestamp) {
     const std::string timestamp = formatTimestamp(checkout.last_seen_epoch_seconds);
     if (!timestamp.empty()) {
