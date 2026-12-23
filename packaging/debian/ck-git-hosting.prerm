@@ -8,9 +8,11 @@ set -e
 
 # An upgrade leaves the services running; postinst restarts them.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-  # The administrator's opt-in to automatic deployment ends with the package.
-  # Only the timer can be enabled, not the service it starts.
-  systemctl disable --now ck-git-hosting-deploy.timer >/dev/null 2>&1 || true
-  deb-systemd-invoke stop ck-outbox.service ck-pages.service ck-ci-runner.service ck-git-hosting.service >/dev/null || true
+  # The administrator's opt-in to automatic deployment and to the backup ends
+  # with the package.  Only a timer can be enabled, not the service it starts,
+  # but a backup or a check may be running for hours.
+  systemctl disable --now ck-git-hosting-deploy.timer ck-git-hosting-backup.timer >/dev/null 2>&1 || true
+  deb-systemd-invoke stop ck-git-hosting-check.timer ck-git-hosting-backup.service ck-git-hosting-check.service \
+    ck-outbox.service ck-pages.service ck-ci-runner.service ck-git-hosting.service >/dev/null || true
 fi
 exit 0

@@ -7,7 +7,10 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
+#include <set>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <utility>
 
 #include "ckgit/durable_file.hpp"
@@ -179,6 +182,36 @@ bool applyRepositorySettings(const std::filesystem::path& repository) {
   if (missing.old_durability) runGit(repository, {"core.fsyncObjectFiles", "true"});
   if (missing.hidden_refs) runGit(repository, {"--add", "transfer.hideRefs", std::string(kHiddenRefs)});
   return missing.obsolete_old_durability || missing.durability || missing.old_durability || missing.hidden_refs;
+}
+
+namespace {
+
+std::int64_t modificationTime(const std::filesystem::path& path) {
+  struct stat status {};
+  return lstat(path.c_str(), &status) == 0 && S_ISDIR(status.st_mode) ? static_cast<std::int64_t>(status.st_mtime) : -1;
+}
+
+}  // namespace
+
+void syncReceivedPush(const std::filesystem::path& repository, const std::vector<std::string>& refs) {
+  const auto objects = repository / "objects";
+  std::vector<std::pair<std::int64_t, std::filesystem::path>> directories;
+  for (const auto& entry : std::filesystem::directory_iterator(objects)) {
+    const auto name = entry.path().filename().string();
+    if (name != "pack" && name.size() != 2) continue;
+    if (const auto time = modificationTime(entry.path()); time >= 0) directories.emplace_back(time, entry.path());
+  }
+  std::int64_t newest = 0;
+  for (const auto& [time, path] : directories) newest = std::max(newest, time);
+  std::set<std::filesystem::path> changed{objects, repository};
+  // The new objects were all moved in together, right before the refs changed.
+  for (const auto& [time, path] : directories) if (time + 60 >= newest) changed.insert(path);
+  for (const auto& ref : refs) {
+    for (auto parent = std::filesystem::path(ref).parent_path(); !parent.empty(); parent = parent.parent_path()) {
+      if (modificationTime(repository / parent) >= 0) changed.insert(repository / parent);
+    }
+  }
+  for (const auto& path : changed) syncDirectory(path);
 }
 
 }  // namespace ckgit

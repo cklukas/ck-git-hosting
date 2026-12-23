@@ -104,7 +104,11 @@ done
 for unit in ck-git-hosting ck-ci-runner ck-pages ck-outbox; do
   [ -e "$work/units/$unit.service.enabled" ] && [ -e "$work/units/$unit.service.state" ] || fail "$unit was not started"
 done
-[ ! -e "$work/units/ck-git-hosting-deploy.timer.enabled" ] || fail "the deploy timer was enabled"
+[ -e "$work/units/ck-git-hosting-check.timer.enabled" ] && [ -e "$work/units/ck-git-hosting-check.timer.state" ] ||
+  fail "the check of the repositories was not started"
+for unit in ck-git-hosting-deploy.timer ck-git-hosting-backup.timer; do
+  [ ! -e "$work/units/$unit.enabled" ] || fail "$unit was enabled"
+done
 setpriv --reuid ckgit --regid ckgit --clear-groups test -x /usr/lib/ck-git-hosting/hooks/post-receive ||
   fail "the service account cannot reach the hook"
 [ -d /run/sshd ] || fail "sshd was not asked about the configuration"

@@ -53,31 +53,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string jsonEscape(std::string_view input) {
-  std::string out;
-  out.reserve(input.size() + 8);
-  for (const unsigned char c : input) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-    }
-  }
-  return out;
-}
-
 const char* severityName(DoctorSeverity s) {
   switch (s) {
     case DoctorSeverity::Ok: return "ok";
@@ -102,6 +77,7 @@ constexpr std::uint64_t kDiskErrorShareBelow = 2 * kGiB;
 // Every repository gets its turn within this time; see integrity_check.hpp.
 constexpr std::uint64_t kIntegrityMaximumAge = 45 * kDay;
 constexpr std::uint64_t kBackupMaximumDuration = 2 * kDay;
+// How long a CI run may wait before that is worth a word.
 constexpr std::uint64_t kCiLongWait = 60 * 60;
 
 std::string joined(const std::vector<std::string>& items) {
@@ -122,6 +98,11 @@ std::string age(std::uint64_t now, std::uint64_t then) {
   if (seconds < 2 * 60 * 60) return std::to_string(seconds / 60) + " minutes ago";
   if (seconds < 2 * kDay) return std::to_string(seconds / 3600) + " hours ago";
   return std::to_string(seconds / kDay) + " days ago";
+}
+
+std::uint64_t modifiedAt(const fs::path& path) {
+  struct stat status {};
+  return lstat(path.c_str(), &status) == 0 ? static_cast<std::uint64_t>(std::max<std::int64_t>(0, status.st_mtime)) : 0;
 }
 
 std::string firstLine(const fs::path& path) {
@@ -521,15 +502,18 @@ class Doctor {
     if (!repositories_ok_) return;
     const auto results = loadIntegrityResults(state_root_);
     std::vector<std::string> unchecked;
+    std::size_t waiting = 0;
     std::uint64_t oldest = now_;
     bool damaged = false;
     for (const auto& project : projects_) {
       const auto found = results.find(project);
-      if (found == results.end() || found->second.checked_at + kIntegrityMaximumAge < now_) {
-        unchecked.push_back(project);
-      } else {
-        oldest = std::min(oldest, found->second.checked_at);
-      }
+      // A repository that was never checked has waited since it was made or an
+      // update of the server last changed its settings.
+      const bool never = found == results.end();
+      const auto since = never ? modifiedAt(repo_root_ / (project + ".git") / "config") : found->second.checked_at;
+      if (since + kIntegrityMaximumAge < now_) unchecked.push_back(project);
+      else if (never) ++waiting;
+      else oldest = std::min(oldest, since);
       if (found == results.end() || found->second.intact) continue;
       damaged = true;
       add("integrity", DoctorSeverity::Error,
@@ -542,44 +526,57 @@ class Doctor {
     // Only a running server has a schedule that could have been missed.
     if (config_.has_value() && !unchecked.empty()) {
       add("integrity", DoctorSeverity::Warn,
-          std::to_string(unchecked.size()) + " repositories were not checked for damage in the last " +
-              std::to_string(kIntegrityMaximumAge / kDay) + " days: " + joined(unchecked),
+          "Not checked for damage in the last " + std::to_string(kIntegrityMaximumAge / kDay) + " days: " + joined(unchecked),
           "Enable the check with `sudo systemctl enable --now ck-git-hosting-check.timer`, or run `ckgit-admin "
           "check-repositories" + configArgument() + "` as the service user.");
     } else if (!projects_.empty() && unchecked.empty()) {
-      add("integrity", DoctorSeverity::Ok, "Git found all repositories intact; the oldest check was " + age(now_, oldest) + ".");
+      const auto checked = projects_.size() - waiting;
+      add("integrity", DoctorSeverity::Ok,
+          (checked == 0 ? std::string("No repository was checked for damage yet.")
+                        : "Git found no damage; the oldest check was " + age(now_, oldest) + ".") +
+              (checked != 0 && waiting != 0 ? " Not checked yet: " + std::to_string(waiting) + "." : ""));
     }
   }
 
   // The findings of checkCiHealth, which `ckgit ci`, the dashboard and the
-  // messages use too, so that all of them say the same.
+  // messages use too, so that all of them say the same. One for each kind and
+  // project: ten waiting runs of a project have one cause and need one action.
   void checkCiWork() {
-    std::map<CiProblemKind, std::vector<std::string>> found;
+    std::map<CiProblemKind, std::map<std::string, std::vector<std::string>>> found;
     for (const auto& problem : checkCiHealth(state_root_)) {
       // A run that waits for its turn is no finding.
       if (problem.kind == CiProblemKind::kWaiting &&
           (problem.since_epoch_seconds == 0 || problem.since_epoch_seconds + kCiLongWait > now_)) {
         continue;
       }
-      found[problem.kind].push_back((problem.project.empty() ? "" : problem.project + " run " + problem.run_id + ": ") +
-                                    problem.text);
+      std::string where;
+      if (!problem.run_id.empty()) where = "run " + problem.run_id + (problem.job.empty() ? "" : " (job " + problem.job + ")") + ": ";
+      found[problem.kind][problem.project].push_back(where + problem.text);
     }
     const auto report = [&](CiProblemKind kind, const std::string& id, const std::string& what, const std::string& remediation) {
-      if (const auto problems = found.find(kind); problems != found.end()) {
-        add(id, DoctorSeverity::Warn, what + joined(problems->second) + ".", remediation);
+      for (const auto& [project, problems] : found[kind]) {
+        auto action = remediation;
+        if (const auto at = action.find("PROJECT"); at != std::string::npos && !project.empty()) {
+          action.replace(at, std::string_view("PROJECT").size(), project);
+        }
+        add(id, DoctorSeverity::Warn, what + (project.empty() ? "" : " in " + project) + ": " + joined(problems) + ".",
+            action, project);
       }
     };
-    report(CiProblemKind::kUnpublished, "ci.publication", "Results of finished CI runs are not published: ",
-           "The server tries again by itself. Remove the cause it names, for instance a full disk.");
-    report(CiProblemKind::kSilent, "ci.leases", "CI jobs are stuck: ",
+    const bool good = found.empty();
+    const std::string cancel = "`ckgit-admin ci cancel PROJECT RUN" + configArgument() + "`";
+    report(CiProblemKind::kUnpublished, "ci.publication", "Results of finished CI runs are not published",
+           "The server tries again by itself. Remove the cause it names, for instance a full disk, or give up with " + cancel + ".");
+    report(CiProblemKind::kSilent, "ci.leases", "CI jobs are stuck",
            "Ensure ck-ci-runnerd is running, which gives such a job to another runner.");
-    report(CiProblemKind::kWaiting, "ci.waiting", "CI runs have waited for more than an hour: ",
-           "Remove the reason, or cancel the run with `ckgit ci cancel`.");
-    report(CiProblemKind::kRunnerAway, "ci.runner_offline", "Jobs wait for a CI runner that is away: ",
+    report(CiProblemKind::kWaiting, "ci.waiting", "CI runs have waited for more than an hour",
+           "Remove the reason, or cancel the run with " + cancel + ".");
+    report(CiProblemKind::kRunnerAway, "ci.runner_offline", "Jobs wait for a CI runner that is away",
            "Start the runner, enable it with `ckgit-admin runner enable`, or cancel the runs.");
-    report(CiProblemKind::kSetAside, "ci.records", "CI records are damaged: ",
-           "Look at the *.rejected files below " + (state_root_ / "ci").string() + " and delete them.");
-    if (found.empty()) add("ci.work", DoctorSeverity::Ok, "No CI run is stuck, unpublished or waiting for long.");
+    report(CiProblemKind::kSetAside, "ci.records", "CI records are damaged",
+           "Look at the *.rejected files below " + (state_root_ / "ci").string() + " and delete them. When it happens again, "
+           "look at the disk and at the supply voltage.");
+    if (good) add("ci.work", DoctorSeverity::Ok, "No CI run is stuck, unpublished or waiting for long.");
   }
 
   void checkCiRunners() {
@@ -872,12 +869,12 @@ std::string renderServerDoctorJson(const ServerDoctorReport& report) {
   for (std::size_t i = 0; i < report.checks.size(); ++i) {
     const auto& c = report.checks[i];
     if (i > 0) out << ",";
-    out << "{\"id\":\"" << jsonEscape(c.id)
+    out << "{\"id\":\"" << escapeJson(c.id)
         << "\",\"severity\":\"" << severityName(c.severity)
-        << "\",\"message\":\"" << jsonEscape(c.message) << "\"";
-    if (!c.project.empty()) out << ",\"project\":\"" << jsonEscape(c.project) << "\"";
+        << "\",\"message\":\"" << escapeJson(c.message) << "\"";
+    if (!c.project.empty()) out << ",\"project\":\"" << escapeJson(c.project) << "\"";
     if (!c.remediation.empty()) {
-      out << ",\"remediation\":\"" << jsonEscape(c.remediation) << "\"";
+      out << ",\"remediation\":\"" << escapeJson(c.remediation) << "\"";
     }
     out << "}";
   }
@@ -1117,15 +1114,15 @@ std::string renderAuthorizedKeysJson(const std::vector<AuthorizedKeyEntry>& entr
     const auto& e = entries[i];
     if (i > 0) out << ",";
     out << "{\"line\":" << e.line_number
-        << ",\"client_id\":\"" << jsonEscape(e.client_id)
-        << "\",\"role\":\"" << jsonEscape(e.role)
-        << "\",\"key_type\":\"" << jsonEscape(e.key_type)
-        << "\",\"fingerprint\":\"" << jsonEscape(e.key_fingerprint) << "\"";
+        << ",\"client_id\":\"" << escapeJson(e.client_id)
+        << "\",\"role\":\"" << escapeJson(e.role)
+        << "\",\"key_type\":\"" << escapeJson(e.key_type)
+        << "\",\"fingerprint\":\"" << escapeJson(e.key_fingerprint) << "\"";
     if (audit_mode) {
       out << ",\"warnings\":[";
       for (std::size_t w = 0; w < e.warnings.size(); ++w) {
         if (w > 0) out << ",";
-        out << "\"" << jsonEscape(e.warnings[w]) << "\"";
+        out << "\"" << escapeJson(e.warnings[w]) << "\"";
       }
       out << "]";
     }

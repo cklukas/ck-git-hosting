@@ -114,14 +114,17 @@ binaries='ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-ou
 # restart-looping, until pages_http_port is also set, so it starts on its own
 # once that key is uncommented and the service is restarted.  The same holds for
 # ck-outbox.service until something is configured that sends anything to another
-# machine.
-services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service'
+# machine.  The check of the repositories only reads them.
+services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service ck-git-hosting-check.timer'
 # The deploy service and its timer are installed like every other unit, but
 # never enabled here: running it means trusting whoever can push a tag to
 # the deployed project with root on this machine (see its own header
 # comment and docs/operations/05-releases-and-deploy.md). Opting in is a
 # separate, explicit step an administrator takes deliberately.
-units="$services ck-git-hosting-deploy.service ck-git-hosting-deploy.timer"
+# The backup needs a place first (backup_root in server.ini), so its timer is
+# left to the administrator as well.
+units="$services ck-git-hosting-check.service ck-git-hosting-backup.service ck-git-hosting-backup.timer \
+ck-git-hosting-deploy.service ck-git-hosting-deploy.timer"
 
 # Every file taken from the build or the source tree:
 #   COMMAND MODE SOURCE DESTINATION
@@ -279,6 +282,9 @@ write_server_ini() {
       '#pages_http_port=8421' \
       '# Public names of the pages server besides the one in pages_public_url:' \
       '#pages_http_hosts=pages.example.org'
+    printf '%s\n' '# Nothing is backed up until this names a directory, best on another disk; see' \
+      '# docs/operations/03-backup-and-recovery.md for that and for a second copy:' \
+      '#backup_root=/mnt/backup/ck-git-hosting'
   } >"$server_ini.new"
   mv "$server_ini.new" "$server_ini"
   chmod 0640 "$server_ini"

@@ -94,6 +94,8 @@ for unit in ck-git-hosting ck-ci-runner ck-pages ck-outbox; do
 done
 # Both are an explicit opt-in.
 [ ! -e /etc/systemd/system/timers.target.wants/ck-git-hosting-deploy.timer ] || fail "the deploy timer is enabled"
+[ -e /etc/systemd/system/timers.target.wants/ck-git-hosting-check.timer ] || fail "the check of the repositories is not enabled"
+[ ! -e /etc/systemd/system/timers.target.wants/ck-git-hosting-backup.timer ] || fail "the backup timer is enabled without a place for backups"
 [ ! -e "$wants/ck-git-runner.service" ] || fail "the runner is enabled before it is registered"
 if ck-pagesd check --config /etc/ck-git-hosting/server.ini; then
   fail "ck-pagesd check succeeds without pages_http_port, so the unit would start"

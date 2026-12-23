@@ -38,6 +38,8 @@ stops after the list.
 | `/etc/systemd/system/ck-ci-runner.service` | `root:root 0644` | hardened CI runner unit (started only when CI is used) |
 | `/etc/systemd/system/ck-pages.service` | `root:root 0644` | hardened Pages server unit; enabled like the other two, but stays inactive until `pages_http_port` is also set |
 | `/etc/systemd/system/ck-outbox.service` | `root:root 0644` | hardened unit for outgoing work, the only server process that may open connections to other machines; enabled like the others, but stays inactive until something is configured that sends anything |
+| `/etc/systemd/system/ck-git-hosting-check.service`, `.timer` | `root:root 0644` | reads the repositories back in turns, at night and with low priority; the timer is enabled |
+| `/etc/systemd/system/ck-git-hosting-backup.service`, `.timer` | `root:root 0644` | the daily [backup](03-backup-and-recovery.md); the timer is not enabled, because the backup needs a place first |
 | `/etc/ssh/sshd_config.d/ck-git-hosting.conf` | `root:root 0644` | `Match User ckgit` block |
 | `/run/ck-git-hosting/control.sock` | created by the unit | same-user control socket |
 
@@ -113,12 +115,36 @@ journalctl -u ck-git-hosting.service -b
 sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
 ```
 
-`ckgit-admin doctor` audits `server.ini`, directory ownership and private modes
-(`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, CI runs
-that are stuck, unpublished or have waited for more than an hour, registered
-runners, and free disk headroom (pass `--json` for machine-readable output;
-exits `0` when healthy and `1` when warnings or errors are found). The server
-can run this check by itself and [tell you what it finds](messages.md).
+`ckgit-admin doctor` looks for everything that can end or endanger the server and
+says for each finding what to do:
+
+- the configuration, ownership and private modes (`0700`/`0750`) of the
+  directories, and whether the repositories are where the server expects them;
+- whether the daemon, the CI runner and the Pages server answer and run the
+  installed version;
+- the last backup, its last complete check and its second copy
+  ([Backup and recovery](03-backup-and-recovery.md));
+- free space on every disk involved, in bytes, in percent and in files;
+- each repository: a default branch that exists, the `post-receive` hook, the
+  settings that bring a push to the disk before it is confirmed, and the result
+  of its last integrity check;
+- damaged records and projects without a repository;
+- CI runs whose results cannot be published, that are stuck, or that have waited
+  for more than an hour, runners that are away while a job waits for them, and
+  runners older than the server;
+- messages that cannot be sent;
+- on a Raspberry Pi, too little power or throttling, now or since the last start,
+  and on every Linux system a clock that is not synchronised.
+
+The server can run this check by itself and
+[tell you what it finds](messages.md).
+
+It changes nothing and is quick, so it can run every few minutes. The exit code
+is `0` when everything is fine, `1` when there are warnings, `3` when there are
+errors, and `2` for wrong arguments. `--json` prints the findings for a program;
+each has an `id` that stays the same between versions, a `severity` (`ok`,
+`warn`, `error`), the `project` it is about if it is about one, a `message` and a
+`remediation`.
 
 The unit denies every address except localhost. If you front the dashboard or
 Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy

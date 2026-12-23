@@ -114,11 +114,24 @@ grep -q '^OnBootSec=5min$' "$deploy_timer"
 grep -q '^OnUnitActiveSec=10min$' "$deploy_timer"
 grep -q '^Persistent=false$' "$deploy_timer"
 grep -q '^WantedBy=timers.target$' "$deploy_timer"
+# The backup and the check of the repositories. Without a place for backups the
+# backup would fail every night, so its timer is left for the administrator.
+maintenance_units='ck-git-hosting-backup.service ck-git-hosting-backup.timer ck-git-hosting-check.service ck-git-hosting-check.timer'
+for name in $maintenance_units; do
+  [ -f "$staging/etc/systemd/system/$name" ] || fail "$name was not staged"
+done
+grep -q '^ExecStart=/usr/bin/ckgit-admin backup --config /etc/ck-git-hosting/server.ini$' "$staging/etc/systemd/system/ck-git-hosting-backup.service"
+grep -q '^ExecStart=/usr/bin/ckgit-admin check-repositories --config /etc/ck-git-hosting/server.ini --minutes 90$' "$staging/etc/systemd/system/ck-git-hosting-check.service"
+for unit_with_data in ck-git-hosting ck-ci-runner ck-pages ck-outbox ck-git-hosting-backup ck-git-hosting-check; do
+  grep -q '^RequiresMountsFor=/var/lib/ck-git-hosting' "$staging/etc/systemd/system/$unit_with_data.service" ||
+    fail "$unit_with_data.service may start before the disk with its data is mounted"
+done
+grep -q '^#backup_root=' "$staging/etc/ck-git-hosting/server.ini" || fail "the new server.ini does not mention the backup"
 # Everything both the installer and the package enable is in their one list of
-# services.
+# services: neither the deploy timer nor the backup, which has no place yet.
 for enabling in "$packaging/install.sh" "$packaging/debian/ck-git-hosting.postinst"; do
-  grep -q "^services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service'$" "$enabling" ||
-    fail "$enabling: the list of enabled services has changed; review it for an accidental deploy-unit addition"
+  grep -q "^services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service ck-git-hosting-check.timer'$" "$enabling" ||
+    fail "$enabling: the list of enabled services has changed; review it for an accidental addition"
 done
 grep -q 'ck-git-hosting-deploy.timer' "$packaging/install.sh" ||
   fail "install.sh's final message should name the explicit opt-in"
@@ -289,6 +302,9 @@ done
 [ -x "$test_root/deb/ck-git-hosting/usr/bin/ck-git-hosting-deploy" ] || fail "staged server package lacks ck-git-hosting-deploy"
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-git-hosting-deploy.service" ] || fail "packaged deploy unit is not under /usr/lib/systemd/system"
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-git-hosting-deploy.timer" ] || fail "packaged deploy timer is not under /usr/lib/systemd/system"
+for name in $maintenance_units; do
+  [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/$name" ] || fail "packaged $name is not under /usr/lib/systemd/system"
+done
 # The remote runner package: its own binary path (no file shared with the
 # server package), its own unit, never a server.ini or the server's units.
 runner_pkg="$test_root/deb/ck-git-runner"
@@ -307,6 +323,8 @@ grep -q 'useradd --system --user-group --home-dir /var/lib/ck-git-runner' "$runn
   fail "the runner package does not create its account"
 grep -q 'disable --now ck-git-hosting-deploy.timer' "$test_root/deb/ck-git-hosting/DEBIAN/prerm" ||
   fail "prerm must disable the deploy timer on removal"
+grep -q 'disable --now ck-git-hosting-deploy.timer ck-git-hosting-backup.timer' "$test_root/deb/ck-git-hosting/DEBIAN/prerm" ||
+  fail "prerm must disable the backup and check timers on removal"
 [ ! -e "$test_root/deb/ck-git-hosting/etc/systemd" ] || fail "package must not ship the unit under /etc"
 [ ! -e "$test_root/deb/ck-git-hosting/etc/ck-git-hosting/authorized_keys" ] || fail "package must not ship authorized_keys"
 grep -q '^Package: ck-git-hosting$' "$test_root/deb/ck-git-hosting/DEBIAN/control"
@@ -366,6 +384,9 @@ tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "
 tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "^ck-git-hosting-$version-test-server/packaging/systemd/ck-pages.service$"
 tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "^ck-git-hosting-$version-test-server/packaging/systemd/ck-git-hosting-deploy.service$"
 tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "^ck-git-hosting-$version-test-server/packaging/systemd/ck-git-hosting-deploy.timer$"
+for name in $maintenance_units; do
+  tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "^ck-git-hosting-$version-test-server/packaging/systemd/$name$"
+done
 tar -tzf "$test_root/tar/ck-git-hosting-$version-test-server.tar.gz" | grep -q "^ck-git-hosting-$version-test-server/bin/ckdocs$" ||
   fail "server archive should also carry ckdocs, for manual use on the server"
 tar -tzf "$test_root/tar/ckgit-$version-test-client.tar.gz" | grep -q "^ckgit-$version-test-client/bin/ckgit$"
@@ -403,6 +424,9 @@ grep -q 'Removal complete' "$test_root/uninstall.out"
 [ ! -e "$outbox_unit" ] || fail "outbox unit was not removed"
 [ ! -e "$deploy_unit" ] || fail "deploy service was not removed"
 [ ! -e "$deploy_timer" ] || fail "deploy timer was not removed"
+for name in $maintenance_units; do
+  [ ! -e "$staging/etc/systemd/system/$name" ] || fail "$name was not removed"
+done
 [ ! -e "$dropin" ] || fail "sshd drop-in was not removed"
 [ -f "$server_ini" ] || fail "server.ini was removed without --remove-state"
 [ -f "$authorized_keys" ] || fail "authorized_keys was removed without --remove-state"

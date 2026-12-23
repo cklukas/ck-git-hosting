@@ -1,0 +1,54 @@
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Reads some of the hosted repositories back completely, the ones that waited
+# longest first, and records the result for `ckgit-admin doctor`. A disk that
+# loses data is then found while the backups still have it.
+
+[Unit]
+Description=ck-git-hosting integrity check of the repositories
+After=ck-git-hosting-backup.service time-sync.target
+RequiresMountsFor=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos
+ConditionPathExists=/etc/ck-git-hosting/server.ini
+
+[Service]
+Type=oneshot
+User=ckgit
+Group=ckgit
+# No repository is begun after this many minutes; the rest follows tomorrow.
+ExecStart=/usr/bin/ckgit-admin check-repositories --config /etc/ck-git-hosting/server.ini --minutes 90
+TimeoutStartSec=infinity
+Nice=19
+IOSchedulingClass=idle
+UMask=0077
+Environment=HOME=/var/lib/ck-git-hosting
+Environment=LANG=C
+Environment=GIT_CONFIG_NOSYSTEM=1
+Environment=GIT_CONFIG_GLOBAL=/dev/null
+
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# The result goes to the state directory; deleted branches whose 90 days are
+# over are forgotten in the repositories.
+ReadWritePaths=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos

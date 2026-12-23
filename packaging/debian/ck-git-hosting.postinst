@@ -8,8 +8,8 @@ set -e
 
 # Enabled on the first installation; afterwards the administrator's own
 # `systemctl disable` is kept.  The deploy timer is deliberately not here: it
-# is an explicit opt-in.
-services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service'
+# is an explicit opt-in.  Nor is the backup timer, which needs a place first.
+services='ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service ck-git-hosting-check.timer'
 dropin=/etc/ssh/sshd_config.d/ck-git-hosting.conf
 authorized_keys=/etc/ck-git-hosting/authorized_keys
 

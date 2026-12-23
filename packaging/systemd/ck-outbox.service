@@ -20,6 +20,7 @@
 Description=ck-git-hosting outgoing work
 Wants=network-online.target
 After=network-online.target ck-git-hosting.service
+RequiresMountsFor=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos
 ConditionPathExists=/etc/ck-git-hosting/server.ini
 
 [Service]

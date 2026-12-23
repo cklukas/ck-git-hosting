@@ -69,11 +69,12 @@ srv_dir="$staging/srv/ck-git-hosting"
 lib_dir="$staging/var/lib/ck-git-hosting"
 doc_dir="$staging/usr/share/doc/ck-git-hosting"
 unit_dir="$staging/etc/systemd/system"
-# In the order they are stopped.  The timer is what carries
+# In the order they are stopped.  A timer is what carries
 # [Install]/WantedBy=; disabling it also removes its symlink regardless of
 # whether an administrator ever enabled it. The oneshot service it starts is
-# never enabled directly.
-stopped_units='ck-git-hosting-deploy.timer ck-outbox.service ck-pages.service ck-ci-runner.service ck-git-hosting.service'
+# never enabled directly, but a backup or a check may be running for hours.
+stopped_units='ck-git-hosting-deploy.timer ck-git-hosting-backup.timer ck-git-hosting-check.timer
+ck-git-hosting-backup.service ck-git-hosting-check.service ck-outbox.service ck-pages.service ck-ci-runner.service ck-git-hosting.service'
 units="$stopped_units ck-git-hosting-deploy.service"
 sshd_dropin="$staging/etc/ssh/sshd_config.d/ck-git-hosting.conf"
 mode=plan

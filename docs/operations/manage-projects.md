@@ -99,7 +99,9 @@ the retained repository.
 
 Provide `--control-socket PATH` to notify a running daemon immediately. The
 periodic sweep also drops deleted projects and removes orphan metadata for
-repositories deleted by hand. Creation, registered-checkout writes, removal,
+repositories deleted by hand, but only while it is certain that it looks at the
+right directory (see [When the repositories are not where they
+were](03-backup-and-recovery.md#when-the-repositories-are-not-where-they-were)). Creation, registered-checkout writes, removal,
 event writes, and orphan cleanup share a repository lifecycle lock. Late push
 events for a project removed administratively are discarded. There is no HTTP
 delete route or automatic trash purge.

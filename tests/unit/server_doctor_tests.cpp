@@ -10,8 +10,10 @@
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_doctor.hpp"
 
+#include <fcntl.h>
 #include <optional>
 
+#include "ci_lab.hpp"
 #include "test_support.hpp"
 
 namespace {
@@ -98,9 +100,16 @@ void testRepositories(const Server& server) {
   server.expect("repos.durability", Warn, "alpha");
   git(alpha, {"config", "core.fsync", "all"});
 
+  const auto made = [&](std::uint64_t time) {
+    const struct timespec times[2] = {{static_cast<time_t>(time), 0}, {static_cast<time_t>(time), 0}};
+    require(utimensat(AT_FDCWD, (alpha / "config").c_str(), times, 0) == 0, "cannot set a time");
+  };
+  made(kNow - kDay);
+  server.expect("integrity", Ok, "checked for damage yet");
+  made(kNow - 60 * kDay);
   server.expect("integrity", Warn, "alpha");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 3600, 5, true, {}}}});
-  server.expect("integrity", Ok, "intact");
+  server.expect("integrity", Ok, "no damage");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 3600, 5, false, "missing blob 1234"}}});
   server.expect("integrity", Error, "missing blob 1234", "alpha");
   ckgit::saveIntegrityResults(server.root / "state", {{"alpha", {kNow - 60 * kDay, 5, true, {}}}});
@@ -243,6 +252,41 @@ void testReport(const Server& server) {
           "ssh-keygen prints the same fingerprint: " + printed.output);
 }
 
+void testCi() {
+  cilab::Lab lab;
+  // The findings about CI work. One kind of problem in one project is one finding.
+  const auto look = [&](std::uint64_t now) {
+    ckgit::ServerDoctorOptions options;
+    options.repo_root = lab.repositories;
+    options.state_root = lab.state;
+    options.now_epoch_seconds = now;
+    std::vector<ckgit::ServerDoctorCheck> found;
+    for (auto& check : ckgit::runServerDoctor(options).checks)
+      if (check.id.starts_with("ci.") && !check.id.starts_with("ci.runner")) found.push_back(std::move(check));
+    return found;
+  };
+  const auto only = [](const std::vector<ckgit::ServerDoctorCheck>& checks, const std::string& id,
+                       ckgit::DoctorSeverity severity, const std::string& project) {
+    std::string seen;
+    for (const auto& check : checks) seen += check.id + " [" + check.project + "] " + check.message + "\n";
+    require(checks.size() == 1 && checks[0].id == id && checks[0].severity == severity && checks[0].project == project,
+            "the doctor reports " + id + " and nothing else, but: " + seen);
+    return checks[0];
+  };
+  constexpr std::uint64_t kQueued = 1790000000;  // see Lab::request
+  only(look(kQueued), "ci.work", Ok, "");
+  const std::string job = "    runs_on: [windows, x64]\n    steps:\n      - run: [make]\n";
+  const auto commit = lab.commit("version: 2\non: { branches: [main] }\njobs:\n  - name: win\n" + job);
+  const auto run = lab.push(commit);
+  only(look(kQueued + 600), "ci.work", Ok, "");
+  const auto waiting = only(look(kQueued + 3 * 3600), "ci.waiting", Warn, "demo");
+  require(waiting.message.find("windows, x64") != std::string::npos && waiting.message.find(run) != std::string::npos &&
+              waiting.remediation.find("ci cancel demo RUN") != std::string::npos,
+          "a run that waits for a missing runner is named, with what ends it: " + waiting.message);
+  writeFile(lab.state / "ci" / "spool" / "x.job.rejected", "?");
+  only(look(kQueued), "ci.records", Warn, "");
+}
+
 }  // namespace
 
 void testServerDoctor() {
@@ -253,4 +297,5 @@ void testServerDoctor() {
   testBackup(server);
   testMachine(server);
   testReport(server);
+  testCi();
 }

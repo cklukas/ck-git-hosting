@@ -51,4 +51,7 @@ std::string closestMatch(std::string_view word, const std::vector<std::string>& 
 // no part of its text, so whatever reads a file's first line drops it first.
 std::string_view withoutByteOrderMark(std::string_view text);
 
+// The content of a JSON string, without the quotation marks around it.
+std::string escapeJson(std::string_view value);
+
 }  // namespace ckgit

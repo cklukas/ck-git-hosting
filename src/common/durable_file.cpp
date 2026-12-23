@@ -8,12 +8,14 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <random>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "ckgit/hash.hpp"
+#include "ckgit/text.hpp"
 
 namespace ckgit {
 namespace {
@@ -165,6 +167,13 @@ std::string readBoundedFile(const fs::path& path, std::size_t maximum) {
     }
     result.append(buffer.data(), static_cast<std::size_t>(received));
   }
+}
+
+std::string newIdentity() {
+  std::random_device random;
+  std::string bytes;
+  while (bytes.size() < 16) bytes += static_cast<char>(random() & 0xff);
+  return hexEncode(bytes);
 }
 
 }  // namespace ckgit

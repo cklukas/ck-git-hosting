@@ -22,7 +22,8 @@ case "$1" in
     ;;
   purge)
     if command -v deb-systemd-helper >/dev/null 2>&1; then
-      deb-systemd-helper purge ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service >/dev/null || true
+      deb-systemd-helper purge ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service \
+        ck-git-hosting-check.timer >/dev/null || true
     fi
     # The directory is shared with the ck-git-runner package, which may stay.
     if [ -d /etc/ck-git-hosting ]; then

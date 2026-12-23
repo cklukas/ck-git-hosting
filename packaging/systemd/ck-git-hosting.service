@@ -10,6 +10,9 @@
 [Unit]
 Description=ck-git-hosting control plane daemon
 After=network.target
+# Without its disk the server would find an empty directory where its projects
+# belong. Roots elsewhere need the same line in a drop-in.
+RequiresMountsFor=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos
 ConditionPathExists=/etc/ck-git-hosting/server.ini
 
 [Service]

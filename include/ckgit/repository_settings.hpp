@@ -49,4 +49,10 @@ bool applyRepositorySettings(const std::filesystem::path& repository);
 // Whether the installed Git is at least MAJOR.MINOR.
 bool gitVersionAtLeast(int major, int minor);
 
+// The settings above bring the content of a push to the disk, but Git never
+// asks for the directory entries that lead to it. post-receive does, before the
+// client is told that the push was accepted. `refs` are the full names of the
+// updated refs.
+void syncReceivedPush(const std::filesystem::path& repository, const std::vector<std::string>& refs);
+
 }  // namespace ckgit

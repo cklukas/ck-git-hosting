@@ -27,6 +27,7 @@
 #endif
 
 #include "ckgit/authorized_keys.hpp"
+#include "ckgit/backup_schedule.hpp"
 #include "ckgit/ci_control.hpp"
 #include "ckgit/ci_rerun.hpp"
 #include "ckgit/ci_runner.hpp"
@@ -46,6 +47,7 @@
 #include "ckgit/server_doctor.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/text.hpp"
+#include "maintenance_commands.hpp"
 #include "mirror_command.hpp"
 
 namespace {
@@ -83,7 +85,7 @@ void usage(std::ostream& output) {
          << "  ckgit-admin authorized-key --client-id ID --public-key FILE [--install [--authorized-keys FILE]]\n"
          << "                             [--config FILE] [--shell PATH] [--repo-root ROOT] [--control-socket PATH]\n"
          << "                             [--state-root ROOT] [--runner [--runner-config FILE]]\n"
-         << "  ckgit-admin backup --output DIR [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
+         << "  ckgit-admin backup --output DIR [ROOT OPTIONS] [--no-server-config] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]\n"
          << "  ckgit-admin restore-backup BACKUP [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin trash list [ROOT OPTIONS] [--json]\n"
@@ -119,7 +121,9 @@ void usage(std::ostream& output) {
          << "  ckgit-admin runner macos-vm configure --config RUNNER.INI --base DIR --work-root DIR [--min-free-gib N]\n"
 #endif
 #endif
-         << "\n"
+         ;
+  maintenanceUsage(output);
+  output << "\n"
          << "ROOT OPTIONS: --config FILE or --repo-root ROOT --state-root ROOT;\n"
          << "              optionally --hook-directory PATH to select destination post-receive hooks.\n"
          << "Recovery changes and remove-project first show their plan. Confirm on a terminal, or use --yes;\n"
@@ -477,6 +481,7 @@ int recoveryCommand(int argc, char* argv[]) {
   std::vector<std::string> positional;
   ckgit::RecoveryPaths paths;
   bool dry_run = false, yes = false, allow_legacy_fsck = false, json = false, positional_only = false;
+  bool server_config = true;
   int start = 2;
   if (verb == "trash") {
     if (argc >= 3 && std::string(argv[2]) == "purge") return trashPurgeCommand(argc, argv);
@@ -489,6 +494,7 @@ int recoveryCommand(int argc, char* argv[]) {
     else if (positional_only) positional.push_back(argument);
     else if (argument == "--dry-run") dry_run = true;
     else if (argument == "--yes") yes = true;
+    else if (verb == "backup" && argument == "--no-server-config") server_config = false;
     else if (verb == "trash" && argument == "--json") json = true;
     else if (verb != "trash" && argument == "--allow-legacy-fsck") allow_legacy_fsck = true;
     else if (argument == "--config" || argument == "--repo-root" || argument == "--state-root" ||
@@ -551,12 +557,19 @@ int recoveryCommand(int argc, char* argv[]) {
   }
   std::vector<std::string> affected;
   if (verb == "backup") {
-    const auto summary = ckgit::backupHostedRepositories(paths, *output, true, allow_legacy_fsck);
+    // The backup itself checks what it copies; only a preview that is asked
+    // for reads every repository twice.
+    ckgit::BackupOptions preview;
+    preview.dry_run = true;
+    preview.allow_legacy_fsck = allow_legacy_fsck;
+    preview.check = dry_run ? ckgit::BackupCheck::kFull : ckgit::BackupCheck::kInventory;
+    const auto summary = ckgit::backupHostedRepositories(paths, *output, preview);
     affected = summary.projects;
     std::cout << "Would back up " << affected.size() << " project(s) from " << paths.repo_root.string()
               << " and private metadata from " << paths.state_root.string() << " to " << output->string() << ".\n";
   } else if (verb == "restore-backup") {
-    affected = ckgit::restoreBackup(paths, positional.front(), true, allow_legacy_fsck);
+    affected = ckgit::restoreBackup(paths, positional.front(), true, allow_legacy_fsck,
+                                    dry_run ? ckgit::BackupCheck::kFull : ckgit::BackupCheck::kInventory);
     std::cout << "Would restore " << affected.size() << " project(s) to " << paths.repo_root.string()
               << " and metadata to " << paths.state_root.string() << ".\n";
   } else {
@@ -582,11 +595,27 @@ int recoveryCommand(int argc, char* argv[]) {
     if (answer != "yes") { std::cout << "Cancelled; nothing changed.\n"; return 0; }
   }
   if (verb == "backup") {
-    const auto summary = ckgit::backupHostedRepositories(paths, *output, false, allow_legacy_fsck);
+    ckgit::BackupOptions options;
+    options.allow_legacy_fsck = allow_legacy_fsck;
+    if (config.has_value() && server_config) options.server_files = ckgit::serverConfigurationFiles(*config);
+    const auto summary = ckgit::backupHostedRepositories(paths, *output, options);
+    for (const auto& note : summary.notes) std::cout << "Note: " << note << "\n";
     std::cout << "Backup verified and saved to " << output->string() << " (" << summary.files << " files).\n";
   } else if (verb == "restore-backup") {
     affected = ckgit::restoreBackup(paths, positional.front(), false, allow_legacy_fsck);
     std::cout << "Restored " << affected.size() << " project(s) and their private metadata.\n";
+    if (const auto saved = std::filesystem::path(positional.front()) / "server"; std::filesystem::is_directory(saved)) {
+      std::cout << "The configuration files of the old server are in " << saved.string()
+                << "; compare them with those of this one. Nothing outside the two roots was changed.\n";
+    }
+    std::string credentials;
+    for (const auto& name : ckgit::credentialsMissingFromBackup(positional.front())) {
+      if (!std::filesystem::exists(paths.state_root / "secrets" / name)) credentials += "  " + name + "\n";
+    }
+    if (!credentials.empty()) {
+      std::cout << "Keys and tokens are never in a backup. The old server had these in its state/secrets, and what needs\n"
+                << "them does not work before you set them up again:\n" << credentials;
+    }
   } else {
     const auto restored = ckgit::restoreTrashedRepository(paths, positional.front(), name, false, allow_legacy_fsck);
     std::cout << "Restored Git to " << restored.string() << "; retained trash copy, no metadata recreated.\n";
@@ -1935,6 +1964,7 @@ int main(int argc, char* argv[]) {
         }
       }
     }
+    if (const auto result = maintenanceCommand(argc, argv)) return *result;
     if (argc >= 2) {
       const std::string verb = argv[1];
       if (verb == "backup" || verb == "verify-backup" || verb == "restore-backup" || verb == "trash" || verb == "restore-project") {

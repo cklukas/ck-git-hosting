@@ -28,7 +28,7 @@ for path in systemd/*; do
   needs debian/ck-git-hosting.prerm "$unit" "can be enabled and has to stop before its program goes"
   case "$unit" in
     # Enabled by the administrator, never by the package.
-    ck-git-hosting-deploy.timer) ;;
+    ck-git-hosting-deploy.timer|ck-git-hosting-backup.timer) ;;
     *)
       needs debian/ck-git-hosting.postinst "$unit" "is enabled by the installer"
       needs debian/ck-git-hosting.postrm "$unit" "leaves its enabled state behind"

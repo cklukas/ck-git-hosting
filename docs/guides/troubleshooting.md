@@ -45,8 +45,18 @@ Every hosted repository sets `receive.denyDeletes=true` and
 `receive.denyNonFastForwards=true` by default so an accidental `git push --delete`
 or force-push cannot erase server history or releases.
 
-- To delete a tag or branch intentionally, run Git as the `ckgit` service
-  account directly on the server (see [Releases](../operations/releases.md)).
+- To delete a tag or branch intentionally, use the administrator command on the
+  server. It keeps the commits for 90 days, so a mistake can be undone:
+
+  ```sh
+  sudo -u ckgit ckgit-admin delete-ref PROJECT --branch NAME --config /etc/ck-git-hosting/server.ini
+  sudo -u ckgit ckgit-admin restore-ref PROJECT --branch NAME --config /etc/ck-git-hosting/server.ini
+  ```
+
+  `--tag NAME` instead of `--branch NAME` deletes a tag together with its CI
+  release. Do not delete refs with Git itself in the hosted repository: nothing
+  would keep the commits, and the event log and the releases would not know. See
+  [Delete a branch or tag](../operations/03-backup-and-recovery.md#delete-a-branch-or-tag-and-get-it-back).
 - For a diverged local branch during `ckgit sync`, rebase or merge locally
   first (`ckgit fetch`, inspect `git log --oneline --graph --all`, resolve the
   divergence, then run `ckgit sync` again). Other branches and tags are uploaded

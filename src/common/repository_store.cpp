@@ -9,7 +9,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <random>
+#include <tuple>
+#include <sstream>
+#include <charconv>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -444,10 +447,7 @@ RepositoryRootIdentity inspectIdentity(const std::filesystem::path& root, const 
 // A new identity each time: a stale marker, for instance in the directory below
 // a mount point, can then never be mistaken for the current one.
 void adoptIdentity(const std::filesystem::path& root, const std::filesystem::path& state_root) {
-  std::random_device random;
-  std::string bytes;
-  while (bytes.size() < 16) bytes += static_cast<char>(random() & 0xff);
-  const std::string identity = hexEncode(bytes);
+  const std::string identity = newIdentity();
   replaceFileDurably(root, kRootMarker, std::string(kRootMarkerPrefix) + identity + "\n", 0640);
   saveRuntimeRecord(state_root, kRootRecord, {{"id", identity}, {"path", root.string()}});
 }
@@ -529,6 +529,125 @@ bool appendHostedStateEvent(const std::filesystem::path& repo_root,
   if (!S_ISDIR(status.st_mode)) return false;
   appendStateEvent(state_root, kind, project_name, client_id);
   return true;
+}
+
+namespace {
+
+// A full branch or tag name with the rules Git has for both.
+bool isBranchOrTag(std::string_view ref) {
+  for (const std::string_view prefix : {"refs/heads/", "refs/tags/"}) {
+    if (ref.starts_with(prefix)) return isValidBranchName(ref.substr(prefix.size()));
+  }
+  return false;
+}
+
+std::string gitOutput(const std::filesystem::path& repository, std::vector<std::string> arguments, std::string_view action) {
+  arguments.insert(arguments.begin(), {"git", "--git-dir", repository.string()});
+  const ProcessResult result = runProcess(arguments, std::chrono::seconds(60), 16 * 1024 * 1024);
+  if (result.exit_code != 0 || result.timed_out || result.output_truncated) {
+    throw std::runtime_error("Git could not " + std::string(action) + ": " + result.output);
+  }
+  return result.output;
+}
+
+// The object a ref names, or an empty string when there is no such ref.
+std::string refObject(const std::filesystem::path& repository, const std::string& ref) {
+  std::istringstream lines(gitOutput(repository, {"for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref}, "read " + ref));
+  for (std::string line; std::getline(lines, line);) {
+    std::istringstream fields(line);
+    std::string name, object, target;
+    fields >> name >> object >> target;
+    if (name != ref) continue;  // for a branch "a" this also lists "a/b"
+    if (!target.empty()) throw std::runtime_error(ref + " only stands for " + target);
+    return object;
+  }
+  return {};
+}
+
+std::string deletedRefName(const DeletedRef& deleted) {
+  return std::string(kDeletedRefPrefix) + std::to_string(deleted.deleted_at) + "/" + deleted.ref.substr(std::string_view("refs/").size());
+}
+
+std::vector<DeletedRef> readDeletedRefs(const std::filesystem::path& repository) {
+  std::vector<DeletedRef> result;
+  std::istringstream lines(gitOutput(repository, {"for-each-ref", "--format=%(refname) %(objectname)", std::string(kDeletedRefPrefix)},
+                                     "list deleted branches and tags"));
+  for (std::string name, object; lines >> name >> object;) {
+    if (!name.starts_with(kDeletedRefPrefix)) continue;
+    const auto rest = std::string_view(name).substr(kDeletedRefPrefix.size());
+    const auto slash = rest.find('/');
+    DeletedRef deleted{slash == std::string_view::npos ? std::string{} : "refs/" + std::string(rest.substr(slash + 1)), object, 0};
+    const auto [end, error] = std::from_chars(rest.data(), rest.data() + std::min(slash, rest.size()), deleted.deleted_at);
+    if (error == std::errc{} && slash != std::string_view::npos && end == rest.data() + slash && isBranchOrTag(deleted.ref)) {
+      result.push_back(std::move(deleted));
+    }
+  }
+  std::sort(result.begin(), result.end(), [](const DeletedRef& left, const DeletedRef& right) {
+    return std::tie(left.deleted_at, left.ref) < std::tie(right.deleted_at, right.ref);
+  });
+  return result;
+}
+
+}  // namespace
+
+DeletedRef deleteHostedRef(const std::filesystem::path& repo_root, std::string_view project_name, std::string_view ref,
+                           std::uint64_t now, bool dry_run) {
+  const auto repository = bareRepositoryPath(repo_root, project_name);
+  if (!isBranchOrTag(ref)) throw std::runtime_error("not the name of a branch or tag: " + std::string(ref));
+  const RepositoryMutationLock lifecycle(repository.parent_path());
+  requireHostedRepository(repository, project_name);
+  DeletedRef deleted{std::string(ref), refObject(repository, std::string(ref)), now};
+  if (deleted.object.empty()) throw std::runtime_error(deleted.ref + " does not exist in " + std::string(project_name));
+  if (const auto head = headBranch(repository); head.has_value() && ref == "refs/heads/" + *head) {
+    throw std::runtime_error(*head + " is the default branch of " + std::string(project_name) +
+                             "; choose another one first with `ckgit-admin default-branch`");
+  }
+  if (dry_run) return deleted;
+  // Kept first, then deleted: a crash in between leaves one name too many and
+  // never a commit without a name. Git deletes only what still has this value.
+  runGitOrThrow({"git", "--git-dir", repository.string(), "update-ref", deletedRefName(deleted), deleted.object, ""},
+                "keep the commit of " + deleted.ref);
+  runGitOrThrow({"git", "--git-dir", repository.string(), "update-ref", "-d", deleted.ref, deleted.object}, "delete " + deleted.ref);
+  return deleted;
+}
+
+std::vector<DeletedRef> listDeletedRefs(const std::filesystem::path& repo_root, std::string_view project_name) {
+  return readDeletedRefs(requireHostedRepository(bareRepositoryPath(repo_root, project_name), project_name));
+}
+
+DeletedRef restoreDeletedRef(const std::filesystem::path& repo_root, std::string_view project_name, std::string_view ref,
+                             std::string_view target) {
+  const auto repository = bareRepositoryPath(repo_root, project_name);
+  if (target.empty()) target = ref;
+  if (!isBranchOrTag(ref) || !isBranchOrTag(target)) throw std::runtime_error("not the name of a branch or tag");
+  const RepositoryMutationLock lifecycle(repository.parent_path());
+  requireHostedRepository(repository, project_name);
+  const auto all = readDeletedRefs(repository);
+  const auto found = std::find_if(all.rbegin(), all.rend(), [&](const DeletedRef& deleted) { return deleted.ref == ref; });
+  if (found == all.rend()) throw std::runtime_error("no deleted " + std::string(ref) + " is kept in " + std::string(project_name));
+  if (!refObject(repository, std::string(target)).empty()) {
+    throw std::runtime_error(std::string(target) + " exists; restore under another name with --as");
+  }
+  runGitOrThrow({"git", "--git-dir", repository.string(), "update-ref", std::string(target), found->object, ""},
+                "restore " + std::string(target));
+  runGitOrThrow({"git", "--git-dir", repository.string(), "update-ref", "-d", deletedRefName(*found), found->object},
+                "forget the deletion of " + found->ref);
+  auto restored = *found;
+  restored.ref = target;
+  return restored;
+}
+
+std::size_t expireDeletedRefs(const std::filesystem::path& repo_root, std::string_view project_name, std::uint64_t now) {
+  const auto repository = bareRepositoryPath(repo_root, project_name);
+  std::size_t expired = 0;
+  const RepositoryMutationLock lifecycle(repository.parent_path());
+  for (const auto& deleted : readDeletedRefs(requireHostedRepository(repository, project_name))) {
+    if (deleted.deleted_at + kDeletedRefSeconds >= now) continue;
+    runGitOrThrow({"git", "--git-dir", repository.string(), "update-ref", "-d", deletedRefName(deleted), deleted.object},
+                  "forget the deleted " + deleted.ref);
+    ++expired;
+  }
+  return expired;
 }
 
 }  // namespace ckgit

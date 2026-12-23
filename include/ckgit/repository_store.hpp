@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -134,5 +135,28 @@ bool appendHostedStateEvent(const std::filesystem::path& repo_root,
                             const std::filesystem::path& state_root,
                             std::string_view kind, std::string_view project_name,
                             std::string_view client_id);
+
+// A branch or tag that an administrator deleted. Its commit stays reachable
+// through refs/ckgit/deleted/TIME/..., so Git keeps it, clients do not see it,
+// and it can be put back until expireDeletedRefs() forgets it.
+struct DeletedRef {
+  std::string ref;     // refs/heads/... or refs/tags/...
+  std::string object;
+  std::uint64_t deleted_at{};
+};
+constexpr std::uint64_t kDeletedRefSeconds = std::uint64_t{90} * 24 * 60 * 60;
+
+// Deletes one branch or tag. Clients cannot do this (receive.denyDeletes).
+// Refuses the default branch. Throws std::runtime_error saying why.
+DeletedRef deleteHostedRef(const std::filesystem::path& repo_root, std::string_view project_name,
+                           std::string_view ref, std::uint64_t now, bool dry_run = false);
+// The deleted branches and tags that can still be restored, the oldest first.
+std::vector<DeletedRef> listDeletedRefs(const std::filesystem::path& repo_root, std::string_view project_name);
+// Puts back the one deleted last under this name, as `target` when it is not
+// empty. Never overwrites an existing branch or tag.
+DeletedRef restoreDeletedRef(const std::filesystem::path& repo_root, std::string_view project_name,
+                             std::string_view ref, std::string_view target = {});
+// Forgets what was deleted before `now` - kDeletedRefSeconds; returns how many.
+std::size_t expireDeletedRefs(const std::filesystem::path& repo_root, std::string_view project_name, std::uint64_t now);
 
 }  // namespace ckgit
