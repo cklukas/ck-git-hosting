@@ -16,11 +16,25 @@
 namespace ckgit {
 namespace {
 
+// One physical line, before anything is known about where it stands. What it
+// means depends on that: between entries a line that starts with `#` is a
+// comment and a tab is an error, inside a block scalar both are text. So a line
+// only records its bytes, and whoever consumes it decides.
 struct RawLine {
   std::size_t indent = 0;       // count of leading spaces
   std::string_view content;     // bytes after the indent (comment not stripped)
   std::size_t number = 0;       // 1-based physical line number
-  bool blank = false;           // empty, whitespace-only, or a full-line comment
+  bool terminated = false;      // ends in a line break, i.e. is not the end of the file
+
+  bool spaces() const { return content.empty(); }                       // nothing but spaces
+  bool comment() const { return !spaces() && content.front() == '#'; }  // outside a block scalar
+};
+
+// The part of a block scalar's first line after `|` or `>`.
+struct BlockHeader {
+  bool folded = false;          // `>`
+  char chomping = ' ';          // `-`, `+`, or ' ' for neither
+  std::size_t indentation = 0;  // 1 to 9 as written, or 0 to take it from the text
 };
 
 bool isPlainKeyByte(unsigned char character) {
@@ -188,15 +202,19 @@ class Parser {
 
   [[noreturn]] void tooDeep() const { tooLarge(std::string(dialect_.document) + " is nested too deeply"); }
 
+  // Goes to the next line that belongs to the structure of the document, i.e.
+  // over empty lines and comments. Every line of the structure is reached this
+  // way, so the rule against tabs in front of an entry is checked here.
   void skipBlanks() {
-    while (pos_ < lines_.size() && lines_[pos_].blank) ++pos_;
+    while (pos_ < lines_.size() && (lines_[pos_].spaces() || lines_[pos_].comment())) ++pos_;
+    if (pos_ < lines_.size() && lines_[pos_].content.front() == '\t') {
+      malformed("tabs may not be used for indentation", lines_[pos_].number);
+    }
   }
 
   YamlNode parseValue(std::string_view text, std::size_t line, std::size_t owner_indent, std::size_t depth) {
     const std::string_view value = stripComment(text);
-    if (value == "|" || value == "|-" || value == "|+" || value == ">" || value == ">-" || value == ">+") {
-      return parseBlockScalar(owner_indent, line, value.front() == '>', value.size() == 2 ? value[1] : ' ');
-    }
+    if (startsBlockScalar(value)) return parseBlockScalar(parseBlockHeader(value, line), owner_indent, line);
     if (!value.empty() && value.front() == '[') return parseFlowSequence(value, line);
     if (!value.empty() && value.front() == '{') return parseFlowMapping(value, line, depth);
     YamlNode node;
@@ -234,69 +252,118 @@ class Parser {
       if (colon == std::string_view::npos) malformed("flow mapping entry is not key: value", line);
       const std::string_view key = trim(entry.substr(0, colon));
       const std::string_view rest = trim(entry.substr(colon + 1));
+      // Its text would be the lines after the closing brace.
+      if (startsBlockScalar(rest)) malformed("a block scalar may not stand in a flow mapping", line);
       addEntry(node, key, parseValue(rest, line, /*owner_indent=*/0, depth + 1), line);
     }
     return node;
   }
 
-  // Reads a block scalar: every following line indented deeper than the key
-  // that introduced it, dedented by the first content line's indent. `|`
-  // keeps the line breaks; `>` folds them, as YAML does: lines at the base
-  // indent join with a space, a blank line stands for one line break, and a
-  // more-indented line keeps the breaks around it. The chomping indicator
-  // decides the end: clip (none) keeps one final line break, `-` strips it,
-  // `+` keeps every trailing one.
-  YamlNode parseBlockScalar(std::size_t owner_indent, std::size_t line, bool folded, char chomping) {
-    const char* const indicator = folded ? ">" : "|";
-    std::vector<std::size_t> body;
-    std::size_t base = std::string::npos;
-    while (pos_ < lines_.size()) {
-      const RawLine& raw = lines_[pos_];
-      if (!raw.blank && raw.indent <= owner_indent) break;
-      if (!raw.blank && base == std::string::npos) base = raw.indent;
-      body.push_back(pos_);
-      ++pos_;
+  // No plain value can start with one of the two indicators, so what follows
+  // them is a block scalar's header or a mistake.
+  static bool startsBlockScalar(std::string_view value) {
+    return !value.empty() && (value.front() == '|' || value.front() == '>');
+  }
+
+  BlockHeader parseBlockHeader(std::string_view value, std::size_t line) const {
+    BlockHeader header;
+    header.folded = value.front() == '>';
+    for (const char character : value.substr(1)) {
+      if ((character == '-' || character == '+') && header.chomping == ' ') {
+        header.chomping = character;
+      } else if (character >= '1' && character <= '9' && header.indentation == 0) {
+        header.indentation = static_cast<std::size_t>(character - '0');
+      } else {
+        malformed(std::string("after the block scalar indicator '") + value.front() +
+                      "' only '-' or '+' and an indentation of 1 to 9 may follow (quote a value that starts with it)",
+                  line);
+      }
     }
-    if (base == std::string::npos) malformed(std::string("block scalar '") + indicator + "' has no content", line);
+    return header;
+  }
+
+  // Reads the text of a block scalar as YAML 1.2 defines it (chapter 8.1). Its
+  // lines are the ones indented at least as far as its first line, or as far as
+  // the header says; that indentation is removed and everything after it is
+  // text, a `#` and a tab included. A line of spaces is empty unless it is
+  // longer than the indentation: then the rest of it is text too.
+  //
+  // `|` keeps the line breaks. `>` folds them: a break between two lines of text
+  // becomes a space, or disappears when empty lines stand between them, which
+  // are one break each; around a line that starts with white space it stays. The
+  // chomping indicator decides what remains at the end: the last line's own
+  // break (neither), nothing (`-`), or that and the empty lines after it (`+`).
+  YamlNode parseBlockScalar(const BlockHeader& header, std::size_t owner_indent, std::size_t line) {
+    std::size_t base = header.indentation == 0 ? 0 : owner_indent + header.indentation;  // 0: not known yet
+    const RawLine* widest = nullptr;    // of the empty lines before the first text
+    const RawLine* previous = nullptr;  // the last line of text
+    bool previous_spaced = false;       // and whether it starts with white space
+    std::size_t empty = 0;              // empty lines since then
     std::string text;
-    // While folding: whether the previous line was a base-indent text line
-    // whose break is still open, i.e. may become a space.
-    bool open_text = false;
-    for (const std::size_t index : body) {
-      const RawLine& raw = lines_[index];
-      if (raw.blank) {
-        if (folded && open_text) {
-          // The blank line itself is the break; the open one is consumed.
-          open_text = false;
-        }
-        text.push_back('\n');
+    for (; pos_ < lines_.size(); ++pos_) {
+      const RawLine& raw = lines_[pos_];
+      if (raw.spaces() && (base == 0 || raw.indent <= base)) {
+        if (raw.terminated) ++empty;
+        if (base == 0 && (widest == nullptr || raw.indent > widest->indent)) widest = &raw;
         continue;
       }
-      if (raw.indent < base) malformed("block scalar line is under-indented", raw.number);
-      const bool more_indented = raw.indent > base;
-      if (folded && open_text) text.push_back(more_indented ? '\n' : ' ');
-      // The raw content excludes the indent already; re-add the indentation
-      // beyond the block's base so nested shell structure is preserved.
+      if (base == 0 && raw.indent > owner_indent) {
+        base = raw.indent;
+        if (widest != nullptr && widest->indent > base) {
+          malformed("an empty line before the text of a block scalar has more spaces than its first line",
+                    widest->number);
+        }
+      }
+      if (base == 0 || raw.indent < base) break;
+      // The indentation beyond the block's own belongs to the text.
+      const bool spaced = raw.indent > base || raw.content.front() == '\t';
+      if (previous != nullptr) {
+        if (!header.folded || spaced || previous_spaced) {
+          text.push_back('\n');
+        } else if (empty == 0) {
+          text.push_back(' ');
+        }
+      }
+      text.append(empty, '\n');
       text.append(raw.indent - base, ' ');
       text.append(raw.content);
-      if (folded && !more_indented) {
-        open_text = true;
-      } else {
-        text.push_back('\n');
-        open_text = false;
-      }
-      if (text.size() > dialect_.bounds.block_scalar_bytes) tooLarge("a block scalar exceeds its length limit");
+      previous = &raw;
+      previous_spaced = spaced;
+      empty = 0;
     }
-    if (open_text) text.push_back('\n');
-    if (chomping != '+') {
-      while (!text.empty() && text.back() == '\n') text.pop_back();
-      if (chomping != '-') text.push_back('\n');
+    requireBlockScalarEnd(owner_indent);
+    if (previous == nullptr) {
+      malformed(std::string("block scalar '") + (header.folded ? '>' : '|') + "' has no content", line);
     }
+    if (header.chomping != '-' && previous->terminated) text.push_back('\n');
+    if (header.chomping == '+') text.append(empty, '\n');
+    if (text.size() > dialect_.bounds.block_scalar_bytes) tooLarge("a block scalar exceeds its length limit");
     YamlNode node;
     node.kind = YamlNode::Kind::Scalar;
     node.line = line;
     node.scalar = std::move(text);
     return node;
+  }
+
+  // What follows a block scalar belongs to the entries around it, so it is not
+  // indented deeper than the scalar's owner. A line that is was meant as text,
+  // but its indentation is too small, or a comment before it (which such a
+  // small indentation makes of a line with a `#`) has ended the text.
+  void requireBlockScalarEnd(std::size_t owner_indent) {
+    const RawLine* comment = nullptr;
+    for (std::size_t next = pos_; next < lines_.size(); ++next) {
+      const RawLine& raw = lines_[next];
+      if (raw.spaces()) continue;
+      if (raw.comment()) {
+        if (comment == nullptr) comment = &raw;
+        continue;
+      }
+      if (raw.indent <= owner_indent) return;
+      if (comment == nullptr) malformed("block scalar line is under-indented", raw.number);
+      malformed("the block scalar ended at the comment in line " + std::to_string(comment->number) +
+                    ", which is indented less than its text; indent it like the text to make it part of it",
+                raw.number);
+    }
   }
 
   YamlNode parseBlockSequence(std::size_t indent, std::size_t depth) {
@@ -456,14 +523,11 @@ std::vector<RawLine> splitLines(const YamlDialect& dialect, std::string_view con
       yamlMalformed(dialect, "bare carriage returns are not allowed (use LF or CRLF line endings)", number);
     std::size_t indent = 0;
     while (indent < physical.size() && physical[indent] == ' ') ++indent;
-    if (indent < physical.size() && physical[indent] == '\t') {
-      yamlMalformed(dialect, "tabs may not be used for indentation", number);
-    }
     RawLine line;
     line.number = number;
     line.indent = indent;
     line.content = physical.substr(indent);
-    line.blank = line.content.empty() || line.content.front() == '#';
+    line.terminated = !last;
     lines.push_back(line);
     if (last) break;
     start = newline + 1;

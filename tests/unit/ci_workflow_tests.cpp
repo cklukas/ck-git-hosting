@@ -157,6 +157,38 @@ void testBlockStyleAndComments() {
           "trailing comment stripped from a flow list");
 }
 
+// A script reaches its shell as it is written: what starts with `#` in it is
+// the script's, be it a shebang, a comment, or a line of a here-document.
+void testScriptText() {
+  const auto script = [](const std::string& text) {
+    return ckgit::parseCiWorkflow("version: 1\njobs:\n  - name: s\n    steps:\n      - script: " + text).jobs.at(0).steps.at(0).script;
+  };
+  require(script("|\n"
+                 "          #!/bin/sh\n"
+                 "          # a program\n"
+                 "          cat > a.c <<'EOF'\n"
+                 "          #include <stdio.h>\n"
+                 "\n"
+                 "            #define A 1\n"
+                 "          EOF\n"
+                 "          printf 'all:\\n' > Makefile; cat >> Makefile <<'EOF'\n"
+                 "          \tcc a.c\n"
+                 "          EOF\n"
+                 "  # a comment of the workflow\n"
+                 "  - name: t\n    steps:\n      - run: [make]\n") ==
+              "#!/bin/sh\n# a program\ncat > a.c <<'EOF'\n#include <stdio.h>\n\n  #define A 1\nEOF\n"
+              "printf 'all:\\n' > Makefile; cat >> Makefile <<'EOF'\n\tcc a.c\nEOF\n",
+          "a block script keeps every line");
+  require(script("|2-\n            indented\n          less\n") == "  indented\nless", "an indentation number counts from the key");
+  std::string message;
+  try {
+    (void)script("|\n          # one\n          two\n        env: {}\n");
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  require(message.find("unknown key 'env' (line 8)") != std::string::npos, "an error after a script names its own line: " + message);
+}
+
 void testQuoting() {
   const std::string text =
       "version: 1\n"
@@ -677,6 +709,7 @@ void testCiWorkflow() {
   testDistributedWorkflow();
   testValidWorkflow();
   testBlockStyleAndComments();
+  testScriptText();
   testQuoting();
   testArtifacts();
   testTagTriggers();

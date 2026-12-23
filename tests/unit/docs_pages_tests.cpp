@@ -114,6 +114,58 @@ void testRedirectsWithTranslations() {
           "each language has the old addresses");
 }
 
+// A page renamed in nothing but upper and lower case has an old address that
+// is the page itself on a disk that ignores case, and one of its own elsewhere.
+void testRenamedInCaseOnly() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  const auto out = scratch.root / "site";
+  write(root / "ckdocs.yml", kSite + "redirects:\n  - from: Guide/SETUP.html\n    to: docs/guide/setup.md\n");
+  write(root / "README.md", "# Manual\n");
+  write(root / "docs/guide/setup.md", "---\nredirect_from: Setup.md\n---\n\n# Setup\n\nThe whole text.\n");
+  const bool one_file = fs::exists(scratch.root / "REPO");
+  const auto check = [&](const fs::path& site, const std::string& prefix, const Built& built, const std::string& place) {
+    require(contains(slurp(site / "guide/setup.html"), "The whole text.") && contains(slurp(site / "guide/setup.html.md"), "The whole text."),
+            place + ": the page is still there");
+    require(built.warnings.empty() && built.report.warnings.empty(), place + ": nobody can do better: " + joined(built.report.warnings));
+    const auto notes = joined(built.report.notes);
+    if (one_file) {
+      require(contains(notes, prefix + "docs/guide/setup.md: no redirect is written at '") &&
+                  contains(notes, "guide/Setup.html', which is the same file as '") && contains(notes, "ckdocs.yml: no redirect is written at '"),
+              place + ": the build says what it left out: " + notes);
+    } else {
+      require(notes.empty() && contains(slurp(site / "guide/Setup.html"), "url=setup.html\"") &&
+                  contains(slurp(site / "Guide/SETUP.html"), "url=../guide/setup.html\""),
+              place + ": the old addresses lead to the page: " + notes);
+    }
+  };
+  check(out, "", rebuild(root, out), "a site");
+  // The same site in a portal that also keeps its addresses from before.
+  write(root / "one.yml", slurp(root / "ckdocs.yml"));
+  write(root / "ckdocs.yml", kSite + "sites:\n  - id: one\n    config: one.yml\n    title: One\n    redirect_from_root: true\n");
+  const auto built = rebuild(root, out);
+  check(out / "one", "one: ", {built.warnings, built.report}, "a portal");
+  require(contains(slurp(out / "guide/setup.html"), "url=../one/guide/setup.html\""), "and its root leads into the site");
+}
+
+// The page of a tag stands beside the list of all tags, `tags/index.html`.
+void testTagNamedIndex() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  const auto out = scratch.root / "site";
+  write(root / "ckdocs.yml", kSite);
+  write(root / "README.md", "---\ntags: [Index, index, other]\n---\n\n# Manual\n");
+  rebuild(root, out);
+  const auto all = slurp(out / "tags/index.html");
+  require(contains(all, "class=\"tag-list\"") && contains(all, "href=\"index-2.html\">Index</a>") &&
+              contains(all, "href=\"index-3.html\">index</a>") && contains(all, "href=\"other.html\">other</a>"),
+          "every tag is listed with a page of its own: " + all);
+  for (const auto* page : {"tags/index-2.html", "tags/index-3.html", "tags/other.html"}) {
+    require(contains(slurp(out / page), "class=\"tagged-pages\""), std::string("a tag's pages: ") + page);
+  }
+  require(contains(slurp(out / "tags/index.html.md"), "index-2.html.md"), "the Markdown versions as well");
+}
+
 void testNotFoundPage() {
   Scratch scratch;
   const auto root = scratch.root / "repo";
@@ -393,5 +445,5 @@ void testMenusOfLargeSites() {
 }  // namespace
 
 void testDocsPages() {
-  runEach({testRedirects, testRedirectsWithTranslations, testNotFoundPage, testPreviewTags, testSourceLine, testNavigationUrls, testMenusOfLargeSites});
+  runEach({testRedirects, testRedirectsWithTranslations, testRenamedInCaseOnly, testTagNamedIndex, testNotFoundPage, testPreviewTags, testSourceLine, testNavigationUrls, testMenusOfLargeSites});
 }

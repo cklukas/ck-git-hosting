@@ -16,9 +16,11 @@ namespace ckgit {
 // product reads from a repository (`.ckgit/ci.yml`, `ckdocs.yml`). It is
 // deliberately small: block and flow mappings and sequences (one level of flow
 // nesting), plain / single-quoted / double-quoted scalars with the escapes
-// `\\ \" \n \t` only, `|` and `>` block scalars (with `-`/`+` chomping),
-// `#` comments, spaces-only indentation, LF line endings, UTF-8. No anchors,
-// aliases, tags, multiple documents, or merge keys. Anything outside the
+// `\\ \" \n \t` only, `|` and `>` block scalars as YAML 1.2 defines them (with
+// `-`/`+` chomping and an indentation number), `#` comments between entries,
+// spaces-only indentation, LF line endings, UTF-8. No anchors, aliases, tags,
+// multiple documents, or merge keys, and no empty block scalar: where one
+// stands, its text was forgotten. Anything outside the
 // subset is rejected rather than guessed; a documented bound that is exceeded
 // is reported as such.
 

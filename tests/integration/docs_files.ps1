@@ -140,6 +140,26 @@ try {
     Assert (!(Test-Path -LiteralPath $left)) 'the directory of a killed build is still there'
     Assert (@(Get-ChildItem -LiteralPath $fixture -Force -Directory -Filter '*.tmp-*').Count -eq 0) 'a build left its own directory behind'
 
+    # ---- two spellings of one file ---------------------------------------------
+    # The old address of a page renamed in upper and lower case only is the page.
+    $renamed = Join-Path $fixture 'renamed'
+    Put "$renamed\ckdocs.yml" "version: 1`nsite:`n  title: Renamed`nredirects:`n  - from: Guide/SETUP.html`n    to: docs/guide/setup.md`n"
+    Put "$renamed\docs\README.md" "# Home`n"
+    Put "$renamed\docs\guide\setup.md" "---`nredirect_from: Setup.md`n---`n`n# Setup`n`nThe whole text.`n"
+    $site = Join-Path $fixture 'renamed-site'
+    $said = Build @('--root', $renamed, '--out', $site, '--strict')
+    foreach ($name in 'setup.html', 'setup.html.md') {
+        Assert ([IO.File]::ReadAllText("$site\guide\$name").Contains('The whole text.')) "a redirect was written over guide/$name`: $said"
+    }
+    Assert ($said.Contains("docs/guide/setup.md: no redirect is written at 'guide/Setup.html', which is the same file as '") -and $said.Contains("ckdocs.yml: no redirect is written at 'Guide/SETUP.html'")) "the build does not say what it left out: $said"
+    # Two files of the site that this disk cannot hold beside each other.
+    Put "$renamed\docs\README.md" "# Home`n`n[Old](Page.html)`n"
+    Put "$renamed\docs\page.md" "# Page`n"
+    Put "$renamed\docs\Page.html" '<p>Old</p>'
+    $said = Run @('build', '--root', $renamed, '--out', $site, '--clean')
+    Assert ($script:code -eq 1 -and $said.Contains("both 'page.html' and 'Page.html', which are one file on this disk")) "one file took the place of another: $said"
+    Assert ([IO.File]::ReadAllText("$site\guide\setup.html").Contains('The whole text.')) 'a build that failed changed the site'
+
     # ---- junctions and drives --------------------------------------------------
     $target = Join-Path $fixture 'target'
     New-Item -ItemType Directory -Path $target | Out-Null

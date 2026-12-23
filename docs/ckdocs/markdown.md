@@ -306,8 +306,9 @@ image's `![alt text]` and `(destination)` — both of them in a linked image,
     it, so a source tree can hold drafts and private notes without
     publishing them by accident;
   - anything else (a missing target, a directory with no index page, a
-    `.md` file outside the site or left out of it, a file whose copy would
-    overwrite a page) is reported and rendered as plain, visible text
+    `.md` file outside the site or left out of it that
+    [`publish`](configuration.md#patterns) does not name, a file whose copy
+    would overwrite a page) is reported and rendered as plain, visible text
     rather than a link to nowhere.
 - A `#fragment` on a page link is checked, after the whole site renders,
   against the target page's actual heading ids; a fragment that names

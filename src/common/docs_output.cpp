@@ -335,7 +335,24 @@ void DocsOutput::discard() noexcept {
   created_parents_.clear();
 }
 
+std::optional<std::string> DocsOutput::present(const std::string& path) const {
+  if (files_.count(path) != 0) return path;
+  const auto place = below(site_, path);
+  const auto status = statusOf(place);
+  if (!fs::exists(status)) return std::nullopt;
+  if (fs::is_directory(status)) return path + "/";
+  for (const auto& file : files_) {
+    std::error_code error;
+    if (fs::equivalent(below(site_, file), place, error) && !error) return file;
+  }
+  return path;
+}
+
 void DocsOutput::write(const std::string& path, std::string_view content) {
+  if (const auto other = present(path)) {
+    if (*other == path) outputError("two files of the site would be written to '" + path + "'");
+    outputError("the site would have both '" + *other + "' and '" + path + "', which are one file on this disk; rename one of them");
+  }
   for (auto parent = directoryOf(path); !parent.empty(); parent = directoryOf(parent)) {
     if (!directories_.emplace(parent).second) break;
     fs::create_directories(below(site_, parent));

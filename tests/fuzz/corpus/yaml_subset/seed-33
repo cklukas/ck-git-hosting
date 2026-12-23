@@ -1,0 +1,15 @@
+jobs:
+  - script: |2-
+        #!/bin/sh
+
+      cat <<EOF >Makefile
+      	cc a.c
+      EOF
+    # ends it
+  - >+1  # folded
+    # text
+
+     more
+  - |+
+    x
+

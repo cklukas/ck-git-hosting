@@ -2561,6 +2561,22 @@ std::string renderSourceLine(const DocsSiteModel& model, const DocsPage& page) {
   return out.empty() ? out : "<p class=\"page-source\">" + out + "</p>";
 }
 
+// The interface text the page's script needs, as attributes of `<body>`.
+std::string scriptLabels(const DocsUiText& ui) {
+  const std::pair<const char*, const std::string&> labels[] = {
+      {"copy-label", ui.copy_code},
+      {"copied-label", ui.copied},
+      {"diagram-expand", ui.diagram_expand},
+      {"diagram-close", ui.diagram_close},
+      {"diagram-zoom-out", ui.diagram_zoom_out},
+      {"diagram-zoom-reset", ui.diagram_zoom_reset},
+      {"diagram-zoom-in", ui.diagram_zoom_in},
+  };
+  std::string out;
+  for (const auto& [name, text] : labels) out += std::string(" data-") + name + "=\"" + escapeHtml(text) + "\"";
+  return out;
+}
+
 std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const DocsSiteModel& model = *context.model;
   const DocsUiText& ui = model.ui;
@@ -2631,11 +2647,8 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const bool landing = page != nullptr && page->landing.has_value();
   std::string body_class = "layout-" + layout;
   if (page != nullptr && !page->page_class.empty()) body_class += " " + page->page_class;
-  out += "</head><body class=\"" + escapeHtml(body_class) + "\" data-copy-label=\"" + escapeHtml(ui.copy_code) +
-         "\" data-copied-label=\"" + escapeHtml(ui.copied) + "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) +
-         "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\" data-diagram-zoom-out=\"" + escapeHtml(ui.diagram_zoom_out) +
-         "\" data-diagram-zoom-reset=\"" + escapeHtml(ui.diagram_zoom_reset) + "\" data-diagram-zoom-in=\"" + escapeHtml(ui.diagram_zoom_in) +
-         "\"><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
+  out += "</head><body class=\"" + escapeHtml(body_class) + "\"" + scriptLabels(ui) +
+         "><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
 
   // Header: brand (the portal's, in a portal), the site selector, tabs, links.
   if (portal != nullptr) {
@@ -2931,7 +2944,7 @@ std::string tagSlug(std::string_view tag) {
 
 std::map<std::string, std::string> tagOutputs(const DocsSiteModel& model) {
   std::map<std::string, std::string> outputs;
-  std::set<std::string> slugs;
+  std::set<std::string> slugs{"index"};  // the page that lists the tags
   for (const auto& [tag, pages] : model.tags) {
     const std::string base = tagSlug(tag);
     std::string slug = base;
@@ -3036,6 +3049,19 @@ PageLinks pageLinks(const DocsSiteModel& model, const std::string& prefix, const
     for (const auto& translation : languages->translations) addOthers(translation, languages_prefix + translation.lang + "/");
   }
   return links;
+}
+
+// Whether the site has another file where a redirect should stand, which is
+// that file only on this disk: `Setup.html` beside the page `setup.html` where
+// the case of letters is ignored. A page that was renamed in nothing but case
+// has such an old address. The file stays, since a redirect in its place would
+// lead to itself, and the address leads to it anyway.
+bool standsUnderOtherName(Build& build, const std::string& path, const std::string& named_by) {
+  const auto other = build.output.present(path);
+  if (!other || *other == path || other->ends_with('/')) return false;
+  build.report.notes.push_back(build.label + named_by + ": no redirect is written at '" + path + "', which is the same file as '" +
+                               *other + "' on this disk");
+  return true;
 }
 
 // Whether an output path lies in one of ckdocs' own directories.
@@ -3190,8 +3216,10 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
 
   // What the configuration publishes besides, named or not by any page. The
   // pages among them are written as pages anyway.
+  std::set<std::string> published;
   for (const auto& file : model.files->publishedFiles(model.config.publish)) {
     if (page_links.own.count(file) != 0) continue;
+    published.insert(file);
     std::string output;
     if (const auto problem = placeAsset(file, output); !problem.empty()) siteError("publish: '" + file + "' " + problem);
   }
@@ -3207,7 +3235,15 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     const std::string out_dir = startOf(page);
     const auto broken = [](std::string reason) { return Resolved{{}, std::move(reason)}; };
     const auto to = [&](std::string_view path) { return Resolved{relativeUrl(out_dir, path), {}}; };
+    // A Markdown file that is no page of the site has been kept out of it, by
+    // `exclude`, as a draft, or by lying elsewhere. A link does not put its
+    // source online, whichever way it is written; only `publish` does.
+    const auto noPage = [&](const std::string& root_relative) {
+      return broken(excluded(model.config.exclude, root_relative, model.source) ? "is not a page of this site: exclude in ckdocs.yml names it"
+                                                                               : "is not a page of this site");
+    };
     const auto asset = [&](const std::string& root_relative) {
+      if (hasMarkdownExtension(root_relative) && published.count(root_relative) == 0) return noPage(root_relative);
       std::string output;
       auto problem = placeAsset(root_relative, output);
       return problem.empty() ? to(prefix + output) : broken(std::move(problem));
@@ -3229,10 +3265,9 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
       if (const auto other = otherSitePage(*portal->portal, model, *normalized, directory_target)) return to(*other);
     }
     // The source-relative clean URL lookup below also handles directories.
-    if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end()) {
+    if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end() && published.count(*normalized) == 0) {
       return broken("was left out of the site: it " + left_out->second);
     }
-    if (hasMarkdownExtension(*normalized) && !target.starts_with('/')) return broken("is not a page of this site");
     // A real repository file takes precedence over a clean page alias,
     // including the existing asset/page collision check.
     // (Anything else at that path -- a link, or a path through one -- is
@@ -3258,10 +3293,11 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     if (target == "/") return to(prefix + model.pages[model.home].output);
     if (target.starts_with('/') && !model.source.empty()) {
       const auto public_file = model.source + "/public/" + *normalized;
+      if (const auto found = by_source.find(public_file); found != by_source.end()) return to(found->second);
       if (isTreeFile(model.root, public_file)) return asset(public_file);
     }
     if (directory_target || normalized->empty()) return broken("is a directory without an index page");
-    if (hasMarkdownExtension(*normalized)) return broken("is not a page of this site");
+    if (hasMarkdownExtension(*normalized)) return noPage(*normalized);
     build.read(original_file);  // it may appear while somebody watches
     return broken("does not exist");
   };
@@ -3452,7 +3488,8 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
 
   // The addresses pages had before.
   for (const auto& redirect : model.redirects) {
-    if (tree.written(prefix + redirect.output)) {
+    if (standsUnderOtherName(build, prefix + redirect.output, redirect.named_by)) continue;
+    if (tree.written(prefix + redirect.output) || (llms_enabled && tree.written(prefix + redirect.output + ".md"))) {
       siteError(redirect.named_by + ": the redirect from '" + redirect.output + "' would overwrite another output of the site");
     }
     const DocsPage* page = redirect.page ? &model.pages[*redirect.page] : nullptr;
@@ -3758,9 +3795,7 @@ std::string renderPortalPage(const DocsPortalModel& portal, const PortalShell& s
   out += "</style>";
   if (!shell.stylesheet_output.empty()) out += "<link rel=\"stylesheet\" href=\"" + url(shell.stylesheet_output) + "\">";
   const bool has_code = page.article.find("<pre") != std::string::npos;
-  out += "</head><body data-copy-label=\"" + escapeHtml(ui.copy_code) + "\" data-copied-label=\"" + escapeHtml(ui.copied) +
-         "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) + "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\">"
-         "<a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
+  out += "</head><body" + scriptLabels(ui) + "><a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
   out += "<header class=\"site\"><a class=\"brand\" href=\"" + url("index.html") + "\">";
   if (!shell.logo_output.empty()) out += "<img src=\"" + url(shell.logo_output) + "\" alt=\"\">";
   out += escapeHtml(config.brand.empty() ? config.title : config.brand) + "</a>";
@@ -4035,6 +4070,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
                   "; rename the page or drop redirect_from_root");
       };
       if (const auto* owner = siteOwning(output)) fail("inside site '" + owner->entry.id + "'s directory");
+      if (standsUnderOtherName(build, output, "site '" + site.entry.id + "': redirect_from_root")) return;
       if (tree.written(output)) fail("which another output of the portal already uses");
       if (portal.config.llms && tree.written(output + ".md")) fail("which another Markdown output of the portal already uses");
       writeRedirect(build, output, page ? relativeUrl(directoryOf(output), target) : target, fragment, title, page, target,
