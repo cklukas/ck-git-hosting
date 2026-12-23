@@ -108,6 +108,8 @@ jobs:
           test -f /usr/lib/systemd/system/ck-ci-runner.service
           test -x /usr/bin/ck-pagesd
           test -f /usr/lib/systemd/system/ck-pages.service
+          test -x /usr/bin/ck-outboxd
+          test -f /usr/lib/systemd/system/ck-outbox.service
           test -x /usr/bin/ck-git-hosting-deploy
           test -f /usr/lib/systemd/system/ck-git-hosting-deploy.service
           test -f /usr/lib/systemd/system/ck-git-hosting-deploy.timer
@@ -116,6 +118,13 @@ jobs:
           test -f /etc/ck-git-hosting/authorized_keys
           ck-ci-runnerd --help >/dev/null
           ck-pagesd --help >/dev/null
+          ck-outboxd --help >/dev/null
+          # Nothing that sends anything is configured, so the service must
+          # stay off (its unit's ExecCondition).
+          if ck-outboxd check --config /etc/ck-git-hosting/server.ini; then
+            echo "ck-outboxd check unexpectedly succeeded without anything configured" >&2
+            exit 1
+          fi
           ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
           # A fresh install sets pages_root but leaves pages_http_port
           # commented out; ck-pagesd check (what the unit's ExecCondition

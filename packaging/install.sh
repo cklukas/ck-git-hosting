@@ -53,7 +53,7 @@ fail() {
 }
 
 [ -n "$build_dir" ] || { usage >&2; exit 2; }
-for required in bin/ck-git-hostingd bin/ck-git-shell bin/ckgit-admin bin/ck-ci-runnerd bin/ck-pagesd hooks/post-receive; do
+for required in bin/ck-git-hostingd bin/ck-git-shell bin/ckgit-admin bin/ck-ci-runnerd bin/ck-pagesd bin/ck-outboxd hooks/post-receive; do
   [ -f "$build_dir/$required" ] || fail "missing build product: $build_dir/$required (run make all first)"
 done
 if [ -n "$http_port" ]; then
@@ -103,6 +103,9 @@ runner_unit_source="$script_dir/systemd/ck-ci-runner.service"
 pages_unit_path="$unit_dir/ck-pages.service"
 pages_unit_source="$script_dir/systemd/ck-pages.service"
 [ -f "$pages_unit_source" ] || fail "missing unit template: $pages_unit_source"
+outbox_unit_path="$unit_dir/ck-outbox.service"
+outbox_unit_source="$script_dir/systemd/ck-outbox.service"
+[ -f "$outbox_unit_source" ] || fail "missing unit template: $outbox_unit_source"
 deploy_source="$script_dir/ck-git-hosting-deploy"
 [ -f "$deploy_source" ] || fail "missing script: $deploy_source"
 deploy_unit_path="$unit_dir/ck-git-hosting-deploy.service"
@@ -236,12 +239,16 @@ steps() {
   act "create $lib_dir (ckgit:ckgit 0750)" install_dir 0750 ckgit ckgit "$lib_dir"
   act "create $state_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root"
   act "create $state_root/runtime (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/runtime"
+  # The outbox is all ck-outboxd may write; secrets holds the credentials it
+  # uses, below the state root because that is what CI builds cannot see.
+  act "create $state_root/outbox (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/outbox"
+  act "create $state_root/secrets (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/secrets"
   act "create $ci_build_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$ci_build_root"
   act "create $ci_cache_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$ci_cache_root"
   act "create $pages_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$pages_root"
   act "create $hook_dir (root:root 0755)" install_dir 0755 root root "$hook_dir"
   [ -n "$staging" ] && act "create $bin_dir" install_dir 0755 root root "$bin_dir"
-  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd; do
+  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-outboxd; do
     act "install $bin_dir/$binary (root:root 0755)" install_file 0755 root root "$build_dir/bin/$binary" "$bin_dir/$binary"
   done
   act "create $archive_notices" install_dir 0755 root root "$archive_notices"
@@ -264,6 +271,7 @@ steps() {
   act "install $unit_path (root:root 0644)" install_file 0644 root root "$unit_source" "$unit_path"
   act "install $runner_unit_path (root:root 0644)" install_file 0644 root root "$runner_unit_source" "$runner_unit_path"
   act "install $pages_unit_path (root:root 0644)" install_file 0644 root root "$pages_unit_source" "$pages_unit_path"
+  act "install $outbox_unit_path (root:root 0644)" install_file 0644 root root "$outbox_unit_source" "$outbox_unit_path"
   # The deploy service and its timer are staged like every other unit, but
   # never enabled here: running it means trusting whoever can push a tag to
   # the deployed project with root on this machine (see its own header
@@ -285,6 +293,9 @@ steps() {
     # it unconditionally, the same as the other two, so it starts on its own
     # the moment that key is uncommented and the service is restarted.
     act 'systemctl enable --now ck-pages.service' systemctl enable --now ck-pages.service
+    # The same for ck-outbox.service: inactive until something is configured
+    # that sends anything to another machine.
+    act 'systemctl enable --now ck-outbox.service' systemctl enable --now ck-outbox.service
   fi
   if [ "$configure_sshd" -eq 1 ]; then
     if [ -n "$staging" ]; then

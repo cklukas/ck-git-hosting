@@ -1247,6 +1247,7 @@ void testCiDistributed();
 void testCiWeb();
 void testCiControl();
 void testPagesStore();
+void testOutbox();
 int testRecovery();
 
 int main(int argc, char** argv) {
@@ -1258,6 +1259,11 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-distributed-only") {
     try { testCiDistributed(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--outbox-only") {
+    try { testOutbox(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1295,6 +1301,7 @@ int main(int argc, char** argv) {
     testCiDistributed();
     testCiWeb();
     testPagesStore();
+    testOutbox();
     failures += testRecovery();
     testValidation();
     testRemoteUrls();

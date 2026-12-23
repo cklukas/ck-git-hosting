@@ -95,6 +95,9 @@ COMMON_SOURCES := \
 	src/common/checkout_path.cpp \
 	src/common/ci_types.cpp \
 	src/common/dir_watch.cpp \
+	src/common/outbox.cpp \
+	src/common/private_store.cpp \
+	src/common/secret_file.cpp \
 	src/common/git_repository.cpp \
 	src/common/hash.cpp \
 	src/common/tree_file.cpp \
@@ -176,6 +179,7 @@ endif
 CKGIT_MACOS_NATIVE := $(BUILD_DIR_ABS)/bin/ckgit-macos-native
 endif
 PAGES_SERVER_SOURCES := src/pages-server/main.cpp
+OUTBOX_SOURCES := src/outbox/main.cpp
 CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
 
 # ckdocs renders Mermaid diagrams with ckplots at the commit pinned in
@@ -208,7 +212,7 @@ MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
 # floating point without contraction: ARM fuses a*b+c into one rounded FMA by
 # default and x86 does not. ckplots' own CMake build sets the same flag.
 CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
-TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
+TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/outbox_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
 
 CKGIT := $(BUILD_DIR_ABS)/bin/ckgit
 CKGIT_ADMIN := $(BUILD_DIR_ABS)/bin/ckgit-admin
@@ -217,13 +221,14 @@ CK_GIT_POST_RECEIVE := $(BUILD_DIR_ABS)/hooks/post-receive
 CK_GIT_HOSTINGD := $(BUILD_DIR_ABS)/bin/ck-git-hostingd
 CK_CI_RUNNER := $(BUILD_DIR_ABS)/bin/ck-ci-runnerd
 CK_PAGES := $(BUILD_DIR_ABS)/bin/ck-pagesd
+CK_OUTBOX := $(BUILD_DIR_ABS)/bin/ck-outboxd
 CKDOCS := $(BUILD_DIR_ABS)/bin/ckdocs
 TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-unit-tests
 
 .DEFAULT_GOAL := all
 .PHONY: all client check test force-build-version
 
-all: $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
+all: $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
 
 # The macOS/Linux client and ckdocs; used by the Homebrew formula, which
 # packages both from one `make client`.
@@ -258,6 +263,9 @@ $(CK_CI_RUNNER): $(COMMON_LINK_INPUTS) $(CI_RUNNER_SOURCES) $(COMMON_HEADERS) | 
 
 $(CK_PAGES): $(COMMON_LINK_INPUTS) $(PAGES_SERVER_SOURCES) $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(PAGES_SERVER_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+
+$(CK_OUTBOX): $(COMMON_LINK_INPUTS) $(OUTBOX_SOURCES) $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(OUTBOX_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
 
 $(CKDOCS): $(COMMON_LINK_INPUTS) $(CKPLOTS_OBJECTS) $(CKDOCS_SOURCES) src/ckdocs/mermaid.hpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(CKPLOTS_OBJECTS) $(CKDOCS_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
@@ -300,7 +308,7 @@ $(BUILD_DIR_ABS)/bin:
 $(BUILD_DIR_ABS)/hooks:
 	mkdir -p $@
 
-test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CKDOCS)
+test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS)
 	mkdir -p $(BUILD_DIR_ABS)/test-tmp
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_SOURCE_ROOT=$(CURDIR) TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(TEST_BIN)
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/control_socket.sh

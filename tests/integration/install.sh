@@ -59,7 +59,7 @@ sh "$packaging/install.sh" --build-dir "$CKGIT_BUILD_DIR" --staging "$staging" -
   >"$test_root/apply.out"
 grep -q 'Installation complete' "$test_root/apply.out"
 for executable in usr/bin/ck-git-hostingd usr/bin/ck-git-shell usr/bin/ckgit-admin \
-  usr/bin/ck-ci-runnerd usr/bin/ck-pagesd usr/lib/ck-git-hosting/hooks/post-receive; do
+  usr/bin/ck-ci-runnerd usr/bin/ck-pagesd usr/bin/ck-outboxd usr/lib/ck-git-hosting/hooks/post-receive; do
   [ -x "$staging/$executable" ] || fail "missing executable $executable"
 done
 server_ini="$staging/etc/ck-git-hosting/server.ini"
@@ -67,6 +67,7 @@ authorized_keys="$staging/etc/ck-git-hosting/authorized_keys"
 unit="$staging/etc/systemd/system/ck-git-hosting.service"
 runner_unit="$staging/etc/systemd/system/ck-ci-runner.service"
 pages_unit="$staging/etc/systemd/system/ck-pages.service"
+outbox_unit="$staging/etc/systemd/system/ck-outbox.service"
 dropin="$staging/etc/ssh/sshd_config.d/ck-git-hosting.conf"
 [ -f "$server_ini" ] || fail "server.ini was not written"
 [ -f "$authorized_keys" ] || fail "authorized_keys was not created"
@@ -89,6 +90,17 @@ grep -q '^KillMode=mixed$' "$runner_unit" || fail "the CI runner unit does not l
 grep -q '^ExecCondition=/usr/bin/ck-pagesd check --config /etc/ck-git-hosting/server.ini$' "$pages_unit"
 grep -q '^ExecStart=/usr/bin/ck-pagesd serve --config /etc/ck-git-hosting/server.ini$' "$pages_unit"
 grep -q '^User=ckgit$' "$pages_unit"
+# The one server process that may reach other machines writes only its queues,
+# and the dashboard daemon stays confined to this machine.
+grep -q '^ExecCondition=/usr/bin/ck-outboxd check --config /etc/ck-git-hosting/server.ini$' "$outbox_unit"
+grep -q '^ExecStart=/usr/bin/ck-outboxd serve --config /etc/ck-git-hosting/server.ini$' "$outbox_unit"
+grep -q '^User=ckgit$' "$outbox_unit"
+grep -q '^ReadWritePaths=/var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/runtime$' "$outbox_unit"
+grep -q '^IPAddressDeny=any$' "$unit" || fail "the dashboard daemon may reach other machines"
+for private_directory in outbox secrets; do
+  [ "$(ls -ld "$staging/var/lib/ck-git-hosting/state/$private_directory" | cut -c1-10)" = drwx------ ] ||
+    fail "state/$private_directory was not created private"
+done
 
 # WP10: the deploy timer is staged, disabled by default -- never in the
 # installer's own enable step -- with the explicit opt-in named for the
@@ -230,6 +242,8 @@ done
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-ci-runner.service" ] || fail "packaged CI runner unit is not under /usr/lib/systemd/system"
 [ -x "$test_root/deb/ck-git-hosting/usr/bin/ck-pagesd" ] || fail "staged server package lacks the pages server"
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-pages.service" ] || fail "packaged pages unit is not under /usr/lib/systemd/system"
+[ -x "$test_root/deb/ck-git-hosting/usr/bin/ck-outboxd" ] || fail "staged server package lacks the outbox service"
+[ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-outbox.service" ] || fail "packaged outbox unit is not under /usr/lib/systemd/system"
 [ -x "$test_root/deb/ck-git-hosting/usr/bin/ck-git-hosting-deploy" ] || fail "staged server package lacks ck-git-hosting-deploy"
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-git-hosting-deploy.service" ] || fail "packaged deploy unit is not under /usr/lib/systemd/system"
 [ -f "$test_root/deb/ck-git-hosting/usr/lib/systemd/system/ck-git-hosting-deploy.timer" ] || fail "packaged deploy timer is not under /usr/lib/systemd/system"
@@ -252,7 +266,7 @@ grep -q 'useradd --system --user-group --home-dir /var/lib/ck-git-runner' "$runn
 # The enable loop reads systemctl enable "$unit" for whatever it iterates,
 # so the real risk is the deploy unit joining that iterated list, not the
 # literal text "enable" beside its name.
-grep -q '^      for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service; do$' \
+grep -q '^      for unit in ck-git-hosting.service ck-ci-runner.service ck-pages.service ck-outbox.service; do$' \
   "$test_root/deb/ck-git-hosting/DEBIAN/postinst" ||
   fail "postinst's enable loop has changed shape; review it for an accidental deploy-unit addition"
 if grep 'for unit in' "$test_root/deb/ck-git-hosting/DEBIAN/postinst" | grep -q 'ck-git-hosting-deploy'; then
@@ -338,6 +352,8 @@ grep -q 'Removal complete' "$test_root/uninstall.out"
 [ ! -e "$staging/usr/bin/ck-git-hostingd" ] || fail "daemon binary was not removed"
 [ ! -e "$staging/usr/bin/ck-ci-runnerd" ] || fail "CI runner binary was not removed"
 [ ! -e "$staging/usr/bin/ck-pagesd" ] || fail "pages server binary was not removed"
+[ ! -e "$staging/usr/bin/ck-outboxd" ] || fail "outbox service binary was not removed"
+[ ! -e "$staging/etc/systemd/system/ck-outbox.service" ] || fail "outbox unit was not removed"
 [ ! -e "$staging/usr/lib/ck-git-hosting" ] || fail "hook directory was not removed"
 [ ! -e "$unit" ] || fail "unit file was not removed"
 [ ! -e "$runner_unit" ] || fail "CI runner unit was not removed"

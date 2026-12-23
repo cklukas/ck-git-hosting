@@ -31,7 +31,7 @@ void recordRuntimeComponent(const std::filesystem::path& state_root,
                             const std::string& name, const std::string& version);
 
 // Reads every component recorded under <state_root>/runtime, in a stable suite
-// order (hosting, runner, pages, then any others alphabetically). A missing
+// order (hosting, runner, pages, outbox, then any others alphabetically). A missing
 // directory yields an empty list. Never throws.
 std::vector<RuntimeComponent> readRuntimeComponents(const std::filesystem::path& state_root);
 

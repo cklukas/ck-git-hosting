@@ -71,7 +71,7 @@ install -m 0755 "$build_dir/bin/ckgit" "$stage/bin/ckgit"
 [ -f "$build_dir/bin/ckdocs" ] || fail "missing $build_dir/bin/ckdocs"
 install -m 0755 "$build_dir/bin/ckdocs" "$stage/bin/ckdocs"
 if [ "$client_only" -eq 0 ]; then
-  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd; do
+  for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-outboxd; do
     [ -f "$build_dir/bin/$binary" ] || fail "missing $build_dir/bin/$binary"
     install -m 0755 "$build_dir/bin/$binary" "$stage/bin/$binary"
   done
@@ -85,6 +85,7 @@ if [ "$client_only" -eq 0 ]; then
   install -m 0644 "$script_dir/systemd/ck-ci-runner.service" "$stage/packaging/systemd/ck-ci-runner.service"
   install -m 0644 "$script_dir/systemd/ck-git-runner.service" "$stage/packaging/systemd/ck-git-runner.service"
   install -m 0644 "$script_dir/systemd/ck-pages.service" "$stage/packaging/systemd/ck-pages.service"
+  install -m 0644 "$script_dir/systemd/ck-outbox.service" "$stage/packaging/systemd/ck-outbox.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.service" "$stage/packaging/systemd/ck-git-hosting-deploy.service"
   install -m 0644 "$script_dir/systemd/ck-git-hosting-deploy.timer" "$stage/packaging/systemd/ck-git-hosting-deploy.timer"
   install -m 0644 "$script_dir/deploy.d/ck-git-hosting.conf.example" "$stage/packaging/deploy.d/ck-git-hosting.conf.example"

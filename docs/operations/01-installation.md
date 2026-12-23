@@ -16,19 +16,22 @@ stops after the list.
 | Path | Owner and mode | Purpose |
 |---|---|---|
 | `ckgit` system account | locked password, shell `/bin/sh` | runs the daemon, Git services, and the hook |
-| `/usr/bin/ck-git-hostingd`, `ck-git-shell`, `ckgit-admin`, `ck-ci-runnerd`, `ck-pagesd`, `ck-git-hosting-deploy` | `root:root 0755` | server binaries |
+| `/usr/bin/ck-git-hostingd`, `ck-git-shell`, `ckgit-admin`, `ck-ci-runnerd`, `ck-pagesd`, `ck-outboxd`, `ck-git-hosting-deploy` | `root:root 0755` | server binaries |
 | `/usr/lib/ck-git-hosting/hooks/post-receive` | `root:root 0755` | shared compiled receive hook |
 | `/etc/ck-git-hosting/server.ini` | `root:ckgit 0640` | daemon configuration; kept on reinstall |
 | `/etc/ck-git-hosting/authorized_keys` | `root:root 0644` | paired device keys; kept on reinstall |
 | `/srv/ck-git-hosting/repos` | `ckgit:ckgit 0750` | bare repositories |
 | `/var/lib/ck-git-hosting` | `ckgit:ckgit 0750` | service home |
 | `/var/lib/ck-git-hosting/state` | `ckgit:ckgit 0700` | private checkout metadata, event log, and CI run records |
+| `/var/lib/ck-git-hosting/state/outbox` | `ckgit:ckgit 0700` | queues of work that reaches other machines, and what came of it |
+| `/var/lib/ck-git-hosting/state/secrets` | `ckgit:ckgit 0700` | addresses and tokens for other machines; hidden from CI builds and never part of a backup |
 | `/var/lib/ck-git-hosting/ci-build` | `ckgit:ckgit 0700` | per-run CI scratch build root |
 | `/var/lib/ck-git-hosting/ci-cache` | `ckgit:ckgit 0700` | persistent per-project build caches (see [04-ci-cd.md](04-ci-cd.md)) |
 | `/var/lib/ck-git-hosting/pages` | `ckgit:ckgit 0700` | published Pages sites |
 | `/etc/systemd/system/ck-git-hosting.service` | `root:root 0644` | hardened daemon unit |
 | `/etc/systemd/system/ck-ci-runner.service` | `root:root 0644` | hardened CI runner unit (started only when CI is used) |
 | `/etc/systemd/system/ck-pages.service` | `root:root 0644` | hardened Pages server unit; enabled like the other two, but stays inactive until `pages_http_port` is also set |
+| `/etc/systemd/system/ck-outbox.service` | `root:root 0644` | hardened unit for outgoing work, the only server process that may open connections to other machines; enabled like the others, but stays inactive until something is configured that sends anything |
 | `/etc/ssh/sshd_config.d/ck-git-hosting.conf` | `root:root 0644` | `Match User ckgit` block |
 | `/run/ck-git-hosting/control.sock` | created by the unit | same-user control socket |
 

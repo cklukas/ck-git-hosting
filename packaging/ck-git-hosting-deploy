@@ -363,6 +363,9 @@ fi
 if [ "$services_explicit" -eq 0 ]; then
   services="ck-git-hosting ck-ci-runner"
   [ -n "$pages_http_port" ] && services="$services ck-pages"
+  # Only a server with something to send runs this one. If it runs now, it has
+  # to run after the deploy as well.
+  if systemctl is-active --quiet ck-outbox.service 2>/dev/null; then services="$services ck-outbox"; fi
 fi
 
 deploy_dir=${deploy_dir:-$deploy_dir_default}
@@ -520,6 +523,7 @@ runtime_component_for() {  # the binary name recordRuntimeComponent() used, for 
     ck-git-hosting) echo ck-git-hostingd ;;
     ck-ci-runner) echo ck-ci-runnerd ;;
     ck-pages) echo ck-pagesd ;;
+    ck-outbox) echo ck-outboxd ;;
     *) echo "" ;;  # an unrecognised service: skip its version check
   esac
 }
