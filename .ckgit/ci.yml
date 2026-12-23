@@ -9,6 +9,12 @@
 # the time the Linux job finishes, the Windows job is skipped instead of
 # keeping the run pending; a busy Windows runner still gets to build it, and
 # its installers then join the release as usual.
+# The memory-checks job is optional too: it builds the unit tests again with
+# AddressSanitizer and UBSan and varies the fuzz targets' inputs for a few
+# seconds, once the packages are done. On a small ARM board that takes as long
+# as the build itself, so nothing depends on it, a tag (whose commit was pushed
+# to master before) does not repeat it, and the longer search with libFuzzer
+# is left to .github/workflows/ci.yml.
 # Every push to master runs the full Linux build and test suite: `make check`, the
 # unit binary plus every tests/integration/*.sh script, including the ones
 # that need loopback networking (the runner brings the sandbox's isolated
@@ -145,6 +151,16 @@ jobs:
       # release.ini record (an artifact of that name would overwrite it).
       name: packages
       paths: [dist]
+  - name: memory-checks
+    runs_on: [linux]
+    needs: [build-test-package]
+    optional: true
+    steps:
+      - name: sanitized-tests
+        script: |
+          case "${CKGIT_REF:-}" in refs/tags/*) echo "done for the same commit on its branch"; exit 0 ;; esac
+          make -j2 BUILD_ROOT="$TMPDIR" BUILD_DIR="$TMPDIR/build" test-asan
+          make -j2 BUILD_ROOT="$TMPDIR" BUILD_DIR="$TMPDIR/build" FUZZ_SECONDS=5 fuzz
   - name: windows-installers
     runs_on: [windows, x64]
     optional: true

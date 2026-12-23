@@ -62,107 +62,12 @@ CKGIT_GIT_VERSION := $(strip $(shell e=`tr -cd '0-9a-f' < .ckgit/build-commit 2>
 endif
 CKGIT_BUILD_VERSION ?= $(CKGIT_RELEASE_VERSION)$(if $(CKGIT_GIT_VERSION),+g$(CKGIT_GIT_VERSION),+source)
 
-COMMON_SOURCES := \
-	src/archive/tar.cpp \
-	src/common/authorized_keys.cpp \
-	src/common/ci_dependency_commit.cpp \
-	src/common/ci_dependency_lock.cpp \
-	src/common/ci_dependency_store.cpp \
-	src/common/ci_provisioned_inventory.cpp \
-	src/common/ci_start_permit.cpp \
-	src/common/ci_control.cpp \
-	src/common/ci_remote.cpp \
-	src/common/ci_remote_transport.cpp \
-	src/common/runner_config.cpp \
-	src/common/ci_gateway.cpp \
-	src/common/ci_results.cpp \
-	src/common/ci_health.cpp \
-	src/common/ci_rerun.cpp \
-	src/common/ci_runner.cpp \
-	src/common/ci_schedule.cpp \
-	src/common/ci_step.cpp \
-	src/common/ci_checkout.cpp \
-	src/common/ci_runner_protocol.cpp \
-	src/common/ci_store.cpp \
-	src/common/ci_wait.cpp \
-	src/common/ci_vm_protocol.cpp \
-	src/common/ci_vm_source.cpp \
-	src/common/ci_workflow.cpp \
-	src/common/cli_help.cpp \
-	src/common/client_config.cpp \
-	src/common/client_state.cpp \
-	src/common/sync_lock.cpp \
-	src/common/directory_identity.cpp \
-	src/common/release_control.cpp \
-	src/common/display_format.cpp \
-	src/common/control_rpc.cpp \
-	src/common/control_transport_posix.cpp \
-	src/common/checkout_path.cpp \
-	src/common/ci_types.cpp \
-	src/common/dir_watch.cpp \
-	src/common/outbox.cpp \
-	src/common/notify.cpp \
-	src/common/notify_admin.cpp \
-	src/common/notify_config.cpp \
-	src/common/notify_event.cpp \
-	src/common/notify_problems.cpp \
-	src/common/notify_send.cpp \
-	src/common/notify_tracker.cpp \
-	src/common/private_store.cpp \
-	src/common/secret_file.cpp \
-	src/common/git_repository.cpp \
-	src/common/hash.cpp \
-	src/common/tree_file.cpp \
-	src/common/temp_directory.cpp \
-	src/common/site_file.cpp \
-	src/common/http_request.cpp \
-	src/common/http_router.cpp \
-	src/common/emoji.cpp \
-	src/common/markdown.cpp \
-	src/common/math.cpp \
-	src/common/macos_native.cpp \
-	src/common/macos_sdk_guard.cpp \
-	src/common/macos_vm_process.cpp \
-	src/common/macos_vm_storage.cpp \
-	src/common/macos_vm_workspace.cpp \
-	src/common/project_index.cpp \
-	src/common/web/layout.cpp \
-	src/common/web/tree.cpp \
-	src/common/web/repository.cpp \
-	src/common/web/dashboard.cpp \
-	src/common/web/history.cpp \
-	src/common/web/mirror.cpp \
-	src/common/web/ci.cpp \
-	src/common/pages_store.cpp \
-	src/common/metadata_store.cpp \
-	src/common/mirror_git.cpp \
-	src/common/mirror_plan.cpp \
-	src/common/mirror_push.cpp \
-	src/common/mirror_report.cpp \
-	src/common/mirror_service.cpp \
-	src/common/mirror_store.cpp \
-	src/common/recovery.cpp \
-	src/common/process.cpp \
-	src/common/process_tools.cpp \
-	src/common/project_summary.cpp \
-	src/common/repository_store.cpp \
-	src/common/remote_url.cpp \
-	src/common/ref_status.cpp \
-	src/common/runtime_status.cpp \
-	src/common/server_config.cpp \
-	src/common/server_doctor.cpp \
-	src/common/backup_status.cpp \
-	src/common/durable_file.cpp \
-	src/common/repository_settings.cpp \
-	src/common/server_identity.cpp \
-	src/common/ssh_command.cpp \
-	src/common/text.cpp \
-	src/common/validation.cpp \
-	src/common/web_renderer.cpp \
-	src/common/yaml_subset.cpp \
-	src/common/highlight.cpp \
-	src/common/docs_i18n.cpp \
-	src/common/docs_site.cpp
+# Every source in these directories belongs to the build, except those that need
+# Windows itself; only CMakeLists.txt builds these. (windows_command_line.cpp
+# is Windows' rules for names and quoting as plain functions, and portable.)
+WINDOWS_SOURCES := $(wildcard src/common/*_windows.cpp) src/common/windows.cpp \
+	src/common/windows_ci_executor.cpp src/common/windows_sandbox.cpp
+COMMON_SOURCES := $(filter-out $(WINDOWS_SOURCES),$(sort $(wildcard src/archive/*.cpp src/common/*.cpp src/common/web/*.cpp)))
 COMMON_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(COMMON_SOURCES))
 COMMON_HEADERS := $(wildcard include/ckgit/*.hpp)
 
@@ -184,7 +89,7 @@ $(BUILD_DIR_ABS)/obj/src/archive/tar.o: CPPFLAGS += $(ARCHIVE_CPPFLAGS)
 
 
 CLIENT_SOURCES := src/client/main.cpp
-ADMIN_SOURCES := src/admin/main.cpp src/admin/mirror_command.cpp
+ADMIN_SOURCES := $(sort $(wildcard src/admin/*.cpp))
 DISPATCHER_SOURCES := src/ssh-dispatcher/main.cpp
 RECEIVE_HOOK_SOURCES := src/receive-hook/main.cpp
 SERVER_SOURCES := src/server/main.cpp
@@ -211,6 +116,8 @@ CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
 # from CKPLOTS_URL into this build directory, verified by its hash. CI sets
 # CKPLOTS_REQUIRE_PIN=ON so that only the pinned commit builds. See
 # third_party/ckplots/README.md.
+# Listing files builds nothing and needs no other project.
+ifeq ($(filter list-tests list-sources,$(MAKECMDGOALS)),)
 CKPLOTS_ROOT := $(shell mkdir -p $(BUILD_DIR_ABS)/test-tmp && TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(CMAKE) \
 	-DCKPLOTS_DIR="$(CKPLOTS_DIR)" -DCKPLOTS_URL="$(CKPLOTS_URL)" -DCKPLOTS_REQUIRE_PIN="$(CKPLOTS_REQUIRE_PIN)" \
 	-DCKPLOTS_FETCH_DIR=$(BUILD_DIR_ABS)/_deps/ckplots-src -P third_party/ckplots/ckplots.cmake)
@@ -228,16 +135,21 @@ CKPLOTS_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckplots-tests
 # CKPLOTS_ROOT (an override instead of the fetch, say) rebuilds them all.
 CKPLOTS_ROOT_STAMP := $(CKPLOTS_OBJ_DIR)/source-root.txt
 $(shell mkdir -p $(CKPLOTS_OBJ_DIR) && { printf '%s\n' '$(CKPLOTS_ROOT)' | cmp -s - $(CKPLOTS_ROOT_STAMP) || printf '%s\n' '$(CKPLOTS_ROOT)' > $(CKPLOTS_ROOT_STAMP); })
-MERMAID_TEST_SOURCES := $(wildcard tests/mermaid/*.cpp)
+endif
 MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
 # ckplots promises byte-identical SVG on every architecture, which needs
 # floating point without contraction: ARM fuses a*b+c into one rounded FMA by
 # default and x86 does not. ckplots' own CMake build sets the same flag.
 CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
-TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_step_tests.cpp tests/unit/ci_schedule_tests.cpp tests/unit/ci_job_policy_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_lifecycle_tests.cpp tests/unit/ci_rerun_tests.cpp tests/unit/ci_wait_tests.cpp tests/unit/ci_artifact_fetch_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
-TEST_SOURCES += tests/unit/state_damage_tests.cpp tests/unit/server_doctor_tests.cpp
-TEST_SOURCES += tests/unit/outbox_tests.cpp tests/unit/notify_tests.cpp
-TEST_SOURCES += tests/unit/mirror_tests.cpp
+# A test file takes part by being in its directory. CMakeLists.txt has the same
+# rules in tests/test_files.cmake; tests/integration/build_files.sh compares
+# the two.
+UNIT_TESTS := $(sort $(wildcard tests/unit/*.cpp))
+MERMAID_TESTS := $(sort $(wildcard tests/mermaid/*.cpp))
+PLATFORM_TESTS := $(sort $(wildcard tests/platform/*_tests.cpp))
+FUZZ_TARGETS := $(sort $(wildcard tests/fuzz/*_fuzz.cpp))
+INTEGRATION_TESTS := $(filter-out tests/integration/stop_process.sh tests/integration/macos_%,\
+	$(sort $(wildcard tests/integration/*.sh)))
 
 CKGIT := $(BUILD_DIR_ABS)/bin/ckgit
 CKGIT_ADMIN := $(BUILD_DIR_ABS)/bin/ckgit-admin
@@ -250,16 +162,21 @@ CK_OUTBOX := $(BUILD_DIR_ABS)/bin/ck-outboxd
 CKDOCS := $(BUILD_DIR_ABS)/bin/ckdocs
 TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-unit-tests
 
-.DEFAULT_GOAL := all
-.PHONY: all client check test force-build-version
+PROGRAMS := $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
 
-all: $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
+.DEFAULT_GOAL := all
+.PHONY: all client check test test-unit test-fuzz test-platform test-integration list-tests list-sources force-build-version
+
+all: $(PROGRAMS)
 
 # The macOS/Linux client and ckdocs; used by the Homebrew formula, which
 # packages both from one `make client`.
 client: $(CKGIT) $(CKDOCS)
 
-check: test test-archive
+# Everything there is to test. "make run-NAME" runs one script of
+# tests/integration, and "make -k check" does not stop at the first failure.
+check: test
+test: test-mermaid test-unit test-fuzz test-platform test-integration
 
 # Refresh this small translation unit even in a reused build directory, so a
 # commit or dirty-state change cannot leave --version reporting an older build.
@@ -306,8 +223,8 @@ $(CKPLOTS_OBJ_DIR)/%.o: $(CKPLOTS_ROOT)/%.cpp $(CKPLOTS_ROOT_STAMP)
 
 # ckdocs' own diagram tests, and ckplots' suite (parsers, layout and the
 # byte-exact SVG goldens) built with this project's compiler and flags.
-$(MERMAID_TEST_BIN): $(CKPLOTS_OBJECTS) $(MERMAID_TEST_SOURCES) src/ckdocs/mermaid.cpp src/ckdocs/mermaid.hpp | $(BUILD_DIR_ABS)/bin
-	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) -Isrc/ckdocs -I$(CKPLOTS_ROOT)/tests $(CXXFLAGS) $(CKPLOTS_OBJECTS) src/ckdocs/mermaid.cpp $(MERMAID_TEST_SOURCES) $(LDFLAGS) -o $@
+$(MERMAID_TEST_BIN): $(CKPLOTS_OBJECTS) $(MERMAID_TESTS) src/ckdocs/mermaid.cpp src/ckdocs/mermaid.hpp | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) -Isrc/ckdocs -I$(CKPLOTS_ROOT)/tests $(CXXFLAGS) $(CKPLOTS_OBJECTS) src/ckdocs/mermaid.cpp $(MERMAID_TESTS) $(LDFLAGS) -o $@
 
 $(CKPLOTS_TEST_BIN): $(CKPLOTS_OBJECTS) $(CKPLOTS_TEST_SOURCES) $(wildcard $(CKPLOTS_ROOT)/tests/*.hpp $(CKPLOTS_ROOT)/tests/*/*.hpp) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CPPFLAGS) $(CKPLOTS_CPPFLAGS) -I$(CKPLOTS_ROOT)/tests -I$(CKPLOTS_ROOT)/cdiagram/src -DCKPLOTS_SOURCE_ROOT=\"$(CKPLOTS_ROOT)\" $(CKPLOTS_CXXFLAGS) $(CKPLOTS_OBJECTS) $(CKPLOTS_TEST_SOURCES) $(LDFLAGS) -o $@
@@ -317,14 +234,39 @@ test-mermaid: $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN)
 	$(MERMAID_TEST_BIN)
 	CDIAGRAM_GOLDEN_DIR=$(CKPLOTS_ROOT)/tests/golden $(CKPLOTS_TEST_BIN)
 
-$(TEST_BIN): $(COMMON_LINK_INPUTS) $(TEST_SOURCES) $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) $(TEST_SOURCES) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+TEST_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(UNIT_TESTS))
+$(TEST_BIN): $(COMMON_LINK_INPUTS) $(TEST_OBJECTS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CXXFLAGS) $(COMMON_OBJECTS) $(TEST_OBJECTS) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+
+# A platform test is a program of its own that gets a directory for its files,
+# or what PLATFORM_TEST_ARGUMENTS_<name> says instead.
+PLATFORM_TEST_NAMES := $(patsubst tests/platform/%_tests.cpp,%,$(PLATFORM_TESTS))
+PLATFORM_TEST_ARGUMENTS_git_repository = $(BUILD_DIR_ABS)/test-tmp $(CKGIT)
+PLATFORM_TEST_ARGUMENTS_process =
+PLATFORM_TEST_BINS := $(patsubst %,$(BUILD_DIR_ABS)/bin/platform-%-tests,$(PLATFORM_TEST_NAMES))
+$(PLATFORM_TEST_BINS): $(BUILD_DIR_ABS)/bin/platform-%-tests: $(BUILD_DIR_ABS)/obj/tests/platform/%_tests.o $(COMMON_LINK_INPUTS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CXXFLAGS) $(COMMON_OBJECTS) $< $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+
+$(BUILD_DIR_ABS)/obj/tests/platform/archive_tests.o: $(ARCHIVE_LIB)
+$(BUILD_DIR_ABS)/obj/tests/platform/archive_tests.o: CPPFLAGS += $(ARCHIVE_CPPFLAGS)
+
+# The fuzz targets, with a main() that runs them on their committed inputs (and,
+# for "make fuzz" without libFuzzer, on variations of these).
+FUZZ_NAMES := $(patsubst tests/fuzz/%_fuzz.cpp,%,$(FUZZ_TARGETS))
+FUZZ_BINS := $(patsubst %,$(BUILD_DIR_ABS)/bin/fuzz-%,$(FUZZ_NAMES))
+ifneq ($(FUZZ_ENGINE),libfuzzer)
+FUZZ_DRIVER := $(BUILD_DIR_ABS)/obj/tests/fuzz/standalone_main.o
+endif
+$(FUZZ_BINS): $(BUILD_DIR_ABS)/bin/fuzz-%: $(BUILD_DIR_ABS)/obj/tests/fuzz/%_fuzz.o $(FUZZ_DRIVER) $(COMMON_LINK_INPUTS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CXXFLAGS) $(FUZZ_LDFLAGS) $< $(FUZZ_DRIVER) $(COMMON_OBJECTS) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR_ABS)/obj/%.o: %.cpp
 	mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 -include $(COMMON_OBJECTS:.o=.d)
+-include $(TEST_OBJECTS:.o=.d)
+-include $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.d,$(PLATFORM_TESTS) $(FUZZ_TARGETS) tests/fuzz/standalone_main.cpp)
 -include $(CKPLOTS_OBJECTS:.o=.d)
 
 $(BUILD_DIR_ABS)/bin:
@@ -333,33 +275,87 @@ $(BUILD_DIR_ABS)/bin:
 $(BUILD_DIR_ABS)/hooks:
 	mkdir -p $@
 
-test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS)
-	mkdir -p $(BUILD_DIR_ABS)/test-tmp
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_SOURCE_ROOT=$(CURDIR) TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(TEST_BIN)
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/control_socket.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/bulk_publish.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ux_journeys.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_BUILD_DIR=$(BUILD_DIR_ABS) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/install.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/setup_doctor.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/discovery.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/incoming.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/recovery.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/dashboard.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT=$(CKGIT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_runner.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_remote_runner.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_schedule.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/ci_runners_shared.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CK_PAGES=$(CK_PAGES) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/pages.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_CI_RUNNER=$(CK_CI_RUNNER) CK_OUTBOX=$(CK_OUTBOX) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/notify.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_ADMIN=$(CKGIT_ADMIN) CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) CK_OUTBOX=$(CK_OUTBOX) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/mirror.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/deploy.sh
-	TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/docs.sh
-	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKDOCS=$(CKDOCS) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/docs_site.sh
+# What the tests find in their environment, the same for all of them.
+TEST_ENVIRONMENT := CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKGIT_BUILD_DIR=$(BUILD_DIR_ABS) CKGIT_SOURCE_ROOT=$(CURDIR) \
+	CKGIT=$(CKGIT) CKGIT_ADMIN=$(CKGIT_ADMIN) CK_GIT_SHELL=$(CK_GIT_SHELL) CKGIT_POST_RECEIVE=$(CK_GIT_POST_RECEIVE) \
+	CKGIT_HOSTINGD=$(CK_GIT_HOSTINGD) CK_CI_RUNNER=$(CK_CI_RUNNER) CK_PAGES=$(CK_PAGES) CK_OUTBOX=$(CK_OUTBOX) CKDOCS=$(CKDOCS) \
+	TMPDIR=$(BUILD_DIR_ABS)/test-tmp
 
-.PHONY: test-archive
-test-archive: $(BUILD_DIR_ABS)/bin/ckgit-archive-tests
-	mkdir -p $(BUILD_DIR_ABS)/test-tmp
-	TMPDIR=$(BUILD_DIR_ABS)/test-tmp $(BUILD_DIR_ABS)/bin/ckgit-archive-tests $(BUILD_TEST_ROOT)
+$(BUILD_DIR_ABS)/test-tmp:
+	mkdir -p $@
 
-$(BUILD_DIR_ABS)/bin/ckgit-archive-tests: $(COMMON_LINK_INPUTS) tests/platform/archive_tests.cpp tests/platform/test_directory_link.hpp $(COMMON_HEADERS) | $(BUILD_DIR_ABS)/bin
-	$(CXX) $(CPPFLAGS) $(ARCHIVE_CPPFLAGS) $(CXXFLAGS) $(COMMON_OBJECTS) tests/platform/archive_tests.cpp $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+test-unit: $(TEST_BIN) $(CKGIT_ADMIN) | $(BUILD_DIR_ABS)/test-tmp
+	$(TEST_ENVIRONMENT) $(TEST_BIN)
+
+PLATFORM_TEST_RUNS := $(patsubst %,run-platform-%,$(PLATFORM_TEST_NAMES))
+test-platform: $(PLATFORM_TEST_RUNS)
+$(PLATFORM_TEST_RUNS): run-platform-%: $(BUILD_DIR_ABS)/bin/platform-%-tests $(CKGIT) | $(BUILD_DIR_ABS)/test-tmp
+	$(TEST_ENVIRONMENT) $< $(if $(filter undefined,$(origin PLATFORM_TEST_ARGUMENTS_$*)),$(BUILD_DIR_ABS)/test-tmp,$(PLATFORM_TEST_ARGUMENTS_$*))
+
+FUZZ_RUNS := $(patsubst %,run-fuzz-%,$(FUZZ_NAMES))
+test-fuzz: $(FUZZ_RUNS)
+$(FUZZ_RUNS): run-fuzz-%: $(BUILD_DIR_ABS)/bin/fuzz-% | $(BUILD_DIR_ABS)/test-tmp
+	$(TEST_ENVIRONMENT) $< -runs=0 -artifact_prefix=$(BUILD_DIR_ABS)/test-tmp/$*- tests/fuzz/corpus/$*
+
+INTEGRATION_RUNS := $(patsubst tests/integration/%.sh,run-%,$(INTEGRATION_TESTS))
+test-integration: $(INTEGRATION_RUNS)
+$(INTEGRATION_RUNS): run-%: tests/integration/%.sh $(PROGRAMS) | $(BUILD_DIR_ABS)/test-tmp
+	$(TEST_ENVIRONMENT) sh $<
+
+ifeq ($(UNAME_S),Darwin)
+# These take what they test as arguments; CMakeLists.txt runs them the same way.
+MACOS_CLIENT_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-macos-native-client-test
+$(MACOS_CLIENT_TEST_BIN): $(BUILD_DIR_ABS)/obj/tests/platform/macos_native_client_test.o | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+.PHONY: test-macos
+test-macos: $(MACOS_CLIENT_TEST_BIN) $(PROGRAMS) | $(BUILD_DIR_ABS)/test-tmp
+	$(TEST_ENVIRONMENT) $(MACOS_CLIENT_TEST_BIN)
+	$(TEST_ENVIRONMENT) sh tests/integration/macos_native_check.sh $(CK_CI_RUNNER)
+	$(TEST_ENVIRONMENT) sh tests/integration/macos_native_policy.sh $(CKGIT_MACOS_NATIVE) $(BUILD_DIR_ABS)/test-tmp
+test: test-macos
+endif
+
+.PHONY: $(PLATFORM_TEST_RUNS) $(FUZZ_RUNS) $(INTEGRATION_RUNS)
+
+# Only builds what the tests run: "make -j all test-programs" uses every core,
+# and "make check" after it runs one test at a time.
+.PHONY: test-programs
+test-programs: $(TEST_BIN) $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN) $(PLATFORM_TEST_BINS) $(FUZZ_BINS)
+
+list-tests:
+	@printf '%s\n' $(UNIT_TESTS) $(MERMAID_TESTS) $(PLATFORM_TESTS) $(FUZZ_TARGETS) $(INTEGRATION_TESTS)
+
+list-sources:
+	@printf '%s\n' $(COMMON_SOURCES)
+
+# The same tests with memory and undefined-behaviour checks, in a build of
+# their own below this one. Every finding ends the run.
+SANITIZE_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+SANITIZE_CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -O1 -g -D_GLIBCXX_ASSERTIONS $(SANITIZE_FLAGS)
+SANITIZE_TESTS ?= test-unit test-platform test-mermaid test-fuzz
+.PHONY: test-asan
+test-asan:
+	+$(MAKE) BUILD_DIR=$(BUILD_DIR_ABS)/asan CXXFLAGS="$(SANITIZE_CXXFLAGS)" $(SANITIZE_TESTS)
+
+# Looks for new failing inputs, FUZZ_SECONDS for each target. clang's libFuzzer
+# is used where the compiler has it; Apple's does not, and then the driver of
+# the normal tests, as test-asan builds it, varies the committed inputs without
+# knowing what they reach.
+FUZZ_SECONDS ?= 60
+.PHONY: fuzz fuzz-run
+fuzz:
+	@mkdir -p $(BUILD_DIR_ABS)/fuzz
+	@printf '%s\n' '#include <cstddef>' 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char*, std::size_t) { return 0; }' >$(BUILD_DIR_ABS)/fuzz/probe.cpp
+	+@if $(CXX) -std=c++20 -fsanitize=fuzzer $(BUILD_DIR_ABS)/fuzz/probe.cpp -o $(BUILD_DIR_ABS)/fuzz/probe >/dev/null 2>&1; then \
+	  $(MAKE) BUILD_DIR=$(BUILD_DIR_ABS)/fuzz FUZZ_ENGINE=libfuzzer FUZZ_LDFLAGS=-fsanitize=fuzzer CXXFLAGS="$(SANITIZE_CXXFLAGS) -fsanitize=fuzzer-no-link" fuzz-run; \
+	else \
+	  $(MAKE) BUILD_DIR=$(BUILD_DIR_ABS)/asan CXXFLAGS="$(SANITIZE_CXXFLAGS)" fuzz-run; \
+	fi
+
+# The first directory receives new inputs; the committed ones are only read.
+fuzz-run: $(FUZZ_BINS)
+	@for name in $(FUZZ_NAMES); do \
+	  mkdir -p $(BUILD_DIR_ABS)/found/$$name && \
+	  $(BUILD_DIR_ABS)/bin/fuzz-$$name -max_total_time=$(FUZZ_SECONDS) -timeout=20 -max_len=8192 \
+	    -artifact_prefix=$(BUILD_DIR_ABS)/found/$$name- $(BUILD_DIR_ABS)/found/$$name tests/fuzz/corpus/$$name || exit 1; \
+	done

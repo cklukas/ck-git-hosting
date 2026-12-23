@@ -16,6 +16,9 @@
 # login or sudo access on the server itself: `ckgit release download` reaches
 # the release through the same control RPC and dashboard tunnel every other
 # ckgit command uses, reading the target host from client.ini.
+#
+# The programs are run once before anything is replaced, and each replaces the
+# old one in a single step, so a failed update leaves the working client alone.
 set -eu
 
 prefix=${CK_PREFIX:-/usr/local/bin}
@@ -58,7 +61,9 @@ tar -xzf "$src_tar" -C "$work/src"
 #    source tarball carries no .git for the Makefile to derive it from).
 [ -n "$build_root" ] || build_root="$work/b"
 mkdir -p "$build_root"
-build_version=$(cat "$(find "$work" -name build-version | head -1)" 2>/dev/null || true)
+version_file=$(find "$work" -name build-version | head -1)
+build_version=''
+[ -z "$version_file" ] || build_version=$(cat "$version_file")
 ( cd "$work/src" && make BUILD_ROOT="$build_root" BUILD_DIR="$build_root/build" \
     ${build_version:+CKGIT_BUILD_VERSION="$build_version"} client ) \
   || fail "building ckgit from the release source failed"
@@ -66,20 +71,27 @@ bin="$build_root/build/bin/ckgit"
 docs_bin="$build_root/build/bin/ckdocs"
 [ -x "$bin" ] || fail "client build produced no ckgit binary"
 
+"$bin" --version >/dev/null || fail "the new ckgit does not run; nothing was installed"
+[ ! -x "$docs_bin" ] || "$docs_bin" --version >/dev/null || fail "the new ckdocs does not run; nothing was installed"
+
 # 3. Install ckgit (and ckdocs when produced by the client target).
-install_bin() {
-  src=$1
-  name=$2
-  if install -m 0755 "$src" "$prefix/$name" 2>/dev/null; then
-    :
-  else
-    printf 'update-cli: %s is not writable; installing %s with sudo\n' "$prefix" "$name"
-    sudo install -m 0755 "$src" "$prefix/$name"
-  fi
-  printf 'update-cli: installed %s to %s/%s\n' "$name" "$prefix" "$name"
-}
-install_bin "$bin" ckgit
-if [ -x "$docs_bin" ]; then
-  install_bin "$docs_bin" ckdocs
+as_owner=''
+if ! mkdir -p "$prefix" 2>/dev/null || [ ! -w "$prefix" ]; then
+  printf 'update-cli: %s is not writable; installing with sudo\n' "$prefix"
+  as_owner=sudo
+  $as_owner mkdir -p "$prefix"
 fi
-"$prefix/ckgit" --version 2>/dev/null | head -1 || true
+stage_bin() {  # stage_bin SOURCE NAME
+  $as_owner install -m 0755 "$1" "$prefix/.$2.new"
+}
+activate_bin() {  # activate_bin NAME
+  $as_owner mv -f "$prefix/.$1.new" "$prefix/$1"
+  printf 'update-cli: installed %s to %s/%s\n' "$1" "$prefix" "$1"
+}
+trap 'rm -rf "$work"; $as_owner rm -f "$prefix/.ckgit.new" "$prefix/.ckdocs.new"' EXIT
+stage_bin "$bin" ckgit
+[ ! -x "$docs_bin" ] || stage_bin "$docs_bin" ckdocs
+activate_bin ckgit
+[ ! -x "$docs_bin" ] || activate_bin ckdocs
+trap 'rm -rf "$work"' EXIT
+"$prefix/ckgit" --version | head -1

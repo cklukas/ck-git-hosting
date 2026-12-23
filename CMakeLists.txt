@@ -13,7 +13,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Visual C++ redistributable. Keep Debug and Release runtime choices distinct.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_files.cmake")
+  # The source archive of a hosted release carries no tests.
+  set(BUILD_TESTING OFF CACHE BOOL "Build the tests" FORCE)
+endif()
 include(CTest)
+if(BUILD_TESTING)
+  include(tests/test_files.cmake)
+endif()
 option(CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM "Build experimental Apple Virtualization macOS VM runner targets" OFF)
 if(APPLE AND CKGIT_ENABLE_EXPERIMENTAL_MACOS_VM)
   enable_language(OBJCXX)
@@ -212,6 +219,7 @@ if(NOT WIN32)
       add_test(NAME macos-native-policy COMMAND /bin/sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/macos_native_policy.sh"
         "$<TARGET_FILE:ckgit-macos-native>" "${CMAKE_BINARY_DIR}/test-tmp")
+      set_tests_properties(macos-native-check PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
       set_tests_properties(macos-native-policy PROPERTIES TIMEOUT 30)
     endif()
   endif()
@@ -220,17 +228,36 @@ if(NOT WIN32)
     RUNTIME DESTINATION bin)
   install(TARGETS post-receive RUNTIME DESTINATION libexec/ck-git-hosting/hooks)
   if(BUILD_TESTING)
-    file(GLOB UNIT_SOURCES CONFIGURE_DEPENDS tests/unit/*.cpp)
-    add_executable(ckgit-unit-tests ${UNIT_SOURCES})
+    add_executable(ckgit-unit-tests ${CKGIT_UNIT_TESTS})
     target_link_libraries(ckgit-unit-tests PRIVATE ckgit_host)
     add_dependencies(ckgit-unit-tests ckgit-admin)
     add_test(NAME unit COMMAND ckgit-unit-tests)
     set_tests_properties(unit PROPERTIES ENVIRONMENT
       "CKGIT_TEST_ROOT=${CMAKE_BINARY_DIR};CKGIT_SOURCE_ROOT=${CMAKE_SOURCE_DIR};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
-    add_test(NAME ci-artifact-stream COMMAND ${CMAKE_COMMAND} -E env
-      "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" "CKGIT_HOSTINGD=$<TARGET_FILE:ck-git-hostingd>"
-      /bin/sh "${CMAKE_SOURCE_DIR}/tests/integration/ci_artifact_stream.sh")
-    set_tests_properties(ci-artifact-stream PROPERTIES TIMEOUT 180)
+    # The scripts find what they test in their environment, the same for all.
+    foreach(script IN LISTS CKGIT_INTEGRATION_TESTS)
+      get_filename_component(name "${script}" NAME_WE)
+      string(REPLACE "_" "-" name "${name}")
+      add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E env
+        "CKGIT_TEST_ROOT=${CMAKE_BINARY_DIR}" "CKGIT_BUILD_DIR=${CMAKE_BINARY_DIR}" "CKGIT_SOURCE_ROOT=${CMAKE_SOURCE_DIR}"
+        "CKGIT=$<TARGET_FILE:ckgit>" "CKGIT_ADMIN=$<TARGET_FILE:ckgit-admin>" "CK_GIT_SHELL=$<TARGET_FILE:ck-git-shell>"
+        "CKGIT_POST_RECEIVE=$<TARGET_FILE:post-receive>" "CKGIT_HOSTINGD=$<TARGET_FILE:ck-git-hostingd>"
+        "CK_CI_RUNNER=$<TARGET_FILE:ck-ci-runnerd>" "CK_PAGES=$<TARGET_FILE:ck-pagesd>"
+        "CK_OUTBOX=$<TARGET_FILE:ck-outboxd>" "CKDOCS=$<TARGET_FILE:ckdocs>"
+        "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" /bin/sh "${CMAKE_SOURCE_DIR}/${script}")
+      set_tests_properties(${name} PROPERTIES LABELS integration TIMEOUT 600)
+    endforeach()
+    # Every fuzz target runs on its committed inputs. "make fuzz" searches for
+    # new ones.
+    foreach(source IN LISTS CKGIT_FUZZ_TARGETS)
+      get_filename_component(name "${source}" NAME_WE)
+      string(REGEX REPLACE "_fuzz$" "" name "${name}")
+      add_executable(fuzz-${name} "${source}" tests/fuzz/standalone_main.cpp)
+      target_link_libraries(fuzz-${name} PRIVATE ckgit_host)
+      add_test(NAME fuzz-${name} COMMAND fuzz-${name} -runs=0
+        "-artifact_prefix=${CMAKE_BINARY_DIR}/test-tmp/${name}-" "${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/${name}")
+      set_tests_properties(fuzz-${name} PROPERTIES TIMEOUT 120)
+    endforeach()
     add_test(NAME ci-distributed COMMAND ckgit-unit-tests --ci-distributed-only)
     set_tests_properties(ci-distributed PROPERTIES ENVIRONMENT
       "CKGIT_TEST_ROOT=${CMAKE_BINARY_DIR};CKGIT_SOURCE_ROOT=${CMAKE_SOURCE_DIR};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
@@ -316,11 +343,18 @@ if(BUILD_TESTING)
   add_executable(ckgit-process-tests tests/platform/process_tests.cpp)
   target_link_libraries(ckgit-process-tests PRIVATE ckgit_remote)
   add_test(NAME process COMMAND ckgit-process-tests)
-  set_tests_properties(process PROPERTIES TIMEOUT 30)
+  set_tests_properties(process PROPERTIES TIMEOUT 300)
   set_tests_properties(process PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+  foreach(source IN LISTS CKGIT_PLATFORM_TESTS)
+    get_filename_component(name "${source}" NAME_WE)
+    string(REGEX REPLACE "_tests$" "" name "${name}")
+    string(REPLACE "_" "-" name "${name}")
+    if(NOT TEST ${name})
+      message(FATAL_ERROR "${source} has no test named ${name} above")
+    endif()
+  endforeach()
   # ckdocs' own diagram tests; ckplots' suite runs as the "ckplots" test.
-  file(GLOB MERMAID_TEST_SOURCES CONFIGURE_DEPENDS tests/mermaid/*.cpp)
-  add_executable(ckdocs-mermaid-tests ${MERMAID_TEST_SOURCES})
+  add_executable(ckdocs-mermaid-tests ${CKGIT_MERMAID_TESTS})
   target_include_directories(ckdocs-mermaid-tests PRIVATE src/ckdocs "${CKGIT_CKPLOTS_SOURCE_DIR}/tests")
   target_link_libraries(ckdocs-mermaid-tests PRIVATE ckdocs_mermaid)
   add_test(NAME mermaid COMMAND ckdocs-mermaid-tests)

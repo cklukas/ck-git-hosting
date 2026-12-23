@@ -1,0 +1,4 @@
+nav:
+  - docs/quick-start.md    ` ge
+  - page: README.md           %page: README.md                  # the same, spell 2ed out
+    - docs/reference/cli.md

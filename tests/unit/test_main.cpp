@@ -36,6 +36,7 @@
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_renderer.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 
@@ -675,11 +676,11 @@ void testProcessTimeoutKillsTree() {
   const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started);
   expect(result.timed_out, "process helper reports the timeout");
   expect(elapsed.count() < 5, "process helper returns promptly after killing the child tree");
-  const auto quiet = ckgit::runProcess({"sh", "-c", "read line; echo got:$line"}, std::chrono::seconds(5));
+  const auto quiet = ckgit::runProcess({"sh", "-c", "read line; echo got:$line"}, kHangGuard);
   expect(!quiet.timed_out && quiet.exit_code == 0 && quiet.output == "got:\n",
          "children read end-of-file from /dev/null instead of waiting on the terminal");
   ckgit::ProcessOptions options;
-  options.timeout = std::chrono::seconds(5);
+  options.timeout = kHangGuard;
   options.inherit_stderr = true;
   const auto split = ckgit::runProcess(
       {"sh", "-c", "echo out; echo '(expected stderr line from testProcessTimeoutKillsTree)' >&2"}, options);
@@ -1236,6 +1237,7 @@ int runLoopbackProbe() {
 
 }  // namespace
 
+void testAuthorizedKeyInstallation();
 void testProjectIndex();
 void testRouterMarkdown();
 void testMarkdownExtensions();
@@ -1376,6 +1378,7 @@ int main(int argc, char** argv) {
     testClientState();
     testServerConfig();
     testAuthorizedKeys();
+    testAuthorizedKeyInstallation();
     testProcessTimeoutKillsTree();
     testRuntimeStatus();
     testSshCommandGrammar();

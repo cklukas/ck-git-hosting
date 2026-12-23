@@ -66,9 +66,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service adjtimex clock_adjtime clock_adjtime64
 SystemCallErrorNumber=EPERM
 # The installer and the package create these directories before the first start.
+# No '-' prefix, for the reason given in ck-pages.service.
 ReadWritePaths=/var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/runtime
-# A restored state directory may lack these two until the first project event.
-ReadWritePaths=-/var/lib/ck-git-hosting/state/projects -/var/lib/ck-git-hosting/state/events
+ReadWritePaths=/var/lib/ck-git-hosting/state/projects /var/lib/ck-git-hosting/state/events
 
 [Install]
 WantedBy=multi-user.target

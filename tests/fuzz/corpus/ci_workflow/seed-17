@@ -1,0 +1,2 @@
+version: 2
+pages: {path: public, job: linux}

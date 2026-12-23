@@ -2,8 +2,17 @@
 # SPDX-License-Identifier: MIT
 #
 # Strict build and complete test suite on Linux (amd64 and arm64, GCC and
-# Clang) and macOS (Apple silicon and Intel), plus a real Debian package
-# install/remove cycle inside a Debian 13 container.
+# Clang), macOS (Intel) and Windows, the unit tests with memory checks, a short
+# search with the fuzz targets, and the Debian packages: built on the oldest
+# system they support, installed and used on each supported one.
+#
+# A change of the documentation alone runs only the tests that read it.
+# macOS on Apple silicon is tested by macos-arm64.yml, not here: GitHub can be
+# out of these machines for hours, and nothing should wait for one or fail
+# without it.
+#
+# Compiler results are cached with ccache, which looks at the compiler, the
+# flags and every included byte. What is packaged is always compiled anew.
 
 name: CI
 
@@ -16,13 +25,69 @@ on:
 permissions:
   contents: read
 
+# A new push replaces the run of the one before it, except on master, where
+# every state that was finished testing should stay on record.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  CCACHE_MAXSIZE: 300M
+
 jobs:
+  changes:
+    name: What changed
+    # A pull request from a branch of this repository was tested by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: sh .github/scripts/changed-code.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
+
+  docs:
+    name: Documentation
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ccache cmake git curl
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-amd64-g++-${{ github.sha }}
+          restore-keys: ccache-amd64-g++-
+      - name: Build and run the tests that read the documentation
+        run: |
+          make -j4 BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="ccache g++" all
+          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="ccache g++" run-docs run-docs_commands run-docs_site
+
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/windows.yml
 
   linux:
     name: Linux ${{ matrix.arch }} ${{ matrix.compiler }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -31,35 +96,97 @@ jobs:
           - { runner: ubuntu-24.04, arch: amd64, compiler: clang++ }
           - { runner: ubuntu-24.04-arm, arch: arm64, compiler: g++ }
           - { runner: ubuntu-24.04-arm, arch: arm64, compiler: clang++ }
+    env:
+      CXX: ccache ${{ matrix.compiler }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake clang git curl netcat-openbsd
-      - name: Build and test
-        run: |
-          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="${{ matrix.compiler }}" all check
+          sudo apt-get install -y --no-install-recommends build-essential ccache cmake clang git curl netcat-openbsd
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.arch }}-${{ matrix.compiler }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.arch }}-${{ matrix.compiler }}-
+      - name: Build
+        run: make -j4 BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="$CXX" all test-programs
+      - name: Test
+        run: make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="$CXX" check
 
-  macos:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-15, arch: arm64 }
-          - { runner: macos-15-intel, arch: x86_64 }
+  sanitizers:
+    name: Memory and undefined-behaviour checks
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - name: Build and test
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
         run: |
-          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" all check
+          sudo apt-get update
+          # With what clang recommends: that includes its sanitizer runtime.
+          sudo apt-get install -y build-essential ccache cmake clang git
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-sanitizers-${{ github.sha }}
+          restore-keys: ccache-sanitizers-
+      - name: Build and test
+        run: make -j4 BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="ccache clang++" test-asan
+
+  fuzz:
+    name: Fuzz targets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          # With what clang recommends: that includes its sanitizer runtime.
+          sudo apt-get install -y build-essential ccache cmake clang git
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-fuzz-${{ github.sha }}
+          restore-keys: ccache-fuzz-
+      - name: Search for failing inputs
+        run: make -j4 BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="ccache clang++" FUZZ_SECONDS=30 fuzz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: failing-fuzz-inputs
+          path: ${{ runner.temp }}/build/fuzz/found/*-*
+          if-no-files-found: ignore
+          retention-days: 14
+
+  macos-x86_64:
+    name: macOS x86_64
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/macos-client.yml
+    with:
+      runner: macos-15-intel
+      arch: x86_64
 
   debian-package:
-    name: Debian 13 package ${{ matrix.arch }}
+    name: Debian packages ${{ matrix.arch }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
-    container: debian:trixie
+    # The oldest supported system: its libraries are the ones the programs ask
+    # for, so the packages install there and on everything newer.
+    container: debian:bookworm
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -67,11 +194,13 @@ jobs:
           - { runner: ubuntu-24.04, arch: amd64 }
           - { runner: ubuntu-24.04-arm, arch: arm64 }
     steps:
-      - uses: actions/checkout@v5
       - name: Install build and test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake git curl netcat-openbsd ca-certificates lintian openssh-client
+          apt-get install -y --no-install-recommends build-essential cmake git curl netcat-openbsd ca-certificates lintian openssh-client openssh-server passwd
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - name: Build and test
         run: |
           # The suite exercises real permission failures (e.g. an unwritable
@@ -84,11 +213,12 @@ jobs:
           useradd -m ci
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           chmod 1777 "$RUNNER_TEMP"
-          # Archive checkouts have no .git; pin runtime identity explicitly.
           version=$(tr -d '[:space:]' < VERSION)
           commit=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
-          su ci -c "make BUILD_ROOT=\"$RUNNER_TEMP\" BUILD_DIR=\"$RUNNER_TEMP/build\" CKGIT_BUILD_VERSION=\"$version+g$commit\" all check"
+          su ci -c "make -j4 BUILD_ROOT=\"$RUNNER_TEMP\" BUILD_DIR=\"$RUNNER_TEMP/build\" CKGIT_BUILD_VERSION=\"$version+g$commit\" all test-programs"
+          su ci -c "make BUILD_ROOT=\"$RUNNER_TEMP\" BUILD_DIR=\"$RUNNER_TEMP/build\" CKGIT_BUILD_VERSION=\"$version+g$commit\" check"
       - name: Build packages
+        id: packages
         run: |
           version=$(tr -d '[:space:]' < VERSION)
           commit=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
@@ -96,98 +226,51 @@ jobs:
           sh packaging/build-deb.sh --build-dir "$RUNNER_TEMP/build" --output "$RUNNER_TEMP/dist" --version "$snapshot"
           ls -l "$RUNNER_TEMP/dist"
           lintian --no-tag-display-limit "$RUNNER_TEMP"/dist/*.deb || true
-      - name: Install, exercise, and purge the packages
-        run: |
-          apt-get install -y "$RUNNER_TEMP"/dist/ck-git-hosting_*.deb "$RUNNER_TEMP"/dist/ckgit_*.deb "$RUNNER_TEMP"/dist/ckdocs_*.deb \
-            "$RUNNER_TEMP"/dist/ck-git-runner_*.deb
-          id ckgit
-          test -x /usr/bin/ck-git-hostingd
-          test -x /usr/bin/ck-ci-runnerd
-          test -x /usr/lib/ck-git-hosting/hooks/post-receive
-          test -f /usr/lib/systemd/system/ck-git-hosting.service
-          test -f /usr/lib/systemd/system/ck-ci-runner.service
-          test -x /usr/bin/ck-pagesd
-          test -f /usr/lib/systemd/system/ck-pages.service
-          test -x /usr/bin/ck-outboxd
-          test -f /usr/lib/systemd/system/ck-outbox.service
-          test -x /usr/bin/ck-git-hosting-deploy
-          test -f /usr/lib/systemd/system/ck-git-hosting-deploy.service
-          test -f /usr/lib/systemd/system/ck-git-hosting-deploy.timer
-          test -d /var/lib/ck-git-hosting/ci-build
-          test -d /var/lib/ck-git-hosting/pages
-          test -f /etc/ck-git-hosting/authorized_keys
-          ck-ci-runnerd --help >/dev/null
-          ck-pagesd --help >/dev/null
-          ck-outboxd --help >/dev/null
-          # Nothing that sends anything is configured, so the service must
-          # stay off (its unit's ExecCondition).
-          if ck-outboxd check --config /etc/ck-git-hosting/server.ini; then
-            echo "ck-outboxd check unexpectedly succeeded without anything configured" >&2
-            exit 1
-          fi
-          ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
-          # A fresh install sets pages_root but leaves pages_http_port
-          # commented out; ck-pagesd check (what the unit's ExecCondition
-          # runs) must say so, so the service stays inactive rather than
-          # restart-loop until an administrator also sets the port. This
-          # container has no running systemd to exercise the unit itself
-          # (see the maintainer scripts' own [ -d /run/systemd/system ]
-          # guard), so the check command is exercised directly instead.
-          if ck-pagesd check --config /etc/ck-git-hosting/server.ini; then
-            echo "ck-pagesd check unexpectedly succeeded without pages_http_port set" >&2
-            exit 1
-          fi
-          grep -q '^ExecCondition=/usr/bin/ck-pagesd check --config /etc/ck-git-hosting/server.ini$' \
-            /usr/lib/systemd/system/ck-pages.service
-          # WP10: the deploy timer is installed but, unlike the other three
-          # units, never auto-enabled -- opting into automatic deployment
-          # means trusting whoever can push a tag with root on this machine,
-          # a decision only an administrator makes deliberately. Enabling a
-          # unit is exactly the symlink systemctl enable would create; this
-          # container has no running systemd (see above) to ask instead.
-          test ! -e /etc/systemd/system/timers.target.wants/ck-git-hosting-deploy.timer
-          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/device"
-          ckgit-admin authorized-key --client-id ci-device --public-key "$RUNNER_TEMP/device.pub"
-          ckgit-admin create smoke --repo-root /srv/ck-git-hosting/repos --hook-directory /usr/lib/ck-git-hosting/hooks
-          test -d /srv/ck-git-hosting/repos/smoke.git
-          ckgit --help
-          test -x /usr/bin/ckdocs
-          ckdocs --version
-          # The remote runner package installs beside the server package
-          # (its binary lives elsewhere), adds its own account and unit, and
-          # leaves its unit disabled until a runner.ini exists.
-          id ckgit-runner
-          test -x /usr/lib/ck-git-runner/ck-ci-runnerd
-          ck-git-runner --help >/dev/null
-          test -f /usr/lib/systemd/system/ck-git-runner.service
-          test -d /var/lib/ck-git-runner/ci-build
-          test ! -e /etc/systemd/system/multi-user.target.wants/ck-git-runner.service
-          apt-get purge -y ck-git-runner
-          test ! -d /var/lib/ck-git-runner
-          apt-get remove -y ck-git-hosting ckgit ckdocs
-          test -f /etc/ck-git-hosting/server.ini
-          test -d /srv/ck-git-hosting/repos/smoke.git
-          apt-get purge -y ck-git-hosting
-          test ! -e /etc/ck-git-hosting
-          test -d /srv/ck-git-hosting/repos/smoke.git
-      - name: Record tested package identity
-        id: package_identity
-        run: |
-          # checkout can use an archive here: Git is installed only in the
-          # following dependency step. Its default ref is GITHUB_SHA in both
-          # push and pull-request jobs, including a PR's tested merge commit.
-          commit=$GITHUB_SHA
+          # Pull requests are tested as their merge commit, which is GITHUB_SHA.
           cd "$RUNNER_TEMP/dist"
           sha256sum -- *.deb > SHA256SUMS
-          printf 'commit=%s\narchitecture=%s\n' "$commit" '${{ matrix.arch }}' > BUILD-INFO
-          # runner.temp is a host path; downstream actions need the container
-          # path used by the shell, including for non-wildcard manifest paths.
+          printf 'commit=%s\narchitecture=%s\n' "$GITHUB_SHA" '${{ matrix.arch }}' > BUILD-INFO
+          # runner.temp is a host path; the action below needs the container
+          # path used by the shell.
           printf 'directory=%s\n' "$RUNNER_TEMP/dist" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - name: Install, update and remove with the installer script
+        run: CKGIT_THROWAWAY_SYSTEM=1 sh tests/packages/installer_cycle.sh "$RUNNER_TEMP/build"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debian-${{ matrix.arch }}
           path: |
-            ${{ steps.package_identity.outputs.directory }}/*.deb
-            ${{ steps.package_identity.outputs.directory }}/SHA256SUMS
-            ${{ steps.package_identity.outputs.directory }}/BUILD-INFO
+            ${{ steps.packages.outputs.directory }}/*.deb
+            ${{ steps.packages.outputs.directory }}/SHA256SUMS
+            ${{ steps.packages.outputs.directory }}/BUILD-INFO
           if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  debian-install:
+    name: Packages on ${{ matrix.system }} ${{ matrix.arch }}
+    needs: debian-package
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.system }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64, system: "debian:bookworm" }
+          - { runner: ubuntu-24.04, arch: amd64, system: "debian:trixie" }
+          - { runner: ubuntu-24.04, arch: amd64, system: "ubuntu:24.04" }
+          - { runner: ubuntu-24.04-arm, arch: arm64, system: "debian:bookworm" }
+          - { runner: ubuntu-24.04-arm, arch: arm64, system: "debian:trixie" }
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debian-${{ matrix.arch }}
+          path: dist
+      - name: Install, follow the quickstart, update, remove
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git openssh-client openssh-server passwd
+          CKGIT_THROWAWAY_SYSTEM=1 sh tests/packages/package_cycle.sh "$PWD/dist"

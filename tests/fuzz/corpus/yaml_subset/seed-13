@@ -1,0 +1,7 @@
+version: 2
+jobs:
+  - ke.exe, --build, build]
+  - name: windows-vm
+    runs_on: [windows, x64, hyperv-"0s]
+    steps:
+      - Run: [cmake.exe, --build, builf]

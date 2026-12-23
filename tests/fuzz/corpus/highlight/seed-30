@@ -1,0 +1,8 @@
+---
+# c
+name=: "&" # t
+list:
+  A ,: 1
+  - to a: b
+
+@@neclass=

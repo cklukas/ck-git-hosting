@@ -16,27 +16,46 @@ name: Pages
 on:
   push:
     branches: [master]
+    # What neither the pages nor the pictures of the web tour are made from.
+    paths-ignore:
+      - .ckgit/**
+      - .github/workflows/ci.yml
+      - .github/workflows/macos-*.yml
+      - .github/workflows/release*.yml
+      - .github/workflows/windows.yml
+      - Formula/**
+      - packaging/**
+      - tests/**
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# A site that is being published is never interrupted; of the pushes that
+# arrive meanwhile only the newest is built.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build the site
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake git curl python3
+          sudo apt-get install -y --no-install-recommends build-essential ccache cmake git curl python3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # What the CI run of an earlier push compiled.
+          path: ~/.cache/ccache
+          key: ccache-amd64-g++-${{ github.sha }}
+          restore-keys: ccache-amd64-g++-
       - name: Allow the CI sandbox's user namespaces
         # The tour renders a real CI run. Ubuntu 24.04 restricts unprivileged
         # user namespaces through AppArmor: the namespace can be created, but
@@ -50,7 +69,7 @@ jobs:
           fi
       - name: Build tools and render the web tour
         run: |
-          make BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" all
+          make -j4 BUILD_ROOT="$RUNNER_TEMP" BUILD_DIR="$RUNNER_TEMP/build" CXX="ccache g++" all
           TMPDIR="$RUNNER_TEMP" \
           CKGIT_ADMIN="$RUNNER_TEMP/build/bin/ckgit-admin" \
           CKGIT_HOSTINGD="$RUNNER_TEMP/build/bin/ck-git-hostingd" \
@@ -58,11 +77,7 @@ jobs:
           CKGIT_POST_RECEIVE="$RUNNER_TEMP/build/hooks/post-receive" \
             sh scripts/docs-web-screenshots.sh "$PWD/docs/images"
           "$RUNNER_TEMP/build/bin/ckdocs" build --root "$PWD" --out "$RUNNER_TEMP/site" --strict
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ${{ runner.temp }}/site
 
@@ -70,10 +85,14 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

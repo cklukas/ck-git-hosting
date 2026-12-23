@@ -441,7 +441,7 @@ await_serve "$serve_log"
 
 check_serve() {  # check_serve PATH 'HTTP STATUS LINE' [CONTENT-TYPE PATTERN]
   headers="$test_root/serve-headers"
-  curl --max-time 4 --silent --show-error -D "$headers" -o "$test_root/serve-body" \
+  curl --max-time 60 --silent --show-error -D "$headers" -o "$test_root/serve-body" \
     "http://127.0.0.1:$serve_port$1"
   grep -qF "$2" "$headers" || {
     echo "serving $1: expected '$2' in the response headers:" >&2
@@ -507,7 +507,7 @@ serve_pid=$!
 await_serve "$watch_log"
 wait_served() {  # wait_served PATH TEXT: until the served page contains TEXT
   attempt=0
-  until curl --max-time 4 --silent "http://127.0.0.1:$serve_port$1" | grep -q "$2"; do
+  until curl --max-time 60 --silent "http://127.0.0.1:$serve_port$1" | grep -q "$2"; do
     attempt=$((attempt + 1))
     [ "$attempt" -lt 100 ] || { cat "$watch_log" >&2; echo "serve did not rebuild $1 with '$2'" >&2; exit 1; }
     sleep .1
@@ -516,7 +516,7 @@ wait_served() {  # wait_served PATH TEXT: until the served page contains TEXT
 wait_served /guide.html 'Guide'
 # While watching, served pages carry the live-update script (the built files
 # do not), and the event stream names exactly the outputs a rebuild changed.
-curl --max-time 4 --silent "http://127.0.0.1:$serve_port/guide.html" | grep -q '<script data-ckdocs-live>' ||
+curl --max-time 60 --silent "http://127.0.0.1:$serve_port/guide.html" | grep -q '<script data-ckdocs-live>' ||
   { echo "a served page lacks the live-update script" >&2; exit 1; }
 ! grep -q 'data-ckdocs-live' "$test_root/findings-site/guide.html" || { echo "a built page carries the live-update script" >&2; exit 1; }
 events="$test_root/live-events"

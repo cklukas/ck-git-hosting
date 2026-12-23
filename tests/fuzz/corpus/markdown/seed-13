@@ -1,0 +1,34 @@
+## Your own stylesheet
+
+`site.stylesheet` names a CSS file that is copied into the site and linked
+after the built-in styles, so its rules win. The built-in styles are built on
+seven colour tokens; changing them recolours everything, in both themes:
+
+| Token | Used for |
+|---|---|
+| `--bg` | The page background. |
+| `--panel` | The header, code blocks, cards and menus. |
+| `--text` | Body text. |
+| `--muted` | Secondary text: bylines, the outline, footers, captions. |
+| `--line` | Borders and rules. |
+| `--accent` | Links, the current tab and page, buttons. |
+| `--tint` | Highlighted backgrounds: the current page in the sidebar, inline code, alerts. |
+
+A dark value applies when the reader's system is dark and they have not
+chosen light, or when they have chosen dark:
+
+```css
+:root { --accent: #8a3ffc; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme=light]) { --accent: #be95ff; }
+}
+:root[data-theme=dark] { --accent: #be95ff; }
+```
+
+Every `<body>` carries `layout-doc`, `layout-page` or `layout-home`, plus
+the classes a page's front matter names in `page_class`, so a stylesheet can
+style one kind of page or one page alone. The page parts carry stable classes
+(`header.site`, `aside.sidebar`, `nav.outline`, `nav.crumbs`, `article`,
+`nav.pager`, `footer.site`) and the Markdown constructs theirs (`.alert-tip`,
+`.tabbed`, `.code-block`, `.footnotes`, …).
+

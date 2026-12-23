@@ -80,8 +80,9 @@ void usage(std::ostream& output) {
          << "                             [--control-socket PATH] [--dry-run]\n"
          << "  ckgit-admin remove-project NAME (--config FILE | --repo-root ROOT --state-root ROOT [--pages-root ROOT])\n"
          << "                             [--control-socket PATH] [--dry-run] [--yes]\n"
-         << "  ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT]\n"
-         << "                             [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]\n"
+         << "  ckgit-admin authorized-key --client-id ID --public-key FILE [--install [--authorized-keys FILE]]\n"
+         << "                             [--config FILE] [--shell PATH] [--repo-root ROOT] [--control-socket PATH]\n"
+         << "                             [--state-root ROOT] [--runner [--runner-config FILE]]\n"
          << "  ckgit-admin backup --output DIR [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
          << "  ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]\n"
          << "  ckgit-admin restore-backup BACKUP [ROOT OPTIONS] [--allow-legacy-fsck] [--dry-run] [--yes]\n"
@@ -138,8 +139,12 @@ void usage(std::ostream& output) {
          << "the server. CI workflows without on: and ck-git Pages follow the default branch. Run it as the\n"
          << "service account too: sudo -u ckgit ckgit-admin default-branch NAME BRANCH --config FILE\n"
          << "Reflogs, unreachable objects, server OS settings, credentials, and SSH keys need separate backups.\n\n"
-         << "authorized-key prints one restricted OpenSSH authorized_keys line for a device key.\n"
-         << "It never edits a file; append the line to the installed authorized_keys yourself.\n";
+         << "authorized-key --install pairs a device: it adds the key, restricted to Git and ckgit, to the file\n"
+         << "sshd reads for the ckgit account (" << ckgit::kInstalledAuthorizedKeys << "). Run it as root:\n"
+         << "sudo ckgit-admin authorized-key --client-id laptop --public-key laptop.pub --install\n"
+         << "It takes the paths from --config, or from " << ckgit::kInstalledServerConfig << " when that\n"
+         << "exists, and refuses a key or client ID that is already in use. Without --install the command only\n"
+         << "prints the line and changes nothing.\n";
 }
 
 int trashPurgeCommand(int argc, char* argv[]) {
@@ -1797,21 +1802,32 @@ int ciCommand(int argc, char* argv[]) {
 
 int authorizedKey(int argc, char* argv[]) {
   std::string client_id;
-  std::optional<std::filesystem::path> public_key;
-  ckgit::ForcedCommandLayout layout{std::filesystem::path(ckgit::kInstalledShellPath),
-                                    std::filesystem::path(ckgit::kInstalledRepositoryRoot),
-                                    std::filesystem::path(ckgit::kInstalledControlSocket),
-                                    std::filesystem::path(ckgit::kInstalledStateRoot)};
+  std::optional<std::filesystem::path> public_key, config, authorized_keys, runner_config;
+  std::optional<std::filesystem::path> shell, repo_root, control_socket, state_root;
+  bool install = false;
+  bool runner = false;
   for (int index = 2; index < argc; ++index) {
     const std::string argument = argv[index];
     if (argument == "--runner") {
       // A CI runner key: its forced command reaches only the runner gateway.
-      if (layout.runner_config.empty()) layout.runner_config = std::filesystem::path(ckgit::kInstalledServerConfig);
+      runner = true;
       continue;
     }
-    if (argument != "--client-id" && argument != "--public-key" && argument != "--shell" &&
-        argument != "--repo-root" && argument != "--control-socket" && argument != "--state-root" &&
-        argument != "--runner-config") {
+    if (argument == "--install") {
+      install = true;
+      continue;
+    }
+    std::optional<std::filesystem::path>* const path =
+        argument == "--public-key"        ? &public_key
+        : argument == "--config"          ? &config
+        : argument == "--authorized-keys" ? &authorized_keys
+        : argument == "--shell"           ? &shell
+        : argument == "--repo-root"       ? &repo_root
+        : argument == "--control-socket"  ? &control_socket
+        : argument == "--state-root"      ? &state_root
+        : argument == "--runner-config"   ? &runner_config
+                                          : nullptr;
+    if (path == nullptr && argument != "--client-id") {
       std::cerr << "ckgit-admin: unknown option: " << argument << "\n";
       return kUsage;
     }
@@ -1820,31 +1836,63 @@ int authorizedKey(int argc, char* argv[]) {
       return kUsage;
     }
     const std::string value = argv[++index];
-    if (argument == "--client-id") {
-      client_id = value;
-    } else if (argument == "--public-key") {
-      public_key.emplace(value);
-    } else if (argument == "--shell") {
-      layout.shell = value;
-    } else if (argument == "--repo-root") {
-      layout.repo_root = value;
-    } else if (argument == "--control-socket") {
-      layout.control_socket = value;
-    } else if (argument == "--runner-config") {
-      layout.runner_config = value;
-    } else {
-      layout.state_root = value;
-    }
+    if (path == nullptr) client_id = value;
+    else path->emplace(value);
   }
   if (client_id.empty() || !public_key.has_value()) {
     std::cerr << "ckgit-admin: authorized-key requires --client-id and --public-key\n";
     return kUsage;
   }
-  if (!layout.runner_config.empty() && client_id == ckgit::kCiPrimaryRunnerName) {
+  if (authorized_keys.has_value() && !install) {
+    std::cerr << "ckgit-admin: --authorized-keys belongs to --install\n";
+    return kUsage;
+  }
+  runner = runner || runner_config.has_value();
+  if (runner && client_id == ckgit::kCiPrimaryRunnerName) {
     std::cerr << "ckgit-admin: '" << client_id << "' is reserved for the server's own runner\n";
     return kUsage;
   }
-  std::cout << ckgit::renderAuthorizedKeyLine(client_id, readPublicKeyFile(*public_key), layout);
+  // A device is of no use when its forced command names other paths than the
+  // daemon's, so an installation follows the server's configuration without
+  // being told to.
+  std::error_code absent;
+  if (install && !config.has_value() && std::filesystem::exists(ckgit::kInstalledServerConfig, absent)) {
+    config.emplace(ckgit::kInstalledServerConfig);
+  }
+  ckgit::ForcedCommandLayout layout{ckgit::kInstalledShellPath, ckgit::kInstalledRepositoryRoot,
+                                    ckgit::kInstalledControlSocket, ckgit::kInstalledStateRoot};
+  if (config.has_value()) {
+    const auto server = ckgit::loadServerConfig(*config);
+    layout.repo_root = server.repo_root;
+    if (!server.control_socket.empty()) layout.control_socket = server.control_socket;
+    if (server.state_root.has_value()) layout.state_root = *server.state_root;
+    else if (!state_root.has_value()) {
+      std::cerr << "ckgit-admin: " << config->string() << " sets no state_root; add it there or pass --state-root\n";
+      return 1;
+    }
+  }
+  if (shell.has_value()) layout.shell = *shell;
+  if (repo_root.has_value()) layout.repo_root = *repo_root;
+  if (control_socket.has_value()) layout.control_socket = *control_socket;
+  if (state_root.has_value()) layout.state_root = *state_root;
+  if (runner) {
+    layout.runner_config = runner_config.has_value() ? *runner_config
+                           : config.has_value()      ? *config
+                                                     : std::filesystem::path(ckgit::kInstalledServerConfig);
+  }
+  const std::string line = ckgit::renderAuthorizedKeyLine(client_id, readPublicKeyFile(*public_key), layout);
+  if (!install) {
+    std::cout << line;
+    return 0;
+  }
+  const std::filesystem::path file =
+      authorized_keys.value_or(std::filesystem::path(ckgit::kInstalledAuthorizedKeys));
+  const auto installed = ckgit::installAuthorizedKeyLine(file, line);
+  std::cout << (runner ? "Runner '" : "Device '") << client_id << "' "
+            << (installed.added ? "is now registered" : "was already registered") << " on line "
+            << installed.line_number << " of " << file.string() << "\n"
+            << "  key:          " << installed.fingerprint << "\n"
+            << "  repositories: " << layout.repo_root.string() << "\n";
   return 0;
 }
 

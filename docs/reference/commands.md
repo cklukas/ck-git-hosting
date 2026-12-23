@@ -75,7 +75,7 @@ ckgit-admin mirror host-key PROJECT --config SERVER-CONFIG [--host-fingerprint S
 ckgit-admin mirror remove PROJECT --config SERVER-CONFIG [--yes]
 ckgit-admin mirror list --config SERVER-CONFIG [--json]
 ckgit-admin mirror status [PROJECT] --config SERVER-CONFIG [--json]
-ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
+ckgit-admin authorized-key --client-id ID --public-key FILE [--install [--authorized-keys FILE]] [--config FILE] [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
 ckgit-admin ci runs NAME --config SERVER-CONFIG [--json]
 ckgit-admin ci log NAME RUN [STEP] [--job JOB] [--follow] --config SERVER-CONFIG
@@ -94,7 +94,7 @@ ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root
 ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini [--once]
 ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1|2|3 ...'
 ck-git-runner serve --remote --config /etc/ck-git-hosting/runner.ini [--once]
-ck-git-runner check --config /etc/ck-git-hosting/runner.ini
+ck-ci-runnerd check --config RUNNER.INI  # macOS and Windows runners
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
 ck-pagesd serve --config /etc/ck-git-hosting/server.ini
 ck-pagesd check --config /etc/ck-git-hosting/server.ini
