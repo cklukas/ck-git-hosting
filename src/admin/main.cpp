@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -26,6 +27,8 @@
 #endif
 
 #include "ckgit/authorized_keys.hpp"
+#include "ckgit/ci_control.hpp"
+#include "ckgit/ci_rerun.hpp"
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_dependency_store.hpp"
@@ -87,10 +90,10 @@ void usage(std::ostream& output) {
          << "  ckgit-admin keys (list|audit) --authorized-keys FILE [--config FILE] [--json]\n"
          << "  ckgit-admin ci (enable|disable|status) NAME (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci runs NAME (--config FILE | --state-root ROOT) [--json]\n"
-         << "  ckgit-admin ci log NAME RUN [STEP] [--follow] (--config FILE | --state-root ROOT)\n"
+         << "  ckgit-admin ci log NAME RUN [STEP] [--job JOB] [--follow] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci cancel NAME RUN (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci trigger NAME [--ref REF] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
-         << "  ckgit-admin ci rerun NAME RUN [--job JOB] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
+         << "  ckgit-admin ci rerun NAME RUN [--job JOB | --failed] (--config FILE | --repo-root ROOT --state-root ROOT)\n"
          << "  ckgit-admin ci prune [PROJECT | --all] [--keep-runs N] [--keep-days D] [--artifacts-only] [--dry-run] [--yes] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin ci dependencies (request|check|register|list|approve|reject|revoke) PROJECT [ARGS] (--config FILE | --state-root ROOT)\n"
          << "  ckgit-admin runner add NAME --public-key FILE (--config FILE | --state-root ROOT) [--shell PATH]\n"
@@ -949,15 +952,11 @@ std::string ciRefLabel(const std::string& ref) {
   return ref;
 }
 
-// Elapsed time for a running run, total for a finished one, rendered as M:SS.
+// Elapsed time for a running run, total for a finished one, rendered as M:SS,
+// without the time it waited.
 std::string ciTiming(const ckgit::CiRunRecord& run) {
-  std::uint64_t seconds = 0;
-  if (run.status == ckgit::CiRunStatus::Running) {
-    const std::uint64_t now = ciNowEpoch();
-    seconds = run.started_epoch_seconds && now >= run.started_epoch_seconds ? now - run.started_epoch_seconds : 0;
-  } else if (run.finished_epoch_seconds >= run.started_epoch_seconds && run.started_epoch_seconds != 0) {
-    seconds = run.finished_epoch_seconds - run.started_epoch_seconds;
-  }
+  if (run.status == ckgit::CiRunStatus::Pending) return "-";
+  const std::uint64_t seconds = ckgit::ciRunDisplayAt(run, ciNowEpoch()).seconds;
   return seconds != 0 ? ckgit::formatDuration(seconds) : "-";
 }
 
@@ -998,10 +997,17 @@ int ciRunsList(const std::filesystem::path& state_root, const std::string& name,
 
 int ciCancelRun(const std::filesystem::path& state_root, const std::string& name, const std::string& run,
                 const std::optional<std::filesystem::path>& control_socket) {
-  if (!ckgit::requestCiCancel(state_root, name, run)) {
+  const auto before = ckgit::loadCiRun(state_root, name, run);
+  if (!before.has_value()) {
     std::cerr << "ckgit-admin: no such CI run " << run << " for project " << name << "\n";
     return 1;
   }
+  if (!ckgit::ciRunStatusIsActive(before->status) && !ckgit::isCiRunUnpublished(state_root, run)) {
+    std::cout << "Run " << run << " of project " << name << " is already over ("
+              << ckgit::ciRunStatusName(before->status) << "); nothing to cancel.\n";
+    return 0;
+  }
+  ckgit::cancelCiRun(state_root, name, run);
   if (control_socket.has_value()) {
     try {
       ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {name}, nullptr, std::chrono::seconds(2));
@@ -1009,8 +1015,14 @@ int ciCancelRun(const std::filesystem::path& state_root, const std::string& name
       // The runner acts on the marker regardless; the nudge only speeds the dashboard.
     }
   }
-  std::cout << "Requested cancellation of run " << run << " for project " << name
-            << ". The runner stops it at its next check.\n";
+  // Whatever no runner held is over already; the rest ends with its runner.
+  const auto after = ckgit::loadCiRun(state_root, name, run);
+  if (after.has_value() && !ckgit::ciRunStatusIsActive(after->status)) {
+    std::cout << "Cancelled run " << run << " for project " << name << ".\n";
+  } else {
+    std::cout << "Requested cancellation of run " << run << " for project " << name
+              << ". The runner stops it at its next check.\n";
+  }
   return 0;
 }
 
@@ -1033,7 +1045,14 @@ int ciLog(const std::filesystem::path& state_root, const std::string& name, cons
         log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
       }
     } else {
+      // The step that failed, which steps for cleaning up may follow; without
+      // one the last.
       which = record->steps.empty() ? 0 : record->steps.size() - 1;
+      for (std::size_t index = record->steps.size(); index-- > 0;) {
+        if (record->steps[index].exit_code == 0 && !record->steps[index].timed_out) continue;
+        which = index;
+        break;
+      }
       log = ckgit::readCiRunLog(state_root, name, run, which, kCap);
     }
     if (!log.has_value()) { std::cerr << "ckgit-admin: no log for step " << which << " of run " << run << "\n"; return 1; }
@@ -1078,6 +1097,45 @@ int ciLog(const std::filesystem::path& state_root, const std::string& name, cons
   }
   std::cout << "\n";
   return 0;
+}
+
+// A workflow has no steps of its own: the log shown is that of the named job,
+// of the only one that is running, or of the only one that failed.
+int ciLogOfRun(const std::filesystem::path& state_root, const std::string& name, const std::string& run,
+               const std::optional<std::string>& wanted, std::optional<std::size_t> step, bool follow) {
+  const auto jobs = ckgit::loadCiJobsReport(state_root, name, run).jobs;
+  if (jobs.empty()) {
+    if (wanted.has_value()) {
+      std::cerr << "ckgit-admin: run " << run << " has no separate jobs\n";
+      return 1;
+    }
+    return ciLog(state_root, name, run, step, follow);
+  }
+  std::vector<ckgit::CiWorkflowJobSummary> relevant;
+  const auto select = [&](auto matches) {
+    if (relevant.empty()) std::copy_if(jobs.begin(), jobs.end(), std::back_inserter(relevant), matches);
+  };
+  if (wanted.has_value()) {
+    select([&](const auto& job) { return job.name == *wanted; });
+    if (relevant.empty()) {
+      std::cerr << "ckgit-admin: run " << run << " has no job named " << *wanted << "\n";
+      return 1;
+    }
+  }
+  if (jobs.size() == 1) relevant = jobs;
+  select([](const auto& job) { return job.status == ckgit::CiRunStatus::Running; });
+  select([](const auto& job) {
+    return job.status == ckgit::CiRunStatus::Failure || job.status == ckgit::CiRunStatus::Timeout ||
+           job.status == ckgit::CiRunStatus::Error;
+  });
+  if (relevant.size() == 1) {
+    std::cerr << "--- job " << relevant.front().name << " ---\n";
+    return ciLog(state_root, name, relevant.front().run_id, step, follow);
+  }
+  std::cerr << "ckgit-admin: run " << run << " has several jobs; choose one with --job NAME:\n";
+  for (const auto& job : relevant.empty() ? jobs : relevant)
+    std::cerr << "  " << job.name << "  " << ckgit::ciRunStatusName(job.status) << "\n";
+  return 1;
 }
 
 // Formats an age like "42s ago" / "7m ago" / "3h ago" / "2d ago".
@@ -1571,6 +1629,7 @@ int ciCommand(int argc, char* argv[]) {
   std::optional<std::filesystem::path> control_socket;
   std::optional<std::string> ref_opt;
   std::optional<std::string> job_opt;
+  bool failed_only = false;
   std::vector<std::string> positional;
   bool follow = false;
   bool json = false;
@@ -1584,7 +1643,7 @@ int ciCommand(int argc, char* argv[]) {
     } else if ((argument == "--config" || argument == "--state-root" || argument == "--repo-root" ||
                 argument == "--control-socket" ||
                 (argument == "--ref" && action == "trigger") ||
-                (argument == "--job" && action == "rerun")) &&
+                (argument == "--job" && (action == "rerun" || action == "log"))) &&
                index + 1 < argc) {
       const std::string value = argv[++index];
       if (argument == "--config") config = value;
@@ -1595,6 +1654,8 @@ int ciCommand(int argc, char* argv[]) {
       else control_socket = value;
     } else if (argument == "--follow" && action == "log") {
       follow = true;
+    } else if (argument == "--failed" && action == "rerun") {
+      failed_only = true;
     } else if (argument == "--json" && action == "runs") {
       json = true;
     } else if (!argument.empty() && argument.front() != '-') {
@@ -1648,9 +1709,38 @@ int ciCommand(int argc, char* argv[]) {
     }
     const auto validated_root = ckgit::validatedRepositoryRoot(*repo_root);
     const auto repository = ckgit::bareRepositoryPath(validated_root, name);
-    const std::string queued_id = (action == "trigger")
-        ? ckgit::triggerCiWorkflow(state_root, repository, name, ref_opt.value_or(std::string{}))
-        : ckgit::rerunCiWorkflow(state_root, repository, name, positional[1], job_opt.value_or(std::string{}));
+    std::string queued_id;
+    std::string note;
+    if (action == "trigger") {
+      queued_id = ckgit::triggerCiWorkflow(state_root, repository, name, ref_opt.value_or(std::string{}));
+    } else {
+      if (failed_only && job_opt.has_value()) {
+        std::cerr << "ckgit-admin: ci rerun takes --job or --failed, not both\n";
+        return kUsage;
+      }
+      ckgit::CiRerunRequest request;
+      request.project_name = name;
+      request.run_id = positional[1];
+      request.scope = failed_only ? ckgit::CiRerunScope::kFailedJobs
+                      : job_opt   ? ckgit::CiRerunScope::kJob
+                                  : ckgit::CiRerunScope::kRun;
+      request.job_name = job_opt.value_or(std::string{});
+      const auto rerun = ckgit::rerunCi(state_root, repository, request);
+      queued_id = rerun.run_id;
+      const auto listed = [](const std::vector<std::string>& names) {
+        std::string out;
+        for (const auto& item : names) out += (out.empty() ? "" : ", ") + item;
+        return out;
+      };
+      if (!rerun.plan.jobs.empty()) note += "Jobs to run: " + listed(rerun.plan.jobs) + "\n";
+      if (!rerun.plan.reused.empty()) {
+        std::vector<std::string> names;
+        for (const auto& reused : rerun.plan.reused) names.push_back(reused.job);
+        note += "Results taken over: " + listed(names) + "\n";
+      }
+      if (!rerun.plan.publishes)
+        note += "This is not the whole workflow: it keeps its artifacts and publishes no release and no Pages site.\n";
+    }
     if (control_socket.has_value()) {
       try {
         ckgit::forwardControlRpc(*control_socket, "admin", "refresh", {name}, nullptr, std::chrono::seconds(2));
@@ -1658,7 +1748,7 @@ int ciCommand(int argc, char* argv[]) {
       }
     }
     std::cout << (action == "trigger" ? "Triggered CI run " : "Queued CI rerun ") << queued_id
-              << " for project " << name << "\n";
+              << " for project " << name << "\n" << note;
     return 0;
   }
   if (action == "log") {
@@ -1670,7 +1760,7 @@ int ciCommand(int argc, char* argv[]) {
         return kUsage;
       }
     }
-    return ciLog(state_root, name, positional[1], step, follow);
+    return ciLogOfRun(state_root, name, positional[1], job_opt, step, follow);
   }
   if (!ckgit::isValidProjectName(name)) {
     std::cerr << "ckgit-admin: invalid project name: " << name << "\n";
