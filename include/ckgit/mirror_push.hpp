@@ -161,6 +161,19 @@ struct MirrorRunResult {
 MirrorRunResult runMirror(const MirrorPaths& paths, std::string_view project, bool connect,
                           const MirrorRunOptions& options);
 
+// What a run would do now, without doing it: for --dry-run, and to show both
+// sides before an order that overwrites or deletes. Talks to the destination.
+struct MirrorForecast {
+  std::vector<MirrorRefRecord> refs;
+  std::vector<MirrorPlannedPush> pushes;
+};
+MirrorForecast forecastMirrorRun(const MirrorPaths& paths, const MirrorConfig& config, const MirrorRequest& request,
+                                 const MirrorRunOptions& options);
+// Everything the selection of a mirror allows to publish now, for an order in
+// manual mode: refs with the objects they name at this moment.
+std::map<std::string, std::string> selectedMirrorRefs(const MirrorPaths& paths, const MirrorConfig& config,
+                                                      const std::filesystem::path& scratch_root = {});
+
 // --- Before a mirror exists
 
 struct MirrorHostKey {

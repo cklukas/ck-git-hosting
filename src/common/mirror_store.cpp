@@ -582,11 +582,12 @@ std::optional<MirrorRefState> parseMirrorRefState(std::string_view name) { retur
 
 bool mirrorRefStateIsStopped(MirrorRefState state) {
   switch (state) {
-    case MirrorRefState::kInSync:
-    case MirrorRefState::kWaiting:
-    case MirrorRefState::kHeldBack:
-    case MirrorRefState::kWaitingForBranch: return false;
-    default: return true;
+    case MirrorRefState::kDiverged:
+    case MirrorRefState::kRewrittenHere:
+    case MirrorRefState::kTagMovedHere:
+    case MirrorRefState::kTagDiffers:
+    case MirrorRefState::kRefused: return true;
+    default: return false;
   }
 }
 
@@ -1076,10 +1077,19 @@ MirrorRunLock MirrorRunLock::tryAcquire(const fs::path& state_root, std::string_
   if (!directory) return {};
   Descriptor file(::openat(directory.get(), std::string(kLockFile).c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC));
   if (!file) return {};
-  while (::flock(file.get(), LOCK_EX | LOCK_NB) != 0) {
-    if (errno != EINTR) return {};
+  // isHeld() of a reader takes the lock for a moment, so one failure says little.
+  for (unsigned attempt = 0; ::flock(file.get(), LOCK_EX | LOCK_NB) != 0; ++attempt) {
+    if ((errno != EINTR && errno != EWOULDBLOCK) || attempt == 20) return {};
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
   return MirrorRunLock(file.release());
+}
+
+bool MirrorRunLock::isHeld(const fs::path& state_root, std::string_view project) {
+  const Descriptor directory = openMirrorDirectory(state_root, project);
+  if (!directory) return false;
+  const Descriptor file(::openat(directory.get(), std::string(kLockFile).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  return file && ::flock(file.get(), LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
 }
 
 }  // namespace ckgit

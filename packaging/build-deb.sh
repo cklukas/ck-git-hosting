@@ -191,9 +191,11 @@ case "$1" in
     # Each daemon records its running version here at startup. Pre-create it so
     # ck-pagesd, whose sandbox grants write to only this one directory, can too.
     install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/runtime
-    # The outbox is all ck-outboxd may write; secrets holds the credentials it
-    # uses, below the state root because that is what CI builds cannot see.
+    # What ck-outboxd may write: its queues, the records of the mirrors and the
+    # event log. secrets holds the credentials it uses, below the state root
+    # because that is what CI builds cannot see.
     install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/secrets
+    install -d -m 0700 -o ckgit -g ckgit /var/lib/ck-git-hosting/state/projects /var/lib/ck-git-hosting/state/events
     chown root:ckgit /etc/ck-git-hosting/server.ini
     chmod 0640 /etc/ck-git-hosting/server.ini
     if [ ! -e /etc/ck-git-hosting/authorized_keys ]; then

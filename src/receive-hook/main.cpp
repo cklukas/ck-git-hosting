@@ -19,6 +19,7 @@
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/mirror_service.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
@@ -221,6 +222,7 @@ int run() {
     } catch (const std::exception& error) {
       std::cerr << "ckgit post-receive: CI enqueue failed: " << error.what() << "\n";
     }
+    if (state_root != nullptr) ckgit::noteMirrorWork(state_root, project_name);
     if (control_socket != nullptr) {
       try {
         // After enqueueCiJobs above, so a freshly queued job's Pending record

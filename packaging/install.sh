@@ -239,9 +239,12 @@ steps() {
   act "create $lib_dir (ckgit:ckgit 0750)" install_dir 0750 ckgit ckgit "$lib_dir"
   act "create $state_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root"
   act "create $state_root/runtime (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/runtime"
-  # The outbox is all ck-outboxd may write; secrets holds the credentials it
-  # uses, below the state root because that is what CI builds cannot see.
+  # What ck-outboxd may write: its queues, the records of the mirrors and the
+  # event log. secrets holds the credentials it uses, below the state root
+  # because that is what CI builds cannot see.
   act "create $state_root/outbox (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/outbox"
+  act "create $state_root/projects (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/projects"
+  act "create $state_root/events (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/events"
   act "create $state_root/secrets (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$state_root/secrets"
   act "create $ci_build_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$ci_build_root"
   act "create $ci_cache_root (ckgit:ckgit 0700)" install_dir 0700 ckgit ckgit "$ci_cache_root"

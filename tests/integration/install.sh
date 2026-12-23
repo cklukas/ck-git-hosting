@@ -96,8 +96,9 @@ grep -q '^ExecCondition=/usr/bin/ck-outboxd check --config /etc/ck-git-hosting/s
 grep -q '^ExecStart=/usr/bin/ck-outboxd serve --config /etc/ck-git-hosting/server.ini$' "$outbox_unit"
 grep -q '^User=ckgit$' "$outbox_unit"
 grep -q '^ReadWritePaths=/var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/runtime$' "$outbox_unit"
+grep -q '^ReadWritePaths=-/var/lib/ck-git-hosting/state/projects -/var/lib/ck-git-hosting/state/events$' "$outbox_unit"
 grep -q '^IPAddressDeny=any$' "$unit" || fail "the dashboard daemon may reach other machines"
-for private_directory in outbox secrets; do
+for private_directory in outbox secrets projects events; do
   [ "$(ls -ld "$staging/var/lib/ck-git-hosting/state/$private_directory" | cut -c1-10)" = drwx------ ] ||
     fail "state/$private_directory was not created private"
 done

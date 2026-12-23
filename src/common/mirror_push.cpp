@@ -35,6 +35,33 @@ std::string shortName(std::string_view ref) {
 // The view of this server alone cannot answer a question about the other side.
 class NeedConnection : public std::exception {};
 
+// How a branch here relates to the destination's value, from this server's
+// history, from what an earlier run found out, or else by asking there.
+MirrorRelation relationOf(MirrorGit& git, MirrorRemote* remote, const MirrorStatus& previous, const std::string& ref,
+                          const std::string& ours, const std::string& theirs) {
+  if (ours == theirs) return MirrorRelation::kSame;
+  if (git.hasCommit(theirs)) {
+    if (git.contains(ours, theirs)) return MirrorRelation::kHereNewer;
+    return git.contains(theirs, ours) ? MirrorRelation::kThereNewer : MirrorRelation::kDiverged;
+  }
+  if (const auto* known = previous.find(ref); known != nullptr && known->there == theirs) {
+    // Mirrored from here and no longer present here: the branch was
+    // rewritten and the old commits have been cleaned up.
+    if (known->pushed == theirs) return MirrorRelation::kDiverged;
+    if (known->here == ours && known->state == MirrorRefState::kDestinationAhead) return MirrorRelation::kThereNewer;
+    if (known->here == ours && known->state == MirrorRefState::kDiverged) return MirrorRelation::kDiverged;
+  }
+  if (remote == nullptr) throw NeedConnection();
+  return remote->relation(ref, ours, theirs);
+}
+
+MirrorHistory historyOf(MirrorGit& git, MirrorRemote* remote, const MirrorStatus& previous) {
+  return {[&git, remote, &previous](const std::string& ref, const std::string& ours, const std::string& theirs) {
+            return relationOf(git, remote, previous, ref, ours, theirs);
+          },
+          [&git](const std::vector<std::string>& commits) { return git.tagsIn(commits); }};
+}
+
 // Asked again and again while anything runs. Besides the caller's wish it
 // watches the mirror itself: a transfer ends within a second or two when the
 // mirror is removed or changed, when the project is removed or renamed, and
@@ -110,6 +137,7 @@ class Run {
 
   MirrorRunResult execute() {
     result_.before = status_ = loadMirrorStatus(paths_.state_root, config_.project);
+    writeMirrorProgress(paths_.state_root, config_.project, "");
     if (!config_.started) return finish(MirrorRunEnd::kDone, "the first push has not been ordered yet");
     try {
       work();
@@ -209,11 +237,7 @@ class Run {
     status_.problem_since_epoch_seconds = 0;
 
     const MirrorPlanInput input{config_, previous_, here, there, request_ ? &*request_ : nullptr, now()};
-    const MirrorHistory history{
-        [&](const std::string& ref, const std::string& ours, const std::string& theirs) {
-          return relation(git, &remote, ref, ours, theirs);
-        },
-        [&](const std::vector<std::string>& commits) { return git.tagsIn(commits); }};
+    const auto history = historyOf(git, &remote, previous_);
 
     auto branches = planMirrorBranches(input, history);
     // The tags are planned after the push; until then their old records stay.
@@ -251,11 +275,7 @@ class Run {
       if (!record.there.empty()) there.emplace(record.ref, record.there);
     }
     const MirrorPlanInput input{config_, previous_, here, there, nullptr, now()};
-    const MirrorHistory history{
-        [&](const std::string& ref, const std::string& ours, const std::string& theirs) {
-          return relation(git, nullptr, ref, ours, theirs);
-        },
-        [&](const std::vector<std::string>& commits) { return git.tagsIn(commits); }};
+    const auto history = historyOf(git, nullptr, previous_);
     try {
       auto branches = planMirrorBranches(input, history);
       if (!branches.pushes.empty()) return false;
@@ -271,24 +291,6 @@ class Run {
     result_.end = MirrorRunEnd::kDone;
     result_.reason = "nothing to push";
     return true;
-  }
-
-  MirrorRelation relation(MirrorGit& git, MirrorRemote* remote, const std::string& ref, const std::string& ours,
-                          const std::string& theirs) {
-    if (ours == theirs) return MirrorRelation::kSame;
-    if (git.hasCommit(theirs)) {
-      if (git.contains(ours, theirs)) return MirrorRelation::kHereNewer;
-      return git.contains(theirs, ours) ? MirrorRelation::kThereNewer : MirrorRelation::kDiverged;
-    }
-    if (const auto* known = previous_.find(ref); known != nullptr && known->there == theirs) {
-      // Mirrored from here and no longer present here: the branch was
-      // rewritten and the old commits have been cleaned up.
-      if (known->pushed == theirs) return MirrorRelation::kDiverged;
-      if (known->here == ours && known->state == MirrorRefState::kDestinationAhead) return MirrorRelation::kThereNewer;
-      if (known->here == ours && known->state == MirrorRefState::kDiverged) return MirrorRelation::kDiverged;
-    }
-    if (remote == nullptr) throw NeedConnection();
-    return remote->relation(ref, ours, theirs);
   }
 
   MirrorRefRecord& record(const std::string& ref) {
@@ -524,6 +526,54 @@ MirrorRunResult runMirror(const MirrorPaths& paths, std::string_view project, bo
     return result;
   }
   return Run(paths, *config, connect, options).execute();
+}
+
+MirrorForecast forecastMirrorRun(const MirrorPaths& paths, const MirrorConfig& config, const MirrorRequest& request,
+                                 const MirrorRunOptions& options) {
+  if (!mirrorBelongsToRepository(paths.repo_root, config))
+    throw std::runtime_error("the hosted repository is not the one this mirror was confirmed for");
+  if (!mirrorHasKey(paths.state_root, config.project)) throw std::runtime_error("the private key of this mirror is missing");
+  auto previous = loadMirrorStatus(paths.state_root, config.project);
+  for (auto& item : previous.refs) item.refused.clear();  // an order tries them again
+  MirrorGit git(bareRepositoryPath(paths.repo_root, config.project), options.should_continue, options.scratch_root);
+  MirrorRemote remote(git, paths, config, options);
+  const auto here = git.refs();
+  const auto there = remote.refs();
+  const MirrorPlanInput input{config, previous, here, there, &request, now()};
+  const auto history = historyOf(git, &remote, previous);
+  auto branches = planMirrorBranches(input, history);
+  // The tags as they will be decided once these branches have arrived.
+  auto arrived = branches.refs;
+  for (auto& record : arrived) {
+    for (const auto& push : branches.pushes) {
+      if (push.ref != record.ref || push.object.empty()) continue;
+      record.there = record.pushed = push.object;
+      record.state = push.object == record.here ? MirrorRefState::kInSync : MirrorRefState::kWaiting;
+    }
+  }
+  auto tags = planMirrorTags(input, history, arrived);
+  MirrorForecast forecast{std::move(branches.refs), std::move(branches.pushes)};
+  forecast.refs.insert(forecast.refs.end(), tags.refs.begin(), tags.refs.end());
+  forecast.pushes.insert(forecast.pushes.end(), tags.pushes.begin(), tags.pushes.end());
+  return forecast;
+}
+
+std::map<std::string, std::string> selectedMirrorRefs(const MirrorPaths& paths, const MirrorConfig& config, const fs::path& scratch_root) {
+  MirrorGit git(bareRepositoryPath(paths.repo_root, config.project), {}, scratch_root);
+  const auto here = git.refs();
+  std::map<std::string, std::string> selected;
+  std::vector<std::string> tips;
+  for (const auto& [ref, object] : here.branches) {
+    if (!mirrorSelectsBranch(config, shortName(ref))) continue;
+    selected.emplace(ref, object);
+    tips.push_back(object);
+  }
+  if (config.tags) {
+    for (const auto& ref : git.tagsIn(tips)) {
+      if (const auto tag = here.tags.find(ref); tag != here.tags.end() && !tag->second.commit.empty()) selected.emplace(ref, tag->second.object);
+    }
+  }
+  return selected;
 }
 
 std::map<std::string, std::string> listMirrorDestination(const MirrorPaths& paths, const MirrorConfig& config,

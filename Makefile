@@ -126,12 +126,15 @@ COMMON_SOURCES := \
 	src/common/web/repository.cpp \
 	src/common/web/dashboard.cpp \
 	src/common/web/history.cpp \
+	src/common/web/mirror.cpp \
 	src/common/web/ci.cpp \
 	src/common/pages_store.cpp \
 	src/common/metadata_store.cpp \
 	src/common/mirror_git.cpp \
 	src/common/mirror_plan.cpp \
 	src/common/mirror_push.cpp \
+	src/common/mirror_report.cpp \
+	src/common/mirror_service.cpp \
 	src/common/mirror_store.cpp \
 	src/common/recovery.cpp \
 	src/common/process.cpp \

@@ -127,7 +127,9 @@ enum class MirrorRefState {
 };
 std::string_view mirrorRefStateName(MirrorRefState state);
 std::optional<MirrorRefState> parseMirrorRefState(std::string_view name);
-// True for the states that stay until somebody decides something.
+// True when something from here does not get there until somebody decides. A
+// destination with newer commits, and a ref removed on one side, are told but
+// are no trouble: nothing is left to push.
 bool mirrorRefStateIsStopped(MirrorRefState state);
 
 // Why the destination refused one ref.
@@ -246,6 +248,8 @@ class MirrorRunLock {
   MirrorRunLock& operator=(MirrorRunLock&& other) noexcept;
   // An empty lock when another process holds it or the mirror is gone.
   static MirrorRunLock tryAcquire(const std::filesystem::path& state_root, std::string_view project);
+  // True while some process holds it.
+  static bool isHeld(const std::filesystem::path& state_root, std::string_view project);
   explicit operator bool() const { return descriptor_ >= 0; }
 
  private:

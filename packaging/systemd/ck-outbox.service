@@ -5,9 +5,11 @@
 # outgoing connections. The dashboard daemon keeps IPAddressDeny=any; work that
 # has to reach another machine is queued below the state root and done here.
 #
-# It listens on nothing and changes nothing but its queues: the repositories,
-# the CI state and the configuration are read-only for it. It must read them,
-# because it watches the server for problems and names them in a message.
+# It listens on nothing and changes nothing but its queues, the records of the
+# mirrors (below state/projects) and the event log: the repositories, the CI
+# state and the configuration are read-only for it. It must read them, because
+# it pushes mirrored projects, watches the server for problems and names them
+# in a message.
 #
 # The installer and the package enable it, like ck-pages.service, and
 # ExecCondition keeps it inactive until something is configured that sends
@@ -63,8 +65,10 @@ SystemCallArchitectures=native
 # service does not have.
 SystemCallFilter=@system-service adjtimex clock_adjtime clock_adjtime64
 SystemCallErrorNumber=EPERM
-# The installer and the package create both directories before the first start.
+# The installer and the package create these directories before the first start.
 ReadWritePaths=/var/lib/ck-git-hosting/state/outbox /var/lib/ck-git-hosting/state/runtime
+# A restored state directory may lack these two until the first project event.
+ReadWritePaths=-/var/lib/ck-git-hosting/state/projects -/var/lib/ck-git-hosting/state/events
 
 [Install]
 WantedBy=multi-user.target
