@@ -162,6 +162,12 @@ Remote look(Destination& destination) {
 // take minutes for a few ten thousand of them.
 void forNames(std::string& script, const std::string& before, const std::vector<std::string>& names, const std::string& after) {
   for (std::size_t start = 0; start < names.size(); start += kNamesPerCommand) {
+std::vector<BackupSet> setsOf(const Remote& remote) {
+  std::vector<BackupSet> sets;
+  for (const auto& [name, digest] : remote.sets) sets.push_back({name, *parseBackupSetName(name)});
+  return sets;
+}
+
     script += before;
     for (std::size_t index = start; index < std::min(start + kNamesPerCommand, names.size()); ++index) script += " " + names[index];
     script += after + "\n";
@@ -318,6 +324,18 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
   result.bytes = transfer.bytes();
   if (!transfer.present()) result.new_bytes = transfer.place({});
   if (copy.verify) {
+  // The same dates that are settled here can be on the backups there.
+  const auto dates = settleBackupDates(setsOf(remote), copy.now, copy.clock_is_right);
+  result.clock_doubt = dates.doubt;
+  std::string renames;
+  for (const auto& [from, to] : dates.renames) {
+    renames += "mv " + shellQuoted(from) + " " + shellQuoted(to) + "\n";
+    auto entry = remote.sets.extract(from);
+    entry.key() = to;
+    remote.sets.insert(std::move(entry));
+    if (copy.log) copy.log("the clock was wrong when the copy " + from + " was made; it is now " + to);
+  }
+  if (!renames.empty()) destination.run(renames, "copies with wrong dates could not be renamed");
     if (copy.log) copy.log("reading back the copy of " + copy.set);
     if (const auto damaged = transfer.damage(); !damaged.empty()) {
       result.repaired = damaged.size();
@@ -328,10 +346,12 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
     }
   }
 
-  std::vector<BackupSet> sets;
-  for (const auto& [name, digest] : remote.sets) sets.push_back({name, *parseBackupSetName(name)});
   std::string cleanup = "rm -rf .ckgit-copy-*\n";
-  for (const auto& name : expiredBackupSets(sets, copy.keep_daily, copy.keep_weekly)) {
+  std::vector<std::string> expired;
+  if (!copy.keep_all && result.clock_doubt.empty()) expired = expiredBackupSets(setsOf(remote), copy.keep_daily, copy.keep_weekly);
+  // Whatever its date: the backup that was just brought there stays.
+  std::erase(expired, copy.set);
+  for (const auto& name : expired) {
     // First out of the way, so that half a backup never carries its name.
     cleanup += "mv " + shellQuoted(name) + " .ckgit-copy-old\nrm -rf .ckgit-copy-old\n";
   }

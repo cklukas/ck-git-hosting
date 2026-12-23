@@ -23,6 +23,8 @@ struct IntegrityCheck {
   std::chrono::seconds budget{0};       // begin no further one after this time; 0: all
   std::function<void(const std::string&)> log;
   std::function<std::uint64_t()> clock;  // seconds since 1970; empty: the real one
+  // Whether the clock is known to be right; empty: systemClockSynchronised().
+  std::function<std::optional<bool>()> clock_synchronised;
 };
 
 struct IntegritySummary {

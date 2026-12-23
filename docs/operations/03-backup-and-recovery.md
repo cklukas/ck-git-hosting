@@ -92,6 +92,17 @@ A run
 Only one run is active at a time. An interrupted one leaves nothing that looks
 like a backup, and the next run cleans up after it.
 
+**The clock.** Backups are named after the time and removed for their age, and a
+small computer without a battery can start with an old time. While a backup is
+dated later than the clock, a run removes none, here or in the second copy; new
+ones are made as usual. `ckgit-admin backup status` and the doctor tell you about
+it. If the backups were made while the clock was ahead, they get the right dates
+as soon as the system reports a synchronised clock. Where it cannot report that,
+check the clock and run `ckgit-admin backup --config FILE --trust-clock` once. If
+those backups are of more days than have passed since the one before them, they
+stay as they are; give them other names by hand, or delete the ones you do not
+need.
+
 `ckgit-admin backup --verify --config FILE` reads the newest backup and its
 second copy back at once.
 

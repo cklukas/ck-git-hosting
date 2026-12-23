@@ -8,6 +8,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ckgit {
 
@@ -44,6 +45,8 @@ struct BackupStatus {
   std::uint64_t running_since{};        // 0 when no run is active
   long running_pid{};
   std::string note;                     // something worth knowing about the last success
+  std::string clock_doubt;              // why no backup is removed for its age at the moment, or empty
+  std::vector<std::string> missing;     // projects that are gone although nobody removed them
 };
 
 BackupStatus loadBackupStatus(const std::filesystem::path& state_root);

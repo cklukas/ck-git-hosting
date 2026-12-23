@@ -11,6 +11,7 @@
 #include "ckgit/backup_status.hpp"
 #include "ckgit/recovery.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/system_clock.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
@@ -45,7 +46,11 @@ IntegritySummary checkRepositories(const IntegrityCheck& check) {
     }
     names = {*check.project};
   }
+  // A clock that is ahead would forget what was deleted yesterday.
+  const bool clock_is_right = (check.clock_synchronised ? check.clock_synchronised() : systemClockSynchronised()).value_or(true);
+  if (!clock_is_right) log("the clock is not synchronised, so no deleted branch or tag is forgotten for its age");
   for (const auto& name : names) {
+    if (!clock_is_right) break;
     try {
       if (const auto expired = expireDeletedRefs(root, name, now()); expired != 0) {
         log(name + ": forgot " + std::to_string(expired) + " branch(es) or tag(s) deleted more than 90 days ago");
@@ -57,7 +62,11 @@ IntegritySummary checkRepositories(const IntegrityCheck& check) {
   {
     auto results = loadIntegrityResults(check.state_root);
     std::stable_sort(names.begin(), names.end(), [&](const std::string& left, const std::string& right) {
-      const auto time = [&](const std::string& name) { const auto found = results.find(name); return found == results.end() ? 0 : found->second.checked_at; };
+      const auto time = [&](const std::string& name) {
+        const auto found = results.find(name);
+        // A check in the future was made with a wrong clock, whenever that was.
+        return found == results.end() || found->second.checked_at > now() + kClockTolerance ? 0 : found->second.checked_at;
+      };
       return time(left) < time(right);
     });
   }

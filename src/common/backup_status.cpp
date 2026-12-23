@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
 
@@ -122,6 +123,11 @@ BackupStatus loadBackupStatus(const std::filesystem::path& state_root) {
   status.running_since = number(record, "running_since");
   status.running_pid = static_cast<long>(number(record, "running_pid"));
   status.note = text(record, "note");
+  status.clock_doubt = text(record, "clock_doubt");
+  std::istringstream missing(text(record, "missing"));
+  for (std::string name; missing >> name;) {
+    if (isValidProjectName(name)) status.missing.push_back(name);
+  }
   return status;
 }
 
@@ -134,6 +140,13 @@ void saveBackupStatus(const std::filesystem::path& state_root, const BackupStatu
   record["running_since"] = std::to_string(status.running_since);
   record["running_pid"] = std::to_string(status.running_pid);
   record["note"] = status.note;
+  record["clock_doubt"] = status.clock_doubt;
+  // Whole names only: a line has a limit, and the failure tells the number.
+  std::string missing;
+  for (const auto& name : status.missing) {
+    if (missing.size() + 1 + name.size() <= kMaximumTextBytes) missing += (missing.empty() ? "" : " ") + name;
+  }
+  record["missing"] = missing;
   saveRuntimeRecord(state_root, kBackupRecord, record);
 }
 

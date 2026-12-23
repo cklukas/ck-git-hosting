@@ -21,6 +21,7 @@
 #include "ckgit/backup_status.hpp"
 #include "ckgit/durable_file.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/system_clock.hpp"
 #include "ckgit/web_renderer.hpp"
 
 namespace ckgit {
@@ -28,6 +29,10 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::uint64_t kDay = 24 * 60 * 60;
+// Two backups that follow each other are not further apart than this; a clock
+// that says so was set in between.
+constexpr std::uint64_t kLongestGap = 31 * kDay;
+constexpr std::string_view kClockRemedy = "If the clock is right, run the backup once with --trust-clock";
 constexpr std::string_view kRootMarker = ".ckgit-backup-root";
 // Left free on the backup disk, which may be the one the server works on.
 constexpr std::uint64_t kReserveBytes = std::uint64_t{1} << 30;
@@ -143,6 +148,14 @@ class ScheduledRun {
     log(what + reason);
   }
 
+  void succeeded(BackupOutcome& outcome, std::uint64_t started) {
+    outcome.success_at = now();
+    outcome.success_seconds = outcome.success_at > started ? outcome.success_at - started : 0;
+    // A failure is never the later one of the two, whatever the clock said
+    // when it was recorded.
+    outcome.failure_at = std::min(outcome.failure_at, outcome.success_at);
+  }
+
   bool finish() {
     status_.running_since = 0;
     status_.running_pid = 0;
@@ -184,33 +197,38 @@ class ScheduledRun {
     if (const auto removed = removeAbandonedRecoveryStages(root_); removed != 0) {
       log("removed what " + std::to_string(removed) + " interrupted backup(s) left behind");
     }
-    settleFutureSets();
+    settleDates();
     // Before the backup too: a full disk must not keep rotation from ever
     // making room.
     rotate();
   }
 
-  // A computer without a battery-backed clock may have made backups "in the
-  // future". Left there, they would count as the newest for ever.
-  void settleFutureSets() {
-    const auto sets = listBackupSets(root_);
-    const auto current = now();
-    const auto first = std::find_if(sets.begin(), sets.end(), [&](const BackupSet& set) { return set.made_at > current + kDay; });
-    auto time = current - static_cast<std::uint64_t>(std::distance(first, sets.end()));
-    if (first != sets.begin() && first != sets.end()) time = std::max(time, std::prev(first)->made_at);
-    for (auto set = first; set != sets.end(); ++set) {
-      fs::path target;
-      do target = root_ / backupSetName(++time); while (fs::exists(fs::symlink_status(target)));
-      fs::rename(root_ / set->name, target);
-      log("the clock was wrong when " + set->name + " was made; it is now " + target.filename().string());
-      for (auto* name : {&status_.backup.success_set, &status_.copy.success_set, &status_.verified_set}) {
-        if (*name == set->name) *name = target.filename().string();
-      }
-    }
-    if (first != sets.end()) syncDirectory(root_);
+  bool clockIsRight() const {
+    return schedule_.trust_clock ||
+           (schedule_.clock_synchronised ? schedule_.clock_synchronised() : systemClockSynchronised()).value_or(false);
   }
 
+  // Backups made "in the future" would count as the newest for ever. They get
+  // the dates they should have, or nothing is removed as long as it is open
+  // which of the two times is wrong.
+  void settleDates() {
+    const auto dates = settleBackupDates(listBackupSets(root_), now(), clockIsRight());
+    for (const auto& [from, to] : dates.renames) {
+      fs::rename(root_ / from, root_ / to);
+      log("the clock was wrong when " + from + " was made; it is now " + to);
+      for (auto* name : {&status_.backup.success_set, &status_.copy.success_set, &status_.verified_set}) {
+        if (*name == from) *name = to;
+      }
+    }
+    if (!dates.renames.empty()) syncDirectory(root_);
+    status_.clock_doubt = dates.doubt;
+    if (!dates.doubt.empty()) log("no backup is removed for its age: " + dates.doubt + ". " + std::string(kClockRemedy));
+  }
+
+  // Removes what has expired, unless the clock contradicts the dates of the
+  // backups: by a clock that is behind, all of them can seem to be of one day.
   void rotate() {
+    if (!status_.clock_doubt.empty()) return;
     try {
       for (const auto& name : expiredBackupSets(listBackupSets(root_), schedule_.settings.keep_daily, schedule_.settings.keep_weekly)) {
         log("removing the expired backup " + name);
@@ -275,7 +293,8 @@ class ScheduledRun {
     log("making " + name + (previous.empty() ? std::string(", a first one") : " on the base of " + previous.filename().string()));
     auto summary = backupHostedRepositories(schedule_.paths, root_ / name, options);
 
-    if (status_.verified_at + std::uint64_t{schedule_.settings.verify_days} * kDay <= started) {
+    if (status_.verified_at + std::uint64_t{schedule_.settings.verify_days} * kDay <= started ||
+        status_.verified_at > started + kClockTolerance) {
       log("reading back " + name);
       copy_check_ = true;
       try {
@@ -289,7 +308,7 @@ class ScheduledRun {
              damaged.front() + "; check the health of that disk");
         options.previous = root_ / name;
         options.distrusted.insert(damaged.begin(), damaged.end());
-        const auto repaired = freeName(now());
+        const auto repaired = backupSetName(std::max(now(), *parseBackupSetName(name) + 1));
         summary = backupHostedRepositories(schedule_.paths, root_ / repaired, options);
         static_cast<void>(verifyBackup(root_ / repaired, BackupCheck::kFull, true));
         removeBackupDirectory(root_ / name);
@@ -300,8 +319,7 @@ class ScheduledRun {
     }
 
     auto& outcome = status_.backup;
-    outcome.success_at = std::max(now(), outcome.failure_at);
-    outcome.success_seconds = outcome.success_at > started ? outcome.success_at - started : 0;
+    succeeded(outcome, started);
     outcome.success_bytes = summary.bytes;
     outcome.success_new_bytes = summary.new_bytes;
     outcome.success_set = name;
@@ -320,8 +338,17 @@ class ScheduledRun {
 
   std::string freeName(std::uint64_t time) const {
     // Later than every existing one, whatever the clock says.
-    if (const auto sets = listBackupSets(root_); !sets.empty()) time = std::max(time, sets.back().made_at + 1);
-    return backupSetName(time);
+    const auto sets = listBackupSets(root_);
+    if (sets.empty() || sets.back().made_at < time) return backupSetName(time);
+    // A clock that is behind still tells how much time passed since it saw the
+    // last backup being made, unless it was set back in between. Keeping that
+    // distance keeps backups of different days apart.
+    std::uint64_t passed = kDay;
+    if (status_.backup.success_set == sets.back().name && status_.backup.success_at <= time + kClockTolerance &&
+        time < status_.backup.success_at + kLongestGap) {
+      passed = time > status_.backup.success_at ? time - status_.backup.success_at : 1;
+    }
+    return backupSetName(sets.back().made_at + passed);
   }
 
   void copy(const std::string& set) {
@@ -346,10 +373,12 @@ class ScheduledRun {
       const auto result = copyBackup(request);
       auto& outcome = status_.copy;
       outcome.root_id = result.root_id;
-      outcome.success_at = std::max(now(), outcome.failure_at);
-      outcome.success_seconds = outcome.success_at > started ? outcome.success_at - started : 0;
+      succeeded(outcome, started);
       outcome.success_bytes = result.bytes;
       outcome.success_new_bytes = result.new_bytes;
+      request.now = started;
+      request.clock_is_right = clockIsRight();
+      request.keep_all = !status_.clock_doubt.empty();
       outcome.success_set = set;
       if (result.repaired != 0) {
         note(std::to_string(result.repaired) + " file(s) had gone bad in the second copy and were sent again; check the health of that disk");
@@ -360,6 +389,10 @@ class ScheduledRun {
     }
   }
 
+      if (!result.clock_doubt.empty() && status_.clock_doubt.empty()) {
+        status_.clock_doubt = "in the second copy, " + result.clock_doubt;
+        log("no copy is removed for its age: " + result.clock_doubt + ". " + std::string(kClockRemedy));
+      }
   const BackupSchedule& schedule_;
   fs::path state_root_;
   RunLock lock_;
@@ -425,6 +458,47 @@ std::vector<std::string> expiredBackupSets(const std::vector<BackupSet>& sets, u
     // The first one met of a day or a week is its newest.
     const bool of_day = !days.contains(day) && days.size() < daily;
     const bool of_week = !weeks.contains(week) && weeks.size() < weekly;
+BackupDates settleBackupDates(const std::vector<BackupSet>& sets, std::uint64_t now, bool clock_is_right) {
+  BackupDates result;
+  const auto first = std::find_if(sets.begin(), sets.end(), [&](const BackupSet& set) { return set.made_at > now + kClockTolerance; });
+  if (first == sets.end()) return result;
+  const std::string contradiction = "the clock says " + backupSetName(now) + ", but the newest backup is " + sets.back().name;
+  if (!clock_is_right) {
+    result.doubt = contradiction;
+    return result;
+  }
+  // By whole days, which keeps the time of day: the last of them was made
+  // yesterday, or today when that leaves too few days for the others.
+  for (const std::uint64_t ago : {1, 0}) {
+    const auto shift = (sets.back().made_at / kDay - now / kDay + ago) * kDay;
+    std::vector<std::pair<std::string, std::string>> renames;
+    std::set<std::uint64_t> days_before, days_after;
+    std::uint64_t previous = 0;
+    if (first != sets.begin()) {
+      previous = std::prev(first)->made_at;
+      days_before.insert(previous / kDay);
+      days_after.insert(previous / kDay);
+    }
+    for (auto set = first; set != sets.end(); ++set) {
+      // After the one before it, and not later than now.
+      const auto following = static_cast<std::uint64_t>(sets.end() - set);
+      auto time = set->made_at > shift ? set->made_at - shift : 0;
+      time = std::max(std::min(time, now > following ? now - following : 0), previous + 1);
+      days_before.insert(set->made_at / kDay);
+      days_after.insert(time / kDay);
+      renames.emplace_back(set->name, backupSetName(time));
+      previous = time;
+    }
+    // Rotation keeps one backup of a day, so two days must not become one.
+    if (previous < now && days_after.size() == days_before.size()) {
+      result.renames = std::move(renames);
+      return result;
+    }
+  }
+  result.doubt = contradiction + ", and the backups with such dates are of more days than there were since the one before them";
+  return result;
+}
+
     if (of_day) days.insert(day);
     if (of_week) weeks.insert(week);
     if (!newest && !of_day && !of_week) expired.push_back(set->name);

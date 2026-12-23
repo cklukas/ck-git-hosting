@@ -22,9 +22,6 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#ifdef __linux__
-#include <sys/timex.h>
-#endif
 #include <unistd.h>
 
 #include "ckgit/backup_status.hpp"
@@ -44,6 +41,7 @@
 #include "ckgit/repository_store.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/system_clock.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_renderer.hpp"
@@ -155,20 +153,6 @@ std::set<std::string> branchesOf(const fs::path& repository) {
     if (entry.is_regular_file() && !name.ends_with(".lock")) branches.insert(name);
   }
   return branches;
-}
-
-// What the kernel says about the clock; nothing where it cannot be asked.
-std::optional<bool> systemClockSynchronised() {
-#ifdef __linux__
-  struct timex state {};
-  if (adjtimex(&state) < 0) return std::nullopt;  // for instance forbidden to a sandboxed service
-  // The same test as systemd's: without a time source the error estimate grows
-  // to this limit and stays there.
-  constexpr long kUnsynchronised = 16000000;
-  return state.maxerror < kUnsynchronised;
-#else
-  return std::nullopt;
-#endif
 }
 
 class Doctor {
@@ -723,6 +707,16 @@ class Doctor {
                                   : "The last complete check of a backup is from " + age(now_, status.verified_at) + ".",
           "Run `ckgit-admin backup --verify" + configArgument() + "` as the service user.");
     } else {
+    const std::string trust = "If the clock is right now, run `ckgit-admin backup --trust-clock" + configArgument() +
+                              "` once as the service user. Otherwise set the clock, for instance with `sudo timedatectl set-ntp true`.";
+    if (!status.clock_doubt.empty()) {
+      add("backup.clock", DoctorSeverity::Warn,
+          "No backup is removed for its age at the moment: " + status.clock_doubt + ". Backups go on, and need more and more space.", trust);
+    } else if (backup.success_at > now_ + kClockTolerance) {
+      add("backup.clock", DoctorSeverity::Warn,
+          "The last backup, " + backup.success_set + ", was made later than the clock says it is now, so its age is not known.", trust);
+    }
+
       add("backup.verified", DoctorSeverity::Ok,
           "A backup was read back completely " + age(now_, status.verified_at) + " (" + status.verified_set + ").");
     }

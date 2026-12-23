@@ -39,7 +39,7 @@ struct Finding {
   std::string_view kind;
   std::string_view title;
 };
-constexpr std::array<Finding, 30> kFindings = {{
+constexpr std::array<Finding, 31> kFindings = {{
     {"config", "config", "The server configuration cannot be used"},
     {"repo_root", "repositories", "The directory with the repositories cannot be used"},
     {"repos", "repositories", "The repositories cannot be inspected"},
@@ -64,6 +64,7 @@ constexpr std::array<Finding, 30> kFindings = {{
     {"backup", "backup", "The backup failed, is too old, or was never made"},
     {"backup.verified", "backup-check", "No backup was read back completely for a long time"},
     {"backup.copy", "backup-copy", "The second copy of the backup failed or is too old"},
+    {"backup.clock", "backup-clock", "The dates of the backups and the clock contradict each other"},
     {"backup.disk", "backup-disk", "The backup would not survive a failure of the disk"},
     {"power", "power", "The power supply or the cooling of the server is not sufficient"},
     {"clock", "clock", "The clock of the server is not synchronised"},
