@@ -53,6 +53,7 @@ images, the logo, favicon, stylesheet and icons alike:
 | hidden: its name or a directory's begins with `.`, such as `.env` | no |
 | inside `.git` | never |
 | part of a site ckdocs wrote | never |
+| Markdown that is no page of the site: under `exclude`, a draft, outside `source` | no |
 
 A file that is refused is reported with the page and line, and `ckdocs check`
 fails: an image you forgot to `git add` is found before CI finds it, and a

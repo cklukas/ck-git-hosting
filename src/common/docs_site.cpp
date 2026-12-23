@@ -3216,8 +3216,10 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
 
   // What the configuration publishes besides, named or not by any page. The
   // pages among them are written as pages anyway.
+  std::set<std::string> published;
   for (const auto& file : model.files->publishedFiles(model.config.publish)) {
     if (page_links.own.count(file) != 0) continue;
+    published.insert(file);
     std::string output;
     if (const auto problem = placeAsset(file, output); !problem.empty()) siteError("publish: '" + file + "' " + problem);
   }
@@ -3233,7 +3235,15 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     const std::string out_dir = startOf(page);
     const auto broken = [](std::string reason) { return Resolved{{}, std::move(reason)}; };
     const auto to = [&](std::string_view path) { return Resolved{relativeUrl(out_dir, path), {}}; };
+    // A Markdown file that is no page of the site has been kept out of it, by
+    // `exclude`, as a draft, or by lying elsewhere. A link does not put its
+    // source online, whichever way it is written; only `publish` does.
+    const auto noPage = [&](const std::string& root_relative) {
+      return broken(excluded(model.config.exclude, root_relative, model.source) ? "is not a page of this site: exclude in ckdocs.yml names it"
+                                                                               : "is not a page of this site");
+    };
     const auto asset = [&](const std::string& root_relative) {
+      if (hasMarkdownExtension(root_relative) && published.count(root_relative) == 0) return noPage(root_relative);
       std::string output;
       auto problem = placeAsset(root_relative, output);
       return problem.empty() ? to(prefix + output) : broken(std::move(problem));
@@ -3255,10 +3265,9 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
       if (const auto other = otherSitePage(*portal->portal, model, *normalized, directory_target)) return to(*other);
     }
     // The source-relative clean URL lookup below also handles directories.
-    if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end()) {
+    if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end() && published.count(*normalized) == 0) {
       return broken("was left out of the site: it " + left_out->second);
     }
-    if (hasMarkdownExtension(*normalized) && !target.starts_with('/')) return broken("is not a page of this site");
     // A real repository file takes precedence over a clean page alias,
     // including the existing asset/page collision check.
     // (Anything else at that path -- a link, or a path through one -- is
@@ -3284,10 +3293,11 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     if (target == "/") return to(prefix + model.pages[model.home].output);
     if (target.starts_with('/') && !model.source.empty()) {
       const auto public_file = model.source + "/public/" + *normalized;
+      if (const auto found = by_source.find(public_file); found != by_source.end()) return to(found->second);
       if (isTreeFile(model.root, public_file)) return asset(public_file);
     }
     if (directory_target || normalized->empty()) return broken("is a directory without an index page");
-    if (hasMarkdownExtension(*normalized)) return broken("is not a page of this site");
+    if (hasMarkdownExtension(*normalized)) return noPage(*normalized);
     build.read(original_file);  // it may appear while somebody watches
     return broken("does not exist");
   };

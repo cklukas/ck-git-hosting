@@ -204,6 +204,54 @@ void testPortalIntro() {
           "a fragment into a site is checked: " + joined(built.report.broken_anchors));
 }
 
+// Markdown that is no page of the site stays out of it, however a link to it
+// is written, unless the configuration publishes the file.
+void testMarkdownThatIsNoPage() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  const std::string config = "version: 1\nsite:\n  title: Manual\nexclude: [internal, public/kept.md]\n";
+  write(root / "ckdocs.yml", config);
+  write(root / "docs/README.md",
+        "# Manual\n\n[a](internal/notes.md) [b](/docs/internal/notes.md) ![c](/docs/internal/notes.md)\n"
+        "[d](../CHANGELOG.md) [e](/CHANGELOG.md)\n[f](_part.md) [g](/docs/_part.md)\n[h](/kept.md)\n[i](/seen.md)\n[j](/docs/gone.md)\n"
+        "[k](/docs/internal/plan.txt)\n");
+  write(root / "docs/internal/notes.md", "PRIVATE\n");
+  write(root / "docs/internal/plan.txt", "A plan.\n");
+  write(root / "CHANGELOG.md", "PRIVATE\n");
+  write(root / "docs/_part.md", "PRIVATE\n");
+  write(root / "docs/public/kept.md", "PRIVATE\n");
+  write(root / "docs/public/seen.md", "# Seen\n");
+  const auto out = scratch.root / "site";
+  const auto built = build(root, out);
+  const std::string excluded = " is not a page of this site: exclude in ckdocs.yml names it";
+  const std::string expected = "docs/README.md:3: link target 'internal/notes.md'" + excluded +
+                               "\ndocs/README.md:3: link target '/docs/internal/notes.md'" + excluded +
+                               "\ndocs/README.md:3: image target '/docs/internal/notes.md'" + excluded +
+                               "\ndocs/README.md:4: link target '../CHANGELOG.md' is not a page of this site"
+                               "\ndocs/README.md:4: link target '/CHANGELOG.md' is not a page of this site"
+                               "\ndocs/README.md:5: link target '_part.md' is not a page of this site"
+                               "\ndocs/README.md:5: link target '/docs/_part.md' is not a page of this site"
+                               "\ndocs/README.md:6: link target '/kept.md'" + excluded +
+                               "\ndocs/README.md:8: link target '/docs/gone.md' is not a page of this site\n";
+  require(joined(built.report.broken_links) == expected, "every such link is reported:\n" + joined(built.report.broken_links));
+  for (const auto& entry : fs::recursive_directory_iterator(out)) {
+    require(!entry.is_regular_file() || !contains(slurp(entry.path()), "PRIVATE"), "nothing of them is in the output: " + entry.path().string());
+  }
+  const auto page = article(out / "index.html");
+  require(contains(page, "href=\"public/seen.html\""), "a page among the static files is linked as the page it is: " + page);
+  require(contains(page, "href=\"internal/plan.txt\"") && fs::exists(out / "internal/plan.txt"), "exclude speaks of pages only: " + page);
+
+  // Named under publish, the file itself is on the site and can be linked.
+  write(root / "ckdocs.yml", config + "publish: [docs/internal/notes.md, CHANGELOG.md]\n");
+  const auto published = build(root, out, {.clean = true});
+  const auto findings = joined(published.report.broken_links);
+  const auto linked = article(out / "index.html");
+  require(!contains(findings, "notes.md") && !contains(findings, "CHANGELOG.md") && contains(findings, "'/kept.md'"), "what is published is no finding: " + findings);
+  require(occurrences(linked, "href=\"internal/notes.md\"") == 2 && occurrences(linked, "href=\"CHANGELOG.md\"") == 2 &&
+              slurp(out / "internal/notes.md") == "PRIVATE\n",
+          "both ways to write the link lead to it: " + linked);
+}
+
 // The pages of a portal and of its sites give their script the same texts.
 void testScriptLabels() {
   Scratch scratch;
@@ -228,5 +276,5 @@ void testScriptLabels() {
 }  // namespace
 
 void testDocsLinks() {
-  runEach({testScriptLabels, testTranslations, testFragments, testBannerLinks, testTitles, testFrontMatterTitle, testUnlisted, testPortalIntro});
+  runEach({testMarkdownThatIsNoPage, testScriptLabels, testTranslations, testFragments, testBannerLinks, testTitles, testFrontMatterTitle, testUnlisted, testPortalIntro});
 }
