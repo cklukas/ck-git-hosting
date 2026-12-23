@@ -128,7 +128,7 @@ inline std::string linkTo(const std::string& html, const std::string& text) {
   if (label == std::string::npos) return {};
   const auto start = html.rfind("href=\"", label);
   require(start != std::string::npos, "link has an address: " + text);
-  auto address = html.substr(start + 6, label - start - 6);
+  auto address = html.substr(start + 6, html.find('"', start + 6) - start - 6);
   for (std::size_t at; (at = address.find("&amp;")) != std::string::npos;) address.erase(at + 1, 4);
   return address;
 }
