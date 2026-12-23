@@ -24,7 +24,7 @@ stops after the list.
 | `/var/lib/ck-git-hosting` | `ckgit:ckgit 0750` | service home |
 | `/var/lib/ck-git-hosting/state` | `ckgit:ckgit 0700` | private checkout metadata, event log, and CI run records |
 | `/var/lib/ck-git-hosting/state/outbox` | `ckgit:ckgit 0700` | queues of work that reaches other machines, and what came of it |
-| `/var/lib/ck-git-hosting/state/secrets` | `ckgit:ckgit 0700` | addresses and tokens for other machines; hidden from CI builds and never part of a backup |
+| `/var/lib/ck-git-hosting/state/secrets` | `ckgit:ckgit 0700` | addresses, tokens and mirror keys for other machines; hidden from CI builds and never part of a backup |
 | `/var/lib/ck-git-hosting/ci-build` | `ckgit:ckgit 0700` | per-run CI scratch build root |
 | `/var/lib/ck-git-hosting/ci-cache` | `ckgit:ckgit 0700` | persistent per-project build caches (see [04-ci-cd.md](04-ci-cd.md)) |
 | `/var/lib/ck-git-hosting/pages` | `ckgit:ckgit 0700` | published Pages sites |

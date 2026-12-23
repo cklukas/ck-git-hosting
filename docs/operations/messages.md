@@ -166,7 +166,7 @@ team: failed: it answered with HTTP status 404 and refused the message
 ```
 
 `ck-outbox.service` is enabled by the installation and stays off as long as
-there is no `notify.ini`. After the first start it reads the file again for
+there is neither a `notify.ini` nor a [mirror](mirror-to-github.md). After the first start it reads the file again for
 every message, so later corrections need no restart.
 
 ## Settings

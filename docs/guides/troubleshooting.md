@@ -56,9 +56,11 @@ sudo -u ckgit ck-outboxd check --config /etc/ck-git-hosting/server.ini
 sudo systemctl restart ck-outbox.service
 ```
 
-Today that is `notify.ini`, the file that switches messages on. If it runs and
-nothing arrives, see
+Two things need it: `notify.ini`, the file that switches messages on, and
+[mirrors](../operations/mirror-to-github.md). If the service runs and a message
+does not arrive, see
 [When messages do not arrive](../operations/messages.md#when-messages-do-not-arrive).
+For a mirror, `ckgit-admin mirror status PROJECT` says why and what to do.
 
 ## CI runs report degraded mode or stay `Pending`
 

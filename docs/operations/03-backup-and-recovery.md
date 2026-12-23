@@ -36,6 +36,8 @@ reflogs, unreachable or deleted Git objects, repository trash, SSH keys,
 credentials: the addresses and tokens in `state/secrets` are left out, and so is
 work for other machines that still waits in `state/outbox`. Back up those items
 separately using your normal system backup.
+A mirror's settings are in the backup, its private key is not: after a restore,
+[make a new key](mirror-to-github.md#the-key) before the mirror works again.
 The exact original Git config may contain private values, which is another reason
 to protect the backup directory. Empty repositories are included.
 

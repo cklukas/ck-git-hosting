@@ -66,6 +66,15 @@ ckgit-admin doctor --config SERVER-CONFIG [--json]
 ckgit-admin notify test [--target NAME] --config SERVER-CONFIG
 ckgit-admin notify status [--json] --config SERVER-CONFIG
 ckgit-admin keys list|audit --authorized-keys FILE [--config SERVER-CONFIG] [--json]
+ckgit-admin mirror add PROJECT ADDRESS --config SERVER-CONFIG [--branch NAME|PATTERN]... [--no-tags] [--mode push|manual] [--host-fingerprint SHA256:...] [--dry-run] [--yes]
+ckgit-admin mirror change PROJECT --config SERVER-CONFIG [--address ADDRESS] [--add-branch NAME|PATTERN]... [--remove-branch NAME|PATTERN]... [--tags | --no-tags] [--mode push|manual] [--allow-rewrite BRANCH]... [--deny-rewrite BRANCH]... [--host-fingerprint SHA256:...] [--dry-run] [--yes]
+ckgit-admin mirror push PROJECT --config SERVER-CONFIG [--dry-run] [--no-wait]
+ckgit-admin mirror overwrite|delete PROJECT REF --config SERVER-CONFIG [--dry-run] [--no-wait] [--yes]
+ckgit-admin mirror key PROJECT --config SERVER-CONFIG [--new [--yes]]
+ckgit-admin mirror host-key PROJECT --config SERVER-CONFIG [--host-fingerprint SHA256:...] [--yes]
+ckgit-admin mirror remove PROJECT --config SERVER-CONFIG [--yes]
+ckgit-admin mirror list --config SERVER-CONFIG [--json]
+ckgit-admin mirror status [PROJECT] --config SERVER-CONFIG [--json]
 ckgit-admin authorized-key --client-id ID --public-key FILE [--shell PATH] [--repo-root ROOT] [--control-socket PATH] [--state-root ROOT] [--runner [--runner-config FILE]]
 ckgit-admin ci enable|disable|status NAME --config SERVER-CONFIG
 ckgit-admin ci runs NAME --config SERVER-CONFIG [--json]
@@ -119,9 +128,16 @@ without fetching or pushing. `--json` is available on `ckgit status`,
 `ckgit branches`, `ckgit checkout list`, `ckgit sync --dry-run`, `ckgit doctor`,
 `ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
 `ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
-`keys list|audit`, `trash list`, `runner list`, `notify status`, and `ci runs`.
+`keys list|audit`, `trash list`, `runner list`, `notify status`, `mirror list`,
+`mirror status`, and `ci runs`.
 `ckgit release download --output PATH` writes the verified tarball to an exact
 destination path (mutually exclusive with `--into DIR`).
+
+`ckgit-admin mirror` copies selected branches and tags of one project to another
+Git server, such as GitHub. `status` exits with 0 whatever the state is; `push`,
+`overwrite` and `delete` exit with 1 when the order was not carried out or a
+branch or tag needs a decision. See
+[Mirror a project to GitHub](../operations/mirror-to-github.md).
 
 A project's default branch is the branch its hosted repository's `HEAD`
 names: new clones check it out, CI workflows without `on:` build it, and ck-git
