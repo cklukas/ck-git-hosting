@@ -38,7 +38,7 @@ struct Finding {
   std::string_view kind;
   std::string_view title;
 };
-constexpr std::array<Finding, 35> kFindings = {{
+constexpr std::array<Finding, 31> kFindings = {{
     {"config", "config", "The server configuration cannot be used"},
     {"repo_root", "repositories", "The directory with the repositories cannot be used"},
     {"repos", "repositories", "The repositories cannot be inspected"},
@@ -70,10 +70,6 @@ constexpr std::array<Finding, 35> kFindings = {{
     {"messages", "messages", "Messages cannot be delivered to one of the targets"},
     {"mirror", "mirror", "A project could not be copied to its mirror"},
     {"mirror.", "mirror", "A project could not be copied to its mirror"},
-    {"authorized_keys", "keys", "The list of paired devices has a problem"},
-    {"authorized_keys.", "keys", "The list of paired devices has a problem"},
-    {"hook_directory", "hooks", "The receive hook of the server cannot be used"},
-    {"control_socket", "daemon", "The main service of the server does not answer"},
 }};
 
 const Finding* findingFor(const ServerDoctorCheck& check) {
