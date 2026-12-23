@@ -1355,62 +1355,28 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
   return parent.job_id;
 }
 
-std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
-    const std::filesystem::path& state_root,
-    const std::filesystem::path& repo_root,
-    std::uint64_t now_epoch_seconds) {
-  std::vector<std::pair<std::string, std::string>> queued;
-  std::error_code ec;
-  if (!std::filesystem::is_directory(repo_root, ec)) return queued;
-  for (const auto& entry : std::filesystem::directory_iterator(repo_root, ec)) {
-    if (ec) break;
-    const auto st = entry.symlink_status(ec);
-    if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) continue;
-    const std::string fname = entry.path().filename().string();
-    if (fname.size() <= 4 || fname.compare(fname.size() - 4, 4, ".git") != 0) continue;
-    const std::string project = fname.substr(0, fname.size() - 4);
-    if (!isValidProjectName(project) || !isProjectCiEnabled(state_root, project)) continue;
-    const auto def = defaultBranch(entry.path());
-    if (!def.has_value()) continue;
-    const std::string full_ref = "refs/heads/" + *def;
-    const auto rev = runProcess(
-        {"git", "--no-optional-locks", "--git-dir", entry.path().string(),
-         "rev-parse", "--verify", "--end-of-options", full_ref + "^{commit}"},
-        std::chrono::seconds(10), 256);
-    if (rev.timed_out || rev.exit_code != 0) continue;
-    std::string commit = rev.output;
-    while (!commit.empty() && (commit.back() == '\n' || commit.back() == '\r')) commit.pop_back();
-    if (!isValidObjectId(commit)) continue;
-    try {
-      const auto text = readWorkflowBlob(entry.path(), commit);
-      if (!text.has_value()) continue;
-      const auto wf = parseCiWorkflow(*text);
-      bool matched = false;
-      for (const auto& cron : wf.schedules) {
-        if (ciCronMatches(cron, now_epoch_seconds)) { matched = true; break; }
-      }
-      if (!matched) continue;
-      CiJobRequest job;
-      job.job_id = generateCiId();
-      job.project_name = project;
-      job.ref = full_ref;
-      job.commit_id = commit;
-      job.client_id = "schedule";
-      job.queued_epoch_seconds = now_epoch_seconds;
-      job.auto_cancel = false;
-      enqueueCiWorkflow(state_root, entry.path(), job);
-      queued.emplace_back(project, job.job_id);
-    } catch (const std::exception&) {
-      // Skip repos with invalid workflows during scheduled scan.
-    }
+CiRepositorySchedules readCiSchedules(const std::filesystem::path& repository) {
+  const auto ask = [&repository](std::vector<std::string> question) -> std::string {
+    std::vector<std::string> argv = {"git", "--no-optional-locks", "--git-dir", repository.string()};
+    argv.insert(argv.end(), question.begin(), question.end());
+    const auto answer = runProcess(argv, std::chrono::seconds(20), 4096);
+    if (answer.timed_out) throw std::runtime_error("git did not answer in time");
+    if (answer.exit_code != 0) return {};
+    return firstLine(answer.output);
+  };
+  CiRepositorySchedules found;
+  found.ref = ask({"symbolic-ref", "HEAD"});
+  if (found.ref.rfind("refs/heads/", 0) != 0) return found;
+  found.commit_id = ask({"rev-parse", "--verify", "--end-of-options", found.ref + "^{commit}"});
+  if (!isValidObjectId(found.commit_id)) return found;
+  const auto text = readWorkflowBlob(repository, found.commit_id);
+  if (!text.has_value()) return found;
+  try {
+    found.schedules = parseCiWorkflow(*text).schedules;
+  } catch (const std::exception&) {
+    // An invalid workflow is reported by the runs of its pushes.
   }
-  return queued;
-}
-
-std::uint64_t secondsUntilNextCiScheduleMinute(std::uint64_t now_epoch_seconds,
-                                               std::uint64_t last_schedule_minute) {
-  if (now_epoch_seconds / 60 > last_schedule_minute) return 0;
-  return 60 - (now_epoch_seconds % 60);
+  return found;
 }
 
 CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandbox) {

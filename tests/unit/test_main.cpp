@@ -1255,6 +1255,7 @@ void testCiVmProtocol();
 void testCiStore();
 void testCiRunner();
 void testCiStep();
+void testCiSchedule();
 void testCiJobPolicy();
 int runCiHostileStep(int argc, char** argv);
 void testCiDistributed();
@@ -1264,12 +1265,17 @@ void testPagesStore();
 int testRecovery();
 
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string(argv[1]) == "--ci-hostile-step") return runCiHostileStep(argc, argv);
   // A hidden mode, not one of the assertion suites below: run as a CI step's
   // argv (see WP2/D2) rather than as the whole test binary, so exercising it
   // inside the sandbox costs one TCP round trip, not the full suite.
   if (argc > 1 && std::string(argv[1]) == "--loopback-probe") {
     return runLoopbackProbe();
+  }
+  if (argc > 1 && std::string(argv[1]) == "--ci-hostile-step") return runCiHostileStep(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "--ci-step-only") {
+    try { testCiStep(); testCiSchedule(); testCiJobPolicy(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    std::cout << "ci step tests passed\n"; return 0;
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-distributed-only") {
     try { testCiDistributed(); }
@@ -1306,9 +1312,10 @@ int main(int argc, char** argv) {
     testCiProvisionedInventory();
     testCiVmProtocol();
     testCiStore();
-    testCiRunner();
     testCiStep();
+    testCiSchedule();
     testCiJobPolicy();
+    testCiRunner();
     testCiDistributed();
     testCiWeb();
     testPagesStore();

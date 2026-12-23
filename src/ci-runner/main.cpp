@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <charconv>
 #include <cerrno>
@@ -31,6 +32,7 @@
 #include "ckgit/ci_gateway.hpp"
 #include "ckgit/ci_remote.hpp"
 #include "ckgit/ci_runner.hpp"
+#include "ckgit/ci_schedule.hpp"
 #include "ckgit/ci_step.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
@@ -133,6 +135,49 @@ int usage(std::ostream& out, int code) {
          "root (a run.ini plus per-step logs).\n";
   return code;
 }
+
+// Evaluates `on.schedule` once a minute, whatever job is running meanwhile. The
+// clock is read again after every short wait, so a clock that is set, or a
+// machine that slept, is noticed at once.
+class ScheduleThread {
+ public:
+  ScheduleThread(const std::filesystem::path& state_root, const std::filesystem::path& repo_root)
+      : scheduler_(state_root, repo_root), thread_([this] { run(); }) {}
+  ~ScheduleThread() {
+    stop_ = true;
+    thread_.join();
+  }
+
+ private:
+  void run() {
+    std::optional<std::uint64_t> evaluated;
+    std::string last_failure;
+    while (g_stop == 0 && !stop_) {
+      const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+      if (evaluated != now / 60) {
+        evaluated = now / 60;
+        try {
+          const auto result = scheduler_.evaluate(now);
+          for (const auto& [project, job] : result.queued) say(std::cout, "scheduled " + project + " " + job);
+          for (const auto& problem : result.problems) say(std::cerr, "schedule: " + problem);
+          last_failure.clear();
+        } catch (const std::exception& error) {
+          if (last_failure != error.what()) say(std::cerr, error.what());
+          last_failure = error.what();
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+  }
+  // One write per line: the main thread reports its runs meanwhile.
+  static void say(std::ostream& out, const std::string& line) {
+    out << ("ck-ci-runnerd: " + line + "\n") << std::flush;
+  }
+
+  ckgit::CiScheduler scheduler_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
 
 // Consumes the spool: claim the oldest job, resolve its bare repository from the
 // configured repo root, run it, then release it. When the spool is empty it
@@ -239,21 +284,12 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: warning: spool notifications unavailable — rescanning every " << rescan
               << "s\n";
   }
-  // Waits until the queue changes, the next UTC cron minute, the next safety
-  // rescan or maintenance sweep is due, or a stop is requested. Waiting happens
-  // in short slices only so a signal is noticed promptly; the spool itself is
-  // not read while waiting.
-  std::uint64_t last_schedule_minute = nowEpoch() / 60;
+  // Waits until the queue changes, the next safety rescan or maintenance sweep
+  // is due, or a stop is requested. Waiting happens in short slices only so a
+  // signal is noticed promptly; the spool itself is not read while waiting.
   const auto waitForWork = [&]() {
     const auto start = std::chrono::steady_clock::now();
     auto deadline = start + std::chrono::seconds(rescan);
-    if (!once) {
-      // Cap idle sleep at the next UTC minute boundary so `on.schedule` cron
-      // triggers are never skipped while the spool is idle.
-      const auto schedule_in = std::chrono::seconds(
-          ckgit::secondsUntilNextCiScheduleMinute(nowEpoch(), last_schedule_minute));
-      if (start + schedule_in < deadline) deadline = start + schedule_in;
-    }
     if (claim_retry.has_value() && start + *claim_retry < deadline) {
       // A queued job becomes eligible for the primary when its delay is over.
       deadline = start + *claim_retry;
@@ -286,24 +322,13 @@ int serve(const std::filesystem::path& config_path, bool once) {
   publication.artifact_retention_days = config.ci_artifact_retention_days.value_or(7);
   publication.artifact_max_retention_days = config.ci_artifact_max_retention_days.value_or(90);
   publication.artifact_max_bytes = config.ci_artifact_max_bytes.value_or(static_cast<unsigned long long>(256) << 20);
+  // Not with `once`: a pass over what is queued now has no part in what is due.
+  std::optional<ScheduleThread> schedules;
+  if (!once) schedules.emplace(state_root, repo_root);
   bool warned_degraded = false;
   bool warned_loopback = false;
   while (g_stop == 0) {
     reapLeases(false);
-    if (!once) {
-      const std::uint64_t now = nowEpoch();
-      const std::uint64_t current_minute = now / 60;
-      if (current_minute != last_schedule_minute) {
-        last_schedule_minute = current_minute;
-        try {
-          for (const auto& [proj, jid] : ckgit::enqueueScheduledCiWorkflows(state_root, repo_root, now)) {
-            std::cout << "ck-ci-runnerd: scheduled " << proj << " " << jid << "\n";
-          }
-        } catch (const std::exception& error) {
-          std::cerr << "ck-ci-runnerd: schedule scan failed: " << error.what() << "\n";
-        }
-      }
-    }
     try {
       for (const auto& error : ckgit::recoverCiWorkflowResults(publication, repo_root))
         std::cerr << "ck-ci-runnerd: workflow publication: " << error << "\n";

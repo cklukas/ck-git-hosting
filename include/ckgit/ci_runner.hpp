@@ -374,21 +374,16 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
                             std::string_view job_name = {},
                             std::string_view client_id = "admin-rerun");
 
-// Evaluates `on.schedule` cron expressions for all CI-enabled repositories
-// under `repo_root` at UTC timestamp `now_epoch_seconds` and enqueues matching
-// default-branch runs with client_id="schedule". Returns (project, job_id) pairs.
-std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
-    const std::filesystem::path& state_root,
-    const std::filesystem::path& repo_root,
-    std::uint64_t now_epoch_seconds);
+// What a repository's default branch schedules at its tip (see ci_schedule.hpp).
+struct CiRepositorySchedules {
+  std::string ref;        // refs/heads/<default branch>
+  std::string commit_id;
+  std::vector<std::string> schedules;  // empty when there is nothing to schedule
+};
 
-// Computes how many seconds an idle `ck-ci-runnerd serve` loop should wait
-// before waking for the next UTC minute boundary to evaluate `on.schedule` cron
-// expressions. Returns 0 if the UTC minute already advanced past
-// `last_schedule_minute`, otherwise `60 - (now_epoch_seconds % 60)` (1..60).
-std::uint64_t secondsUntilNextCiScheduleMinute(std::uint64_t now_epoch_seconds,
-                                               std::uint64_t last_schedule_minute);
-
+// Throws when the repository could not be read in time. A repository without
+// commits, or with an invalid workflow, schedules nothing.
+CiRepositorySchedules readCiSchedules(const std::filesystem::path& repository);
 
 // Runs the workflow found at .ckgit/ci.yml in `commit` and records the result
 // under the state root (a run.ini plus steps/<n>.log): prepareCiJob, then

@@ -81,9 +81,30 @@ sudo ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
 polls the spool but is woken by a change notification on it (inotify), with a
 slow `ci_rescan_seconds` rescan behind it; only where notifications are
 unavailable does it fall back to rescanning every `ci_poll_seconds` (default 5).
-In daemon mode (`serve` without `--once`), the idle wait is also capped at the
-next UTC minute boundary so `on.schedule` cron expressions on CI-enabled
-projects are evaluated every minute without missing scheduled triggers.
+
+### Scheduled runs
+
+In daemon mode (`serve` without `--once`) the runner evaluates `on.schedule` of
+every CI-enabled project's default branch once a minute, in UTC, also while it is
+running a job. The last evaluated minute is kept in
+`<state_root>/ci/schedule.ini`, together with the runs that are being queued, so
+a scheduled time leads to one run, whenever the runner is stopped or restarted:
+
+- **After a pause of up to 24 hours** (the runner or the machine was off, or the
+  clock was set forward), a project with at least one scheduled time in the pause
+  gets one catch-up run, not one per missed time.
+- **After a longer pause** nothing is made up for; schedules go on with their
+  next time. The first start on a new state root, and a damaged `schedule.ini`,
+  also only set the starting point.
+- **When the clock is set back**, nothing runs until it has passed the last
+  evaluated minute again, so no time is run twice. A clock that stays more than
+  24 hours behind for 15 minutes is taken as the right one, and the schedules go
+  on from there.
+- **A project that cannot be read or queued** at its time is tried again every
+  minute, for as long as a missed run is made up for; the log names it once.
+
+If several schedules of one project fall into the same minute or pause, they
+share one run.
 
 ### Leases, dependency admission, and requeueing
 
