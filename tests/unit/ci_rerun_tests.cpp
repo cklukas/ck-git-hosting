@@ -306,7 +306,8 @@ void testSistersAreFixedWhenQueued() {
   ckgit::enqueueCiWorkflowJobs(lab.state, parent, children);
   claim = lab.claim();
   check(claim && claim->job.sisters.empty() && sisterOf(claim->job) == two, "an old queue entry still works");
-  lab.finish(*claim, CiRunStatus::Failure);
+  lab.finish(*claim);
+  lab.finish(*lab.claim(), CiRunStatus::Failure);
   lab.recover();
   check(failureOf([&] { rerun(lab, again(parent.job_id, CiRerunScope::kFailedJobs)); }).find("sister commits") !=
             std::string::npos,
