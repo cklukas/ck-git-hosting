@@ -291,7 +291,8 @@ void testPublicationDoesNotHoldTheQueue() {
 }
 
 // A removal that does not get to its end. Here because one directory cannot be
-// emptied; after a power cut the disk looks the same.
+// emptied; after a power cut the disk looks the same. (Root, and a CI step,
+// which is root in its namespace, can empty it all the same.)
 void testInterruptedRemovalLeavesNoPart() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -323,7 +324,7 @@ void testInterruptedRemovalLeavesNoPart() {
   ckgit::sweepCiArtifacts(lab.state, sweep);
   check(!fs::exists(lab.runDirectory(runs[0])), "a run is there as a whole or not at all");
   const auto left = leftoversIn(lab.ci("runs/demo"));
-  check(left.size() == 1, "what could not be removed has a name nobody looks for");
+  check(left.size() == (::geteuid() == 0 ? 0U : 1U), "what could not be removed has a name nobody looks for");
   quiet("an interrupted sweep");
   ckgit::sweepCiArtifacts(lab.state, sweep);
   quiet("the sweep after it");
