@@ -21,6 +21,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "ckgit/mirror.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
@@ -671,6 +672,9 @@ void removeProjectMetadata(const std::filesystem::path& state_root,
     removeEntryAt(directory, std::string(project_name), true);
   }
   if (dry_run) return;
+  // Before the metadata: if this stops halfway, the next sweep still finds the
+  // project by its metadata and completes the removal.
+  removeMirrorKey(root, project_name);
   for (const auto directory_name : {"checkouts", "projects"}) {
     bool absent = false;
     const Descriptor directory(openPrivateDirectoryAt(root, directory_name, &absent));
