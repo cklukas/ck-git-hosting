@@ -162,7 +162,7 @@ spool until the lock's SHA-256 is approved via `ckgit-admin ci dependencies`
 and a protocol-3 runner claims the job and exchanges a single-use `permit-v1`
 start permit (`start-permit` / `consume-permit`, persisted under
 `<state_root>/ci/permits/`). Use `sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini`
-to inspect stale leases, runner state, and disk headroom, and
+to see stuck and long waiting runs, runner state, and disk headroom, and
 `sudo -u ckgit ckgit-admin ci prune` for on-demand run/artifact pruning.
 
 Restart the runner after changing any CI key:

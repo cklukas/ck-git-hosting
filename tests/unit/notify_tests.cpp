@@ -7,6 +7,7 @@
 #include "ckgit/notify_send.hpp"
 #include "ckgit/private_store.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -922,6 +923,43 @@ void testCiHealth() {
           "a failed publication is told");
 }
 
+// Behind a run with a problem that is told, the later runs of its branch are no
+// news; behind a run that simply takes long they are.
+void testCiRunsBehindOthers() {
+  const auto workflow = [](const std::string& job, const std::string& labels) {
+    return "version: 2\non: { branches: [main, topic] }\njobs:\n  - name: " + job + "\n" + labels +
+           "    steps:\n      - run: [make]\n";
+  };
+  cilab::Lab lab;
+  ckgit::CiRunnerRecord record;
+  record.name = "winbox";
+  record.labels = {"windows"};
+  record.enabled = true;
+  record.last_seen_epoch_seconds = 1780000000;
+  ckgit::writeCiRunnerRecord(lab.state, record);
+  const auto look = [&] {
+    NotifyObservation observation;
+    ckgit::observeNotifyCi(lab.state, lab.repositories, {}, {}, 1790007200, observation);
+    std::vector<std::string> found;
+    for (const auto& one : observation.problems) found.push_back(one.kind + ": " + one.detail);
+    return found;
+  };
+  const auto windows = workflow("win", "    runs_on: [windows]\n");
+  lab.push(lab.commit(windows));
+  lab.push(lab.commit(windows));
+  auto found = look();
+  require(found.size() == 1 && found[0].starts_with("runner-offline: "),
+          "the second run waits for the first, and that one for the runner");
+  const auto linux = workflow("lin", "");
+  lab.push(lab.commit(linux, "demo", "topic"), "refs/heads/topic");
+  require(lab.claim().has_value(), "the run on the other branch is taken");
+  lab.push(lab.commit(linux, "demo", "topic"), "refs/heads/topic");
+  found = look();
+  std::sort(found.begin(), found.end());
+  require(found.size() == 2 && found[0] == "ci-waiting: Reason: an earlier run of the same branch is not over",
+          "a run behind one that takes long is told: " + (found.empty() ? std::string("nothing") : found[0]));
+}
+
 // A failed workflow names its job and step; a repeated old run says nothing new
 // about the branch.
 void testCiFailureOfWorkflow() {
@@ -1225,6 +1263,7 @@ void testNotify() {
   testProgramDelivery();
   testCiObservation();
   testCiHealth();
+  testCiRunsBehindOthers();
   testCiFailureOfWorkflow();
   testDoctorProblems();
   testMonitor();
