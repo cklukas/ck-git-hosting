@@ -595,6 +595,8 @@ void testDocsP2Regressions() {
   require(contains(ckgit::kDocsStyles, "[dir=rtl] .diagram-tools") &&
               contains(ckgit::kDocsStyles, "[dir=rtl] .page.has-outline>.outline"),
           "CKD-12: RTL rules cover 0.11.0 outline and diagram tools");
+  require(contains(ckgit::kDocsStyles, "[dir=rtl] time{direction:ltr;unicode-bidi:isolate}"),
+          "a date keeps its order in a right-to-left page; without this, 2026-12-23 reads 23-12-2026");
   require(!contains(ckgit::kDocsStyles, "images/web-"),
           "CKD-13: repo-specific images/web- selector removed from generic ckdocs theme");
   require(contains(ckgit::kDocsUiScript, "aria-current") &&
