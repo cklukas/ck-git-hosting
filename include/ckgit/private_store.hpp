@@ -66,8 +66,9 @@ class PrivateLock {
  public:
   enum class Mode { kExclusive, kShared };
   PrivateLock(const PrivateDirectory& directory, std::string_view name, Mode mode = Mode::kExclusive);
-  // An exclusive lock only when nobody holds it.
+  // Only when no other holder is in the way.
   static std::optional<PrivateLock> tryExclusive(const PrivateDirectory& directory, std::string_view name);
+  static std::optional<PrivateLock> tryShared(const PrivateDirectory& directory, std::string_view name);
   ~PrivateLock();
   PrivateLock(PrivateLock&& other) noexcept;
   PrivateLock& operator=(PrivateLock&&) = delete;
@@ -76,6 +77,7 @@ class PrivateLock {
 
  private:
   explicit PrivateLock(int descriptor) : descriptor_(descriptor) {}
+  static std::optional<PrivateLock> tryLock(const PrivateDirectory& directory, std::string_view name, Mode mode);
   int descriptor_ = -1;
 };
 

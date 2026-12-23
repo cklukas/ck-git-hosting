@@ -15,9 +15,11 @@
 #include <utility>
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/notify.hpp"
 #include "ckgit/outbox.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/server_doctor.hpp"
 
 namespace {
 
@@ -40,9 +42,17 @@ int usage(std::ostream& out, int code) {
 
 // Every kind of outgoing work this server is configured for. A feature that is
 // not configured adds nothing, and without any the service stays off.
-ckgit::OutboxParts configuredParts(const ckgit::ServerConfig& config) {
+ckgit::OutboxParts configuredParts(const ckgit::ServerConfig& config, const std::filesystem::path& config_path) {
   ckgit::OutboxParts parts;
-  static_cast<void>(config);
+  ckgit::NotifyMonitorOptions messages;
+  messages.state_root = *config.state_root;
+  messages.repo_root = config.repo_root;
+  messages.doctor = [config_path] {
+    ckgit::ServerDoctorOptions options;
+    options.config_path = config_path;
+    return ckgit::runServerDoctor(options);
+  };
+  ckgit::addNotifyParts(parts, messages);
   return parts;
 }
 
@@ -52,7 +62,7 @@ int run(const std::string& command, const std::filesystem::path& config_path, bo
     std::cerr << kProgram << ": state_root is not set in " << config_path.string() << "\n";
     return 2;
   }
-  ckgit::OutboxParts parts = configuredParts(config);
+  ckgit::OutboxParts parts = configuredParts(config, config_path);
   if (parts.empty()) {
     std::cerr << kProgram << ": nothing is configured that sends anything to another machine\n";
     return 1;

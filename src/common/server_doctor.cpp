@@ -17,6 +17,7 @@
 #include "ckgit/ci_store.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
+#include "ckgit/notify.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/server_config.hpp"
@@ -373,6 +374,9 @@ ServerDoctorReport runServerDoctor(const ServerDoctorOptions& options) {
                         std::string("Failed to read CI runner records: ") + error.what(),
                         "Inspect state/ci/runners/*.ini records."});
     }
+
+    // Whether the messages about all of this arrive.
+    for (auto& check : notifyDoctorChecks(state_root, now)) checks.push_back(std::move(check));
   }
 
   return report;

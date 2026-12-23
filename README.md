@@ -51,6 +51,7 @@ Replace `server` with your SSH host and `laptop` with your paired device ID.
 | Follow builds and get release packages | [Builds and releases](docs/guides/ci-and-releases.md) |
 | Publish documentation and Mermaid diagrams | [Get started with ckdocs](docs/operations/07-docs-sites.md) |
 | Protect or recover your repositories | [Backup and recovery](docs/operations/03-backup-and-recovery.md) |
+| Be told when a CI run fails or the server needs attention | [Messages when something is wrong](docs/operations/messages.md) |
 
 ## Reference and administration
 

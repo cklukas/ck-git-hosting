@@ -18,6 +18,7 @@ struct ServerDoctorCheck {
   DoctorSeverity severity = DoctorSeverity::Ok;
   std::string message;
   std::string remediation;
+  std::string project = {};  // the hosted project it is about, or empty
 };
 
 struct ServerDoctorOptions {

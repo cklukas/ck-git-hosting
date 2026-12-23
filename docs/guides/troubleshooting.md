@@ -56,6 +56,10 @@ sudo -u ckgit ck-outboxd check --config /etc/ck-git-hosting/server.ini
 sudo systemctl restart ck-outbox.service
 ```
 
+Today that is `notify.ini`, the file that switches messages on. If it runs and
+nothing arrives, see
+[When messages do not arrive](../operations/messages.md#when-messages-do-not-arrive).
+
 ## CI runs report degraded mode or stay `Pending`
 
 - **Degraded mode warning in CI logs:** Unprivileged Linux user namespaces are
