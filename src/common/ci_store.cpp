@@ -3230,7 +3230,12 @@ namespace {
 std::vector<std::string> runsNeededBy(const std::filesystem::path& root, const std::string& project,
                                       const std::string& group) {
   std::vector<std::string> needed;
-  const auto workflow = readRunWorkflow(root, project, group);
+  std::optional<WorkflowGroup> workflow;
+  try {
+    workflow = readRunWorkflow(root, project, group);
+  } catch (const std::exception& error) {
+    reportOnce("ci/runs/" + project + "/" + group + ": " + error.what());
+  }
   if (!workflow) return needed;
   for (const auto& reused : workflow->parent.reused_results) needed.push_back(reused.run_id);
   for (const auto& child : workflow->children) {
@@ -3421,11 +3426,19 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     std::set<std::string> active_groups;
     std::set<std::string> release_groups;
     std::set<std::string> good_groups;
+    // One run that cannot be read (its directory has another owner or mode, say)
+    // keeps everything it has and is reported. It must not keep the rest.
+    const auto report = [&project](const std::string& id, const std::exception& error) {
+      reportOnce("ci/runs/" + project + "/" + id + ": " + error.what());
+    };
     for (const auto& id : ids) {
       settleOrphanRun(root, ci_fd, project, id, queueHolds(id), options.now_epoch_seconds);
-      if (bool absent = false; true) {
+      try {
+        bool absent = false;
         Descriptor run_fd(openRunDir(root, project, id, &absent));
         if (!absent) pruneOld(run_fd, ".rejected");
+      } catch (const std::exception& error) {
+        report(id, error);
       }
       const auto record = loadCiRun(root, project, id);
       const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
@@ -3435,8 +3448,9 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
       if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
       if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
       const auto parent_dir = project_entry.path() / group;
-      if (std::filesystem::exists(parent_dir / "workflow.ini") &&
-          !std::filesystem::exists(parent_dir / "outputs-committed")) active_groups.insert(group);
+      std::error_code exists_ec;
+      if (std::filesystem::exists(parent_dir / "workflow.ini", exists_ec) &&
+          !std::filesystem::exists(parent_dir / "outputs-committed", exists_ec)) active_groups.insert(group);
     }
     for (const auto& group : std::set<std::string>(active_groups)) {
       for (const auto& id : runsNeededBy(root, project, group)) {
@@ -3459,7 +3473,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
       ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const auto& id) { return removed_ids.count(id); }), ids.end());
     }
 
-    for (const std::string& id : ids) {
+    for (const std::string& id : ids) try {
       // Staging left behind by a run that has ended (a crash between upload
       // and commit) is never committed any more.
       const std::filesystem::path incoming = project_entry.path() / id / "incoming";
@@ -3561,6 +3575,8 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
           if (std::filesystem::remove(art_dir / (base + ".tar"), remove_ec)) ++removed;
         }
       }
+    } catch (const std::exception& error) {
+      report(id, error);
     }
   }
 

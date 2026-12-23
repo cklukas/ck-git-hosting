@@ -346,6 +346,31 @@ void testInterruptedRemovalLeavesNoPart() {
   check(leftoversIn(lab.ci("runs")).empty(), "a later sweep removes what was left");
 }
 
+// One run whose directory cannot be used keeps what it has; retention goes on
+// for all the others.
+void testOneUnusableRunDoesNotStopRetention() {
+  Lab lab;
+  const auto commit = lab.commit(kTwoJobs);
+  std::vector<std::string> runs;
+  for (int i = 0; i < 4; ++i) {
+    runs.push_back(lab.push(commit));
+    lab.finishAll();
+  }
+  const auto child = lab.child(runs[1], "mac");
+  for (const auto& id : {runs[1], child}) ::chmod(lab.runDirectory(id).c_str(), 0755);
+  ckgit::CiArtifactSweepOptions sweep;
+  sweep.runs_keep = 1;
+  sweep.now_epoch_seconds = 1790000000;
+  const auto failure = failureOf([&] { ckgit::sweepCiArtifacts(lab.state, sweep); });
+  check(failure.empty(), "the sweep goes on: " + failure);
+  check(!fs::exists(lab.runDirectory(runs[0])) && !fs::exists(lab.runDirectory(runs[2])) && fs::exists(lab.runDirectory(runs[3])),
+        "the other runs are removed when their time has come");
+  check(fs::exists(lab.runDirectory(runs[1]) / "outputs-committed"), "the unusable one is kept as it is");
+  for (const auto& id : {runs[1], child}) ::chmod(lab.runDirectory(id).c_str(), 0700);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(!fs::exists(lab.runDirectory(runs[1])), "and removed once it can be read again");
+}
+
 void testCancelEndsWhatNobodyRuns() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -673,6 +698,7 @@ void testCiLifecycle() {
       {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
       {"testPublicationDoesNotHoldTheQueue", testPublicationDoesNotHoldTheQueue},
       {"testInterruptedRemovalLeavesNoPart", testInterruptedRemovalLeavesNoPart},
+      {"testOneUnusableRunDoesNotStopRetention", testOneUnusableRunDoesNotStopRetention},
       {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
       {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
       {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},
