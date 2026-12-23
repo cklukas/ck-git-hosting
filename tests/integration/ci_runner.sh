@@ -450,6 +450,49 @@ log_output=$(ci log "$run_id" --project demo) || fail "ckgit ci log failed"
 follow_output=$(ci log "$run_id" 0 --project demo --follow) || fail "ckgit ci log --follow of a finished step failed"
 [ "$follow_output" = "$log_output" ] || fail "ci log --follow of a finished step differs from the log"
 
+# A run that ends after a step has finished and before another one began, as
+# when it is cancelled just then: following it ends well.
+ending_run=00000000001727000001-abcd1234
+ending_dir="$state/ci/runs/demo/$ending_run"
+(umask 077; mkdir -p "$ending_dir/steps"; echo only-step > "$ending_dir/steps/0.log")
+ending_record() { # STATUS FINISHED [STEP]
+  (umask 077; cat > "$ending_dir/run.ini.tmp" <<RECORD
+schema_version=4
+run_id=$ending_run
+project=demo
+ref_hex=726566732f68656164732f6d61696e
+commit=$commit
+status=$1
+started_epoch=1727000001
+finished_epoch=$2
+heartbeat_epoch=$(date +%s)
+runner=primary
+attempt=1
+parent_run_id=
+workflow_job=
+detail_hex=
+step_count=$(($# - 2))
+RECORD
+    [ "$#" -lt 3 ] || echo "step=$3" >> "$ending_dir/run.ini.tmp")
+  mv "$ending_dir/run.ini.tmp" "$ending_dir/run.ini"
+}
+ending_record running 0
+ci log "$ending_run" --project demo --follow >"$test_root/ending.out" 2>"$test_root/ending.err" &
+follow_pid=$!
+attempt=0
+until grep -q only-step "$test_root/ending.out"; do
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/ending.err" >&2; fail "ci log --follow never showed the step"; }
+  sleep .1
+done
+ending_record running 0 0,0,0,6275696c64
+sleep 2 # by now it waits for the next step
+kill -0 "$follow_pid" 2>/dev/null || { cat "$test_root/ending.err" >&2; fail "ci log --follow did not wait for the next step"; }
+ending_record cancelled "$(date +%s)" 0,0,0,6275696c64
+wait "$follow_pid" || { cat "$test_root/ending.err" >&2; fail "ci log --follow failed when the run ended between two steps"; }
+follow_pid=''
+[ "$(cat "$test_root/ending.out")" = only-step ] || fail "ci log --follow did not print the step once"
+rm -rf "$ending_dir"
+
 artifacts_output=$(ci artifacts "$run_id" --project demo) || fail "ckgit ci artifacts failed"
 case "$artifacts_output" in
   *build*sha256*expires*) ;;

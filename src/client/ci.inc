@@ -793,6 +793,12 @@ int printCiLog(const ckgit::ClientConfig& config, const CiOptions& options, cons
                       << (report.run.detail.empty() ? "" : ": " + terminalText(report.run.detail)) << ")\n";
             return 1;
           }
+          // The run was still active after its last step and has ended since:
+          // the step that was waited for never began.
+          if (!explicit_step && !live && step >= report.run.steps.size()) {
+            ended = true;
+            break;
+          }
         }
         throw;
       }
