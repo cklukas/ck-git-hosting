@@ -39,7 +39,8 @@ sites:
 In a portal configuration `site` describes the portal (its title, brand,
 logo, favicon, description, footer, links, and stylesheet), and `home` names an
 optional Markdown page whose content appears on the welcome page above the
-list of sites. The keys that describe one page tree — `source`, `nav`,
+list of sites. It may use all that a site's page may: includes, snippets,
+diagrams, formulas, and links into every site. The keys that describe one page tree — `source`, `nav`,
 `search`, `exclude`, `front_matter`, `toc`, `markdown` and `i18n` — are build
 errors next to `sites`; they belong in each site's own configuration, where
 each site may also have translations of its own. `site.lang` and `ui` set the

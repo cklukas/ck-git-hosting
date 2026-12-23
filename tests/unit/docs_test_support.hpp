@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,15 @@ std::string errorOf(Action&& action) {
     return error.what()[0] == '\0' ? "an error without a message" : error.what();
   }
   return {};
+}
+
+// Runs every one of `tests` and throws what all of them had to say.
+inline void runEach(std::initializer_list<void (*)()> tests) {
+  std::string failures;
+  for (const auto test : tests) {
+    if (const auto failure = errorOf(test); !failure.empty()) failures += (failures.empty() ? "" : "\n") + failure;
+  }
+  if (!failures.empty()) throw std::runtime_error(failures);
 }
 
 struct Built {

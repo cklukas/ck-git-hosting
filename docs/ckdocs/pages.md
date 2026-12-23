@@ -41,7 +41,8 @@ description: How ckdocs finds pages, names and orders them, and builds the tabs,
   [`slug`](front-matter.md#front-matter) gives it another address; the
   generated tag pages take `tags/` once any page has a tag, and each
   [translation](translations.md) its language's directory.
-- **Titles.** Front matter `title:`; else the page's first `#` heading,
+- **Titles.** Front matter `title:` (shown above the text if the page has no
+  `#` heading of its own); else the page's first `#` heading,
   rendered to plain text (a link keeps its label, an image its alternative
   text, code its content — never text found inside a fenced code block);
   else the filename with a leading run of digits and the `-`/`_` right

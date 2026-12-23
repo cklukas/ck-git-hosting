@@ -162,19 +162,27 @@ std::optional<std::string> linkTarget(std::string_view original, bool image, con
   }
   if (value.starts_with("//") || value.find('?') != std::string::npos) return {};
   const auto hash = value.find('#');
-  std::string fragment;
+  std::string fragment, place;
   if (hash != std::string::npos) {
     const auto decoded = decodeUrl(std::string_view(value).substr(hash + 1));
     if (!decoded) return {};
+    place = *decoded;
     fragment = "#" + encodePathSegment(*decoded);
   }
-  if (hash == 0 && !image) return fragment;
+  const auto reportPlace = [&](const std::string& url) {
+    if (!image && !place.empty() && context.fragment_reporter) context.fragment_reporter(url, place, line);
+  };
+  if (hash == 0 && !image) {
+    reportPlace({});
+    return fragment;
+  }
   auto decoded = decodeUrl(std::string_view(value).substr(0, hash));
   if (!decoded || decoded->empty()) return {};
   if (!directory.empty() && decoded->front() != '/') *decoded = std::string(directory) + "/" + *decoded;
   if (context.resolver) {
     const auto resolved = context.resolver(*decoded, image, line);
     if (!resolved) return {};
+    reportPlace(*resolved);
     return *resolved + fragment;
   }
   if (!isValidProjectName(context.project) || !isObjectId(context.commit_id)) return {};

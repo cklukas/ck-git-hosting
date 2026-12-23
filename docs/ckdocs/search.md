@@ -84,7 +84,8 @@ switched off.
 With [`site.url`](configuration.md#ckdocsyml-reference) set, the build also
 writes `sitemap.xml`: every page's absolute URL in navigation order, with a
 page's front matter `date` as its `<lastmod>`, and every
-[translated](translations.md) page (fallbacks are not listed). A sitemap needs
+[translated](translations.md) page (fallbacks are not listed, nor are
+[`unlisted`](front-matter.md#front-matter) pages). A sitemap needs
 absolute URLs, so without `site.url` there is none; `--site-url` sets it for
 one build. A portal writes one covering every site.
 

@@ -67,7 +67,10 @@ lacks to its home page.
 - **Links** in a translated page resolve within its own language: write
   `[Setup](setup.md)` and the reader stays in German, on the translation or on
   its fallback. A link written in a default-language page that stands in as a
-  fallback likewise leads to the translation where one exists.
+  fallback likewise leads to the translation where one exists. To lead to
+  another language on purpose, name that language's own file:
+  `[English original](../setup.md)` in a German page, `[auf
+  Deutsch](de/setup.md)` in an English one.
 - **Navigation** without a `nav:` of the translation's own follows the
   default language's: an explicit `nav` is mapped page by page (with
   `nav_titles` for its titles), and a derived one is derived from the

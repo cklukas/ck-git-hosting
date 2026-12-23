@@ -585,7 +585,7 @@ void testBuild() {
   require(report.broken_links.size() == 2 && contains(report.broken_links[0], "docs/a/01-x.md:3: link target 'nope.md' is not a page") &&
               contains(report.broken_links[1], "'../../CONTRIBUTING.md' is not a page"),
           "broken links are reported with their page");
-  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "docs/a/01-x.md: '02-y.html#nope' names no heading on docs/a/02-y.md"),
+  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "docs/a/01-x.md:3: '#nope' names no heading on docs/a/02-y.md"),
           "a fragment that names no heading is reported; #y and #install are fine");
   const auto tabs = between(x, "<nav class=\"tabs\"", "</nav>");
   require(contains(tabs, "<a class=\"tab-link\" href=\"../index.html\">Home</a>") &&
@@ -713,7 +713,7 @@ void testFindingsAndLeftOutPages() {
   require(report.broken_links == expected, "broken links are grouped per target with their lines: " +
                                                (report.broken_links.empty() ? std::string() : report.broken_links[0]));
   require(report.broken_anchors.size() == 1 &&
-              report.broken_anchors[0] == "docs/links.md: 'page.html#none' names no heading on docs/page.md (2 links)",
+              report.broken_anchors[0] == "docs/links.md:7: '#none' names no heading on docs/page.md (2 links)",
           "a repeated bad fragment is reported once with its count");
 
   write(scratch.root / "docs/index.md", "# Home\n" + std::string(ckgit::kMaximumMarkdownInputBytes, 'x') + "\n");
@@ -1288,7 +1288,7 @@ void testPortalBuild() {
   }
   require(report.broken_links.size() == 1 && report.broken_links[0] == "python: docs/guide.md:3: link target 'nope.md' is not a page of this site",
           "a site's broken link is reported under its id");
-  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "portal/welcome.md: '#nowhere' names no heading"),
+  require(report.broken_anchors.size() == 1 && contains(report.broken_anchors[0], "portal/welcome.md:3: '#nowhere' names no heading on portal/welcome.md"),
           "the intro's own fragments are checked");
   require(!hasTemporaryLeftovers(scratch.root, "out"), "no temporary directory is left behind");
 

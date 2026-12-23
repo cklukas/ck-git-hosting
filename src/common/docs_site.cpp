@@ -591,41 +591,21 @@ bool hasPartialComponent(std::string_view path) {
 
 // ---- page metadata ---------------------------------------------------------
 
-// The text of the body's first `# ` heading (outside fenced code), rendered
-// to plain text the same way an outline entry is.
+// The text of the body's first level-1 heading, as an outline entry has it:
+// of the parsed document, so that neither a `#` line in a code block nor one
+// in a comment is taken for a title. A body past the renderer's bounds has
+// none here; rendering the page says what is wrong with it.
 std::string firstHeading(std::string_view body) {
-  bool fenced = false;
-  std::string_view fence;
-  for (std::size_t start = 0; start < body.size();) {
-    const auto newline = body.find('\n', start);
-    const auto end = newline == std::string_view::npos ? body.size() : newline;
-    auto line = body.substr(start, end - start);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    start = end + 1;
-    std::size_t indent = 0;
-    while (indent < line.size() && line[indent] == ' ') ++indent;
-    if (indent > 3) continue;
-    const auto content = line.substr(indent);
-    if (content.starts_with("```") || content.starts_with("~~~")) {
-      if (!fenced) {
-        fenced = true;
-        fence = content.substr(0, 3);
-      } else if (content.starts_with(fence)) {
-        fenced = false;
-      }
-      continue;
-    }
-    if (fenced || !content.starts_with("# ")) continue;
-    LinkContext context;
-    context.resolver = [](std::string_view target, bool, std::size_t) -> std::optional<std::string> {
-      return std::string(target);
-    };
-    std::vector<MarkdownHeading> outline;
-    static_cast<void>(renderMarkdown(line, context, &outline));
-    if (!outline.empty() && !outline.front().text.empty()) return outline.front().text;
+  LinkContext context;
+  context.resolver = [](std::string_view target, bool, std::size_t) { return std::optional<std::string>(target); };
+  std::vector<MarkdownHeading> outline;
+  try {
+    static_cast<void>(renderMarkdown(body, context, &outline));
+  } catch (const std::length_error&) {
     return {};
   }
-  return {};
+  const auto title = std::find_if(outline.begin(), outline.end(), [](const MarkdownHeading& heading) { return heading.level == 1; });
+  return title == outline.end() ? std::string() : title->text;
 }
 
 struct OrderKey {
@@ -1041,7 +1021,10 @@ class FrontMatterReader {
 
   void apply(const std::string& key, const YamlNode& value, bool& draft) {
     if (key == "title") {
-      if (auto line = text(key, value, kMaximumDocsTitleBytes, true)) page_.title = *line;
+      if (auto line = text(key, value, kMaximumDocsTitleBytes, true)) {
+        page_.title = *line;
+        page_.title_given = true;
+      }
     } else if (key == "description") {
       if (auto line = text(key, value, kMaximumDocsTextBytes, false)) page_.description = *line;
     } else if (key == "author") {
@@ -1059,6 +1042,7 @@ class FrontMatterReader {
       if (const auto flag = boolean(key, value)) page_.nav_exclude = *flag;
     } else if (key == "unlisted") {
       if (const auto flag = boolean(key, value); flag && *flag) {
+        page_.unlisted = true;
         page_.nav_exclude = true;
         page_.search = false;
       }
@@ -1310,7 +1294,9 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
       }
     }
     page.counterpart = page.home ? std::string() : treeRelative(file, model.source);
-    if (original != nullptr) page.alias = page.home ? std::string() : joinPath(original->source, page.counterpart);
+    if (original != nullptr) {
+      page.alias = page.home ? original->pages[original->home].source : joinPath(original->source, page.counterpart);
+    }
     if (page.home) {
       page.output = "index.html";
     } else {
@@ -1337,7 +1323,8 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
       if (translated.count(page.counterpart) != 0) continue;
       DocsPage stand_in = page;
       stand_in.fallback = true;
-      stand_in.alias = page.home ? std::string() : joinPath(model.source, page.counterpart);
+      // (The default language's home page may lie outside its tree.)
+      stand_in.alias = joinPath(model.source, page.home ? treeRelative(page.source, original->source) : page.counterpart);
       if (by_output.count(stand_in.output) != 0) continue;  // a translated page took its place under a slug
       place(std::move(stand_in));
     }
@@ -1372,6 +1359,7 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
 
   // Tags, each with its pages in title order.
   for (std::size_t index = 0; index < model.pages.size(); ++index) {
+    if (model.pages[index].unlisted) continue;
     for (const auto& tag : model.pages[index].tags) model.tags[tag].push_back(index);
   }
   for (auto& [tag, pages] : model.tags) {
@@ -1572,27 +1560,6 @@ class LinkFindings {
   std::map<std::pair<std::string, std::string>, std::size_t> index_;
 };
 
-// Merges repeats of the same finding from `from` on into one entry that says
-// how often it occurred, keeping first-seen order.
-void collapseRepeats(std::vector<std::string>& findings, std::size_t from, std::string_view unit) {
-  std::vector<std::string> unique;
-  std::vector<std::size_t> counts;
-  std::map<std::string, std::size_t> seen;
-  for (std::size_t at = from; at < findings.size(); ++at) {
-    const auto [found, inserted] = seen.try_emplace(findings[at], unique.size());
-    if (inserted) {
-      unique.push_back(findings[at]);
-      counts.push_back(0);
-    }
-    ++counts[found->second];
-  }
-  findings.resize(from);
-  for (std::size_t at = 0; at < unique.size(); ++at) {
-    findings.push_back(counts[at] > 1 ? unique[at] + " (" + std::to_string(counts[at]) + " " + std::string(unit) + ")"
-                                      : unique[at]);
-  }
-}
-
 // The source line a page's body starts on, after its front matter.
 std::size_t bodyFirstLine(std::string_view content) {
   const std::string_view body = markdownBody(content);
@@ -1787,22 +1754,10 @@ std::string withByline(std::string article, const DocsPage& page) {
   return article;
 }
 
-std::string renderHome(const DocsHome& home, const MarkdownLinkResolver& resolver,
-                       const std::function<void(const std::string&)>& warning, const std::string& features_label = "Features") {
-  const auto destination = [&](const std::string& target, bool image) -> std::optional<std::string> {
-    if (isValidLinkUrl(target) && !image) return target;
-    if (target.empty() || target.starts_with("//") || target.find(':') != std::string::npos ||
-        target.find_first_of("\\\r\n") != std::string::npos) {
-      warning("unsafe landing page destination");
-      return std::nullopt;
-    }
-    const auto hash = target.find('#');
-    const auto path = target.substr(0, hash);
-    if (path.empty() && hash == 0 && !image) return target;
-    const auto resolved = resolver(path, image, 0);
-    if (!resolved) return std::nullopt;
-    return *resolved + (hash == std::string::npos ? "" : target.substr(hash));
-  };
+// `destination` gives the final URL of a link or an image, or nothing when it
+// leads nowhere (and says so itself).
+std::string renderHome(const DocsHome& home, const std::function<std::optional<std::string>(const std::string&, bool)>& destination,
+                       const std::string& features_label) {
   std::string out = "<section class=\"home-hero\"><div class=\"home-copy\"><h1>";
   if (!home.name.empty()) out += "<span class=\"home-name\">" + escapeHtml(home.name) + "</span>";
   out += escapeHtml(home.text) + "</h1>";
@@ -1861,11 +1816,49 @@ struct Build {
   DocsBuildReport& report;
   // Every page that has a Markdown version, output-root-relative.
   std::set<std::string> markdown_pages;
+  // What comes before the name of a file in a finding: a portal site's "<id>: ".
+  std::string label;
+
+  // The places a document of the site offers to links: its ids.
+  void addAnchors(const std::string& path, const std::string& source, std::set<std::string> ids) {
+    anchors_.insert_or_assign(path, Anchors{source, std::move(ids)});
+  }
+
+  // Notes a link from `source` to a place in the document written to `path`
+  // (output-root-relative), for checkAnchors.
+  void useAnchor(const std::string& source, std::size_t line, const std::string& path, const std::string& fragment) {
+    uses_.push_back({label + source, line, path, fragment});
+  }
+  // The same for a URL as it stands in the page at `from`.
+  void useAnchorAt(const std::string& source, std::size_t line, const std::string& from, const std::string& url,
+                   const std::string& fragment) {
+    if (url.empty()) return useAnchor(source, line, from, fragment);
+    const auto decoded = decodePathSegment(url.substr(0, url.find('?')));
+    if (const auto path = decoded ? normalizePath(joinPath(directoryOf(from), *decoded)) : std::nullopt) {
+      useAnchor(source, line, *path, fragment);
+    }
+  }
+
+  // Once every document is rendered: each fragment must name a place in the
+  // document it leads to. Those of other files (a PDF's `#page=3`) are theirs.
+  void checkAnchors() {
+    LinkFindings findings;
+    for (const auto& use : uses_) {
+      const auto target = anchors_.find(use.path);
+      if (target == anchors_.end() || target->second.ids.count(use.fragment) != 0) continue;
+      // Every page has a top, and `#:~:text=` names text, not a place.
+      if (lowerAscii(use.fragment) == "top" || use.fragment.starts_with(":~:")) continue;
+      findings.add(use.source, "'#" + use.fragment + "' names no heading on " + target->second.source, use.line);
+    }
+    findings.appendTo(report.broken_anchors);
+  }
 
   // Notes a file the build took something from.
   void read(const fs::path& file) {
     if (inputs_.insert(file).second) report.inputs.push_back(file);
   }
+
+  void warn(const std::string& message) { report.warnings.push_back(label + message); }
 
   void continueOrStop() const {
     if (options.should_continue && !options.should_continue()) siteError("the build was stopped");
@@ -1900,7 +1893,271 @@ struct Build {
   }
 
  private:
+  struct Anchors {
+    std::string source;
+    std::set<std::string> ids;
+  };
+  struct AnchorUse {
+    std::string source;
+    std::size_t line = 0;
+    std::string path;
+    std::string fragment;
+  };
   std::set<fs::path> inputs_;
+  std::map<std::string, Anchors> anchors_;
+  std::vector<AnchorUse> uses_;
+};
+
+// The Mermaid diagrams of one site, each rendered once however many of its
+// pages show it, below `prefix` in the output.
+class Diagrams {
+ public:
+  static constexpr std::size_t kPerPage = 128;
+  static constexpr std::size_t kPerSite = 1024;
+
+  Diagrams(Build& build, std::string prefix) : build_(build), prefix_(std::move(prefix)) {}
+
+  // The figure showing `source` on the page at `path`; nothing when it cannot
+  // be drawn (`problem` is told why), and the source stays a code block.
+  std::optional<std::string> figure(std::string_view source, const std::string& path, const DocsUiText& ui,
+                                    const std::function<void(const std::string&)>& problem) {
+    const Rendered* rendered = find(source);
+    if (rendered == nullptr) {
+      problem("exceeds the limit of " + std::to_string(kPerSite) + " distinct diagrams per site");
+      return std::nullopt;
+    }
+    if (!rendered->error.empty()) {
+      problem(rendered->error);
+      return std::nullopt;
+    }
+    for (const auto& warning : rendered->warnings) problem(warning);
+    ++build_.report.diagrams_rendered;
+    const std::string light = escapeHtml(relativeUrl(directoryOf(path), rendered->light_path));
+    const std::string dark = escapeHtml(relativeUrl(directoryOf(path), rendered->dark_path));
+    const std::string open = escapeHtml(ui.diagram_open);
+    return "<figure class=\"mermaid\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"" + dark +
+           "\"><img src=\"" + light + "\" alt=\"" + escapeHtml(rendered->alternative_text) +
+           "\" loading=\"lazy\"></picture><div class=\"diagram-tools\"><a class=\"icon-button diagram-open\" href=\"" + light +
+           "\" aria-label=\"" + open + "\" title=\"" + open +
+           "\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M14 3h7v7m0-7L11 13M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 "
+           "0 0 0 2-2v-5\"/></svg></a></div></figure>\n";
+  }
+
+ private:
+  struct Rendered {
+    std::string light_path, dark_path, alternative_text, error;
+    std::vector<std::string> warnings;
+  };
+
+  const Rendered* find(std::string_view source) {
+    const std::string key = sha256Hex(source);
+    if (const auto known = rendered_.find(key); known != rendered_.end()) return &known->second;
+    if (rendered_.size() >= kPerSite) return nullptr;
+    Rendered rendered;
+    std::optional<DocsDiagram> diagram;
+    DocsDiagramCache* const cache = build_.options.diagram_cache;
+    if (cache != nullptr) {
+      if (const auto cached = cache->diagrams.find(key); cached != cache->diagrams.end()) diagram = cached->second;
+    }
+    if (!diagram) {
+      try {
+        diagram = build_.options.mermaid_renderer(source);
+        if (cache != nullptr) {
+          if (cache->diagrams.size() >= kMaximumDocsCachedDiagrams) cache->diagrams.clear();
+          cache->diagrams.emplace(key, *diagram);
+        }
+      } catch (const std::exception& failure) {
+        rendered.error = failure.what();
+      }
+    }
+    // Filesystem/output-limit failures must abort the atomic build, never
+    // masquerade as a source error and publish a partially written SVG.
+    if (diagram) {
+      rendered.light_path = write(diagram->light_svg);
+      rendered.dark_path = write(diagram->dark_svg);
+      rendered.alternative_text = std::move(diagram->alternative_text);
+      rendered.warnings = std::move(diagram->warnings);
+    }
+    return &rendered_.emplace(key, std::move(rendered)).first->second;
+  }
+
+  std::string write(const std::string& svg) {
+    if (svg.empty() || svg.size() > kMaximumPagesFileBytes) siteError("Mermaid SVG exceeds the file size limit or is empty");
+    const std::string path = prefix_ + std::string(kDocsReservedPrefix) + "mermaid/" + sha256Hex(svg) + ".svg";
+    if (written_.insert(path).second) {
+      ++build_.report.assets_generated;
+      build_.output.write(path, svg);
+    }
+    return path;
+  }
+
+  Build& build_;
+  std::string prefix_;
+  std::map<std::string, Rendered> rendered_;
+  std::set<std::string> written_;
+};
+
+// The words renderMarkdown writes itself, in the site's language.
+MarkdownLabels markdownLabels(const DocsUiText& ui);
+
+// The directory `to` as seen from the directory `from`.
+std::string relativeDirectory(std::string_view from, std::string_view to);
+
+// Where a link leads: a URL, or why there is none, as the end of a sentence
+// about the target.
+struct Resolved {
+  std::string url;
+  std::string problem;
+};
+using Resolver = std::function<Resolved(std::string_view target, bool image)>;
+
+// One Markdown document of the tree with the page that shows it. Every
+// document of a site is rendered here -- its pages and a portal's intro -- so
+// that all of them can do the same and report the same problems.
+class Document {
+ public:
+  struct Place {
+    const fs::path& root;
+    const DocsTree& files;
+    const std::vector<std::string>& publish;
+    const DocsUiText& ui;
+    bool line_numbers = false;
+    std::string source;     // root-relative
+    std::string path;       // of its page, output-root-relative
+    bool anchors = true;    // whether its links' fragments are checked
+  };
+
+  // Reads the document; throws when it cannot be read.
+  Document(Build& build, Diagrams& diagrams, Place place, Resolver resolver)
+      : build_(build), diagrams_(diagrams), place_(std::move(place)), resolver_(std::move(resolver)) {
+    build_.read(place_.root / pathFromUtf8(place_.source));
+    auto content = readTreeFile(place_.root, place_.source, kMaximumMarkdownInputBytes);
+    if (!content) siteError("cannot read '" + place_.source + "', or it exceeds the 512 KiB page limit");
+    if (!isValidUtf8(*content)) siteError("'" + place_.source + "' is not valid UTF-8");
+    content_ = std::move(*content);
+    const std::string directory(directoryOf(place_.source));
+    context_.first_line = bodyFirstLine(content_);
+    context_.labels = markdownLabels(place_.ui);
+    context_.line_numbers = place_.line_numbers;
+    context_.resolver = [this](std::string_view target, bool image, std::size_t line) { return link(target, image, line); };
+    context_.reporter = [this](const std::string& message, std::size_t line) {
+      if (!quiet_) build_.warn(place_.source + (line != 0 ? ":" + std::to_string(line) : std::string()) + ": " + message);
+    };
+    context_.fragment_reporter = [this](const std::string& url, const std::string& fragment, std::size_t line) {
+      if (!quiet_ && place_.anchors) build_.useAnchorAt(place_.source, line, place_.path, url, fragment);
+    };
+    // `<<<` snippets and `<!--@include:-->` parts: files of the repository,
+    // found like a link's target, never hidden ones.
+    context_.include_reader = [this, directory](std::string_view target, bool markdown, std::size_t line) {
+      return include(directory, target, markdown, line);
+    };
+  }
+  Document(const Document&) = delete;
+  Document& operator=(const Document&) = delete;
+
+  // The article's HTML.
+  std::string render(std::vector<MarkdownHeading>* outline) {
+    std::size_t number = 0;
+    const MarkdownCodeRenderer diagram = [&](std::string_view language, std::string_view source) -> std::optional<std::string> {
+      if (!build_.options.mermaid_renderer || language != "mermaid") return std::nullopt;
+      const std::string location = place_.source + ": Mermaid diagram " + std::to_string(++number) + ": ";
+      const auto problem = [&](const std::string& message) { build_.warn(location + message); };
+      if (number > Diagrams::kPerPage) {
+        problem("exceeds the limit of " + std::to_string(Diagrams::kPerPage) + " diagrams per page");
+        return std::nullopt;
+      }
+      auto figure = diagrams_.figure(source, place_.path, place_.ui, problem);
+      drew_ = drew_ || figure.has_value();
+      return figure;
+    };
+    return bounded([&] { return renderMarkdown(markdownBody(content_), context_, outline, diagram); });
+  }
+
+  // The same with every diagram as its source, for the Markdown version;
+  // nothing when that is no different. What it reports was reported before.
+  std::optional<std::string> renderPlain() {
+    if (!drew_) return std::nullopt;
+    quiet_ = true;
+    auto html = bounded([&] { return renderMarkdown(markdownBody(content_), context_); });
+    quiet_ = false;
+    return html;
+  }
+
+  // A home page's banner and cards.
+  std::string banner(const DocsHome& home) {
+    return renderHome(home, [this](const std::string& target, bool image) { return destination(target, image); }, place_.ui.features);
+  }
+
+  // Reports what is broken, once everything is rendered.
+  void finish() const { findings_.appendTo(build_.report.broken_links); }
+
+ private:
+  template <typename Render>
+  std::string bounded(const Render& render) const {
+    try {
+      return render();
+    } catch (const std::length_error& bound) {
+      siteError("'" + place_.source + "' exceeds a rendering bound: " + bound.what());
+    }
+  }
+
+  void broken(std::string_view kind, std::string_view target, const std::string& reason, std::size_t line) {
+    if (!quiet_) findings_.add(build_.label + place_.source, std::string(kind) + " '" + std::string(target) + "' " + reason, line);
+  }
+
+  std::optional<std::string> link(std::string_view target, bool image, std::size_t line) {
+    const auto resolved = resolver_(target, image);
+    if (resolved.problem.empty()) return resolved.url;
+    broken(image ? "image target" : "link target", target, resolved.problem, line);
+    return std::nullopt;
+  }
+
+  // A destination of the banner, which front matter holds without a line.
+  std::optional<std::string> destination(const std::string& target, bool image) {
+    if (isValidLinkUrl(target) && !image) return target;
+    if (target.empty() || target.starts_with("//") || target.find(':') != std::string::npos ||
+        target.find_first_of("\\\r\n") != std::string::npos) {
+      build_.warn(place_.source + ": unsafe landing page destination");
+      return std::nullopt;
+    }
+    const auto hash = target.find('#');
+    const auto path = target.substr(0, hash);
+    const auto fragment = hash == std::string::npos ? std::string() : target.substr(hash + 1);
+    std::optional<std::string> url;
+    if (path.empty() && !image) url = std::string();
+    else url = link(path, image, 0);
+    if (!url) return std::nullopt;
+    if (!image && !fragment.empty()) context_.fragment_reporter(*url, decodePathSegment(fragment).value_or(fragment), 0);
+    return *url + (hash == std::string::npos ? std::string() : target.substr(hash));
+  }
+
+  std::optional<MarkdownInclude> include(const std::string& directory, std::string_view target, bool markdown, std::size_t line) {
+    const auto refuse = [&](const std::string& reason) {
+      broken(markdown ? "include" : "snippet", target, reason, line);
+      return std::optional<MarkdownInclude>{};
+    };
+    const auto normalized = normalizePath(target.starts_with('/') ? std::string(target.substr(1)) : joinPath(directory, target));
+    if (!normalized || normalized->empty()) return refuse("leaves the repository");
+    build_.read(place_.root / pathFromUtf8(*normalized));
+    if (const auto problem = unpublishable(place_.root, place_.files, place_.publish, *normalized, kMaximumMarkdownInputBytes);
+        !problem.empty()) {
+      return refuse(problem);
+    }
+    auto file = treeFile(place_.root, *normalized, kMaximumMarkdownInputBytes, true);
+    if (file.status != TreeFileStatus::Ok) return refuse("cannot be read");
+    if (!isValidUtf8(file.content)) return refuse("is not valid UTF-8 text");
+    return MarkdownInclude{std::move(file.content), relativeDirectory(directory, directoryOf(*normalized))};
+  }
+
+  Build& build_;
+  Diagrams& diagrams_;
+  Place place_;
+  Resolver resolver_;
+  std::string content_;
+  LinkContext context_;
+  LinkFindings findings_;
+  bool drew_ = false;
+  bool quiet_ = false;
 };
 
 // The article without its leading `<h1>` (front matter `hide_title`).
@@ -2051,6 +2308,7 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
       meta("keywords", keywords);
     }
     for (const auto& [key, value] : page->foreign_front_matter) meta(std::string(kDocsForeignMetaPrefix) + key, value);
+    if (page->unlisted) meta("robots", "noindex");
     if (context.languages != nullptr) out += renderAlternates(context, page->counterpart, portal_dir);
   }
   out += "<meta name=\"generator\" content=\"ckdocs " + escapeHtml(context.version) + "\">";
@@ -2341,25 +2599,6 @@ std::string assetOutputPath(const DocsSiteModel& model, std::string_view root_re
   return std::string(root_relative);
 }
 
-// Heading ids and the internal hrefs (with a fragment) of a rendered article.
-void scanArticle(std::string_view html, std::set<std::string>& ids, std::vector<std::pair<std::string, std::string>>& links) {
-  for (auto at = html.find(" id=\""); at != std::string_view::npos; at = html.find(" id=\"", at + 5)) {
-    const auto end = html.find('"', at + 5);
-    if (end == std::string_view::npos) break;
-    ids.insert(unescapeHtml(html.substr(at + 5, end - at - 5)));
-  }
-  for (auto at = html.find("href=\""); at != std::string_view::npos; at = html.find("href=\"", at + 6)) {
-    const auto end = html.find('"', at + 6);
-    if (end == std::string_view::npos) break;
-    const auto href = unescapeHtml(html.substr(at + 6, end - at - 6));
-    const auto lowered = lowerAscii(href.substr(0, 8));
-    if (lowered.starts_with("http://") || lowered.starts_with("https://") || lowered.starts_with("mailto:")) continue;
-    const auto hash = href.find('#');
-    if (hash == std::string::npos || hash + 1 == href.size()) continue;
-    links.emplace_back(href.substr(0, hash), href.substr(hash + 1));
-  }
-}
-
 // A tag's file name: letters and digits lowercased, every other run of ASCII
 // characters one `-`; other scripts are kept (and percent-encoded in links).
 std::string tagSlug(std::string_view tag) {
@@ -2389,7 +2628,6 @@ std::map<std::string, std::string> tagOutputs(const DocsSiteModel& model) {
   return outputs;
 }
 
-// The words renderMarkdown writes itself, in the site's language.
 MarkdownLabels markdownLabels(const DocsUiText& ui) {
   MarkdownLabels labels;
   labels.note = ui.note;
@@ -2421,21 +2659,70 @@ std::string relativeDirectory(std::string_view from, std::string_view to) {
   return result;
 }
 
-// The portal-relative output of the page `root_relative` names in another
-// site of `portal` that is read from the same tree as `model` (a site from
-// another Git ref has its own files): the file itself, or a directory's
-// README.md / index.md.
+// The output-root-relative path of the page `root_relative` names in another
+// site of `portal`, in any of its languages, that is read from the same tree
+// as `model` (a site from another Git ref has its own files): the file itself,
+// or a directory's README.md / index.md.
 std::optional<std::string> otherSitePage(const DocsPortalModel& portal, const DocsSiteModel& model, const std::string& root_relative,
                                          bool directory) {
-  for (const auto& site : portal.sites) {
-    if (&site.model == &model || site.model.root != model.root) continue;
-    for (const auto& page : site.model.pages) {
+  const auto among = [&](const DocsSiteModel& site, const std::string& prefix) -> std::optional<std::string> {
+    if (&site == &model) return std::nullopt;
+    for (const auto& page : site.pages) {
+      if (page.fallback) continue;
       const bool match = (!directory && page.source == root_relative) ||
                          page.source == joinPath(root_relative, "README.md") || page.source == joinPath(root_relative, "index.md");
-      if (match) return site.entry.id + "/" + page.output;
+      if (match) return prefix + page.output;
+    }
+    return std::nullopt;
+  };
+  for (const auto& site : portal.sites) {
+    if (site.model.root != model.root) continue;
+    if (auto found = among(site.model, site.entry.id + "/")) return found;
+    for (const auto& translation : site.model.translations) {
+      if (auto found = among(translation, site.entry.id + "/" + translation.lang + "/")) return found;
     }
   }
   return std::nullopt;
+}
+
+// Which page a file of the tree is, for the links of one language's pages:
+// the output-root-relative path by root-relative source.
+//
+// A page written for its language reaches the page a link names, in whichever
+// language that is: `../guide.md` from docs/de/ is the English page. A page
+// that stands in for a missing translation was written for the default
+// language and is shown in another, so there a link leads to this language's
+// page of the same place.
+struct PageLinks {
+  std::map<std::string, std::string> own;       // for the pages of this language's tree
+  std::map<std::string, std::string> stand_in;  // for the pages taken over from the default language
+};
+
+PageLinks pageLinks(const DocsSiteModel& model, const std::string& prefix, const DocsSiteModel* languages,
+                    const std::string& languages_prefix) {
+  PageLinks links;
+  const auto add = [](std::map<std::string, std::string>& to, const std::string& source, const std::string& path) {
+    if (!source.empty()) to.emplace(source, path);
+  };
+  for (const auto& page : model.pages) {
+    const std::string path = prefix + page.output;
+    add(links.own, page.fallback ? page.alias : page.source, path);
+    add(links.stand_in, page.fallback ? page.source : page.alias, path);
+  }
+  for (const auto& page : model.pages) add(links.stand_in, page.fallback ? page.alias : page.source, prefix + page.output);
+  // Then the other languages, each page under the name its own tree gives it.
+  const auto addOthers = [&](const DocsSiteModel& other, const std::string& other_prefix) {
+    if (&other == &model) return;
+    for (const auto& page : other.pages) {
+      add(links.own, page.fallback ? page.alias : page.source, other_prefix + page.output);
+      add(links.stand_in, page.fallback ? page.alias : page.source, other_prefix + page.output);
+    }
+  };
+  if (languages != nullptr) {
+    addOthers(*languages, languages_prefix);
+    for (const auto& translation : languages->translations) addOthers(translation, languages_prefix + translation.lang + "/");
+  }
+  return links;
 }
 
 // Whether an output path lies in one of ckdocs' own directories.
@@ -2458,7 +2745,6 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
                 std::vector<std::string>* leads = nullptr,
                 const DocsSiteModel* languages = nullptr, const std::string& languages_prefix = {}) {
   DocsOutput& tree = build.output;
-  const DocsBuildOptions& options = build.options;
   DocsBuildReport& result = build.report;
   std::error_code error;
   SiteContext context;
@@ -2472,22 +2758,15 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   context.languages_prefix = languages == &model ? prefix : languages_prefix;
 
   // Site-relative outputs and their sources: pages, assets, the logo and
-  // stylesheet. A translation's page is also found under its alias, so a
-  // link written in either language's tree reaches it.
-  std::map<std::string, std::size_t> page_by_source;
+  // stylesheet.
+  const PageLinks page_links = pageLinks(model, prefix, languages, context.languages_prefix);
   std::map<std::string, std::size_t> page_by_output;
-  for (std::size_t index = 0; index < model.pages.size(); ++index) {
-    page_by_source.emplace(model.pages[index].source, index);
-    page_by_output.emplace(model.pages[index].output, index);
-  }
+  for (std::size_t index = 0; index < model.pages.size(); ++index) page_by_output.emplace(model.pages[index].output, index);
   const bool llms_enabled = portal != nullptr ? portal->portal->config.llms : model.config.llms;
   std::set<std::string> markdown_outputs;
   if (llms_enabled) {
     for (const auto& page : model.pages) markdown_outputs.insert(page.output + ".md");
     markdown_outputs.insert(std::string(kDocsSiteIndexPage) + ".md");
-  }
-  for (std::size_t index = 0; index < model.pages.size(); ++index) {
-    if (!model.pages[index].alias.empty()) page_by_source.emplace(model.pages[index].alias, index);
   }
   if (const auto collision = page_by_output.find(std::string(kDocsSiteIndexPage)); collision != page_by_output.end()) {
     siteError("page '" + model.pages[collision->second].source + "' is written to '" + std::string(kDocsSiteIndexPage) +
@@ -2563,223 +2842,102 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   // What the configuration publishes besides, named or not by any page. The
   // pages among them are written as pages anyway.
   for (const auto& file : model.files->publishedFiles(model.config.publish)) {
-    if (page_by_source.count(file) != 0) continue;
+    if (page_links.own.count(file) != 0) continue;
     std::string output;
     if (const auto problem = placeAsset(file, output); !problem.empty()) siteError("publish: '" + file + "' " + problem);
   }
 
-  // Render and write every page; remember ids and links for the anchor check.
-  std::vector<std::set<std::string>> ids(model.pages.size());
-  std::vector<std::vector<std::pair<std::string, std::string>>> links(model.pages.size());
-  DocsSearchIndex search_index;
-  struct RenderedDiagram {
-    std::string light_path, dark_path, alternative_text, error;
-    std::vector<std::string> warnings;
-  };
-  std::map<std::string, RenderedDiagram> diagram_cache;
-  std::set<std::string> diagram_assets;
-  const auto writeDiagram = [&](const std::string& svg) {
-    if (svg.empty() || svg.size() > kMaximumPagesFileBytes) siteError("Mermaid SVG exceeds the file size limit or is empty");
-    const std::string path = "_ckdocs-mermaid/" + sha256Hex(svg) + ".svg";
-    if (diagram_assets.insert(path).second) {
-      ++result.assets_generated;
-      writeFile(path, svg);
+  // Where a link of the page `page` leads.
+  const auto resolve = [&](const DocsPage& page, std::string_view target, bool image) -> Resolved {
+    const auto& by_source = page.fallback ? page_links.stand_in : page_links.own;
+    const std::string page_dir(directoryOf(page.source));
+    const std::string out_dir = prefix + std::string(directoryOf(page.output));
+    const auto broken = [](std::string reason) { return Resolved{{}, std::move(reason)}; };
+    const auto to = [&](std::string_view path) { return Resolved{relativeUrl(out_dir, path), {}}; };
+    const auto asset = [&](const std::string& root_relative) {
+      std::string output;
+      auto problem = placeAsset(root_relative, output);
+      return problem.empty() ? to(prefix + output) : broken(std::move(problem));
+    };
+    const auto normalized = normalizePath(target.starts_with('/') ? std::string(target.substr(1)) : joinPath(page_dir, target));
+    if (!normalized) return broken("leaves the repository");
+    const bool directory_target = target.ends_with('/') || target == "." || target == ".." || target.ends_with("/.") ||
+                                  target.ends_with("/..");
+    if (!directory_target) {
+      if (const auto found = by_source.find(*normalized); found != by_source.end()) return to(found->second);
     }
-    return path;
+    for (const auto* name : {"README.md", "index.md"}) {
+      if (const auto found = by_source.find(joinPath(*normalized, name)); found != by_source.end()) return to(found->second);
+    }
+    // In a portal, a page of another site read from the same tree is
+    // reached in that site's directory: the sites link to each other the
+    // way their files do.
+    if (portal != nullptr) {
+      if (const auto other = otherSitePage(*portal->portal, model, *normalized, directory_target)) return to(*other);
+    }
+    // The source-relative clean URL lookup below also handles directories.
+    if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end()) {
+      return broken("was left out of the site: it " + left_out->second);
+    }
+    if (hasMarkdownExtension(*normalized) && !target.starts_with('/')) return broken("is not a page of this site");
+    // A real repository file takes precedence over a clean page alias,
+    // including the existing asset/page collision check.
+    // (Anything else at that path -- a link, or a path through one -- is
+    // refused by placeAsset, not mistaken for a missing file.)
+    const auto original_file = model.root / pathFromUtf8(*normalized);
+    if (fs::is_regular_file(original_file, error) || fs::is_symlink(original_file, error)) return asset(*normalized);
+    // Clean URLs from documentation tools: /guide, /guide.html and
+    // /section/ are interpreted against the source tree only after the
+    // existing repository-relative lookup has had first refusal.
+    std::vector<std::string> candidates{*normalized};
+    if (target.starts_with('/') && !model.source.empty()) candidates.push_back(joinPath(model.source, *normalized));
+    for (const auto& candidate : candidates) {
+      if (const auto found = by_source.find(candidate); found != by_source.end()) return to(found->second);
+      if (!image && !hasMarkdownExtension(candidate)) {
+        std::string clean = candidate;
+        if (clean.ends_with(".html")) clean.resize(clean.size() - 5);
+        if (const auto found = by_source.find(clean + ".md"); found != by_source.end()) return to(found->second);
+      }
+      for (const auto* name : {"README.md", "index.md"}) {
+        if (const auto found = by_source.find(candidate + "/" + name); found != by_source.end()) return to(found->second);
+      }
+    }
+    if (target == "/") return to(prefix + model.pages[model.home].output);
+    if (target.starts_with('/') && !model.source.empty()) {
+      const auto public_file = model.source + "/public/" + *normalized;
+      if (isTreeFile(model.root, public_file)) return asset(public_file);
+    }
+    if (directory_target || normalized->empty()) return broken("is a directory without an index page");
+    if (hasMarkdownExtension(*normalized)) return broken("is not a page of this site");
+    build.read(original_file);  // it may appear while somebody watches
+    return broken("does not exist");
   };
+
+  // Render and write every page.
+  Diagrams diagrams(build, prefix);
+  DocsSearchIndex search_index;
   for (std::size_t index = 0; index < model.pages.size(); ++index) {
     build.continueOrStop();
     const DocsPage& page = model.pages[index];
-    const auto content = readTreeFile(model.root, page.source, kMaximumMarkdownInputBytes);
-    if (!content) siteError("cannot read '" + page.source + "', or it exceeds the 512 KiB page limit");
-    const std::string page_dir(directoryOf(page.source));
-    const std::string out_dir(directoryOf(page.output));
-    LinkFindings broken_links;
-    LinkContext link_context;
-    link_context.first_line = bodyFirstLine(*content);
-    link_context.resolver = [&](std::string_view target, bool image, std::size_t line) -> std::optional<std::string> {
-      const auto broken = [&](const std::string& reason) {
-        broken_links.add(page.source, std::string(image ? "image" : "link") + " target '" + std::string(target) + "' " + reason,
-                         line);
-        return std::optional<std::string>{};
-      };
-      std::string joined;
-      if (target.starts_with('/')) joined = std::string(target.substr(1));
-      else joined = page_dir.empty() ? std::string(target) : page_dir + "/" + std::string(target);
-      const auto normalized = normalizePath(joined);
-      if (!normalized) return broken("leaves the repository");
-      const bool directory_target = target.ends_with('/') || target == "." || target == ".." || target.ends_with("/.") ||
-                                    target.ends_with("/..");
-      if (!directory_target) {
-        if (const auto found = page_by_source.find(*normalized); found != page_by_source.end()) {
-          return relativeUrl(out_dir, model.pages[found->second].output);
-        }
-      }
-      for (const auto* name : {"README.md", "index.md"}) {
-        const auto candidate = normalized->empty() ? std::string(name) : *normalized + "/" + name;
-        if (const auto found = page_by_source.find(candidate); found != page_by_source.end()) {
-          return relativeUrl(out_dir, model.pages[found->second].output);
-        }
-      }
-      // In a portal, a page of another site read from the same tree is
-      // reached in that site's directory: the sites link to each other the
-      // way their files do.
-      if (portal != nullptr) {
-        if (const auto other = otherSitePage(*portal->portal, model, *normalized, directory_target)) {
-          return relativeUrl(prefix + out_dir, *other);
-        }
-      }
-      // The source-relative clean URL lookup below also handles directories.
-      if (const auto left_out = model.skipped.find(*normalized); left_out != model.skipped.end()) {
-        return broken("was left out of the site: it " + left_out->second);
-      }
-      if (hasMarkdownExtension(*normalized) && !target.starts_with('/')) return broken("is not a page of this site");
-      // A real repository file takes precedence over a clean page alias,
-      // including the existing asset/page collision check.
-      // (Anything else at that path -- a link, or a path through one -- is
-      // refused by placeAsset, not mistaken for a missing file.)
-      const auto original_file = model.root / *normalized;
-      if (fs::is_regular_file(original_file, error) || fs::is_symlink(original_file, error)) {
-        std::string output;
-        const auto problem = placeAsset(*normalized, output);
-        if (!problem.empty()) return broken(problem);
-        return relativeUrl(out_dir, output);
-      }
-      // Clean URLs from documentation tools: /guide, /guide.html and
-      // /section/ are interpreted against the source tree only after the
-      // existing repository-relative lookup has had first refusal.
-      std::vector<std::string> candidates{*normalized};
-      if (target.starts_with('/') && !model.source.empty()) candidates.push_back(model.source + "/" + *normalized);
-      for (const auto& candidate : candidates) {
-        if (const auto found = page_by_source.find(candidate); found != page_by_source.end())
-          return relativeUrl(out_dir, model.pages[found->second].output);
-        if (!image && !hasMarkdownExtension(candidate)) {
-          std::string clean = candidate;
-          if (clean.ends_with(".html")) clean.resize(clean.size() - 5);
-          if (const auto found = page_by_source.find(clean + ".md"); found != page_by_source.end())
-            return relativeUrl(out_dir, model.pages[found->second].output);
-        }
-        for (const auto* name : {"README.md", "index.md"}) {
-          if (const auto found = page_by_source.find(candidate + "/" + name); found != page_by_source.end())
-            return relativeUrl(out_dir, model.pages[found->second].output);
-        }
-      }
-      if (target == "/") return relativeUrl(out_dir, model.pages[model.home].output);
-      if (target.starts_with('/') && !model.source.empty()) {
-        const auto public_file = model.source + "/public/" + *normalized;
-        if (isTreeFile(model.root, public_file)) {
-          std::string output;
-          const auto problem = placeAsset(public_file, output);
-          if (!problem.empty()) return broken(problem);
-          return relativeUrl(out_dir, output);
-        }
-      }
-      if (directory_target || normalized->empty()) return broken("is a directory without an index page");
-      if (hasMarkdownExtension(*normalized)) return broken("is not a page of this site");
-      build.read(model.root / pathFromUtf8(*normalized));  // it may appear while somebody watches
-      return broken("does not exist");
+    auto& outline = context.outlines[index];
+    // A fallback page's fragments are checked in its own language; the
+    // translations it links to here may name their headings differently.
+    Document document(build, diagrams,
+                      {model.root, *model.files, model.config.publish, model.ui, model.config.line_numbers, page.source,
+                       prefix + page.output, !page.fallback},
+                      [&](std::string_view target, bool image) { return resolve(page, target, image); });
+    std::string article = document.render(&outline);
+    // The page's title stands above its text: the text's own, or else the one
+    // front matter gives, unless the page wants none.
+    const bool untitled = page.title_given && !page.hide_title && !page.landing &&
+                          std::none_of(outline.begin(), outline.end(), [](const MarkdownHeading& heading) { return heading.level == 1; });
+    const auto withTitle = [&](std::string html) {
+      if (page.hide_title) return withoutTitle(std::move(html));
+      return untitled ? "<h1>" + escapeHtml(page.title) + "</h1>\n" + html : html;
     };
-    link_context.labels = markdownLabels(model.ui);
-    link_context.line_numbers = model.config.line_numbers;
-    link_context.reporter = [&](const std::string& message, std::size_t line) {
-      result.warnings.push_back(page.source + (line != 0 ? ":" + std::to_string(line) : std::string()) + ": " + message);
-    };
-    // `<<<` snippets and `<!--@include:-->` parts: files of the repository,
-    // found like a link's target, never hidden ones.
-    link_context.include_reader = [&](std::string_view target, bool markdown, std::size_t line) -> std::optional<MarkdownInclude> {
-      const auto broken = [&](const std::string& reason) {
-        broken_links.add(page.source, std::string(markdown ? "include" : "snippet") + " '" + std::string(target) + "' " + reason, line);
-        return std::optional<MarkdownInclude>{};
-      };
-      const auto normalized = normalizePath(target.starts_with('/') ? std::string(target.substr(1)) : joinPath(page_dir, target));
-      if (!normalized || normalized->empty()) return broken("leaves the repository");
-      build.read(model.root / pathFromUtf8(*normalized));
-      if (const auto problem = unpublishable(model.root, *model.files, model.config.publish, *normalized, kMaximumMarkdownInputBytes);
-          !problem.empty()) {
-        return broken(problem);
-      }
-      auto file = treeFile(model.root, *normalized, kMaximumMarkdownInputBytes, true);
-      if (file.status != TreeFileStatus::Ok) return broken("cannot be read");
-      if (!isValidUtf8(file.content)) return broken("is not valid UTF-8 text");
-      return MarkdownInclude{std::move(file.content), relativeDirectory(page_dir, directoryOf(*normalized))};
-    };
-    std::size_t diagram_number = 0;
-    bool page_had_mermaid = false;
-    const MarkdownCodeRenderer code_renderer = [&](std::string_view language, std::string_view source) -> std::optional<std::string> {
-      if (!options.mermaid_renderer || language != "mermaid") return std::nullopt;
-      const std::string location = page.source + ": Mermaid diagram " + std::to_string(++diagram_number) + ": ";
-      if (diagram_number > 128) {
-        result.warnings.push_back(location + "exceeds the limit of 128 diagrams per page");
-        return std::nullopt;
-      }
-      const std::string key = sha256Hex(source);
-      auto found = diagram_cache.find(key);
-      if (found == diagram_cache.end()) {
-        if (diagram_cache.size() >= 1024) {
-          result.warnings.push_back(location + "exceeds the limit of 1024 distinct diagrams per site");
-          return std::nullopt;
-        }
-        RenderedDiagram rendered;
-        std::optional<DocsDiagram> diagram;
-        if (options.diagram_cache != nullptr) {
-          if (const auto cached = options.diagram_cache->diagrams.find(key); cached != options.diagram_cache->diagrams.end()) {
-            diagram = cached->second;
-          }
-        }
-        if (!diagram) {
-          try {
-            diagram = options.mermaid_renderer(source);
-            if (options.diagram_cache != nullptr) {
-              if (options.diagram_cache->diagrams.size() >= kMaximumDocsCachedDiagrams) options.diagram_cache->diagrams.clear();
-              options.diagram_cache->diagrams.emplace(key, *diagram);
-            }
-          } catch (const std::exception& failure) {
-            rendered.error = failure.what();
-          }
-        }
-        // Filesystem/output-limit failures must abort the atomic build, never
-        // masquerade as a source error and publish a partially written SVG.
-        if (diagram) {
-          rendered.light_path = writeDiagram(diagram->light_svg);
-          rendered.dark_path = writeDiagram(diagram->dark_svg);
-          rendered.alternative_text = std::move(diagram->alternative_text);
-          rendered.warnings = std::move(diagram->warnings);
-        }
-        found = diagram_cache.emplace(key, std::move(rendered)).first;
-      }
-      const auto& rendered = found->second;
-      if (!rendered.error.empty()) {
-        result.warnings.push_back(location + rendered.error);
-        return std::nullopt;
-      }
-      for (const auto& warning : rendered.warnings) result.warnings.push_back(location + warning);
-      ++result.diagrams_rendered;
-      page_had_mermaid = true;
-      const std::string light = escapeHtml(relativeUrl(out_dir, rendered.light_path));
-      const std::string dark = escapeHtml(relativeUrl(out_dir, rendered.dark_path));
-      return "<figure class=\"mermaid\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"" + dark +
-             "\"><img src=\"" + light + "\" alt=\"" + escapeHtml(rendered.alternative_text) +
-             "\" loading=\"lazy\"></picture><div class=\"diagram-tools\"><a class=\"icon-button diagram-open\" href=\"" + light +
-             "\" aria-label=\"" + escapeHtml(model.ui.diagram_open) + "\" title=\"" + escapeHtml(model.ui.diagram_open) + "\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M14 3h7v7m0-7L11 13M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5\"/></svg></a></div></figure>\n";
-    };
-    std::string article;
-    try {
-      article = renderMarkdown(markdownBody(*content), link_context, &context.outlines[index], code_renderer);
-    } catch (const std::length_error& bound) {
-      siteError("'" + page.source + "' exceeds a rendering bound: " + bound.what());
-    }
-    if (page.hide_title) article = withoutTitle(std::move(article));
-    std::string banner;  // a home page's hero and features
-    if (page.landing) {
-      banner = renderHome(*page.landing, link_context.resolver,
-                          [&](const std::string& warning) { result.warnings.push_back(page.source + ": " + warning); },
-                          model.ui.features);
-    }
-    broken_links.appendTo(result.broken_links);
-    scanArticle(banner, ids[index], links[index]);
-    scanArticle(article, ids[index], links[index]);
+    const std::string banner = page.landing ? document.banner(*page.landing) : std::string();  // a home page's hero and features
     const std::string& description = page.description.empty() && page.home ? model.config.description : page.description;
-    const auto sections = docsArticleSections(article, context.outlines[index]);
+    const auto sections = docsArticleSections(page.hide_title ? withoutTitle(article) : article, outline);
     if (leads != nullptr) {
       leads->resize(model.pages.size());
       (*leads)[index] = docsArticleLead(sections, kLeadBytes);
@@ -2801,27 +2959,18 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     input.title = page.title;
     input.description = description;
     input.output = page.output;
-    input.article = banner + withByline(std::move(article), page);
-    input.outline = &context.outlines[index];
+    input.article = banner + withByline(withTitle(std::move(article)), page);
+    input.outline = &outline;
     input.page = index;
+    auto anchors = docsArticleAnchors(input.article);
+    anchors.insert("main-content");
+    build.addAnchors(prefix + page.output, page.source, std::move(anchors));
     if (llms_enabled) {
-      try {
-        if (!page_had_mermaid) {
-          build.writeMarkdown(prefix + page.output, page.source, input.article);
-        } else {
-          // The same page again, without diagrams; what it reports was
-          // reported by the render above already.
-          LinkContext quiet = link_context;
-          quiet.reporter = {};
-          std::string clean = renderMarkdown(markdownBody(*content), quiet);
-          if (page.hide_title) clean = withoutTitle(std::move(clean));
-          if (page.landing) clean = renderHome(*page.landing, link_context.resolver, [](const std::string&) {}, model.ui.features) + clean;
-          build.writeMarkdown(prefix + page.output, page.source, withByline(std::move(clean), page));
-        }
-      } catch (const std::length_error& bound) {
-        siteError("'" + page.source + "' exceeds a Markdown rendering bound: " + bound.what());
-      }
+      const auto plain = document.renderPlain();
+      build.writeMarkdown(prefix + page.output, page.source,
+                          plain ? banner + withByline(withTitle(*plain), page) : input.article);
     }
+    document.finish();
     writeFile(page.output, renderShell(context, input));
     ++result.pages_written;
   }
@@ -2832,32 +2981,6 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
       ++result.assets_generated;
     }
   }
-
-  // Fragments must name a heading on their target page.
-  const std::size_t anchors_before = result.broken_anchors.size();
-  for (std::size_t index = 0; index < model.pages.size(); ++index) {
-    // A fallback page's fragments were checked in its own language; the
-    // translations it now links to may name their headings differently.
-    if (model.pages[index].fallback) continue;
-    const std::string out_dir(directoryOf(model.pages[index].output));
-    for (const auto& [path, fragment] : links[index]) {
-      std::size_t target = index;
-      if (!path.empty()) {
-        const auto decoded = decodePathSegment(path);
-        const auto normalized = decoded ? normalizePath(out_dir.empty() ? *decoded : out_dir + "/" + *decoded) : std::nullopt;
-        if (!normalized) continue;
-        const auto found = page_by_output.find(*normalized);
-        if (found == page_by_output.end()) continue;  // an asset, or already a broken link
-        target = found->second;
-      }
-      const auto anchor = decodePathSegment(fragment).value_or(fragment);
-      if (ids[target].count(anchor) == 0) {
-        result.broken_anchors.push_back(model.pages[index].source + ": '" + path + "#" + fragment + "' names no heading on " +
-                                        model.pages[target].source);
-      }
-    }
-  }
-  collapseRepeats(result.broken_anchors, anchors_before, "links");
 
   // The site index: every tab, page, and h2/h3, as plain nested lists.
   {
@@ -2989,13 +3112,17 @@ std::vector<ListingSection> siteListing(const DocsSiteModel& model, const std::s
     std::vector<std::size_t> order;
     collectReadingOrder(tab, order);
     ListingSection section{title_prefix + tab.title, {}};
-    for (const auto index : order) section.pages.push_back(entry(index));
+    for (const auto index : order) {
+      if (!model.pages[index].unlisted) section.pages.push_back(entry(index));
+    }
     if (!section.pages.empty()) sections.push_back(std::move(section));
   }
   if (with_unlisted && !model.unlisted.empty()) {
     ListingSection optional{"Optional", {}};
-    for (const auto index : model.unlisted) optional.pages.push_back(entry(index));
-    sections.push_back(std::move(optional));
+    for (const auto index : model.unlisted) {
+      if (!model.pages[index].unlisted) optional.pages.push_back(entry(index));
+    }
+    if (!optional.pages.empty()) sections.push_back(std::move(optional));
   }
   return sections;
 }
@@ -3006,7 +3133,7 @@ std::vector<ListingPage> translatedListing(const DocsSiteModel& model, const std
   for (const auto& translation : model.translations) {
     const auto entry = [&](std::size_t index) {
       const DocsPage& page = translation.pages[index];
-      if (!page.fallback) pages.push_back({page.title, prefix + translation.lang + "/" + page.output, page.description, page.date});
+      if (!page.fallback && !page.unlisted) pages.push_back({page.title, prefix + translation.lang + "/" + page.output, page.description, page.date});
     };
     for (const auto index : translation.reading_order) entry(index);
     for (const auto index : translation.unlisted) entry(index);
@@ -3092,7 +3219,10 @@ void writeListings(DocsOutput& tree, const std::string& title, const std::string
   tree.write(std::string(kDocsLlmsFile), text);
 }
 
-void finish(DocsOutput& tree, DocsBuildReport& result) {
+void finish(Build& build) {
+  DocsOutput& tree = build.output;
+  DocsBuildReport& result = build.report;
+  build.checkAnchors();
   tree.commit(buildVersion(), result.pages_written);
   result.bytes_written = tree.bytes();
   result.kept = tree.kept();
@@ -3113,7 +3243,7 @@ void buildDocsSite(const DocsSiteModel& model, const fs::path& out_path, const D
   renderSite(model, build, "", nullptr, &leads);
   writeListings(tree, model.title, model.config.description, model.config.url, siteListing(model, "", "", true, leads),
                 model.config.llms, translatedListing(model, ""));
-  finish(tree, result);
+  finish(build);
 }
 
 
@@ -3398,81 +3528,65 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
   for (std::size_t index = 0; index < portal.sites.size(); ++index) {
     const auto& site = portal.sites[index];
     shell.current = index;
-    const auto links_before = result.broken_links.size();
-    const auto anchors_before = result.broken_anchors.size();
-    const auto warnings_before = result.warnings.size();
+    build.label = site.entry.id + ": ";
     try {
       renderSite(site.model, build, site.entry.id + "/", &shell, &site_leads[index]);
     } catch (const std::exception& failure) {
       rethrowForSite(site.entry.id, failure);
     }
-    for (auto at = links_before; at < result.broken_links.size(); ++at) result.broken_links[at].insert(0, site.entry.id + ": ");
-    for (auto at = anchors_before; at < result.broken_anchors.size(); ++at) result.broken_anchors[at].insert(0, site.entry.id + ": ");
-    for (auto at = warnings_before; at < result.warnings.size(); ++at) result.warnings[at].insert(0, site.entry.id + ": ");
   }
 
-  // The welcome page, with the optional intro. Its links resolve within the
-  // work tree root (a file there is copied like any page's asset) or to a
-  // page of one of the sites, as `<id>/<page>.html`; a fragment-only link
-  // must name one of its own headings.
+  build.label.clear();
+
+  // The welcome page, with the optional intro: a document like any page's.
+  // Its links resolve within the work tree root (a file there is copied like
+  // any page's asset) or to a page of one of the sites, as `<id>/<page>.html`.
   std::string intro;
+  std::optional<std::string> plain_intro;  // without diagrams, when it has any
+  Diagrams diagrams(build, "");
   if (!portal.config.home.empty()) {
     const std::string& source = portal.config.home;
-    build.read(portal.root / pathFromUtf8(source));
-    const auto content = readTreeFile(portal.root, source, kMaximumMarkdownInputBytes);
-    if (!content) siteError("cannot read '" + source + "', or it exceeds the 512 KiB page limit");
-    if (!isValidUtf8(*content)) siteError("'" + source + "' is not valid UTF-8");
     const std::string page_dir(directoryOf(source));
-    LinkFindings broken_links;
-    LinkContext link_context;
-    link_context.first_line = bodyFirstLine(*content);
-    link_context.resolver = [&](std::string_view target, bool image, std::size_t line) -> std::optional<std::string> {
-      const auto broken = [&](const std::string& reason) {
-        broken_links.add(source, std::string(image ? "image" : "link") + " target '" + std::string(target) + "' " + reason, line);
-        return std::optional<std::string>{};
-      };
-      std::string joined;
-      if (target.starts_with('/')) joined = std::string(target.substr(1));
-      else joined = page_dir.empty() ? std::string(target) : page_dir + "/" + std::string(target);
-      const auto normalized = normalizePath(joined);
+    const auto resolve = [&](std::string_view target, bool) -> Resolved {
+      const auto broken = [](std::string reason) { return Resolved{{}, std::move(reason)}; };
+      const auto normalized = normalizePath(target.starts_with('/') ? std::string(target.substr(1)) : joinPath(page_dir, target));
       if (!normalized) return broken("leaves the repository");
       if (const auto* owner = siteOwning(*normalized)) {
         const auto rest = normalized->size() > owner->entry.id.size() ? normalized->substr(owner->entry.id.size() + 1) : std::string();
         const std::string page = rest.empty() ? std::string("index.html") : rest;
-        for (const auto& candidate : owner->model.pages) {
-          if (candidate.output == page) return relativeUrl("", owner->entry.id + "/" + page);
-        }
+        // A page of the site, in any of its languages.
+        const auto holds = [&page](const DocsSiteModel& site, const std::string& prefix) {
+          return std::any_of(site.pages.begin(), site.pages.end(),
+                             [&](const DocsPage& candidate) { return prefix + candidate.output == page; });
+        };
+        bool found = holds(owner->model, "");
+        for (const auto& translation : owner->model.translations) found = found || holds(translation, translation.lang + "/");
+        if (found) return Resolved{relativeUrl("", owner->entry.id + "/" + page), {}};
         return broken("is not a page of site '" + owner->entry.id + "'");
       }
       if (normalized->empty() || target.ends_with('/')) return broken("is a directory");
       if (hasMarkdownExtension(*normalized)) return broken("is a Markdown file; link to a site's page as <id>/<page>.html");
-      if (const auto problem = unpublishable(portal.root, *portal.files, portal.config.publish, *normalized, kMaximumPagesFileBytes);
+      if (reservedOutput(*normalized)) return broken("has a name reserved for what ckdocs generates");
+      if (auto problem = unpublishable(portal.root, *portal.files, portal.config.publish, *normalized, kMaximumPagesFileBytes);
           !problem.empty()) {
-        return broken(problem);
+        build.read(portal.root / pathFromUtf8(*normalized));
+        return broken(std::move(problem));
       }
-      return relativeUrl("", addPortalAsset(*normalized, "file"));
+      return Resolved{relativeUrl("", addPortalAsset(*normalized, "file")), {}};
     };
-    std::vector<MarkdownHeading> outline;
-    try {
-      intro = renderMarkdown(markdownBody(*content), link_context, &outline);
-    } catch (const std::length_error& bound) {
-      siteError("'" + source + "' exceeds a rendering bound: " + bound.what());
-    }
-    broken_links.appendTo(result.broken_links);
-    std::set<std::string> ids;
-    std::vector<std::pair<std::string, std::string>> links;
-    scanArticle(intro, ids, links);
-    for (const auto& [path, fragment] : links) {
-      const auto anchor = decodePathSegment(fragment).value_or(fragment);
-      if (path.empty() && ids.count(anchor) == 0) {
-        result.broken_anchors.push_back(source + ": '#" + fragment + "' names no heading on " + source);
-      }
-    }
+    Document document(build, diagrams,
+                      {portal.root, *portal.files, portal.config.publish, shell.ui, false, source, "index.html", true}, resolve);
+    intro = document.render(nullptr);
+    if (portal.config.llms) plain_intro = document.renderPlain();
+    document.finish();
+    auto anchors = docsArticleAnchors(intro);
+    anchors.insert("main-content");
+    build.addAnchors("index.html", source, std::move(anchors));
   }
   if (portal.config.llms) {
     std::string clean = "<h1>" + escapeHtml(portal.config.title) + "</h1>";
     if (!portal.config.description.empty()) clean += "<p>" + escapeHtml(portal.config.description) + "</p>";
-    clean += intro + "<ul>";
+    clean += plain_intro.value_or(intro) + "<ul>";
     for (const auto& site : portal.sites) {
       clean += "<li><a href=\"" + escapeHtml(site.entry.id + "/" + site.model.pages[site.model.home].output) + "\">" +
                escapeHtml(site.entry.title) + "</a>";
@@ -3528,6 +3642,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
     const auto& site = portal.sites[site_index];
     for (const auto index : site.model.unlisted) {
       const DocsPage& page = site.model.pages[index];
+      if (page.unlisted) continue;
       const auto& leads = site_leads[site_index];
       const std::string summary = !page.description.empty() ? page.description : index < leads.size() ? leads[index] : "";
       optional.pages.push_back({site.entry.title + ": " + page.title, site.entry.id + "/" + page.output, summary, page.date});
@@ -3539,7 +3654,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
     for (auto& page : translatedListing(site.model, site.entry.id + "/")) translated.push_back(std::move(page));
   }
   writeListings(tree, portal.config.title, portal.config.description, portal.config.url, sections, portal.config.llms, translated);
-  finish(tree, result);
+  finish(build);
 }
 
 }  // namespace ckgit

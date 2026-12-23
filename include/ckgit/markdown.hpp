@@ -74,6 +74,12 @@ struct MarkdownLabels {
   std::string back_to_reference = "Back to reference";
 };
 
+// Receives each place in a document that a link names: the link's final URL
+// without its fragment (empty for the document itself), the fragment,
+// percent-decoded, and the source line. Whether the place exists shows only
+// once the other documents are rendered.
+using MarkdownFragmentReporter = std::function<void(const std::string& url, const std::string& fragment, std::size_t line)>;
+
 struct LinkContext {
   std::string project;
   std::string commit_id;
@@ -101,6 +107,8 @@ struct LinkContext {
   // `:line-numbers` / `showLineNumbers` or `:no-line-numbers` itself.
   bool line_numbers = false;
   MarkdownLabels labels{};
+  // See MarkdownFragmentReporter; only together with `resolver`.
+  MarkdownFragmentReporter fragment_reporter{};
 };
 
 // One heading of a rendered document, as a table of contents needs it: the

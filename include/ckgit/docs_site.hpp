@@ -227,11 +227,16 @@ struct DocsPage {
   std::string source;  // repository-relative, `/` separators
   std::string output;  // site-relative output path, e.g. "operations/01-installation.html"
   std::string title;
+  bool title_given = false;  // by front matter: the page shows it when its text has no title of its own
   std::string description;
   std::string author;  // front matter `author`, shown in the byline
   std::string date;    // front matter `date`, a validated YYYY-MM-DD calendar date
   std::optional<int> nav_order;  // front matter `nav_order` (or `sidebar_position`)
   bool nav_exclude = false;
+  // front matter `unlisted: true`: published, and reached by whoever knows its
+  // address, but named by nothing a search engine or a reader looks through
+  // (sitemap.xml, llms.txt, tag pages, search), and marked noindex.
+  bool unlisted = false;
   bool home = false;
   std::string nav_title;  // front matter `sidebar_label`: the page's title in navigation
   std::string slug;       // front matter `slug`, as written; `output` already follows it
@@ -253,8 +258,9 @@ struct DocsPage {
   // Where the page sits in its language's page tree (its source relative to
   // that tree; "" for the home page), shared by a page and its translations.
   std::string counterpart;
-  // The same page's path in the other language's tree, so a link written in
-  // either finds it (a translation links to the default page and back).
+  // The same page's path in the other tree -- for a translation the default
+  // language's, for a fallback the translation's -- so that a link reaches it
+  // from a page whose own tree is that other one.
   std::string alias;
   // A default-language page standing in for a translation that does not exist yet.
   bool fallback = false;
@@ -376,7 +382,8 @@ struct DocsBuildReport {
   // link of a page to the same target with the same reason; repeats add
   // " (<n> links; also line(s) ...)".
   std::vector<std::string> broken_links;
-  // "<page>: '<href>' names no heading on <target page>", repeats once with " (<n> links)"
+  // "<page>:<line>: '#<fragment>' names no heading on <target page>", grouped
+  // like broken_links.
   std::vector<std::string> broken_anchors;
   std::vector<std::string> warnings;        // other build-time findings, e.g. a truncated search index
   // Every file the build read besides the pages (assets, snippets, included

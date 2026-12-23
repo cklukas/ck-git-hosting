@@ -29,7 +29,7 @@ over unchanged.
 
 | Key | Type | Effect |
 |---|---|---|
-| `title` | string, ≤ 128 bytes | This page's title, overriding the [automatically derived title](pages.md). |
+| `title` | string, ≤ 128 bytes | This page's title, overriding the [automatically derived title](pages.md). A page without a `#` heading of its own shows it as its heading. |
 | `description` | string, ≤ 1024 bytes | A one-line summary of the page: its `<meta name="description">`, its line under the link in the site index, its search result, and its entry in `llms.txt` (see [Page descriptions](#page-descriptions)). |
 | `author` | string, ≤ 128 bytes | The page's `<meta name="author">`, and the first part of its byline. |
 | `date` | `YYYY-MM-DD` | A calendar date that exists (`2024-02-29` does, `2026-02-29` does not): the page's `<meta name="date">`, the second part of its byline, and its `<lastmod>` in the sitemap. |
@@ -40,7 +40,7 @@ over unchanged.
 | `tags` | list of strings, ≤ 32 | Tag links under the page, and a page per tag; see [Tags](#tags). |
 | `draft` | `true`/`false` | Leaves the page out of the site; links to it are reported. `--drafts` builds drafts too, for previewing. |
 | `search` | `true`/`false` | `false` keeps the page out of the search index. |
-| `unlisted` | `true`/`false` | Builds the page but keeps it out of the navigation and search: reachable only by its address and the site index. |
+| `unlisted` | `true`/`false` | Builds the page but lists it only in the site index: it is not in the navigation, the search, the tag pages, `sitemap.xml` and `llms.txt`, and it asks search engines not to list it (`noindex`). Links to it work. |
 | **Navigation** | | |
 | `nav_order` (`sidebar_position`) | integer | This page's (or, on a directory's index page, that directory's) order among its siblings. |
 | `nav_exclude` | `true`/`false` | Keep this page out of the sidebar and tabs (still built, still linked from the site index). |
