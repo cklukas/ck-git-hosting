@@ -4,6 +4,7 @@
 #include "ckgit/project_index.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/web_renderer.hpp"
+#include "../hang_guard.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -17,7 +18,7 @@ void require(bool condition, const std::string& message) { if (!condition) throw
 std::string git(const std::filesystem::path& path, std::vector<std::string> args, const std::string& date = "2024-02-29T12:00:00Z") {
   std::vector<std::string> command{"env", "GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date, "git", "-C", path.string(), "-c", "commit.gpgSign=false"};
   command.insert(command.end(), args.begin(), args.end());
-  auto r = ckgit::runProcess(command, std::chrono::seconds(10), 4 * 1024 * 1024);
+  auto r = ckgit::runProcess(command, kHangGuard, 4 * 1024 * 1024);
   require(r.exit_code == 0 && !r.timed_out && !r.output_truncated, "fixture git failed: " + r.output);
   while (!r.output.empty() && r.output.back() == '\n') r.output.pop_back();
   return r.output;
@@ -71,7 +72,7 @@ std::string makeTree(const std::filesystem::path& repository, const std::filesys
   // fragment redirects only the fixture file passed as an argument; no path or
   // repository content is interpolated into shell code.
   auto result = ckgit::runProcess({"sh", "-c", "exec git -C \"$1\" mktree < \"$2\"", "tree-fixture",
-                                 repository.string(), input.string()}, std::chrono::seconds(10));
+                                 repository.string(), input.string()}, kHangGuard);
   require(result.exit_code == 0 && !result.timed_out && !result.output_truncated,
           "create a tree fixture using Git: " + result.output);
   while (!result.output.empty() && result.output.back() == '\n') result.output.pop_back();

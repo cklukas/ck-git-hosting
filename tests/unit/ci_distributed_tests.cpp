@@ -42,6 +42,7 @@
 #include "ckgit/validation.hpp"
 #include "ckgit/macos_vm_storage.hpp"
 #include "ckgit/macos_vm_workspace.hpp"
+#include "../hang_guard.hpp"
 #ifdef __APPLE__
 #include "ckgit/macos_sdk_guard.hpp"
 #endif
@@ -1635,11 +1636,11 @@ void testRunnerNegotiation() {
   require(transport.negotiate("31") && transport.supportsIsolationClaim(), "checked claim capability negotiated");
   ckgit::CiRunnerCommand command;
   command.op = ckgit::CiRunnerOp::kClaim;
-  require(transport.run(command, {}, std::chrono::seconds(2)).output == "ckgit-runner 2 claim 0\n",
+  require(transport.run(command, {}, kHangGuard).output == "ckgit-runner 2 claim 0\n",
           "operations use the negotiated version even with legacy command defaults");
   std::filesystem::create_directory(config.build_root);
   const std::string payload("binary\0payload", 14);
-  const auto echoed = transport.run(command, payload, std::chrono::seconds(2));
+  const auto echoed = transport.run(command, payload, kHangGuard);
   require(echoed.exit_code == 0 && echoed.output == "ckgit-runner 2 claim 0\n" + payload,
           "transport delivers binary request input through the child stdin");
   require(std::filesystem::is_empty(config.build_root), "request staging is removed after completion");
@@ -1647,7 +1648,7 @@ void testRunnerNegotiation() {
           "Git's separate SSH shim inherits v2");
   gateway("'ckgit-runner 2 hello '* ) exit 2;;\n'ckgit-runner 1 hello '* ) printf 'ok\\nprotocol=1\\n';;\n");
   require(transport.negotiate("31") && transport.protocolVersion() == 1 && !transport.supportsExecutionReport(), "old gateway falls back to v1 without execution reports");
-  require(transport.run(command, {}, std::chrono::seconds(2)).output == "ckgit-runner 1 claim 0\n",
+  require(transport.run(command, {}, kHangGuard).output == "ckgit-runner 1 claim 0\n",
           "fallback applies to subsequent operations");
   gateway("*hello*) printf 'ok\\nprotocol=99\\n';;\n");
   require(!transport.negotiate("31"), "an invalid greeting does not authorize claims");

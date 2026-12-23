@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <sstream>
 #include "ckgit/web_renderer.hpp"
+#include "../hang_guard.hpp"
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -399,7 +400,7 @@ int run(const std::vector<std::string>& args) {
       require(shim.find("runner'\\''s config.ini") != std::string::npos, "Git shim quotes paths for the Git shell");
       ckgit::CiRunnerCommand command;
       command.op = ckgit::CiRunnerOp::kClaim;
-      const auto claimed = transport.run(command, {}, std::chrono::seconds(3));
+      const auto claimed = transport.run(command, {}, kHangGuard);
       require(claimed.exit_code == 0 && claimed.output == "none\n", "native SSH transport receives claim response");
       command.op = ckgit::CiRunnerOp::kPut;
       command.job_id = "job-test";
@@ -409,7 +410,7 @@ int run(const std::vector<std::string>& args) {
       const std::string input("abc\0def", 7);
       command.total = input.size();
       command.sha256 = ckgit::sha256Hex(input);
-      const auto uploaded = transport.run(command, input, std::chrono::seconds(3));
+      const auto uploaded = transport.run(command, input, kHangGuard);
       require(uploaded.exit_code == 0 && uploaded.output == input, "native SSH transport preserves binary payload");
       auto waiting = command;
       waiting.job_id = "waiting-transport";
@@ -426,7 +427,7 @@ int run(const std::vector<std::string>& args) {
       auto session = transport.open(command);
       require(session->write("heartbeat\n") == 10, "native SSH transport accepts stream frames");
       std::string output;
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
       while (std::chrono::steady_clock::now() < deadline) {
         session->closeInput();
         char buffer[128];
@@ -568,7 +569,7 @@ int run(const std::vector<std::string>& args) {
       std::size_t sent = 0;
       std::string received;
       bool closed = false;
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
       while (std::chrono::steady_clock::now() < deadline) {
         if (sent < payload.size()) {
           const auto count = stream.write(std::string_view(payload).substr(sent));
@@ -603,7 +604,7 @@ int run(const std::vector<std::string>& args) {
       require(stream.write("late") < 0, "closed stream refuses more input");
     }
   }
-  result = ckgit::runProcess({args[0], "large"}, std::chrono::seconds(5), 127);
+  result = ckgit::runProcess({args[0], "large"}, kHangGuard, 127);
   require(result.exit_code == 0 && result.output.size() == 127 && result.output_truncated, "bounded pipe drain");
   result = ckgit::runProcess({args[0], "sleep"}, std::chrono::milliseconds(100));
   require(result.timed_out && result.exit_code != 0, "timeout");
@@ -632,7 +633,7 @@ int run(const std::vector<std::string>& args) {
 
   {
     ckgit::ManagedProcess child({args[0], "exit"});
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
     while (!child.poll() && std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     require(child.poll() == 37, "managed exit status");
@@ -686,7 +687,7 @@ int run(const std::vector<std::string>& args) {
   result = ckgit::runProcess({args[0], "handle", std::to_string(reinterpret_cast<std::uintptr_t>(event))});
   {
     ckgit::ProcessStream stream({args[0], "handle", std::to_string(reinterpret_cast<std::uintptr_t>(event))});
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
     while (!stream.poll() && std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     require(stream.poll() == 0, "stream does not inherit unlisted handles");
