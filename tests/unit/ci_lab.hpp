@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "ckgit/ci_results.hpp"
@@ -59,13 +61,17 @@ std::string failureOf(Action action) {
   return {};
 }
 
-// Runs one test and says which one it was when something it calls throws.
-inline void runTest(const char* name, void (*test)()) {
-  try {
-    test();
-  } catch (const std::exception& error) {
-    throw std::runtime_error(std::string(name) + ": " + error.what());
+// Runs every test, also after one has failed, and then names those that did.
+inline void runTests(std::initializer_list<std::pair<const char*, void (*)()>> tests) {
+  std::string failed;
+  for (const auto& [name, test] : tests) {
+    try {
+      test();
+    } catch (const std::exception& error) {
+      failed += std::string(failed.empty() ? "" : "\n  ") + name + ": " + error.what();
+    }
   }
+  if (!failed.empty()) throw std::runtime_error(failed);
 }
 
 class Lab {
@@ -181,15 +187,17 @@ class Lab {
     record.finished_epoch_seconds = record.started_epoch_seconds + 60;
     std::vector<ckgit::CiDeclaredOutput> outputs;
     std::optional<fs::path> site;
-    if (status == ckgit::CiRunStatus::Success) {
+    const bool failed = status == ckgit::CiRunStatus::Failure || status == ckgit::CiRunStatus::Timeout;
+    if (failed || status == ckgit::CiRunStatus::Success) {
       for (const auto& declared : prepared.workflow.jobs) {
-        if (!declared.artifact) continue;
-        const auto kind = prepared.is_release ? ckgit::CiUploadKind::kAsset : ckgit::CiUploadKind::kArtifact;
+        if (!declared.artifact || !ckgit::ciConditionHolds(declared.artifact->condition, failed)) continue;
+        const bool release = prepared.is_release && !failed;
+        const auto kind = release ? ckgit::CiUploadKind::kAsset : ckgit::CiUploadKind::kArtifact;
         ckgit::appendCiStagedUpload(state, job.project_name, job.job_id, kind, declared.artifact->name, bytes.size(),
                                     ckgit::sha256Hex(bytes), 0, bytes, 1u << 20);
-        outputs.push_back({declared.artifact->name, prepared.is_release, declared.artifact->retention_days, ""});
+        outputs.push_back({declared.artifact->name, release, declared.artifact->retention_days, ""});
       }
-      if (prepared.workflow.pages_path && prepared.is_default_branch) {
+      if (!failed && prepared.workflow.pages_path && prepared.is_default_branch) {
         site = root / ("site-" + job.job_id);
         fs::create_directory(*site);
         std::ofstream(*site / "index.html") << bytes;

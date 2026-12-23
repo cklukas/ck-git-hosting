@@ -8,8 +8,8 @@
 # repositories read-only.
 #
 # Unlike the daemon, the runner must be allowed to create the unprivileged user,
-# mount, and network namespaces that confine each build step — hence the explicit
-# RestrictNamespaces allow-list and @namespace syscall set. Network policy is
+# mount, IPC, and network namespaces that confine each build step — hence the
+# explicit RestrictNamespaces allow-list. Network policy is
 # per job: a step has no network unless the run sets ci_allow_network, enforced by
 # the per-step network namespace rather than a service-wide address filter.
 
@@ -60,7 +60,7 @@ ProtectProc=invisible
 # or set-group-ID file can never raise privileges for anything this unit starts,
 # and every file a step writes stays inside its own scratch tree.
 RestrictSUIDSGID=no
-RestrictNamespaces=user mnt net pid
+RestrictNamespaces=user mnt net pid ipc
 RestrictRealtime=yes
 LockPersonality=yes
 CapabilityBoundingSet=
@@ -73,7 +73,7 @@ SystemCallArchitectures=native
 # No SystemCallFilter allow-list: the runner executes arbitrary build tools,
 # whose syscall surface is open-ended, so a tight filter would break real
 # builds unpredictably. RestrictNamespaces already gates unshare/clone/setns to
-# the three namespace types the per-step sandbox needs; isolation otherwise
+# the namespace types the per-step sandbox needs; isolation otherwise
 # comes from those namespaces, the read-only filesystem, and the rlimits and
 # wall-clock timeout the runner applies to each step.
 ReadWritePaths=/var/lib/ck-git-hosting

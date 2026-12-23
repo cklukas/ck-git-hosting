@@ -483,8 +483,9 @@ void writeCiArtifactRecord(const std::filesystem::path& state_root, std::string_
 // beyond `runs_keep` per project (oldest first), deletes ephemeral artifacts
 // past their expiry, evicts the oldest artifacts while over a byte budget, and
 // removes crash-orphaned bundles. Durable artifacts (expires 0) and, when
-// `keep_latest` is set, each project's newest run's artifacts are never removed
-// by the timer or the budget. A zero budget disables that budget. Returns the
+// `keep_latest` is set, the artifacts of each project's newest successful run
+// (of its newest run while none succeeded) are never removed by the timer or
+// the budget. A zero budget disables that budget. Returns the
 // number of artifacts removed.
 struct CiArtifactSweepOptions {
   std::uint64_t now_epoch_seconds = 0;

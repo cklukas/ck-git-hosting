@@ -9,6 +9,7 @@
 #include <iostream>
 
 #include "ci_lab.hpp"
+#include "ckgit/ci_schedule.hpp"
 
 namespace {
 
@@ -455,6 +456,36 @@ void testArtifactsOfARunInProgressStay() {
         "an artifact its own workflow still needs is not evicted");
 }
 
+// `ci_artifact_keep_latest`: the logs that a failed run keeps do not take the
+// protection away from the last good build.
+void testLatestGoodBuildIsProtected() {
+  Lab lab;
+  const std::string text =
+      "version: 1\njobs:\n  - name: build\n    steps:\n      - run: [make]\n"
+      "    artifacts: { name: out, paths: [out], when: always }\n";
+  const auto bundle = [&](const std::string& run) { return lab.runDirectory(run) / "artifacts" / "out.tar"; };
+  const auto build = [&](CiRunStatus status) {
+    const auto id = lab.push(lab.commit(text));
+    lab.finish(*lab.claim(), status);
+    check(lab.run(id).status == status && fs::exists(bundle(id)), "every run keeps its artifact at first");
+    return id;
+  };
+  ckgit::CiArtifactSweepOptions sweep;
+  sweep.now_epoch_seconds = 1790000000 + 400ULL * 24 * 3600;
+  const auto first_failure = build(CiRunStatus::Failure);
+  const auto second_failure = build(CiRunStatus::Timeout);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(!fs::exists(bundle(first_failure)) && fs::exists(bundle(second_failure)),
+        "without a good build the newest run is protected");
+  const auto old_build = build(CiRunStatus::Success);
+  const auto good_build = build(CiRunStatus::Success);
+  const auto third_failure = build(CiRunStatus::Failure);
+  ckgit::sweepCiArtifacts(lab.state, sweep);
+  check(fs::exists(bundle(good_build)), "the last good build is protected");
+  check(!fs::exists(bundle(old_build)) && !fs::exists(bundle(second_failure)) && !fs::exists(bundle(third_failure)),
+        "older builds and failed runs are not");
+}
+
 void testFinalStatesAreNoted() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -491,7 +522,9 @@ void testPushReplacesScheduledRun() {
                     "jobs:\n  - name: build\n    steps:\n      - run: [make]\n";
   const auto commit = lab.commit(text);
   const auto pushed = lab.push(commit, "refs/heads/main", "demo", true);
-  const auto queued = ckgit::enqueueScheduledCiWorkflows(lab.state, lab.repositories, 1790000040);
+  ckgit::CiScheduler scheduler(lab.state, lab.repositories);
+  scheduler.evaluate(1790000040);  // sets the starting point
+  const auto queued = scheduler.evaluate(1790000100).queued;
   check(queued.size() == 1 && lab.run(pushed).status == CiRunStatus::Pending,
         "a scheduled run waits its turn behind a push");
   const auto newer = lab.push(lab.commit(text + "\n"), "refs/heads/main", "demo", true);
@@ -503,23 +536,26 @@ void testPushReplacesScheduledRun() {
 }  // namespace
 
 void testCiLifecycle() {
-  cilab::runTest("testFinalRecordStands", testFinalRecordStands);
-  cilab::runTest("testAttemptsOwnTheirRecord", testAttemptsOwnTheirRecord);
-  cilab::runTest("testProgressNeverRevivesADeletedRun", testProgressNeverRevivesADeletedRun);
-  cilab::runTest("testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain);
-  cilab::runTest("testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled);
-  cilab::runTest("testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart);
-  cilab::runTest("testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid);
-  cilab::runTest("testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure);
-  cilab::runTest("testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled);
-  cilab::runTest("testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns);
-  cilab::runTest("testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange);
-  cilab::runTest("testDamagedFilesAreSetAside", testDamagedFilesAreSetAside);
-  cilab::runTest("testDamagedWorkflowFiles", testDamagedWorkflowFiles);
-  cilab::runTest("testDamagedRunnerStaysOut", testDamagedRunnerStaysOut);
-  cilab::runTest("testOrphansAreSettled", testOrphansAreSettled);
-  cilab::runTest("testBundlesAreStoredOnce", testBundlesAreStoredOnce);
-  cilab::runTest("testArtifactsOfARunInProgressStay", testArtifactsOfARunInProgressStay);
-  cilab::runTest("testFinalStatesAreNoted", testFinalStatesAreNoted);
-  cilab::runTest("testPushReplacesScheduledRun", testPushReplacesScheduledRun);
+  cilab::runTests({
+      {"testFinalRecordStands", testFinalRecordStands},
+      {"testAttemptsOwnTheirRecord", testAttemptsOwnTheirRecord},
+      {"testProgressNeverRevivesADeletedRun", testProgressNeverRevivesADeletedRun},
+      {"testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain},
+      {"testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled},
+      {"testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart},
+      {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
+      {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
+      {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
+      {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
+      {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
+      {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},
+      {"testDamagedWorkflowFiles", testDamagedWorkflowFiles},
+      {"testDamagedRunnerStaysOut", testDamagedRunnerStaysOut},
+      {"testOrphansAreSettled", testOrphansAreSettled},
+      {"testBundlesAreStoredOnce", testBundlesAreStoredOnce},
+      {"testArtifactsOfARunInProgressStay", testArtifactsOfARunInProgressStay},
+      {"testLatestGoodBuildIsProtected", testLatestGoodBuildIsProtected},
+      {"testFinalStatesAreNoted", testFinalStatesAreNoted},
+      {"testPushReplacesScheduledRun", testPushReplacesScheduledRun},
+  });
 }

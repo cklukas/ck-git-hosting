@@ -836,11 +836,17 @@ case "$ci_status" in
 project alpha disabled 0') ;;
   *) echo "ci-status did not report a project without runs: $ci_status" >&2; exit 1 ;;
 esac
+ci_status_info=$(rpc 'ckgit-rpc 1 ci-status-info alpha')
+case "$ci_status_info" in
+  'ok '[1-9]*' 0') ;;
+  *) echo "ci-status-info did not report a project without runs: $ci_status_info" >&2; exit 1 ;;
+esac
 ci_overview=$(rpc 'ckgit-rpc 1 ci-overview')
 printf '%s\n' "$ci_overview" | grep -qx 'project alpha disabled 0' &&
   printf '%s\n' "$ci_overview" | grep -qx 'project beta disabled 0' ||
   { echo "ci-overview did not list every hosted project: $ci_overview" >&2; exit 1; }
 for request in "ci-status nosuch" "ci-run nosuch $ci_run_id" "ci-placement nosuch $ci_run_id" \
+               "ci-status-info nosuch" "ci-run-info nosuch $ci_run_id" \
                "ci-log nosuch $ci_run_id 0 0" "ci-cancel nosuch $ci_run_id"; do
   if reply=$(rpc "ckgit-rpc 1 $request"); then
     echo "an unknown project was accepted: $request" >&2; exit 1
@@ -848,7 +854,7 @@ for request in "ci-status nosuch" "ci-run nosuch $ci_run_id" "ci-placement nosuc
   [ "$reply" = 'error noproject no such project' ] || { echo "unexpected reply to $request: $reply" >&2; exit 1; }
 done
 for request in "ci-run alpha $ci_run_id" "ci-placement alpha $ci_run_id" "ci-log alpha $ci_run_id 0 0" \
-               "ci-cancel alpha $ci_run_id"; do
+               "ci-cancel alpha $ci_run_id" "ci-run-info alpha $ci_run_id"; do
   if reply=$(rpc "ckgit-rpc 1 $request"); then
     echo "an unknown run was accepted: $request" >&2; exit 1
   fi
@@ -864,6 +870,7 @@ for request in "ci-overview alpha" "ci-status" "ci-status alpha extra" "ci-run a
                "ci-log alpha $ci_run_id 0" "ci-log alpha $ci_run_id 0 0 extra" \
                "ci-log alpha $ci_run_id 01 0" "ci-log alpha $ci_run_id 4097 0" \
                "ci-log alpha $ci_run_id 0 18446744073709551616" "ci-cancel alpha bad.id" \
+               "ci-status-info" "ci-status-info alpha extra" "ci-run-info alpha" "ci-run-info alpha $ci_run_id extra" \
                "cancel alpha $ci_run_id" "ci-enable alpha"; do
   if SSH_ORIGINAL_COMMAND="ckgit-rpc 1 $request" "$CK_GIT_SHELL" --client-id mac-studio --repo-root "$test_root" \
     --control-socket "$test_root/control.sock" --dry-run >/dev/null 2>&1; then

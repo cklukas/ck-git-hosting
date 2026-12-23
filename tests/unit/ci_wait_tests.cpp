@@ -150,6 +150,8 @@ void testQueueTimeout() {
         "with the reason: " + job.detail);
   check(!ckgit::ciRunStatusIsActive(lab.run(run).status), "and the run with it");
 
+  lab.recover();  // which lets the branch go on
+
   // Waiting for another job is not waiting for a runner.
   const auto chain = lab.push(lab.commit(kChain));
   const auto claim = lab.claim();
@@ -295,20 +297,22 @@ void testInfoReachesTheClient() {
   };
   refused(swapped("runners-away", "made-up"), "an unknown reason");
   refused(swapped("winbox offline", "win/box offline"), "a runner name with a slash");
-  refused(swapped("winbox offline", "winbox asleep"), "an unknown runner state");
+  refused(swapped("winbox offline", "winbox off/line"), "a malformed runner state");
   refused(swapped(" 17 ", " -17 "), "a negative time");
 }
 
 }  // namespace
 
 void testCiWait() {
-  cilab::runTest("testMissingRunnerIsNamed", testMissingRunnerIsNamed);
-  cilab::runTest("testArtifactFetchIsNamed", testArtifactFetchIsNamed);
-  cilab::runTest("testNeededJobAndEarlierRun", testNeededJobAndEarlierRun);
-  cilab::runTest("testQueueTimeout", testQueueTimeout);
-  cilab::runTest("testQueueTimeoutStartsAnew", testQueueTimeoutStartsAnew);
-  cilab::runTest("testWaitingIsNotCountedAsRunning", testWaitingIsNotCountedAsRunning);
-  cilab::runTest("testFailuresNameJobStepAndOutput", testFailuresNameJobStepAndOutput);
-  cilab::runTest("testHealthNamesWhatIsWrong", testHealthNamesWhatIsWrong);
-  cilab::runTest("testInfoReachesTheClient", testInfoReachesTheClient);
+  cilab::runTests({
+      {"testMissingRunnerIsNamed", testMissingRunnerIsNamed},
+      {"testArtifactFetchIsNamed", testArtifactFetchIsNamed},
+      {"testNeededJobAndEarlierRun", testNeededJobAndEarlierRun},
+      {"testQueueTimeout", testQueueTimeout},
+      {"testQueueTimeoutStartsAnew", testQueueTimeoutStartsAnew},
+      {"testWaitingIsNotCountedAsRunning", testWaitingIsNotCountedAsRunning},
+      {"testFailuresNameJobStepAndOutput", testFailuresNameJobStepAndOutput},
+      {"testHealthNamesWhatIsWrong", testHealthNamesWhatIsWrong},
+      {"testInfoReachesTheClient", testInfoReachesTheClient},
+  });
 }
