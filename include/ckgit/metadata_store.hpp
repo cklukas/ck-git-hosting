@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ckgit {
@@ -78,11 +79,16 @@ std::vector<RegisteredCheckout> loadClientCheckouts(const std::filesystem::path&
                                                     std::string_view client_id);
 
 // Reads all strict v1 checkout records for a project. A missing checkout
-// directory means no registrations; malformed state fails closed.
+// directory means no registrations. A record with damaged content is left out
+// (inspectStateMetadata names it, and the client's next registration replaces
+// it); a file that is not private and ours fails closed.
 std::vector<CheckoutMetadata> loadCheckoutMetadata(const std::filesystem::path& state_root,
                                                     std::string_view project_name);
 
-// Appends a small, fixed-schema server event under a cross-process lock.
+// Appends a small, fixed-schema server event under a cross-process lock, all or
+// nothing: when it throws, the log holds no part of the event. A line that an
+// earlier writer could not finish is cut off first, and lines damaged by older
+// versions are repaired.
 // At 64 KiB the log is archived without replacing prior rotations.
 // Events never include a checkout path or remote URL.
 void appendStateEvent(const std::filesystem::path& state_root,
@@ -91,8 +97,8 @@ void appendStateEvent(const std::filesystem::path& state_root,
                       std::string_view client_id);
 
 // Returns up to `maximum` newest strict event records for a project. A missing
-// event log means no events; malformed event state fails closed. Reads only
-// the newest two logs, in chronological order.
+// event log means no events, and a damaged line is left out. Reads only the
+// newest two logs, in chronological order.
 std::vector<StateEvent> loadProjectEvents(const std::filesystem::path& state_root,
                                           std::string_view project_name,
                                           std::size_t maximum = 16);
@@ -102,6 +108,21 @@ std::vector<StateEvent> loadProjectEvents(const std::filesystem::path& state_roo
 // A dry run validates the operation without writing anything.
 void removeProjectMetadata(const std::filesystem::path& state_root,
                            std::string_view project_name, bool dry_run = false);
+
+// Settles what an interrupted or older writer left behind: event lines that are
+// not one record (every complete record in them is kept, and the original line is
+// noted in runtime/event-log-repairs.log), a half finished rotation, and staging
+// files. Returns the number of damaged event lines. Changes nothing when there
+// is nothing to repair.
+std::size_t repairStateMetadata(const std::filesystem::path& state_root);
+
+struct MetadataDamage {
+  std::vector<std::pair<std::string, std::size_t>> event_logs;  // name, damaged lines
+  std::size_t repaired_event_lines{};                           // noted by earlier repairs
+  std::vector<std::string> checkout_records;                    // PROJECT/CLIENT
+};
+// Read-only: what repairStateMetadata() or a new registration would settle.
+MetadataDamage inspectStateMetadata(const std::filesystem::path& state_root);
 
 // Includes project names appearing only in archived events, so an orphan
 // sweep also removes their historical metadata.
