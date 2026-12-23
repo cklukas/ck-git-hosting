@@ -23,6 +23,7 @@ constexpr const char* kTextBrand =
 // process's own build. Per-thread because each request is handled start to
 // finish on one worker thread, so no lock is needed.
 thread_local std::vector<RuntimeComponent> t_about_components;
+thread_local std::optional<std::string> t_form_token;
 
 std::string aboutDialog() {
   std::string components;
@@ -47,6 +48,17 @@ std::string aboutDialog() {
 
 void setAboutServerComponents(std::vector<RuntimeComponent> components) {
   t_about_components = std::move(components);
+}
+
+void setPageActions(std::optional<std::string> form_token) { t_form_token = std::move(form_token); }
+
+std::string actionForm(std::string_view action, std::string_view fields) {
+  if (!t_form_token) {
+    return "<p class=\"muted\">Actions are available on the server's loopback address only, "
+           "for example through <code>ckgit web</code>.</p>";
+  }
+  return "<form method=\"post\" action=\"" + htmlEscape(action) + "\"><input type=\"hidden\" name=\"token\" value=\"" +
+         htmlEscape(*t_form_token) + "\">" + std::string(fields) + "</form>";
 }
 
 std::string escapePre(std::string_view value) {

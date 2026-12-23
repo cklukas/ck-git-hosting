@@ -57,7 +57,21 @@ Then browse `http://<server>:<pages_http_port>/<project>/`. For a friendly name
 with no DNS server, enable mDNS on the host (`sudo apt install avahi-daemon`)
 and use `http://<host>.local:<pages_http_port>/<project>/` — that works on
 macOS, Linux, and Windows 10+ (Android browsers are unreliable over mDNS; use
-the IP there). True per-project subdomains (`http://<project>.pages.<host>/`)
+the IP there). `ck-pagesd` answers under every address and every name that only
+your own network can define: IP addresses, names without a dot, and names under
+`.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.intranet`, `.corp`,
+`.localdomain`, `.test`, and `.localhost`. It also answers under the name in
+`pages_public_url`. Any other public domain name is refused with `421
+Misdirected Request`, because anybody could point one at your server and read
+the sites through the browser of someone in your network. If your router gives
+the server such a name, list it:
+
+```text
+# /etc/ck-git-hosting/server.ini: comma-separated, without scheme or port
+pages_http_hosts=rpi4.fritz.box,docs.example.org
+```
+
+True per-project subdomains (`http://<project>.pages.<host>/`)
 need a LAN resolver with a wildcard entry, such as `dnsmasq`, and are a later
 option — the port form needs no DNS at all.
 
@@ -89,6 +103,18 @@ repository at:
 
 - `deploy/caddy/Caddyfile.example`
 - `deploy/nginx/ck-git-hosting.conf.example`
+
+The dashboard answers only to loopback names and to those in `http_hosts`. Both
+templates forward the public name, so add it, then restart
+`ck-git-hosting.service`:
+
+```text
+# /etc/ck-git-hosting/server.ini
+http_hosts=git.example.lan
+```
+
+Readers who come through the proxy can browse everything but change nothing;
+see [Host names and actions](../reference/dashboard.md#host-names-and-actions).
 
 For HTTPS access to published Pages sites, terminate TLS in Caddy or nginx on
 the server and proxy to `ck-pagesd`, then set `pages_public_url` in

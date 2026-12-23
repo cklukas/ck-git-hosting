@@ -289,11 +289,11 @@ void testHttpRequestParser() {
       "Origin: http://127.0.0.1:8420\r\nContent-Length: 0\r\n\r\n");
   expect(post.has_value() && post->method == ckgit::HttpMethod::kPost &&
              post->origin == "http://127.0.0.1:8420",
-         "a bodyless POST is accepted and its Origin captured for the cancel endpoint");
+         "a POST is accepted and its Origin captured");
   expect(!ckgit::parseReadOnlyHttpRequest("GET / HTTP/1.1\nHost: example.test\n\n").has_value(),
          "bare-LF request framing is rejected");
   expect(!ckgit::parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\n").has_value(),
-         "requests with a body are rejected");
+         "a GET with a body is rejected");
   expect(!ckgit::parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: one\r\nHost: two\r\n\r\n").has_value(),
          "duplicate HTTP Host headers are rejected");
   expect(!ckgit::parseReadOnlyHttpRequest("GET / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n").has_value(),
@@ -320,19 +320,6 @@ void testHttpRequestParser() {
               "Origin: http://127.0.0.1:8420\r\nOrigin: http://evil.example\r\nContent-Length: 0\r\n\r\n")
               .has_value(),
          "duplicate Origin headers are rejected");
-  expect(ckgit::isSameLoopbackOrigin("http://127.0.0.1:8420", "127.0.0.1:8420") &&
-             ckgit::isSameLoopbackOrigin("http://localhost:8420", "LOCALHOST:8420") &&
-             ckgit::isSameLoopbackOrigin("http://[::1]:8420", "[::1]:8420") &&
-             ckgit::isSameLoopbackOrigin("http://127.0.0.1", "127.0.0.1:80"),
-         "same-port loopback Origin values match Host");
-  expect(!ckgit::isSameLoopbackOrigin("http://127.0.0.1:8421", "127.0.0.1:8420") &&
-             !ckgit::isSameLoopbackOrigin("http://localhost:8420", "127.0.0.1:8420") &&
-             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:80@evil.com", "127.0.0.1:80") &&
-             !ckgit::isSameLoopbackOrigin("http://[::1]evil.com", "[::1]") &&
-             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:8420/path", "127.0.0.1:8420") &&
-             !ckgit::isSameLoopbackOrigin("https://127.0.0.1:8420", "127.0.0.1:8420") &&
-             !ckgit::isSameLoopbackOrigin("http://127.0.0.1:0", "127.0.0.1:0"),
-         "cross-port, userinfo, trailing-junk, and scheme-mismatched Origin values are rejected");
 
   // WEB-02: kStaticSite accepts lowercase hex, encoded unreserved bytes, and sub-delims.
   expect(ckgit::parseReadOnlyHttpRequest("GET /demo/caf%c3%a9.html HTTP/1.1\r\nHost: example.test\r\n\r\n",
@@ -560,6 +547,24 @@ void testServerConfig() {
     expect(pages_cfg.pages_public_url.has_value() && *pages_cfg.pages_public_url == "https://docs.example.org" &&
                ckgit::renderServerConfig(pages_cfg).find("pages_public_url=https://docs.example.org\n") != std::string::npos,
            "pages_public_url round-trips as the public Pages base URL");
+    const auto hosts_path = directory / "hosts.ini";
+    const auto writeHosts = [&](const std::string& lines) {
+      std::ofstream f(hosts_path);
+      f << "schema_version=1\nrepo_root=/srv/repos\ncontrol_socket=/run/control.sock\n" << lines;
+    };
+    writeHosts("http_hosts=git.example.org, 10.0.0.4\npages_http_hosts=docs.example.org\n");
+    const auto hosts_cfg = ckgit::loadServerConfig(hosts_path);
+    expect(hosts_cfg.http_hosts == std::vector<std::string>{"git.example.org", "10.0.0.4"} &&
+               hosts_cfg.pages_http_hosts == std::vector<std::string>{"docs.example.org"} &&
+               ckgit::renderServerConfig(hosts_cfg).find("\nhttp_hosts=git.example.org,10.0.0.4\n") != std::string::npos &&
+               ckgit::renderServerConfig(hosts_cfg).find("\npages_http_hosts=docs.example.org\n") != std::string::npos,
+           "http_hosts and pages_http_hosts round-trip");
+    for (const std::string bad : {"http_hosts=\n", "http_hosts=https://git.example.org\n", "pages_http_hosts=docs.example.org:443\n"}) {
+      writeHosts(bad);
+      bool rejected = false;
+      try { ckgit::loadServerConfig(hosts_path); } catch (const std::exception&) { rejected = true; }
+      expect(rejected, "a host list with a scheme, a port, or nothing in it is rejected");
+    }
     for (const auto* bad : {"ftp://x", "rpi4:8421", "http://has space", "https://a<b>", "javascript:alert(1)"}) {
       const auto bad_path = directory / "pages-bad.ini";
       {
@@ -1230,6 +1235,7 @@ void testDocsFeatures();
 void testV1Compatibility();
 void testDeletion();
 void testDashboard();
+void testHttpGuard();
 void testWebHistory();
 void testBulkPublishDiscovery();
 void testCliHelp();
@@ -1279,6 +1285,7 @@ int main(int argc, char** argv) {
     testDocsSite();
     testDocsFeatures();
     testDeletion();
+    testHttpGuard();
     testDashboard();
     testWebHistory();
     testBulkPublishDiscovery();

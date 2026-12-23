@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ckgit/server_config.hpp"
+#include "ckgit/http_guard.hpp"
 #include "ckgit/validation.hpp"
 
 #include <algorithm>
@@ -215,6 +216,12 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         configError(path, line_number, "pages_public_url must be an http(s):// URL without spaces or control characters");
       }
       config.pages_public_url = value;
+    } else if (key == "http_hosts" || key == "pages_http_hosts") {
+      auto hosts = parseHttpHostList(value);
+      if (!hosts.has_value()) {
+        configError(path, line_number, key + " must be comma-separated host names or addresses without scheme or port");
+      }
+      (key == "http_hosts" ? config.http_hosts : config.pages_http_hosts) = std::move(*hosts);
     } else if (key == "http_port" || key == "pages_http_port") {
       unsigned int port = 0;
       const auto [end, parse_error] = std::from_chars(value.data(), value.data() + value.size(), port);
@@ -249,6 +256,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.http_port.has_value()) {
     rendered += "http_port=" + std::to_string(*config.http_port) + "\n";
+  }
+  if (!config.http_hosts.empty()) {
+    rendered += "http_hosts=" + formatHttpHostList(config.http_hosts) + "\n";
   }
   if (config.ssh_clone_target.has_value()) {
     rendered += "ssh_clone_target=" + *config.ssh_clone_target + "\n";
@@ -321,6 +331,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.pages_public_url.has_value()) {
     rendered += "pages_public_url=" + *config.pages_public_url + "\n";
+  }
+  if (!config.pages_http_hosts.empty()) {
+    rendered += "pages_http_hosts=" + formatHttpHostList(config.pages_http_hosts) + "\n";
   }
   if (config.pages_keep_versions.has_value()) {
     rendered += "pages_keep_versions=" + std::to_string(*config.pages_keep_versions) + "\n";

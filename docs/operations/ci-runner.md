@@ -56,6 +56,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # pages_http_port=8421               # ck-pagesd's port (LAN-exposable); then enable ck-pages.service
 # pages_keep_versions=3              # site versions kept for rollback (1..1000)
 # pages_public_url=https://pages.example.lan   # exact base URL for site links; overrides the derived one
+# pages_http_hosts=docs.example.org  # further public names ck-pagesd answers to; private names need no entry
 ```
 
 The dashboard normally derives a project's Pages site link from the

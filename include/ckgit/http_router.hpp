@@ -23,6 +23,10 @@ enum class RouteKind {
   kCiRunners
 };
 
+// Whether a route changes something and therefore takes only a guarded POST
+// (see RequestGuard). Every new kind has to be placed in its switch.
+bool isActionRoute(RouteKind kind);
+
 struct Route {
   RouteKind kind = RouteKind::kNotFound;
   std::string project;

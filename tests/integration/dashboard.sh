@@ -159,11 +159,11 @@ for project in alpha empty; do
   [ "$(grep -o 'class="clone-info"' "$test_root/body" | wc -l | tr -d ' ')" -eq 1 ]
   reject 'git clone .*127\.0\.0\.1' "$test_root/body"
 done
-curl --max-time 4 --silent --show-error -H 'Host: attacker.invalid:5000' \
+curl --max-time 4 --silent --show-error -H 'Host: localhost:5000' \
   -D "$test_root/headers" -o "$test_root/body" "$base_url/project/alpha"
 grep -q '^HTTP/1.1 200 OK' "$test_root/headers"
 grep -q '<code>git clone ckgit@fixture:alpha.git</code>' "$test_root/body"
-reject 'attacker.invalid' "$test_root/body"
+reject 'localhost:5000' "$test_root/body"
 
 page "/project/alpha/tree/$head:"
 grep -q '<details' "$test_root/body"

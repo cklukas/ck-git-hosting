@@ -114,6 +114,22 @@ bool validDate(int year, int month, int day) {
 
 }  // namespace
 
+bool isActionRoute(RouteKind kind) {
+  switch (kind) {  // no default: the compiler reports a kind that is missing
+    case RouteKind::kCiCancel:
+      return true;
+    case RouteKind::kNotFound: case RouteKind::kTable: case RouteKind::kOverview: case RouteKind::kCommits:
+    case RouteKind::kCommit: case RouteKind::kTree: case RouteKind::kBlob: case RouteKind::kSource:
+    case RouteKind::kRaw: case RouteKind::kHistory: case RouteKind::kBlame: case RouteKind::kCompare:
+    case RouteKind::kSearch: case RouteKind::kArchive: case RouteKind::kCalendar: case RouteKind::kDay:
+    case RouteKind::kGraph: case RouteKind::kCiRuns: case RouteKind::kCiRun: case RouteKind::kCiLog:
+    case RouteKind::kCiLogStream: case RouteKind::kCiArtifact: case RouteKind::kReleases:
+    case RouteKind::kReleaseAsset: case RouteKind::kCiRunners:
+      return false;
+  }
+  return false;
+}
+
 bool isObjectId(std::string_view value) {
   return (value.size() == 40 || value.size() == 64) &&
          std::all_of(value.begin(), value.end(), [](unsigned char byte) {

@@ -50,7 +50,9 @@ mode `0700`. It stores a strict, atomic metadata record separately from Git
 repositories. Registration requires an existing, non-symlink hosted repository.
 `--http-port` serves the dashboard on `127.0.0.1` only; browsing routes accept
 only bounded, bodyless HTTP/1.1 `GET` and `HEAD` requests, with a single
-CSRF-protected loopback-only `POST` route for cancelling an active CI run.
+CSRF-protected loopback-only `POST` route for cancelling an active CI run. The
+checks, and the names the dashboard answers to, are described in
+[Host names and actions](../reference/dashboard.md#host-names-and-actions).
 
 Successful confirmed publishing refreshes that registration after its Git push.
 A non-dry-run `ckgit sync` refreshes registration after its atomic preflight and

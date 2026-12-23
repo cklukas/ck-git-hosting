@@ -206,10 +206,9 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
     } else if (display.name == "pending") {
       out += "<p class=\"notice\">Queued \xe2\x80\x94 waiting for a runner.</p>";
     }
-    out += "<div class=\"ci-cancel\"><form method=\"post\" action=\"" + project_url + "/ci/" +
-           htmlEscape(run.run_id) + "/cancel\"><button type=\"submit\" class=\"ci-cancel-button\"" +
-           (cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") +
-           "</button></form>";
+    out += "<div class=\"ci-cancel\">" + actionForm("/project/" + project.name + "/ci/" + run.run_id + "/cancel",
+        std::string("<button type=\"submit\" class=\"ci-cancel-button\"") +
+        (cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") + "</button>");
     out += "<details class=\"ci-cancel-cli\"><summary>Cancel from the command line</summary><pre><code>"
            "ckgit ci cancel " + htmlEscape(run.run_id) + " --project " + htmlEscape(project.name) +
            "</code></pre></details></div>";

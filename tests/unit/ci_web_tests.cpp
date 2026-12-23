@@ -206,11 +206,16 @@ void testRunDetailAndDisplay() {
 
   ckgit::ProjectSummary project;
   project.name = "demo";
+  ckgit::setPageActions(std::nullopt);
+  require(ckgit::renderCiRunDetail(project, live, std::nullopt, 0, "").find("method=\"post\"") == std::string::npos,
+          "a reader who may not act is offered no cancel form");
+  ckgit::setPageActions("form-token");
   const std::string detail = ckgit::renderCiRunDetail(
       project, live, std::optional<std::string>("integ-live-output"), 0, "test-nonce");
   require(detail.find("/project/demo/ci/00000000000000000002-abcdabcd/cancel") != std::string::npos,
           "the live run page posts to the cancel endpoint");
   require(detail.find("method=\"post\"") != std::string::npos, "cancel is a POST form");
+  require(detail.find("name=\"token\" value=\"form-token\"") != std::string::npos, "the cancel form carries the token");
   require(detail.find("ckgit ci cancel 00000000000000000002-abcdabcd --project demo") != std::string::npos,
           "the live run page shows the client's cancel command");
   require(detail.find("integ-live-output") != std::string::npos,

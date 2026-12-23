@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -84,6 +85,14 @@ struct RuntimeComponent;  // ckgit/runtime_status.hpp
 // request; other callers of pageLayout leave it empty and the dialog shows only
 // this process's own build.
 void setAboutServerComponents(std::vector<RuntimeComponent> components);
+// Whether the pages rendered next on this thread offer actions: the token
+// their forms carry (see RequestGuard), or std::nullopt for a reader who may
+// not act. The hosting daemon calls this per request.
+void setPageActions(std::optional<std::string> form_token);
+// A form that posts to an action route, complete with the token; `fields` is
+// its HTML content including the button. A reader who may not act sees a note
+// where actions are available instead.
+std::string actionForm(std::string_view action, std::string_view fields);
 std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* project = nullptr,
                        const PageContext* context = nullptr, unsigned refresh_seconds = 0,
                        bool noscript_refresh = false);

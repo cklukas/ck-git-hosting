@@ -17,6 +17,9 @@ struct ServerConfig {
   std::optional<std::filesystem::path> state_root;
   std::optional<std::filesystem::path> hook_directory;
   std::optional<unsigned short> http_port;
+  // Names besides the loopback ones the dashboard answers to, such as the
+  // public name of a reverse proxy; a request for any other name is refused.
+  std::vector<std::string> http_hosts;
   // Public SSH destination used in copyable dashboard clone commands. It is
   // deliberately independent of the loopback HTTP listener or request Host.
   std::optional<std::string> ssh_clone_target{};
@@ -78,6 +81,9 @@ struct ServerConfig {
   // dashboard's per-project "Docs" link. Empty falls back to the advertised
   // clone host and pages_http_port, then to the request Host.
   std::optional<std::string> pages_public_url;
+  // Further public names ck-pagesd answers to; addresses, private network names
+  // and the host of pages_public_url need no entry.
+  std::vector<std::string> pages_http_hosts;
 };
 
 // Loads the strict, bounded version-1 daemon configuration.  Every path must

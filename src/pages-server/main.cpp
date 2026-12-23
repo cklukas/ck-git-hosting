@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/http_guard.hpp"
 #include "ckgit/http_request.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/runtime_status.hpp"
@@ -164,7 +165,30 @@ bool sendCustomNotFound(int fd, const std::filesystem::path& pages_root, std::st
   return write_ok && (head_only || streamed);
 }
 
-void handle(int fd, const std::filesystem::path& pages_root) {
+// The names this server answers to. It is meant to be reached from the whole
+// network under whatever name the machine has there, so every address and every
+// name that only a private network can define is accepted. A public domain name
+// has to be configured: anybody can point one at a private address, and a page
+// opened under it could then read these sites with the visitor's browser.
+ckgit::HttpHostPolicy hostPolicy(const ckgit::ServerConfig& config) {
+  ckgit::HttpHostPolicy policy(config.pages_http_hosts);
+  policy.acceptPrivateNames();
+  if (config.pages_public_url.has_value()) {
+    std::string_view url = *config.pages_public_url;
+    url.remove_prefix(std::min(url.find("://") + 3, url.size()));
+    if (const auto authority = ckgit::parseHttpAuthority(url.substr(0, url.find('/')))) policy.accept(authority->host);
+  }
+  return policy;
+}
+
+struct Site {
+  std::filesystem::path pages_root;
+  ckgit::HttpHostPolicy hosts;
+  ckgit::RefusedHosts refused_hosts{};
+};
+
+void handle(int fd, Site& site) {
+  const auto& pages_root = site.pages_root;
   constexpr unsigned kMaxKeepAliveRequests = 64;
   std::string buffer;
   for (unsigned req_num = 0; req_num < kMaxKeepAliveRequests && g_stop == 0; ++req_num) {
@@ -181,6 +205,15 @@ void handle(int fd, const std::filesystem::path& pages_root) {
       // Force Connection: close on 405 without reusing the socket so any
       // unread request body cannot desync subsequent keep-alive reads.
       sendError(fd, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n", false);
+      return;
+    }
+    if (site.hosts.classify(*request) == ckgit::HttpHostKind::kRefused) {
+      const std::string message = ckgit::refusedHostMessage(*request, "pages_http_hosts");
+      if (site.refused_hosts.firstTime(*request)) {
+        std::cerr << "ck-pagesd: warning: refused a request: " + message + "\n" << std::flush;
+      }
+      sendResponse(fd, 421, "Misdirected Request", "text/plain; charset=utf-8", message + "\n",
+                   request->method == ckgit::HttpMethod::kHead);
       return;
     }
     const bool keep_alive =
@@ -342,7 +375,7 @@ int serve(const std::filesystem::path& config_path) {
     std::cerr << "ck-pagesd: serve requires pages_http_port in the configuration\n";
     return 2;
   }
-  const std::filesystem::path pages_root = *config.pages_root;
+  Site site{*config.pages_root, hostPolicy(config)};
   const unsigned short port = *config.pages_http_port;
   // Record the running version so the dashboard and `ckgit version` can report
   // it; best-effort, and only when a state root is configured and writable.
@@ -402,7 +435,7 @@ int serve(const std::filesystem::path& config_path) {
           queue.pop_front();
         }
         try {
-          handle(client, pages_root);
+          handle(client, site);
         } catch (const std::exception&) {
         }
         ::close(client);

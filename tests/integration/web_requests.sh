@@ -1,0 +1,161 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Real requests against the dashboard and the pages server: which host names
+# they answer to, and which requests may change something.
+
+set -eu
+. "$(dirname "$0")/stop_process.sh"
+
+test_root_parent=${CKGIT_TEST_ROOT:-${TMPDIR:-/tmp}}
+case "${TMPDIR:-}" in
+  "$test_root_parent"/*) ;;
+  *) echo "TMPDIR must be beneath $test_root_parent" >&2; exit 1 ;;
+esac
+test_root=$(mktemp -d "$test_root_parent/ckwr.XXXXXX")
+server_pid=''
+pages_pid=''
+cleanup() {
+  for pid in "$server_pid" "$pages_pid"; do stop_process "$pid" || true; done
+  rm -rf "$test_root"
+}
+trap cleanup EXIT HUP INT TERM
+fail() { echo "web_requests: $1" >&2; exit 1; }
+
+: "${CKGIT_ADMIN:?CKGIT_ADMIN must point at ckgit-admin}"
+: "${CKGIT_POST_RECEIVE:?CKGIT_POST_RECEIVE must point at the post-receive hook}"
+: "${CKGIT_HOSTINGD:?CKGIT_HOSTINGD must point at ck-git-hostingd}"
+: "${CK_PAGES:?CK_PAGES must point at ck-pagesd}"
+
+repos="$test_root/repos"
+state="$test_root/state"
+mkdir -p "$repos" "$state" "$test_root/pages" "$test_root/tmp"
+chmod 700 "$state"
+TMPDIR="$test_root/tmp"
+export TMPDIR
+GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_NOSYSTEM
+
+cat > "$test_root/server.ini" <<INI
+schema_version=1
+repo_root=$repos
+control_socket=$test_root/control.sock
+state_root=$state
+http_port=0
+http_hosts=git.example.org
+pages_root=$test_root/pages
+pages_http_port=0
+pages_public_url=https://pages.example.org
+INI
+
+"$CKGIT_ADMIN" create demo --repo-root "$repos" >/dev/null
+git init -q --initial-branch=main "$test_root/work"
+work() { git -C "$test_root/work" -c user.name=Test -c user.email=test@example.invalid "$@"; }
+mkdir "$test_root/work/.ckgit"
+printf 'jobs:\n  - name: build\n    steps:\n      - run: true\n' > "$test_root/work/.ckgit/ci.yml"
+work add -A
+work commit -q -m first
+work push -q "$repos/demo.git" main
+commit=$(work rev-parse HEAD)
+
+# A queued run that no runner takes stays active for the whole test.
+"$CKGIT_ADMIN" ci enable demo --config "$test_root/server.ini" >/dev/null
+printf '%040d %s refs/heads/main\n' 0 "$commit" | \
+  env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=demo \
+      CKGIT_REPOSITORY_ROOT="$repos" "$CKGIT_POST_RECEIVE" || fail "the post-receive hook failed"
+run_id=$(ls "$state/ci/runs/demo")
+[ -n "$run_id" ] || fail "the push queued no run"
+
+# started LOG PATTERN PID: waits for the port a server prints.
+started() {
+  attempt=0
+  while :; do
+    started_port=$(sed -n "s/^$2 \\([0-9][0-9]*\\)\$/\\1/p" "$1" 2>/dev/null || true)
+    [ -z "$started_port" ] || return 0
+    kill -0 "$3" 2>/dev/null || { cat "$1" >&2; fail "a server exited"; }
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail "a server never became ready"
+    sleep .1
+  done
+}
+"$CKGIT_HOSTINGD" --config "$test_root/server.ini" > "$test_root/server.log" 2>&1 &
+server_pid=$!
+started "$test_root/server.log" 'ck-git-hostingd: loopback HTTP ready on' "$server_pid"
+port=$started_port
+base="http://127.0.0.1:$port"
+"$CK_PAGES" serve --config "$test_root/server.ini" > "$test_root/pages.log" 2>&1 &
+pages_pid=$!
+started "$test_root/pages.log" 'ck-pagesd: pages ready on' "$pages_pid"
+pages_base="http://127.0.0.1:$started_port"
+
+# answer URL [curl options]: the status; the page is in body, the header in headers.
+answer() {
+  answer_url=$1
+  shift
+  curl --path-as-is --max-time 10 --silent --show-error -D "$test_root/headers" -o "$test_root/body" \
+    -w '%{http_code}' "$@" "$answer_url"
+}
+expect() {
+  expected=$1
+  what=$2
+  shift 2
+  status=$(answer "$@")
+  [ "$status" = "$expected" ] || { cat "$test_root/headers" "$test_root/body" >&2; fail "$what: $status instead of $expected"; }
+}
+
+# --- Host names -------------------------------------------------------------
+attempt=0
+until [ "$(answer "$base/project/demo")" = 200 ]; do
+  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the project was never indexed"
+  sleep .1
+done
+expect 200 "a tunnel from another local port" "$base/project/demo" -H 'Host: localhost:51234'
+expect 200 "the configured public name" "$base/project/demo" -H 'Host: git.example.org'
+expect 200 "HTTP/1.0 without a name" "$base/project/demo" --http1.0 -H 'Host:'
+for host in "rebind.example:$port" "sub.git.example.org" "127.0.0.1.example" "192.168.1.9"; do
+  expect 421 "the foreign name $host" "$base/project/demo" -H "Host: $host"
+  grep -q "http_hosts=" "$test_root/body" || fail "the refusal does not name the key"
+  ! grep -qi "demo\|<" "$test_root/body" || fail "the refusal shows something of the server"
+done
+expect 421 "a foreign name again" "$base/project/demo" -H "Host: rebind.example"
+[ "$(grep -c 'http_hosts=rebind.example' "$test_root/server.log")" = 1 ] ||
+  { cat "$test_root/server.log" >&2; fail "the log does not name a refused host exactly once"; }
+
+for host in rpi4:8421 rpi4.local 192.168.1.9:8421 pages.example.org localhost; do
+  expect 404 "pages under $host" "$pages_base/none/" -H "Host: $host"
+done
+expect 421 "pages under a foreign name" "$pages_base/none/" -H 'Host: rebind.example'
+grep -q 'pages_http_hosts=rebind.example' "$test_root/body" || fail "the pages refusal does not name the key"
+grep -q 'pages_http_hosts=rebind.example' "$test_root/pages.log" || fail "the pages log does not name the refused host"
+
+# --- Actions ----------------------------------------------------------------
+run_page="$base/project/demo/ci/$run_id"
+marker_absent() { [ -z "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "$1 cancelled the run"; }
+expect 200 "the run page" "$run_page"
+grep -qi '^Referrer-Policy: same-origin' "$test_root/headers" || fail "browsers would withhold the Origin of our own forms"
+grep -qi '^Cache-Control: no-store' "$test_root/headers" || fail "a page with a token may be stored"
+token=$(sed -n 's/.*name="token" value="\([0-9a-f]*\)".*/\1/p' "$test_root/body")
+[ "${#token}" = 32 ] || fail "the run page has no form token"
+own="Origin: http://127.0.0.1:$port"
+expect 405 "a GET" "$run_page/cancel"
+grep -qi '^Allow: POST' "$test_root/headers" || fail "405 does not name the allowed method"
+expect 405 "a POST to a page" "$run_page" -d "token=$token"
+expect 403 "no token" "$run_page/cancel" -X POST -H "$own" -H 'Sec-Fetch-Site: same-origin'
+expect 403 "a wrong token" "$run_page/cancel" -d "token=00000000000000000000000000000000" -H "$own"
+expect 403 "a withheld origin from another site" "$run_page/cancel" -d "token=$token" -H 'Origin: null' -H 'Sec-Fetch-Site: cross-site'
+expect 403 "a withheld origin alone" "$run_page/cancel" -d "token=$token" -H 'Origin: null'
+expect 403 "another origin" "$run_page/cancel" -d "token=$token" -H 'Origin: http://evil.example'
+expect 403 "another local port" "$run_page/cancel" -d "token=$token" -H "Origin: http://127.0.0.1:$((port + 1))"
+expect 403 "a public name" "$run_page/cancel" -d "token=$token" -H 'Host: git.example.org' -H 'Origin: https://git.example.org'
+expect 403 "a proxy" "$run_page/cancel" -d "token=$token" -H "$own" -H 'X-Forwarded-For: 203.0.113.9'
+expect 421 "a foreign name" "$run_page/cancel" -d "token=$token" -H 'Host: rebind.example'
+expect 400 "an oversized form" "$run_page/cancel" -d "token=$token&pad=$(printf '%05000d' 0)"
+marker_absent "a refused request"
+expect 200 "the run page under a public name" "$run_page" -H 'Host: git.example.org'
+! grep -q 'name="token"\|<form method="post"' "$test_root/body" || fail "a public reader is offered an action"
+expect 303 "the form of our own page" "$run_page/cancel" -d "token=$token" -H "$own" -H 'Sec-Fetch-Site: same-origin'
+grep -qi "^Location: /project/demo/ci/$run_id" "$test_root/headers" || fail "the action does not lead back to the run"
+[ -n "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "the accepted request did not cancel the run"
+
+echo "web requests OK"

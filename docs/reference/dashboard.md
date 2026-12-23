@@ -109,10 +109,47 @@ active single-job CI run pages additionally attach a small nonce-scoped inline
 script for live SSE log tailing (falling back to meta-refresh when scripting is
 disabled). Browsing routes accept only `GET` and `HEAD`; the sole HTTP write is
 the loopback-only `POST /project/<id>/ci/<run>/cancel` action (guarded by a
-per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation). There is no
+per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation; see
+[Host names and actions](#host-names-and-actions)). There is no
 SQLite database; standard bare Git repositories remain the source of truth,
 with disposable per-project index snapshots cached under
 `<state_root>/projects/<name>/index.ini` for fast daemon restarts.
+
+## Host names and actions
+
+Every request passes one check before anything is read or changed.
+
+The `Host` of a request must be a name of this server: `localhost` (and names
+below it), `127.x.x.x`, `[::1]`, or a name listed in `http_hosts` in
+`server.ini`. The port does not matter, because `ckgit web` uses whatever local
+port is free. Any other name is answered with `421 Misdirected Request` and a
+line of plain text that names the key to set; the daemon's log says the same,
+once per name. This keeps a web page from reading the dashboard through a
+domain name of its own that points to your computer.
+
+```text
+# /etc/ck-git-hosting/server.ini: comma-separated, without scheme or port
+http_hosts=git.example.lan
+```
+
+An action, that is a request that changes something, is accepted only when all
+of this is true, otherwise the answer is `403` and nothing changes:
+
+- it is a `POST` of at most 4 KiB from a form (`GET` on such an address is
+  `405`);
+- it came through a loopback name. Requests through a name in `http_hosts`, or
+  through a proxy that adds `Forwarded`, `Via`, `X-Real-IP`, or an
+  `X-Forwarded-…` header, can read but not act, and their pages show a note in
+  place of the button;
+- `Sec-Fetch-Site`, when the browser sends it, is `same-origin`;
+- `Origin`, when sent, is exactly the address of the request. `null` counts
+  only together with `Sec-Fetch-Site: same-origin`;
+- the form carries the token of the running daemon. It is new after every
+  start, so a page that was open during a restart has to be reloaded once.
+
+Pages are sent with `Referrer-Policy: same-origin`: other sites learn nothing
+about the addresses you visit, and browsers still name the origin of the
+dashboard's own forms.
 
 ## Dashboard tunnel
 
