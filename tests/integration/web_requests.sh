@@ -160,7 +160,8 @@ grep -q 'pages_http_hosts=rebind.example' "$test_root/pages.log" || fail "the pa
 
 # --- Actions ----------------------------------------------------------------
 run_page="$base/project/demo/ci/$run_id"
-marker_absent() { [ -z "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "$1 cancelled the run"; }
+still_queued() { grep -q '^status=pending' "$state/ci/runs/demo/$run_id/run.ini" &&
+  [ -z "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "$1 cancelled the run"; }
 expect 200 "the run page" "$run_page"
 grep -qi '^Referrer-Policy: same-origin' "$test_root/headers" || fail "browsers would withhold the Origin of our own forms"
 grep -qi '^Cache-Control: no-store' "$test_root/headers" || fail "a page with a token may be stored"
@@ -180,12 +181,13 @@ expect 403 "a public name" "$run_page/cancel" -d "token=$token" -H 'Host: git.ex
 expect 403 "a proxy" "$run_page/cancel" -d "token=$token" -H "$own" -H 'X-Forwarded-For: 203.0.113.9'
 expect 421 "a foreign name" "$run_page/cancel" -d "token=$token" -H 'Host: rebind.example'
 expect 400 "an oversized form" "$run_page/cancel" -d "token=$token&pad=$(printf '%05000d' 0)"
-marker_absent "a refused request"
+still_queued "a refused request"
 expect 200 "the run page under a public name" "$run_page" -H 'Host: git.example.org'
 ! grep -q 'name="token"\|<form method="post"' "$test_root/body" || fail "a public reader is offered an action"
 expect 303 "the form of our own page" "$run_page/cancel" -d "token=$token" -H "$own" -H 'Sec-Fetch-Site: same-origin'
 grep -qi "^Location: /project/demo/ci/$run_id" "$test_root/headers" || fail "the action does not lead back to the run"
-[ -n "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "the accepted request did not cancel the run"
+# No runner has it, so it ends at once instead of waiting for one to see a marker.
+grep -q '^status=cancelled' "$state/ci/runs/demo/$run_id/run.ini" || fail "the accepted request did not cancel the run"
 
 # --- Downloads --------------------------------------------------------------
 for project in large broken-first broken-last; do
