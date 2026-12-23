@@ -25,12 +25,9 @@ run=00000000000000000001-aaaaaaaa
 artifacts="$root/state/ci/runs/demo/$run/artifacts"
 mkdir -p "$artifacts"
 chmod 0700 "$root/state/ci" "$root/state/ci/runs" "$root/state/ci/runs/demo" "$root/state/ci/runs/demo/$run" "$artifacts"
-python3 - "$artifacts/large.tar" <<'PYTEST'
-import os, sys
-with open(sys.argv[1], 'wb') as f:
-    f.truncate((513 << 20) + 7)
-os.chmod(sys.argv[1], 0o600)
-PYTEST
+# One byte after a hole of 513 MiB and 6 bytes: no disk space is used.
+dd if=/dev/zero of="$artifacts/large.tar" bs=1 count=1 seek=537919494 2>/dev/null
+chmod 0600 "$artifacts/large.tar"
 "$CKGIT_HOSTINGD" --repo-root "$root/repos" --state-root "$root/state" \
   --control-socket "$root/control.sock" --http-port 0 >"$root/server.log" 2>&1 &
 server_pid=$!

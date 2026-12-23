@@ -1,0 +1,5 @@
+cat <<-'X'
+	line
+	X
+$# 'a
+b' --set in/if exit=1 in

@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ "$1" = x ]; then echo ${HOME} $? # done
+fi
+cat <<EOF
+$body: y
+EOF
+echo finished

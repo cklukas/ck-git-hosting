@@ -1,0 +1,2 @@
+version: 1
+checkout: { depth: -1 }

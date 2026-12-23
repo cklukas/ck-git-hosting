@@ -1,0 +1,6 @@
+version: 1
+jobs:
+  - name: a
+    steps:
+      - when: bogus
+        run: [true]

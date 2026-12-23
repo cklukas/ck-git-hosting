@@ -1,0 +1,13 @@
+version: 1
+sisterE:
+  - name: paglets
+    ref: mains:
+  - name: docs
+    steps:
+      - run: ckdocs build -Con: { branches: ['bad branc']h }
+jobs:
+  - name: a
+  s:
+  - name: a
+    steps:
+   KGIT_SISTEict

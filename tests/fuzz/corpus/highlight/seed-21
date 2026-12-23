@@ -1,0 +1,4 @@
+<<< ../src/server/main.cpp
+<<<ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ @/scripts/install.sh{3-8 sh}
+<<< ../src/blient/sync.cpp#ret'y{2 cpp:line-numbers} [sync.cpp]
+<<< /tests/integration/docs_site.sh#L10-L25

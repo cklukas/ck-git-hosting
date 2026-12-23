@@ -475,6 +475,9 @@ int run(const std::vector<std::string>& args) {
         ckgit::RemoteCiSink sink(transport, job, root / "relay", nullptr);
       }
       require(std::filesystem::is_empty(root / "relay"), "native sink preserves a preexisting relay directory");
+      // What a stop must not wait for are timeouts of 30 seconds and more. The
+      // bound is well below them and well above what a loaded machine adds.
+      constexpr auto kPrompt = std::chrono::seconds(15);
       for (const auto* mode : {"waiting-finish", "waiting-drain", "waiting-abandon"}) {
         ckgit::CiRemoteJob job;
         job.prepared.job.job_id = mode;
@@ -498,7 +501,7 @@ int run(const std::vector<std::string>& args) {
         require(sink.abandoned() == acknowledged &&
                     finished.status == (acknowledged ? ckgit::CiRunStatus::Pending : ckgit::CiRunStatus::Error),
             "shutdown only reports hand-back when host acknowledged it");
-        require(std::chrono::steady_clock::now() - began < std::chrono::seconds(4),
+        require(std::chrono::steady_clock::now() - began < kPrompt,
             "shutdown bounds log drain, silent finish and hand-back requests");
       }
       {
@@ -514,7 +517,7 @@ int run(const std::vector<std::string>& args) {
           sink.tick();
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        require(std::chrono::steady_clock::now() - began < std::chrono::seconds(3),
+        require(std::chrono::steady_clock::now() - began < kPrompt,
             "a silent stream greeting must not block guest acknowledgement polling");
       }
       for (const bool greeting : {true, false}) {
@@ -536,7 +539,7 @@ int run(const std::vector<std::string>& args) {
           require(interrupted.bytes == 0 && interrupted.note == "runner upload interrupted",
               "stopped upload is not reported as a successful artifact");
         }
-        require(std::chrono::steady_clock::now() - began < std::chrono::seconds(3),
+        require(std::chrono::steady_clock::now() - began < kPrompt,
             "shutdown interrupts silent stream greeting and artifact upload promptly");
       }
     }

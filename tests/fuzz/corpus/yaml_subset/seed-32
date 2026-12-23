@@ -1,0 +1,10 @@
+version: 1
+sisthhhhhhhhhhhhhhhhhhhhhhhhh2222222222222222222222222222222222222222222222222222222222222222222hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhers:
+  - name: paglets
+    ref: main
+pages:
+  path: public
+jobs:
+  - name: docs
+    steps:
+      - run: ckdocs build --ref-tree main="$CKGIT_SISTER_PAGLETS" --out public --strict
