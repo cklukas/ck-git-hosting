@@ -219,9 +219,13 @@ mv "$server_root"/etc/systemd/system/* "$server_root/usr/lib/systemd/system/"
 rmdir "$server_root/etc/systemd/system" "$server_root/etc/systemd"
 write_copyright "$server_root" ck-git-hosting
 install -d -m 0755 "$server_root/DEBIAN"
-libraries=$(library_field "$server_root"/usr/bin/ck-git-hostingd "$server_root"/usr/bin/ck-git-shell \
-  "$server_root"/usr/bin/ckgit-admin "$server_root"/usr/bin/ck-ci-runnerd "$server_root"/usr/bin/ck-pagesd \
-  "$server_root"/usr/lib/ck-git-hosting/hooks/post-receive)
+# Every program install.sh put there; the deploy script is the one that is not
+# compiled.
+set -- "$server_root"/usr/lib/ck-git-hosting/hooks/post-receive
+for program in "$server_root"/usr/bin/*; do
+  [ "${program##*/}" = ck-git-hosting-deploy ] || set -- "$@" "$program"
+done
+libraries=$(library_field "$@")
 write_control "$server_root" <<CONTROL
 Package: ck-git-hosting
 Version: $version

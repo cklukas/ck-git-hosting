@@ -18,7 +18,9 @@ note() {
 }
 
 # Up to 1.1.6 every upgrade enabled all services again and recorded nothing,
-# and disabled a good sshd drop-in where /run/sshd did not exist.
+# and disabled a good sshd drop-in where /run/sshd did not exist.  A service
+# that version did not have is not enabled either, but nobody decided that.
+services_of_1_1_6='ck-git-hosting.service ck-ci-runner.service ck-pages.service'
 from_unrecorded_version() {
   [ "$1" = configure ] && [ -n "$2" ] && dpkg --compare-versions "$2" le 1.1.6
 }
@@ -46,9 +48,17 @@ prepare_files() {
   fi
 }
 
+switched_off_before_records() {  # switched_off_before_records UNIT CONFIGURE-ARGUMENT...
+  switched_unit=$1
+  shift
+  from_unrecorded_version "$@" || return 1
+  case " $services_of_1_1_6 " in *" $switched_unit "*) ;; *) return 1 ;; esac
+  [ "$(systemctl is-enabled "$switched_unit" 2>/dev/null)" = disabled ]
+}
+
 enable_services() {
   for unit in $services; do
-    if from_unrecorded_version "$@" && [ "$(systemctl is-enabled "$unit" 2>/dev/null)" = disabled ]; then
+    if switched_off_before_records "$unit" "$@"; then
       deb-systemd-helper update-state "$unit" >/dev/null || true
     elif deb-systemd-helper --quiet was-enabled "$unit"; then
       deb-systemd-helper enable "$unit" >/dev/null || true

@@ -108,7 +108,8 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 archive_notices="$staging/usr/share/doc/ck-git-hosting/libarchive"
 deploy_config_dir="$etc_dir/deploy.d"
 binaries='ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd'
-# The services are enabled on the first installation.  ck-pages.service's own
+# A service is enabled when its unit is installed for the first time, which can
+# be an update that brings a new one.  ck-pages.service's own
 # ExecCondition (ck-pagesd check) keeps it cleanly inactive, not
 # restart-looping, until pages_http_port is also set, so it starts on its own
 # once that key is uncommented and the service is restarted.
@@ -335,8 +336,8 @@ validate_sshd() {
   fi
 }
 
-# First installation: enable and start.  Update: restart what is enabled or
-# running, and leave alone what the administrator switched off.
+# A unit that was not there before: enable and start.  Otherwise restart what is
+# enabled or running, and leave alone what the administrator switched off.
 start_services() {
   systemctl daemon-reload
   for unit in $services; do

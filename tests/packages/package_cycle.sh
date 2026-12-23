@@ -274,6 +274,16 @@ DPKG_MAINTSCRIPT_PACKAGE=ck-git-hosting DPKG_MAINTSCRIPT_NAME=postinst \
 [ -L "$wants/ck-git-hosting.service" ] || fail "the first update from 1.1.6 disabled the daemon"
 [ -e /etc/ssh/sshd_config.d/ck-git-hosting.conf ] || fail "a drop-in disabled by mistake is not brought back"
 
+step "a service that is new since 1.1.6 is enabled by that update"
+printf '[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n' >/usr/lib/systemd/system/ck-new.service
+sed "s/^services='/&ck-new.service /" /var/lib/dpkg/info/ck-git-hosting.postinst >"$work/postinst"
+DPKG_MAINTSCRIPT_PACKAGE=ck-git-hosting DPKG_MAINTSCRIPT_NAME=postinst \
+  sh "$work/postinst" configure 1.1.6 >"$work/new.log" 2>&1 || fail "the update with a new service failed"
+[ -L "$wants/ck-new.service" ] || fail "a new service was taken for one the administrator had disabled"
+rm -f "$wants/ck-new.service" /usr/lib/systemd/system/ck-new.service \
+  /var/lib/systemd/deb-systemd-helper-enabled/ck-new.service.dsh-also \
+  /var/lib/systemd/deb-systemd-helper-enabled/multi-user.target.wants/ck-new.service
+
 step "the installer refuses to overwrite the package's files"
 if sh "$source_root/packaging/uninstall.sh" --yes >"$work/refused.log" 2>&1; then
   fail "uninstall.sh removed the package's files behind dpkg's back"
