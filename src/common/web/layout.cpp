@@ -23,6 +23,7 @@ constexpr const char* kTextBrand =
 // process's own build. Per-thread because each request is handled start to
 // finish on one worker thread, so no lock is needed.
 thread_local std::vector<RuntimeComponent> t_about_components;
+thread_local std::optional<std::string> t_form_token;
 
 std::string aboutDialog() {
   std::string components;
@@ -47,6 +48,19 @@ std::string aboutDialog() {
 
 void setAboutServerComponents(std::vector<RuntimeComponent> components) {
   t_about_components = std::move(components);
+}
+
+void setPageActions(std::optional<std::string> form_token) { t_form_token = std::move(form_token); }
+
+bool pageActionsOffered() { return t_form_token.has_value(); }
+
+std::string actionForm(std::string_view action, std::string_view fields) {
+  if (!t_form_token) {
+    return "<p class=\"muted\">Actions are available on the server's loopback address only, "
+           "for example through <code>ckgit web</code>.</p>";
+  }
+  return "<form method=\"post\" action=\"" + htmlEscape(action) + "\"><input type=\"hidden\" name=\"token\" value=\"" +
+         htmlEscape(*t_form_token) + "\">" + std::string(fields) + "</form>";
 }
 
 std::string escapePre(std::string_view value) {
@@ -74,6 +88,16 @@ std::string refLabel(const std::string& ref) {
   if (isObjectId(ref)) return "Commit " + ref.substr(0, 8);
   return ref.empty() ? "Choose a branch or tag" : "Ref " + ref;
 }
+std::string renderSearchForm(const std::string& project, const std::string& ref, const std::string& query,
+                             bool exact_case) {
+  return "<form class=\"search-form\" method=\"GET\" action=\"/project/" + htmlEscape(project) +
+         "/search\"><input type=\"hidden\" name=\"ref\" value=\"" + htmlEscape(ref) +
+         "\"><input type=\"search\" name=\"q\" value=\"" + htmlEscape(query) +
+         "\" placeholder=\"Search repository…\" aria-label=\"Search repository\" maxlength=\"" +
+         std::to_string(kMaximumSearchQueryBytes) + "\" required>"
+         "<label><input type=\"checkbox\" name=\"case\" value=\"exact\"" + std::string(exact_case ? " checked" : "") +
+         "> Match case</label><button type=\"submit\">Search</button></form>";
+}
 std::string refPicker(const ProjectSummary& p, const std::string& selected,
                       const std::string& kind, const std::string& path, int year, int month) {
   std::string suffix;
@@ -84,7 +108,7 @@ std::string refPicker(const ProjectSummary& p, const std::string& selected,
   std::string out = "<details class=\"picker\"><summary title=\"" + htmlEscape(selected) + "\">" + htmlEscape(refLabel(selected)) + " ▾</summary>";
   for (bool tags : {false, true}) {
     out += tags ? "<h3>Tags</h3><ul>" : "<h3>Branches</h3><ul>";
-    for (const auto& ref : p.refs) if (ref.is_tag == tags) {
+    for (const auto& ref : p.refs) if (ref.is_tag == tags && ref.is_commit) {
       const auto target = (tags ? "tags/" : "heads/") + ref.name;
       out += "<li><a" + std::string(target == selected ? " aria-current=\"true\"" : "") + " href=\"" +
           htmlEscape(sourceUrl(p.name, kind, target, path) + suffix) + "\">" + htmlEscape(ref.name) + "</a></li>";
@@ -107,7 +131,7 @@ std::string renderReadme(const ProjectSummary& p, const std::string& id,
 }
 std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* p, const PageContext* context,
                        unsigned refresh_seconds, bool noscript_refresh) {
-  if (body.size() > kMaximumPageBytes) throw WebError(503, "Page exceeds the 8 MiB rendered output limit.");
+  if (body.size() > kMaximumPageBytes) throw WebError(413, "Page exceeds the 8 MiB rendered output limit.");
   std::string out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
   // Live refresh for pages showing in-progress CI runs. Wrap in <noscript>
   // only when the page itself attaches an active SSE follow script (where a
@@ -162,6 +186,6 @@ std::string pageLayout(std::string_view title, std::string_view body, const Proj
         "\" target=\"_blank\" rel=\"noopener\">Docs</a>";
   }
   out += "<button type=\"button\" class=\"about-trigger\" popovertarget=\"about-dialog\" popovertargetaction=\"show\" aria-haspopup=\"dialog\">About</button></header>";
-  return out + aboutDialog() + "<main id=\"main-content\">" + std::string(body) + "</main><footer>Read-only Git dashboard · All dates in UTC</footer></body></html>";
+  return out + aboutDialog() + "<main id=\"main-content\">" + std::string(body) + "</main><footer>Git dashboard · All dates in UTC</footer></body></html>";
 }
 }  // namespace ckgit

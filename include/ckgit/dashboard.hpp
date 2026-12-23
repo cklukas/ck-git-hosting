@@ -1,8 +1,10 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <chrono>
 #include <filesystem>
 #include <string>
+#include <vector>
 #include "ckgit/http_router.hpp"
 #include "ckgit/project_summary.hpp"
 #include "ckgit/web_repository.hpp"
@@ -28,6 +30,16 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
                                    const std::filesystem::path& repository,
                                    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25),
                                    std::string_view if_none_match = {});
+// Searches the default branches of all projects in the given order, within one
+// time limit for the whole request. What was left out is named on the page.
+inline constexpr std::chrono::milliseconds kSiteSearchTimeLimit{15000};
+inline constexpr std::size_t kMaximumSiteSearchLines = 200;
+inline constexpr std::size_t kMaximumSiteSearchLinesPerProject = 10;
+DashboardResponse renderSiteSearch(const Route& route, const std::vector<ProjectSummary>& projects,
+                                   const std::filesystem::path& repository_root,
+                                   std::chrono::milliseconds limit = kSiteSearchTimeLimit);
+// The page for a failure outside any project, such as an unknown address.
+DashboardResponse renderError(int status, const std::string& message);
 DashboardResponse renderDashboardError(const Route& route, const ProjectSummary& project,
                                         int status, const std::string& message);
 std::vector<std::string> renderGraphRows(const std::vector<WebCommit>& commits);

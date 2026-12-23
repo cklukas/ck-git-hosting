@@ -165,16 +165,21 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
     return std::nullopt;
   }
 
+  HttpRequest result{};
+  result.method = *method;
+  result.target = std::string(target);
+  result.query_string = std::move(query_string);
+  result.http10 = http10;
   bool host_seen = false;
   bool content_length_seen = false;
   bool origin_seen = false;
-  std::string origin;
-  std::string last_event_id;
-  std::string host;
-  std::string if_none_match;
-  std::string range;
-  std::string connection;
   std::size_t header_count = 0;
+  // A repeated list header continues the list.
+  const auto append = [](std::string& list, std::string_view value) {
+    if (value.empty()) return;
+    if (!list.empty()) list += ", ";
+    list.append(value);
+  };
   for (std::size_t position = request_line_end + 2; position < request.size() - 2;) {
     const std::size_t line_end = request.find("\r\n", position);
     if (line_end == std::string_view::npos || line_end == position) {
@@ -199,16 +204,17 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
         return std::nullopt;
       }
       host_seen = true;
-      host = std::string(value);
+      result.host = std::string(value);
     } else if (equalsIgnoreCase(name, "transfer-encoding")) {
       return std::nullopt;
     } else if (equalsIgnoreCase(name, "content-length")) {
       if (content_length_seen || value.empty()) {
         return std::nullopt;
       }
-      std::size_t length = 0;
-      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), length);
-      if (error != std::errc{} || end != value.data() + value.size() || length != 0) {
+      const std::size_t allowed = *method == HttpMethod::kPost && target_mode == HttpTargetMode::kStrict
+                                      ? kMaximumFormBytes : 0;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result.content_length);
+      if (error != std::errc{} || end != value.data() + value.size() || result.content_length > allowed) {
         return std::nullopt;
       }
       content_length_seen = true;
@@ -217,31 +223,30 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
         return std::nullopt;
       }
       origin_seen = true;
-      origin = std::string(value);
+      result.origin = std::string(value);
+    } else if (equalsIgnoreCase(name, "sec-fetch-site")) {
+      append(result.fetch_site, value);
+    } else if (equalsIgnoreCase(name, "forwarded") || equalsIgnoreCase(name, "via") ||
+               equalsIgnoreCase(name, "x-real-ip") ||
+               (name.size() > 12 && equalsIgnoreCase(name.substr(0, 12), "x-forwarded-"))) {
+      result.proxied = true;
     } else if (equalsIgnoreCase(name, "last-event-id")) {
-      last_event_id = std::string(value);
+      result.last_event_id = std::string(value);
     } else if (equalsIgnoreCase(name, "if-none-match")) {
-      if (!value.empty()) {
-        if (!if_none_match.empty()) if_none_match += ", ";
-        if_none_match.append(value);
-      }
+      append(result.if_none_match, value);
     } else if (equalsIgnoreCase(name, "range")) {
-      if (range.empty() && !value.empty()) {
-        range = std::string(value);
-      }
+      if (result.range.empty()) result.range = std::string(value);
+    } else if (equalsIgnoreCase(name, "if-range")) {
+      append(result.if_range, value);
     } else if (equalsIgnoreCase(name, "connection")) {
-      if (!value.empty()) {
-        if (!connection.empty()) connection += ", ";
-        connection.append(value);
-      }
+      append(result.connection, value);
     }
     position = line_end + 2;
   }
   if (!http10 && !host_seen) {
     return std::nullopt;
   }
-  return HttpRequest{*method, std::string(target), origin, last_event_id, host, if_none_match,
-                     std::move(query_string), std::move(range), std::move(connection), http10};
+  return result;
 }
 
 std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, std::uint64_t total_size) {
@@ -278,6 +283,12 @@ std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, s
   if (total_size == 0 || start >= total_size) return HttpByteRange{0, 0, false};
   if (end >= total_size) end = total_size - 1;
   return HttpByteRange{start, end, true};
+}
+
+bool httpRangeApplies(const HttpRequest& request, std::string_view etag) {
+  if (request.range.empty()) return false;
+  if (request.if_range.empty()) return true;
+  return etag.size() >= 2 && etag.front() == '"' && request.if_range == etag;
 }
 
 bool httpKeepAliveRequested(const HttpRequest& request) {
@@ -337,78 +348,6 @@ bool httpEtagMatches(std::string_view if_none_match, std::string_view etag) {
     }
   }
   return false;
-}
-
-namespace {
-
-struct LoopbackAuthority {
-  std::string host;
-  unsigned short port = 80;
-};
-
-std::optional<LoopbackAuthority> parseLoopbackAuthority(std::string_view authority) {
-  if (authority.empty()) return std::nullopt;
-  std::string_view host_part;
-  std::string_view port_part;
-  if (authority.front() == '[') {
-    const std::size_t close = authority.find(']');
-    if (close == std::string_view::npos) return std::nullopt;
-    host_part = authority.substr(0, close + 1);
-    const std::string_view rest = authority.substr(close + 1);
-    if (!rest.empty()) {
-      if (rest.front() != ':') return std::nullopt;
-      port_part = rest.substr(1);
-      if (port_part.empty()) return std::nullopt;
-    }
-  } else {
-    const std::size_t colon = authority.find(':');
-    if (colon == std::string_view::npos) {
-      host_part = authority;
-    } else {
-      host_part = authority.substr(0, colon);
-      port_part = authority.substr(colon + 1);
-      if (port_part.empty()) return std::nullopt;
-    }
-  }
-  std::string canonical_host;
-  if (host_part == "127.0.0.1") {
-    canonical_host = "127.0.0.1";
-  } else if (host_part == "[::1]") {
-    canonical_host = "[::1]";
-  } else if (equalsIgnoreCase(host_part, "localhost")) {
-    canonical_host = "localhost";
-  } else {
-    return std::nullopt;
-  }
-  unsigned short port = 80;
-  if (!port_part.empty()) {
-    if (port_part.size() > 5 ||
-        !std::all_of(port_part.begin(), port_part.end(),
-                     [](unsigned char c) { return c >= '0' && c <= '9'; })) {
-      return std::nullopt;
-    }
-    unsigned int parsed_port = 0;
-    const auto [end, error] =
-        std::from_chars(port_part.data(), port_part.data() + port_part.size(), parsed_port);
-    if (error != std::errc{} || end != port_part.data() + port_part.size() ||
-        parsed_port == 0 || parsed_port > 65535) {
-      return std::nullopt;
-    }
-    port = static_cast<unsigned short>(parsed_port);
-  }
-  return LoopbackAuthority{std::move(canonical_host), port};
-}
-
-}  // namespace
-
-bool isSameLoopbackOrigin(std::string_view origin, std::string_view host) {
-  constexpr std::string_view kScheme = "http://";
-  if (origin.rfind(kScheme, 0) != 0) return false;
-  const auto origin_authority = parseLoopbackAuthority(origin.substr(kScheme.size()));
-  const auto host_authority = parseLoopbackAuthority(host);
-  return origin_authority.has_value() && host_authority.has_value() &&
-         origin_authority->host == host_authority->host &&
-         origin_authority->port == host_authority->port;
 }
 
 }  // namespace ckgit

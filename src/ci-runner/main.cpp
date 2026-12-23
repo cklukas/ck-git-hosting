@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "ckgit/ci_gateway.hpp"
+#include "ckgit/ci_manual.hpp"
 #include "ckgit/ci_remote.hpp"
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_schedule.hpp"
@@ -319,6 +320,30 @@ int serve(const std::filesystem::path& config_path, bool once) {
       if (watch.wait(std::min(remaining, std::chrono::milliseconds(500)))) return;
     }
   };
+
+  // Runs asked for in the dashboard, which must not queue them itself.
+  const auto manualAnswered = [&config](const ckgit::CiManualRequest& request) {
+    std::string line = "ck-ci-runnerd: dashboard request for " + request.project_name + ": ";
+    if (request.state == ckgit::CiManualState::kQueued) line += "queued " + request.result_run_id;
+    else if (request.state == ckgit::CiManualState::kActive) line += "already under way in " + request.result_run_id;
+    else line += "refused: " + request.message;
+    std::cout << line + "\n" << std::flush;
+    if (config.control_socket.empty()) return;
+    try {
+      ckgit::forwardControlRpc(config.control_socket, "ci-runner", "refresh", {request.project_name}, nullptr,
+                               std::chrono::seconds(2));
+    } catch (const std::exception&) {
+    }
+  };
+  std::optional<ckgit::CiManualService> manual;
+  try {
+    if (once) for (const auto& request : ckgit::handleCiManualRequests(state_root, repo_root)) manualAnswered(request);
+    else manual.emplace(state_root, repo_root, manualAnswered, [](const std::string& problem) {
+      std::cerr << "ck-ci-runnerd: " + problem + "\n" << std::flush;
+    });
+  } catch (const std::exception& error) {
+    std::cerr << "ck-ci-runnerd: " << error.what() << "\n";
+  }
 
   ckgit::CiCommitPolicy publication;
   publication.state_root = state_root;

@@ -15,6 +15,8 @@ namespace ckgit {
 // Strict UTF-8: overlong encodings, surrogates, and code points above
 // U+10FFFF are rejected so a value is safe to store and render later.
 bool isValidUtf8(std::string_view value);
+// Bytes of the character `value` starts with, 0 when it is not valid UTF-8.
+std::size_t utf8CharacterLength(std::string_view value);
 
 // The longest beginning of `value` that is at most `maximum_bytes` long and
 // ends between two characters, never inside one: the one way to shorten text

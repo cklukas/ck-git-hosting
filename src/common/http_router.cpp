@@ -97,6 +97,12 @@ bool validRef(std::string_view value) {
   return true;
 }
 
+bool validRunId(std::string_view run) {
+  return !run.empty() && run.size() <= 64 && std::all_of(run.begin(), run.end(), [](unsigned char byte) {
+    return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-';
+  });
+}
+
 bool parseDecimal(std::string_view text, std::size_t width, int minimum, int maximum, int& value) {
   if (text.size() != width || !std::all_of(text.begin(), text.end(), [](unsigned char byte) {
         return byte >= '0' && byte <= '9';
@@ -114,10 +120,44 @@ bool validDate(int year, int month, int day) {
 
 }  // namespace
 
+bool isActionRoute(RouteKind kind) {
+  switch (kind) {  // no default: the compiler reports a kind that is missing
+    case RouteKind::kCiCancel: case RouteKind::kCiStart: case RouteKind::kCiRerun:
+      return true;
+    case RouteKind::kNotFound: case RouteKind::kTable: case RouteKind::kOverview: case RouteKind::kCommits:
+    case RouteKind::kCommit: case RouteKind::kTree: case RouteKind::kBlob: case RouteKind::kSource:
+    case RouteKind::kRaw: case RouteKind::kHistory: case RouteKind::kBlame: case RouteKind::kCompare:
+    case RouteKind::kSearch: case RouteKind::kArchive: case RouteKind::kCalendar: case RouteKind::kDay:
+    case RouteKind::kCiNew: case RouteKind::kCiRequest:
+    case RouteKind::kGraph: case RouteKind::kCiRuns: case RouteKind::kCiRun: case RouteKind::kCiLog:
+    case RouteKind::kCiLogStream: case RouteKind::kCiArtifact: case RouteKind::kReleases:
+    case RouteKind::kReleaseAsset: case RouteKind::kCiRunners: case RouteKind::kSearchAll:
+    case RouteKind::kHealth:
+      return false;
+  }
+  return false;
+}
+
 bool isObjectId(std::string_view value) {
   return (value.size() == 40 || value.size() == 64) &&
          std::all_of(value.begin(), value.end(), [](unsigned char byte) {
            return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+         });
+}
+
+bool isShortObjectId(std::string_view value) {
+  return value.size() >= 7 && value.size() < 64 && !isObjectId(value) &&
+         std::all_of(value.begin(), value.end(), [](unsigned char byte) {
+           return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+         });
+}
+
+bool isLocalAddress(std::string_view address) {
+  const auto query = address.find('?');
+  return address.size() <= kMaximumRouteBytes &&
+         parseHttpRoute(address.substr(0, query)).kind != RouteKind::kNotFound &&
+         std::all_of(address.begin(), address.end(), [](unsigned char byte) {
+           return byte > 0x20 && byte < 0x7f && byte != '#' && byte != '\\';
          });
 }
 
@@ -136,7 +176,7 @@ std::string encodePathSegment(std::string_view value) {
   return encoded;
 }
 
-std::optional<std::string> decodePathSegment(std::string_view value) {
+std::optional<std::string> decodeRepositoryPath(std::string_view value) {
   if (value.size() > kMaximumRouteBytes) return std::nullopt;
   std::string decoded;
   decoded.reserve(value.size());
@@ -148,13 +188,18 @@ std::optional<std::string> decodePathSegment(std::string_view value) {
       const int low = hexDigit(value[position + 2]);
       if (high < 0 || low < 0) return std::nullopt;
       byte = static_cast<unsigned char>((high << 4) | low);
-      if (unreserved(byte)) return std::nullopt;
+      if (byte == 0 || unreserved(byte)) return std::nullopt;
       position += 2;
     } else if (!unreserved(byte)) return std::nullopt;
-    if (byte < 0x20 || byte == 0x7f || byte == '\\') return std::nullopt;
     decoded += static_cast<char>(byte);
   }
-  if (!isValidUtf8(decoded) || hasC1Control(decoded)) return std::nullopt;
+  return decoded;
+}
+
+std::optional<std::string> decodePathSegment(std::string_view value) {
+  auto decoded = decodeRepositoryPath(value);
+  if (!decoded || hasControlCharacter(*decoded) || decoded->find('\\') != std::string::npos ||
+      !isValidUtf8(*decoded) || hasC1Control(*decoded)) return std::nullopt;
   return decoded;
 }
 
@@ -245,8 +290,19 @@ Route parseHttpRoute(std::string_view target) {
     route.sort_by_name = target == "/by-name";
     return route;
   }
+  if (target == "/search" || target == "/healthz") {
+    route.kind = target == "/search" ? RouteKind::kSearchAll : RouteKind::kHealth;
+    return route;
+  }
   if (target == "/ci/runners") {
     route.kind = RouteKind::kCiRunners;
+    return route;
+  }
+  if (constexpr std::string_view requests = "/ci/requests/"; target.starts_with(requests)) {
+    // Not below the project: the answer may be that the project is gone.
+    if (!validRunId(target.substr(requests.size()))) return {};
+    route.kind = RouteKind::kCiRequest;
+    route.run_id = target.substr(requests.size());
     return route;
   }
   if (!target.starts_with("/project/")) return {};
@@ -277,32 +333,35 @@ Route parseHttpRoute(std::string_view target) {
   const auto operation = target.substr(0, operation_end);
   target.remove_prefix(operation_end + 1);
   if (operation == "commit") {
-    if (!isObjectId(target)) return {};
+    if (!isObjectId(target) && !isShortObjectId(target)) return {};
     route.kind = RouteKind::kCommit;
     route.ref = target;
     return route;
   }
   if (operation == "ci") {
+    // /project/<id>/ci/new                          — choose what to start a run for
+    // /project/<id>/ci/start                        — POST: start it
     // /project/<id>/ci/<run-id>                     — the live run status page
+    // /project/<id>/ci/<run-id>/rerun               — POST: repeat the run or some of its jobs
     // /project/<id>/ci/<run-id>/cancel              — POST: request cancellation
     // /project/<id>/ci/<run-id>/<step>.log          — a single step's captured log
     // /project/<id>/ci/<run-id>/<step>.stream       — that step's log as a live SSE tail
     // /project/<id>/ci/<run-id>/artifacts/<name>    — an artifact bundle download
+    if (target == "new" || target == "start") {
+      route.kind = target == "new" ? RouteKind::kCiNew : RouteKind::kCiStart;
+      return route;
+    }
     const auto slash = target.find('/');
     const auto run = slash == std::string_view::npos ? target : target.substr(0, slash);
     const auto tail = slash == std::string_view::npos ? std::string_view{} : target.substr(slash + 1);
-    if (run.empty() || run.size() > 64 ||
-        !std::all_of(run.begin(), run.end(), [](unsigned char byte) {
-          return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
-                 (byte >= '0' && byte <= '9') || byte == '-';
-        })) return {};
+    if (!validRunId(run)) return {};
     route.run_id = std::string(run);
     if (tail.empty()) {
       route.kind = RouteKind::kCiRun;
       return route;
     }
-    if (tail == "cancel") {
-      route.kind = RouteKind::kCiCancel;
+    if (tail == "cancel" || tail == "rerun") {
+      route.kind = tail == "cancel" ? RouteKind::kCiCancel : RouteKind::kCiRerun;
       return route;
     }
     if (tail.starts_with("artifacts/")) {
@@ -358,7 +417,7 @@ Route parseHttpRoute(std::string_view target) {
     const auto colon = target.find(':');
     if (colon == std::string_view::npos || target.find(':', colon + 1) != std::string_view::npos) return {};
     const auto ref = decodePathSegment(target.substr(0, colon));
-    const auto path = decodePathSegment(target.substr(colon + 1));
+    const auto path = decodeRepositoryPath(target.substr(colon + 1));
     if (!ref || !validRef(*ref) || !path || !validComponents(*path, operation == "tree")) return {};
     if (operation == "raw" && !isObjectId(*ref)) return {};
     route.kind = operation == "tree" ? RouteKind::kTree :
@@ -397,7 +456,7 @@ Route parseHttpRoute(std::string_view target) {
         return {};
       }
     }
-    const auto path = decodePathSegment(tail);
+    const auto path = decodeRepositoryPath(tail);
     if (!path || !validComponents(*path, true)) return {};
     route.kind = RouteKind::kHistory;
     route.ref = *ref;
@@ -531,6 +590,23 @@ Route parseHttpRoute(std::string_view target) {
   if (!ref || !validRef(*ref)) return {};
   route.ref = *ref;
   return route;
+}
+
+void applyRouteQuery(Route& route, std::string_view query_string) {
+  if (route.kind == RouteKind::kTree) {
+    const auto page = parseQueryParameter(query_string, "page").value_or(std::string());
+    // Seven digits exceed any folder; anything else is not a page number.
+    int number = 0;
+    if (page.size() <= 7 && parseDecimal(page, page.size(), 1, 9999999, number)) route.page = static_cast<std::size_t>(number);
+  } else if (route.kind == RouteKind::kSearch) {
+    route.exact_case = parseQueryParameter(query_string, "case") == "exact";
+  } else if (route.kind == RouteKind::kSearchAll) {
+    route.query = parseQueryParameter(query_string, "q").value_or(std::string());
+    route.exact_case = parseQueryParameter(query_string, "case") == "exact";
+  } else if (route.kind == RouteKind::kTable) {
+    route.query = parseQueryParameter(query_string, "q").value_or(std::string());
+    route.only_failing = parseQueryParameter(query_string, "ci") == "failing";
+  }
 }
 
 }  // namespace ckgit

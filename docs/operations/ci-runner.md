@@ -27,6 +27,11 @@ PID namespace of their own, because its hardened `/proc` keeps one from getting 
 `/proc` that matches it; [what ends with a step](#what-ends-with-a-step) does not
 depend on it.
 
+The service also answers what is asked for in the dashboard: it takes the
+requests the daemon leaves in `<state_root>/ci/requests` and queues the runs
+(see [CI actions](../reference/dashboard.md#ci-actions)). While it is stopped,
+they wait.
+
 ## Configure the runner
 
 The runner reads the same `/etc/ck-git-hosting/server.ini` as the daemon. The
@@ -60,6 +65,7 @@ ci_build_root=/var/lib/ck-git-hosting/ci-build
 # pages_http_port=8421               # ck-pagesd's port (LAN-exposable); then enable ck-pages.service
 # pages_keep_versions=3              # site versions kept (1..1000)
 # pages_public_url=https://pages.example.lan   # exact base URL for site links; overrides the derived one
+# pages_http_hosts=docs.example.org  # further public names ck-pagesd answers to; private names need no entry
 ```
 
 The dashboard normally derives a project's Pages site link from the

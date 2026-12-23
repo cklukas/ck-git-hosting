@@ -94,7 +94,7 @@ void testClassicTreeLimits(const std::filesystem::path& root) {
     bool rejected = false;
     try { static_cast<void>(ckgit::WebRepository(repository).fileTree(commit)); }
     catch (const ckgit::TreeLimitError& error) {
-      rejected = error.status == 503 && (reason.empty() || std::string(error.what()).find(reason) != std::string::npos);
+      rejected = error.status == 413 && (reason.empty() || std::string(error.what()).find(reason) != std::string::npos);
     }
     require(rejected, label);
   };
@@ -119,10 +119,9 @@ void testClassicTreeLimits(const std::filesystem::path& root) {
   records += "100644 blob " + blob + "\toverflow\n";
   const auto too_wide_commit = commitTree(makeTree(repository, input, records));
   treeRejected(too_wide_commit, "a single directory above 5000 entries is bounded");
-  bool rendering_rejected = false;
-  try { static_cast<void>(render(too_wide_commit, "")); }
-  catch (const ckgit::WebError& error) { rendering_rejected = error.status == 503; }
-  require(rendering_rejected, "a too-wide directory also remains bounded during fallback rendering");
+  const auto wide_page = render(too_wide_commit, "");
+  require(wide_page.find("?page=2") != std::string::npos && wide_page.size() < ckgit::kMaximumPageBytes,
+          "a wider directory is listed in pages");
 
   records.clear();
   for (std::size_t i = 0; i < ckgit::kMaximumTreeEntries / 2; ++i)
@@ -297,10 +296,9 @@ void testDashboard() {
   require(page("blob/" + resolved.id + ":large.png").body.find("<img ") == std::string::npos, "large image never embedded");
   require(page("blob/" + resolved.id + ":large.txt").body.find("512 KiB") != std::string::npos, "bounded text preview");
   require(page("blob/" + resolved.id + ":binary.dat").body.find("Binary file") != std::string::npos, "NUL after 8KiB remains binary");
-  bool rendering_limited = false;
-  try { static_cast<void>(page("blob/" + resolved.id + ":many-lines.txt")); }
-  catch (const ckgit::WebError& e) { rendering_limited = e.status == 503; }
-  require(rendering_limited, "HTML expansion is bounded for a tiny-line file");
+  const auto many_lines = page("blob/" + resolved.id + ":many-lines.txt").body;
+  require(many_lines.find("lines are shown") != std::string::npos && many_lines.size() < ckgit::kMaximumPageBytes,
+          "a file of very many lines is cut with a note");
   auto symlink = page("blob/" + resolved.id + ":link.txt").body;
   require(symlink.find("/etc/passwd") != std::string::npos && symlink.find("root:") == std::string::npos, "symlink target displayed never read");
   require(page("commit/" + initial).body.find("Diff truncated at 512 KiB") != std::string::npos, "bounded root diff visible notice");

@@ -149,32 +149,6 @@ curl --path-as-is --max-time 4 --silent -o "$test_root/ci-log.html" "$base/proje
   || fail "curl ci log"
 grep -q "integ-ci-ok" "$test_root/ci-log.html" || { cat "$test_root/ci-log.html"; fail "log view missing step output"; }
 
-# The one mutating endpoint (cancel): POST-only, and it refuses a foreign
-# Origin while allowing a same-origin or opaque one. A finished run is a fine
-# target — the endpoint answers on method and origin before the run matters.
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 405 ] || fail "a GET to the cancel endpoint should be 405 (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST -H 'Origin: http://evil.example' "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 403 ] || fail "a cross-origin cancel POST should be refused (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST -H 'Origin: http://127.0.0.1:80@evil.com' "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 403 ] || fail "a userinfo-spoofed loopback cancel POST should be refused (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST -H 'Origin: http://[::1]evil.com' "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 403 ] || fail "a malformed IPv6 loopback cancel POST should be refused (got $code)"
-other_port=$((port + 1))
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST -H "Origin: http://127.0.0.1:$other_port" "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 403 ] || fail "a cross-port loopback cancel POST should be refused (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST -H "Origin: http://127.0.0.1:$port" "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 303 ] || fail "a matching-port loopback cancel POST should redirect (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' \
-  -X POST "$base/project/demo/ci/$run_id/cancel")
-[ "$code" = 303 ] || fail "a same-origin cancel POST should redirect (got $code)"
-
 # The step log also tails live over SSE. A finished run streams its whole log
 # then closes, so a bounded curl sees the event-stream content type, the output
 # as data lines, and the terminal done event.

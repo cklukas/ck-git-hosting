@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <ctime>
+#include <sstream>
 #include "ckgit/http_router.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/server_identity.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_repository.hpp"
 
@@ -112,6 +114,8 @@ std::string renderEventList(const ckgit::ProjectSummary& project) {
     const std::string label = event.kind == "project-created" ? "Project created"
                             : event.kind == "checkout-registered" ? "Checkout registered"
                             : event.kind == "git-push" ? "Git push"
+                            : event.kind == "ci-start" ? "CI run started"
+                            : event.kind == "ci-rerun" ? "CI run repeated"
                             : event.kind == "ci-cancel-requested" ? "CI cancel requested"
                             : event.kind == "ci-claimed" ? "CI job claimed by a remote runner"
                             : event.kind == "ci-finished" ? "CI job finished on a remote runner"
@@ -174,7 +178,18 @@ namespace ckgit {
 std::string htmlEscape(std::string_view value) {
   std::string result;
   result.reserve(value.size());
-  for (const unsigned char character : value) {
+  while (!value.empty()) {
+    const auto character = static_cast<unsigned char>(value.front());
+    // Names and messages from Git are bytes. What is no character is shown as
+    // the replacement character, so a page is always valid UTF-8.
+    const std::size_t length = utf8CharacterLength(value);
+    if (length != 1) {
+      if (length == 0) result += "&#xfffd;";
+      else result += value.substr(0, length);
+      value.remove_prefix(length == 0 ? 1 : length);
+      continue;
+    }
+    value.remove_prefix(1);
     switch (character) {
       case '&': result += "&amp;"; break;
       case '<': result += "&lt;"; break;
@@ -192,33 +207,82 @@ std::string htmlEscape(std::string_view value) {
   return result;
 }
 
-std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name) {
-  std::string html = "<h1>Projects</h1><p class=\"muted\">Sort <a href=\"/\"" +
-      std::string(sort_by_name ? "" : " aria-current=\"true\"") + ">by last commit</a> · <a href=\"/by-name\"" +
-      std::string(sort_by_name ? " aria-current=\"true\"" : "") + ">by name</a></p>"
-      "<div class=\"project-table\"><table><thead><tr><th>Project</th><th>Default branch</th><th>Branches</th><th>Tags</th>"
-      "<th title=\"Latest commit across every published branch and tag\">Last commit</th>"
-      "<th title=\"Runs in progress and the newest queued run, else the newest run: status and how long it took, or has been running\">Last CI</th>"
-      "<th>Last reported checkout</th></tr></thead><tbody>";
-  if (projects.empty()) html += "<tr><td colspan=\"7\">No projects</td></tr>";
+bool ciFailing(const std::vector<CiRunRecord>& newest_first) {
+  for (const auto& run : newest_first) {
+    const auto display = ciRunDisplay(run);
+    if (display.active || run.status == CiRunStatus::Pending || run.status == CiRunStatus::Cancelled) continue;
+    return run.status != CiRunStatus::Success;
+  }
+  return false;
+}
+
+namespace {
+std::string lowerAscii(std::string value) {
+  for (char& c : value) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+  return value;
+}
+
+bool matches(const ProjectSummary& project, const std::vector<std::string>& words, const ProjectFilter& filter) {
+  if (filter.only_failing && !project.ci_failing) return false;
+  const auto name = lowerAscii(project.name);
+  return std::all_of(words.begin(), words.end(), [&](const auto& word) { return name.find(word) != std::string::npos; });
+}
+}  // namespace
+
+std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name, const ProjectFilter& filter) {
+  std::vector<std::string> words;
+  std::istringstream input(lowerAscii(filter.words));
+  for (std::string word; input >> word;) words.push_back(word);
+  const bool filtered = !words.empty() || filter.only_failing;
+  std::string query;
+  if (filtered) {
+    query = "?q=" + encodeRouteToken(filter.words) + (filter.only_failing ? "&ci=failing" : "");
+  }
+  const std::string here = sort_by_name ? "/by-name" : "/";
+  std::string rows;
   bool any_live = false;
+  std::size_t found = 0, shown = 0;
   for (const auto& project : projects) {
+    if (!matches(project, words, filter)) continue;
+    ++found;
+    // Far more projects than anybody scrolls through; the note below the table
+    // says how to reach the others.
+    if (rows.size() > kMaximumPageBytes / 2) continue;
+    ++shown;
     for (const ckgit::CiRunRecord& run : project.shown_ci_runs) {
       if (ciRunDisplay(run).active) any_live = true;
     }
-    html += "<tr><td class=\"project-name\"><a href=\"/project/" + htmlEscape(project.name) + "\">" +
+    rows += "<tr><td class=\"project-name\"><a href=\"/project/" + htmlEscape(project.name) + "\">" +
             htmlEscape(project.name) + "</a></td><td class=\"project-default " +
-            (project.valid_head ? "ok\">" : "warn\">") +
-            htmlEscape(project.default_branch.empty() ? "missing" : project.default_branch) + "</td><td class=\"project-branches\">" +
+            (project.valid_head || project.indexing ? "ok\">" : "warn\">") +
+            htmlEscape(!project.default_branch.empty() ? project.default_branch : project.indexing ? "…" : "missing") +
+            "</td><td class=\"project-branches\">" +
             "<a href=\"/project/" + htmlEscape(project.name) + "#branches\">" + std::to_string(project.branch_count) + "</a>" +
             "</td><td class=\"project-tags\"><a href=\"/project/" + htmlEscape(project.name) + "#tags\">" + std::to_string(project.tag_count) + "</a>" +
             "</td><td class=\"project-last-commit\">" +
             renderLastCommit(project) + "</td><td class=\"project-ci\">" + renderLastCi(project) +
             "</td><td class=\"project-checkout\">" + renderCheckoutSummary(project) + "</td></tr>";
-    if (html.size() > kMaximumPageBytes) throw WebError(503, "Project table exceeds the output limit.");
+  }
+  std::string html = "<h1>Projects</h1><form class=\"search-form project-filter\" method=\"GET\" action=\"" + here + "\">"
+      "<input type=\"search\" name=\"q\" value=\"" + htmlEscape(filter.words) + "\" placeholder=\"Filter by name…\" "
+      "aria-label=\"Filter projects by name\"><label><input type=\"checkbox\" name=\"ci\" value=\"failing\"" +
+      std::string(filter.only_failing ? " checked" : "") + "> Only failing CI</label><button type=\"submit\">Filter</button></form>"
+      "<p class=\"muted\">" + (filtered ? std::to_string(found) + " of " + std::to_string(projects.size()) + " projects · <a href=\"" + here +
+      "\">Show all</a> · " : std::string()) + "Sort <a href=\"" + htmlEscape("/" + query) + "\"" +
+      std::string(sort_by_name ? "" : " aria-current=\"true\"") + ">by last commit</a> · <a href=\"" + htmlEscape("/by-name" + query) + "\"" +
+      std::string(sort_by_name ? " aria-current=\"true\"" : "") + ">by name</a> · <a href=\"/search\">Search code</a></p>"
+      "<div class=\"project-table\"><table><thead><tr><th>Project</th><th>Default branch</th><th>Branches</th><th>Tags</th>"
+      "<th title=\"Latest commit across every published branch and tag\">Last commit</th>"
+      "<th title=\"Runs in progress and the newest queued run, else the newest run: status and how long it took, or has been running\">Last CI</th>"
+      "<th>Last reported checkout</th></tr></thead><tbody>" + rows;
+  if (found == 0) html += "<tr><td colspan=\"7\">" + std::string(projects.empty() ? "No projects" : "No project matches this filter") + "</td></tr>";
+  html += "</tbody></table></div>";
+  if (shown < found) {
+    html += "<p class=\"notice\">The first " + std::to_string(shown) + " of " + std::to_string(found) +
+        " projects are shown. Filter by name to find the others.</p>";
   }
   // Keep the index page live while any project has a run in progress.
-  return pageLayout("Projects", html + "</tbody></table></div>", nullptr, nullptr, any_live ? 5u : 0u);
+  return pageLayout("Projects", html, nullptr, nullptr, any_live ? 5u : 0u);
 }
 
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* requested_context) {
@@ -231,10 +295,7 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
   if (project.branch_count || project.tag_count || !context.commit_id.empty()) {
     body += "<div class=\"toolbar\">" + refPicker(project, context.ref, "overview");
     if (!context.ref.empty()) {
-      body += "<form class=\"search-form\" method=\"GET\" action=\"/project/" + htmlEscape(project.name) +
-              "/search\"><input type=\"hidden\" name=\"ref\" value=\"" + htmlEscape(context.ref) +
-              "\"><input type=\"search\" name=\"q\" placeholder=\"Search repository…\" aria-label=\"Search repository\" maxlength=\"256\" required>"
-              "<button type=\"submit\">Search</button></form>";
+      body += renderSearchForm(project.name, context.ref);
     }
     body += "</div>";
   }
@@ -244,16 +305,21 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
             "\">Download .tar.gz</a>" +
         (project.valid_head && !project.default_branch.empty() && context.ref != "heads/" + project.default_branch ?
             " · <a href=\"" + htmlEscape(sourceUrl(project.name, "overview", "heads/" + project.default_branch)) + "\">Latest default branch</a>" : "") + "</p>";
-  if (project.indexing) body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>";
+  if (project.indexing) {
+    // Nothing is known yet: zeros and "missing" would only look like a loss.
+    body += "<p class=\"notice\">Indexing this project. Reload shortly.</p>" + renderCloneInfo(project) +
+        "<h2>Checkouts</h2>" + renderCheckoutList(project) + "<h2>Recent events</h2>" + renderEventList(project);
+    return pageLayout(project.name, body, &project, &context);
+  }
   if (!project.index_error.empty()) body += "<p class=\"notice\">Index temporarily unavailable. " + htmlEscape(project.index_error) + " Reload to retry.</p>";
-  if (!project.indexing && project.index_error.empty() && project.branch_count == 0 && project.tag_count == 0 && !project.valid_head) {
+  if (project.index_error.empty() && project.branch_count == 0 && project.tag_count == 0 && !project.valid_head) {
     body += "<section class=\"notice\"><h2>No commits published yet</h2><p>This project exists on the server and is ready for its first commit.</p>"
         "<p>Clone it below, commit your files, then run <code>ckgit publish --yes</code> "
         "from its connected checkout.</p></section>" + renderCloneInfo(project) +
         "<h2>Checkouts</h2>" + renderCheckoutList(project) + "<h2>Recent events</h2>" + renderEventList(project);
     return pageLayout(project.name, body, &project, &context);
   }
-  if (!project.valid_head && !project.indexing && project.index_error.empty())
+  if (!project.valid_head && project.index_error.empty())
     body += "<p class=\"notice\">The default branch is unavailable. Choose an existing branch or tag above to browse its files and history.</p>";
   body += "<dl><dt>Default branch</dt><dd class=\"" + std::string(project.valid_head ? "ok\">" : "warn\">") +
       htmlEscape(project.default_branch.empty() ? "missing" : project.default_branch) +
@@ -276,6 +342,11 @@ std::string renderProjectDetail(const ProjectSummary& project, const PageContext
     for (const auto& ref : project.refs) if (ref.is_tag == tags) {
       found = true;
       const std::string full_ref = (tags ? "tags/" : "heads/") + ref.name;
+      if (!ref.is_commit) {
+        body += "<li>" + htmlEscape(ref.name) + " <span class=\"muted\">" +
+            (ref.epoch_seconds ? formatUtcTimestamp(ref.epoch_seconds) + " · " : "") + "marks a file or folder, not a commit</span></li>";
+        continue;
+      }
       body += "<li><a href=\"" + htmlEscape(sourceUrl(project.name, "tree", full_ref)) + "\">" + htmlEscape(ref.name) +
           "</a> <span class=\"muted\">" + formatUtcTimestamp(ref.epoch_seconds) + "</span>";
       if (!compare_base.empty() && full_ref != compare_base) {

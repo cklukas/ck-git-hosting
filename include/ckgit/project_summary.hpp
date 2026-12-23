@@ -31,6 +31,9 @@ struct ProjectRef {
   std::string id;
   std::uint64_t epoch_seconds{};
   bool is_tag{false};
+  // False for a tag on a file or folder object: there is no history or commit
+  // to open, so the pages list it without a link.
+  bool is_commit{true};
 };
 
 struct ProjectSummary {
@@ -53,6 +56,8 @@ struct ProjectSummary {
   // show a compact CI status without copying every run's steps into every row.
   std::vector<CiRunRecord> shown_ci_runs{};
   std::size_t queued_ci_runs{0};
+  // Table snapshot only: see ciFailing().
+  bool ci_failing{false};
   // Newest-first durable releases (tag + assets), loaded on the same channel.
   std::vector<CiReleaseRecord> releases{};
   std::optional<CommitSummary> last_commit{};

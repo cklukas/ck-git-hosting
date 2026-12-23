@@ -207,6 +207,10 @@ void testRunDetailAndDisplay() {
 
   ckgit::ProjectSummary project;
   project.name = "demo";
+  ckgit::setPageActions(std::nullopt);
+  require(ckgit::renderCiRunDetail(project, live).find("method=\"post\"") == std::string::npos,
+          "a reader who may not act is offered no cancel form");
+  ckgit::setPageActions("form-token");
   ckgit::CiRunPage live_page;
   live_page.live_log = "integ-live-output";
   live_page.nonce = "test-nonce";
@@ -214,6 +218,7 @@ void testRunDetailAndDisplay() {
   require(detail.find("/project/demo/ci/00000000000000000002-abcdabcd/cancel") != std::string::npos,
           "the live run page posts to the cancel endpoint");
   require(detail.find("method=\"post\"") != std::string::npos, "cancel is a POST form");
+  require(detail.find("name=\"token\" value=\"form-token\"") != std::string::npos, "the cancel form carries the token");
   require(detail.find("ckgit ci cancel 00000000000000000002-abcdabcd --project demo") != std::string::npos,
           "the live run page shows the client's cancel command");
   require(detail.find("integ-live-output") != std::string::npos,
@@ -397,9 +402,14 @@ void testWaitingAndUnpublishedRunPage() {
   page.info.publication->next_epoch_seconds = 1700000200;
   page.info.rerun_of = "00000000001726000000-abcd1234";
   page.info.linked = {{page.info.rerun_of, ckgit::CiRunStatus::Failure}};
+  ckgit::setPageActions(std::nullopt);
   html = ckgit::renderCiRunDetail(project, run, page);
   require(html.find("Attempt 2 of 6 failed: branch &lt;gone&gt;") != std::string::npos,
           "a run whose results cannot be published says so and why");
+  require(html.find("/cancel\"") == std::string::npos, "only a reader who may act can cancel it");
+  ckgit::setPageActions("form-token");
+  html = ckgit::renderCiRunDetail(project, run, page);
+  ckgit::setPageActions(std::nullopt);
   require(html.find("/cancel\"") != std::string::npos, "and can still be cancelled");
   require(html.find("<dt>Repeats</dt><dd><a href=\"/project/demo/ci/00000000001726000000-abcd1234\">") !=
               std::string::npos,

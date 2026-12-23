@@ -167,7 +167,14 @@ older servers.
 
 ## Trigger, rerun, and prune runs
 
-Administrators can trigger a `workflow_dispatch` workflow manually, rerun a
+The dashboard starts a run for a branch or tag and repeats a finished run, its
+failed jobs, or one job; see
+[Start a run, or run it again](08-web-dashboard.md#start-a-run-or-run-it-again).
+A start there builds what a push of the ref would build, under the triggers of
+`on:`. `ci trigger` below differs: it needs `workflow_dispatch` in the workflow
+and then builds any ref. Repeating follows the same rules in both places.
+
+On the server, administrators can trigger a `workflow_dispatch` workflow manually, rerun a
 finished run (or one job of a version-2 workflow), or prune old runs and
 ephemeral artifacts on demand:
 

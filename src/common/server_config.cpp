@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ckgit/server_config.hpp"
+#include "ckgit/http_guard.hpp"
 #include "ckgit/validation.hpp"
 
 #include <algorithm>
@@ -257,12 +258,14 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         }
         config.ci_cleanup_interval_seconds = static_cast<unsigned>(number);
       }
-    } else if (key == "ci_allow_network" || key == "ci_allow_degraded" || key == "ci_artifact_keep_latest") {
+    } else if (key == "ci_allow_network" || key == "ci_allow_degraded" || key == "ci_artifact_keep_latest" ||
+               key == "http_public_actions") {
       if (value != "true" && value != "false") {
         configError(path, line_number, std::string(key) + " must be true or false");
       }
       if (key == "ci_allow_network") config.ci_allow_network = value == "true";
       else if (key == "ci_allow_degraded") config.ci_allow_degraded = value == "true";
+      else if (key == "http_public_actions") config.http_public_actions = value == "true";
       else config.ci_artifact_keep_latest = value == "true";
     } else if (key == "ci_runner_labels") {
       const auto labels = parseCiLabelList(value);
@@ -285,6 +288,12 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
       if (const auto problem = readBackupSetting(config.backup, key, value); !problem.empty()) {
         configError(path, line_number, problem);
       }
+    } else if (key == "http_hosts" || key == "pages_http_hosts") {
+      auto hosts = parseHttpHostList(value);
+      if (!hosts.has_value()) {
+        configError(path, line_number, key + " must be comma-separated host names or addresses without scheme or port");
+      }
+      (key == "http_hosts" ? config.http_hosts : config.pages_http_hosts) = std::move(*hosts);
     } else if (key == "http_port" || key == "pages_http_port") {
       unsigned int port = 0;
       const auto [end, parse_error] = std::from_chars(value.data(), value.data() + value.size(), port);
@@ -324,6 +333,10 @@ std::string renderServerConfig(const ServerConfig& config) {
   if (config.http_port.has_value()) {
     rendered += "http_port=" + std::to_string(*config.http_port) + "\n";
   }
+  if (!config.http_hosts.empty()) {
+    rendered += "http_hosts=" + formatHttpHostList(config.http_hosts) + "\n";
+  }
+  if (config.http_public_actions) rendered += "http_public_actions=true\n";
   if (config.ssh_clone_target.has_value()) {
     rendered += "ssh_clone_target=" + *config.ssh_clone_target + "\n";
   }
@@ -398,6 +411,9 @@ std::string renderServerConfig(const ServerConfig& config) {
   }
   if (config.pages_public_url.has_value()) {
     rendered += "pages_public_url=" + *config.pages_public_url + "\n";
+  }
+  if (!config.pages_http_hosts.empty()) {
+    rendered += "pages_http_hosts=" + formatHttpHostList(config.pages_http_hosts) + "\n";
   }
   if (config.pages_keep_versions.has_value()) {
     rendered += "pages_keep_versions=" + std::to_string(*config.pages_keep_versions) + "\n";

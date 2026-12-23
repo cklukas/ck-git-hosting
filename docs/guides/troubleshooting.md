@@ -33,6 +33,11 @@ description: Common issues and fixes for SSH pairing, pushes, tags, dashboard tu
   **not** the restricted `ckgit` account, which forbids port forwarding). Confirm
   `ssh -N -L 8420:127.0.0.1:8420 <web_host>` works and matches `http_port` in
   `/etc/ck-git-hosting/server.ini`.
+- **`421 Misdirected Request` in the browser:** the server does not answer to the
+  name in the address. If it should, for example behind a reverse proxy, add the
+  name to the key the answer shows (`http_hosts` for the dashboard,
+  `pages_http_hosts` for Pages) in `/etc/ck-git-hosting/server.ini` and restart
+  the service.
 
 ## Remote tag or branch deletion refused (`receive.denyDeletes`)
 

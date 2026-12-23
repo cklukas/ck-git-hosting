@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -22,10 +23,10 @@ enum class HttpTargetMode { kStrict, kStaticSite };
 struct HttpRequest {
   HttpMethod method;
   std::string target;
-  // The Origin header value, or empty when absent. The dashboard is otherwise
-  // read-only; the single mutating route (CI cancel) uses this to refuse a
-  // cross-origin POST, since it carries no credentials to protect otherwise.
+  // The Origin and Sec-Fetch-Site header values, or empty when absent: where a
+  // form was sent from. RequestGuard checks them before anything is changed.
   std::string origin;
+  std::string fetch_site;
   // The Last-Event-ID header, or empty. An SSE client sends it on reconnect so
   // the log-stream endpoint can resume tailing from that byte offset instead of
   // replaying the whole log.
@@ -41,10 +42,19 @@ struct HttpRequest {
   std::string query_string;
   // Optional HTTP Range header (e.g. "bytes=0-1023") for 206 Partial Content.
   std::string range;
+  // The validator the client's part belongs to; see httpRangeApplies.
+  std::string if_range;
   // Optional Connection header value for HTTP/1.1 keep-alive handling.
   std::string connection;
   bool http10 = false;
+  // A reverse proxy announced itself (Forwarded, Via, X-Forwarded-*, X-Real-IP).
+  // Its requests arrive on loopback, but the reader is somewhere else.
+  bool proxied = false;
+  // The bytes of the form that follow the header block of a POST.
+  std::size_t content_length = 0;
 };
+
+inline constexpr std::size_t kMaximumFormBytes = 4096;
 
 struct HttpByteRange {
   std::uint64_t start = 0;
@@ -59,25 +69,25 @@ struct HttpByteRange {
 // for an unsatisfiable single byte range (-> 416 Range Not Satisfiable).
 std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, std::uint64_t total_size);
 
+// Whether the Range header counts, by RFC 9110 section 13.1.5. With If-Range it
+// does only while the file is still the one the client has a part of: the
+// entity tag has to be equal and strong. These servers send no Last-Modified, so a date
+// can never confirm that, and the client gets the whole file.
+bool httpRangeApplies(const HttpRequest& request, std::string_view etag);
+
 // True when the client requested (or defaulted to, under HTTP/1.1) connection reuse.
 bool httpKeepAliveRequested(const HttpRequest& request);
 
 // Parses the complete header block for the deliberately small, one-request
-// HTTP/1.1 or HTTP/1.0 surface. Only a bodyless GET, HEAD, or POST request is
-// valid (a POST must still declare Content-Length: 0 — the surface carries no
-// request bodies); callers pass at least one complete header block ending with
-// CRLFCRLF.
+// HTTP/1.1 or HTTP/1.0 surface. Only GET, HEAD, and POST are valid. A POST to
+// the dashboard (kStrict) may carry a small form of a declared length; no other
+// request has a body. Callers pass at least one complete header block ending
+// with CRLFCRLF and read the form themselves.
 std::optional<HttpRequest> parseReadOnlyHttpRequest(
     std::string_view request, HttpTargetMode target_mode = HttpTargetMode::kStrict);
 
 // RFC 9110 §8.8.3.2 weak comparison for If-None-Match (supports "*", comma-
 // separated entity-tag lists, quoted strings, and W/ weak tags).
 bool httpEtagMatches(std::string_view if_none_match, std::string_view etag);
-
-// True when `origin` is a strict loopback HTTP origin (http://127.0.0.1[:port],
-// http://localhost[:port], or http://[::1][:port] with no userinfo, path, or
-// trailing junk) whose host and port match the request's Host header. Prevents
-// cross-site and cross-port loopback CSRF (for example from ck-pagesd).
-bool isSameLoopbackOrigin(std::string_view origin, std::string_view host);
 
 }  // namespace ckgit

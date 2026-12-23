@@ -42,6 +42,8 @@ struct CiRerunRequest {
   CiRerunScope scope = CiRerunScope::kRun;
   std::string job_name;  // kJob: which
   std::string client_id = "admin-rerun";
+  std::string new_run_id;  // the id of the new run when the caller chose it before; empty: a new one
+  std::string origin;      // see CiJobRequest::origin
 };
 
 struct CiRerunPlan {

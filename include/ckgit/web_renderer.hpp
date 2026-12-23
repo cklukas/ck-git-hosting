@@ -11,6 +11,7 @@
 
 #include "ckgit/project_summary.hpp"
 #include "ckgit/ci_control.hpp"
+#include "ckgit/ci_manual.hpp"
 
 namespace ckgit {
 
@@ -26,7 +27,13 @@ struct PageContext {
 };
 
 std::string htmlEscape(std::string_view value);
-std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name = false);
+// The rows of the project list to show: every word has to occur in the name.
+struct ProjectFilter {
+  std::string words;
+  bool only_failing = false;
+};
+std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name = false,
+                               const ProjectFilter& filter = {});
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* context = nullptr);
 // What the list of runs shows beside a run's own record.
 struct CiRunRow {
@@ -53,6 +60,11 @@ struct CiRunPage {
   std::optional<std::string> live_log;
   std::size_t live_step = 0;
   std::string nonce;
+  // What running a finished run again would do (planCiRepeat): all of it, or
+  // the one job the page is about; and, when it failed, only its failed jobs.
+  std::optional<CiRunPlan> again;
+  std::optional<CiRunPlan> failed_again;
+  std::string notice;  // why the reader was sent here, if that needs saying
 };
 // The live status page for one run: overall status with building and waiting
 // time, what failed or what it waits for, its jobs or steps, the running step's
@@ -88,6 +100,9 @@ CiRunDisplay ciRunDisplay(const CiRunRecord& run);
 CiRunDisplay ciRunDisplayAt(const CiRunRecord& run, std::uint64_t now_epoch_seconds);
 // True when any run is still live (drives whether a page auto-refreshes).
 bool ciAnyActiveRun(const std::vector<CiRunRecord>& runs);
+// True when the newest run that came to a result did not succeed. Runs that
+// wait, are at work, or were cancelled say nothing about that.
+bool ciFailing(const std::vector<CiRunRecord>& newest_first);
 // A run's elapsed/total time rendered as "M:SS min" (or "H:MM:SS" past an
 // hour); empty when the time is unknown.
 std::string ciRunTiming(const CiRunDisplay& display);
@@ -104,6 +119,15 @@ struct RuntimeComponent;  // ckgit/runtime_status.hpp
 // request; other callers of pageLayout leave it empty and the dialog shows only
 // this process's own build.
 void setAboutServerComponents(std::vector<RuntimeComponent> components);
+// Whether the pages rendered next on this thread offer actions: the token
+// their forms carry (see RequestGuard), or std::nullopt for a reader who may
+// not act. The hosting daemon calls this per request.
+void setPageActions(std::optional<std::string> form_token);
+bool pageActionsOffered();
+// A form that posts to an action route, complete with the token; `fields` is
+// its HTML content including the button. A reader who may not act sees a note
+// where actions are available instead.
+std::string actionForm(std::string_view action, std::string_view fields);
 std::string pageLayout(std::string_view title, std::string_view body, const ProjectSummary* project = nullptr,
                        const PageContext* context = nullptr, unsigned refresh_seconds = 0,
                        bool noscript_refresh = false);
@@ -116,6 +140,9 @@ std::string formatBytes(std::uint64_t bytes);
 std::string escapePre(std::string_view value);
 std::string sourceUrl(const std::string& project, const std::string& kind,
                       const std::string& ref, const std::string& path = {});
+// The search box of one revision; `query` fills in what was searched for.
+std::string renderSearchForm(const std::string& project, const std::string& ref, const std::string& query = {},
+                             bool exact_case = false);
 std::string refPicker(const ProjectSummary& project, const std::string& selected,
                       const std::string& kind, const std::string& path = {}, int year = 0, int month = 0);
 std::string refLabel(const std::string& ref);

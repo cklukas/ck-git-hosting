@@ -43,10 +43,11 @@ honours between and within steps — it kills the current step's process group a
 records the run `cancelled`, well before a long step would finish on its own.
 A run still queued is cancelled before it starts.
 
-- **Dashboard** — the live run page has a **Cancel run** button. It is the read-
-  only dashboard's one mutating action: a loopback-only, same-origin `POST` to
-  `/project/<id>/ci/<run-id>/cancel`, which the daemon answers by writing the
-  marker directly.
+- **Dashboard** — the live run page has a **Cancel run** button: a same-origin
+  `POST` to `/project/<id>/ci/<run-id>/cancel`, which the daemon answers by
+  writing the marker directly. Like the buttons that
+  [start a run or repeat it](../operations/08-web-dashboard.md#start-a-run-or-run-it-again),
+  it is shown only on the loopback address, for example through `ckgit web`.
 - **Any paired device** — `ckgit ci` works from a checkout of the project (or
   with `--project NAME` anywhere) over the same restricted SSH account as
   `ckgit sync`; no server login is needed:
@@ -75,8 +76,8 @@ A run still queued is cancelled before it starts.
   device may cancel any project's run, which is weaker than the push access
   every device already has, and the project page records which device asked.
   `status`, `list`, `show`, and `artifacts` take `--json` for scripts.
-  Enabling or disabling CI, rerunning or triggering runs, and secrets stay
-  with the administrator on the server.
+  Enabling or disabling CI and secrets stay with the administrator on the
+  server; to start or repeat a run from a device, use the dashboard.
 - **Server** — `ckgit-admin`, as the `ckgit` service account, reads and
   cancels the records directly:
 

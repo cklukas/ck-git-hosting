@@ -15,7 +15,7 @@ a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(
 @media(max-width:700px){
   header{gap:.6rem 1rem}nav{gap:.6rem 1rem}.toolbar{gap:.5rem}.picker{min-width:0;width:100%}.object-id{font-size:.85rem}.browser{display:block}.tree-switch{display:block;position:absolute;opacity:0;width:1px;height:1px}.tree-toggle{display:inline-block;border:1px solid var(--line);border-radius:.4rem;padding:.45rem .8rem;margin-bottom:.7rem;background:var(--panel);cursor:pointer}.tree-switch:focus-visible+.tree-toggle{outline:3px solid var(--accent)}.tree-toggle .hide-files{display:none}.tree-switch:checked+.tree-toggle .show-files{display:none}.tree-switch:checked+.tree-toggle .hide-files{display:inline}.browser>.tree-pane{display:none;margin-bottom:1rem}.tree-switch:checked~.tree-pane{display:block}.preview{padding:1rem}.source{font-size:.86rem}
   .commit-table,.commit-table tbody,.project-table table,.project-table tbody{display:block}.commit-table thead,.project-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.commit-table tr{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.25rem .7rem;padding:.85rem 0;border-bottom:1px solid var(--line)}.commit-table td{display:block;border:0;padding:0;min-width:0}.commit-table .graph-cell{display:none}.commit-table .commit-subject{grid-row:1;grid-column:1/-1;font-weight:600;font-size:1rem}.commit-table .commit-id{grid-row:2;grid-column:1;white-space:nowrap}.commit-table .commit-author{grid-row:2;grid-column:2;overflow-wrap:break-word;color:var(--muted)}.commit-table .commit-time{grid-row:3;grid-column:1/-1;display:flex;gap:.6rem;flex-wrap:wrap;font-size:.85rem;color:var(--muted)}.commit-time br{display:none}
-  .project-table tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem .8rem;border:1px solid var(--line);background:var(--panel);border-radius:.5rem;padding:1rem;margin-bottom:1rem}.project-table td{display:block;padding:0;border:0;min-width:0}.project-name{grid-row:1;grid-column:1/-1;font-size:1.15rem}.project-last-commit{grid-row:2;grid-column:1/-1}.project-default,.project-branches,.project-tags{grid-row:3;font-size:.85rem}.project-default:before{content:'Default: ';color:var(--muted)}.project-branches:before{content:'Branches: ';color:var(--muted)}.project-tags:before{content:'Tags: ';color:var(--muted)}.project-checkout{grid-row:4;grid-column:1/-1;font-size:.8rem;color:var(--muted)}
+  .project-table tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.1rem .8rem;border-bottom:1px solid var(--line);padding:.5rem 0}.project-table td{display:block;padding:0;border:0;min-width:0}.project-table td.project-name{overflow-wrap:anywhere;font-weight:600}.project-table td.project-ci{grid-row:1;grid-column:2;font-size:.85rem;text-align:right}.project-table td.project-last-commit{grid-column:1/-1;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.project-table .project-default.ok,.project-table .project-branches,.project-table .project-tags,.project-table .project-checkout{display:none}.project-table .project-default.warn{grid-column:1/-1;font-size:.85rem}.project-default.warn:before{content:'Default branch: '}
 }
 .view-mode{display:flex;margin-bottom:.75rem}.source code{font-size:inherit}.readme th,.readme td{overflow-wrap:normal;word-break:normal}
 /* GitHub-flavoured alerts and task lists in rendered Markdown. */
@@ -28,7 +28,7 @@ a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(
 /* Server-side syntax highlighting (highlight.hpp); the same classes serve ckdocs sites. */
 .hl-c{color:#59636e;font-style:italic}.hl-s{color:#0a3069}.hl-k{color:#cf222e}.hl-n{color:#0550ae}.hl-a{color:#116329}.hl-p{color:#8250df}.hl-v{color:#953800}
 @media(prefers-color-scheme:dark){.hl-c{color:#9198a1}.hl-s{color:#a5d6ff}.hl-k{color:#ff7b72}.hl-n{color:#79c0ff}.hl-a{color:#7ee787}.hl-p{color:#d2a8ff}.hl-v{color:#ffa657}}
-@media(max-width:700px){.project-checkout:before{content:'Checkout: '}.project-last-commit>.muted:only-child:before{content:'Last commit: '}}
+@media(max-width:700px){.project-last-commit>.muted:only-child:before{content:'Last commit: '}}
 /* Native disclosures keep the repository tree usable without JavaScript. */
 .tree-pane{padding:.75rem;font-size:.9rem;align-self:start;min-width:0}
 .tree-pane .tree-list{list-style:none;margin:0;padding:0 0 0 1.25rem}
@@ -48,6 +48,7 @@ a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(
 .icon-folder{color:#a77517;fill:#f6e4b4}.folder-open{display:none}.tree-folder[open]>summary .folder-closed,.tree-root .folder-closed{display:none}.tree-folder[open]>summary .folder-open,.tree-root .folder-open{display:inline}
 .icon-code{color:#3376bb}.icon-markdown{color:#8261a7}.icon-config{color:#3d8556}.icon-image{color:#27888b}.icon-archive{color:#a8782d}
 .tree-note{font-size:.8rem;white-space:normal;margin:.2rem 0 .5rem 2rem;color:var(--muted)}.tree-limit{font-size:.8rem;margin:.75rem .35rem .25rem}
+.tree-pager{display:flex;flex-wrap:wrap;gap:.2rem .8rem;font-size:.8rem;margin:.3rem 0 .4rem .6rem}.tree-pager span{flex-basis:100%;color:var(--muted)}
 .clone-info{margin:1.5rem 0;border:1px solid var(--line);border-radius:.5rem;padding:1rem 1.25rem;background:var(--panel)}
 .clone-info h2{margin:0 0 .6rem}.clone-info p{margin:.6rem 0 .35rem}.clone-info pre{margin:.25rem 0 .8rem;padding:.7rem .85rem;border:1px solid var(--line);border-radius:.3rem;background:var(--bg);white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem}.clone-info pre code{font-size:inherit}.clone-info>:last-child{margin-bottom:0}
 @media(prefers-color-scheme:dark){.icon-folder{color:#d6b45e;fill:#4f4224}.icon-code{color:#82b6ec}.icon-markdown{color:#b99adc}.icon-config{color:#86c29a}.icon-image{color:#79c3c6}.icon-archive{color:#d4b173}}
@@ -92,11 +93,18 @@ a.ci-status:hover{text-decoration:none;border-color:var(--accent)}
 .ci-cancel-button{font:inherit;font-weight:600;color:#fff;background:#c0392b;border:1px solid #a93226;border-radius:.4rem;padding:.45rem .9rem;cursor:pointer}
 .ci-cancel-button:hover{background:#a93226}
 .ci-cancel-cli summary{cursor:pointer;color:var(--muted)}.ci-cancel-cli pre{margin:.4rem 0 0;padding:.6rem .8rem;border:1px solid var(--line);border-radius:.3rem;background:var(--bg)}
+.ci-actions{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin:1rem 0}
+.ci-button{display:inline-block;font:inherit;font-weight:600;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:.4rem;padding:.45rem .9rem;cursor:pointer}.ci-button:hover{background:var(--tint);border-color:var(--accent);text-decoration:none}
+.ci-button-main{color:#fff;background:#145ea8;border-color:#0f4b87}.ci-button-main:hover{background:#0f4b87}.ci-button-small{padding:.2rem .6rem;font-size:.85rem}
+.ci-start-form{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin:1rem 0}.ci-start-form label{font-weight:600}.ci-start-form select,.ci-start-form input{font:inherit;min-width:0;max-width:100%;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:.4rem;padding:.45rem .6rem}
+.ci-plan-jobs{margin:0;padding-left:1.2rem}button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(max-width:700px){.ci-start-form{display:grid}.ci-start-form .ci-button,.ci-actions form,.ci-actions .ci-button{width:100%;text-align:center}}
 .ci-log-controls{display:flex;gap:.6rem;align-items:center;margin:.5rem 0}
 #ci-follow-btn,#ci-live-btn{font:inherit;font-weight:600;color:var(--text);border:1px solid var(--line);background:var(--panel);padding:.35rem .8rem;border-radius:.4rem;cursor:pointer}
 #ci-follow-btn:hover,#ci-live-btn:hover{background:var(--tint);border-color:var(--accent)}
 @media(prefers-color-scheme:dark){.ci-running{color:#7db8ee}.ci-success{color:#79c58a}.ci-failure{color:#f19aa0}.ci-timeout,.ci-error,.ci-interrupted{color:#e7b765}.ci-cancelled{color:#aab3bf}}
-@media(max-width:700px){.project-ci{grid-row:5;grid-column:1/-1;font-size:.85rem}.project-ci:before{content:'Last CI: ';color:var(--muted)}}
+@media(max-width:700px){.project-ci>.muted:only-child{display:none}}
 .file-actions{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
 .diff{border:1px solid var(--line);border-radius:.4rem;background:var(--panel)}
 .diff td{border-bottom:0;line-height:1.45}

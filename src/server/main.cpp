@@ -45,14 +45,19 @@
 #include "ckgit/dashboard.hpp"
 #include "ckgit/project_index.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/ci_manual.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/git_repository.hpp"
+#include "ckgit/hash.hpp"
+#include "ckgit/http_connection.hpp"
+#include "ckgit/http_guard.hpp"
 #include "ckgit/http_request.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/project_summary.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/web_ci_actions.hpp"
 #include "ckgit/web_renderer.hpp"
 
 namespace {
@@ -73,6 +78,8 @@ struct Options {
   std::optional<std::filesystem::path> state_root;
   std::optional<std::filesystem::path> hook_directory;
   std::optional<unsigned short> http_port;
+  std::vector<std::string> http_hosts;
+  bool http_public_actions{false};
   std::optional<std::string> ssh_clone_target;
   // Read from the shared config so the dashboard can link a project's published
   // Pages site: pages_root to tell whether a site exists, pages_http_port to
@@ -80,6 +87,7 @@ struct Options {
   std::optional<std::filesystem::path> pages_root;
   std::optional<unsigned short> pages_http_port;
   std::optional<std::string> pages_public_url;
+  std::vector<std::string> pages_http_hosts;  // ck-pagesd's; only echoed by --check
   std::vector<std::string> ci_runner_labels;  // the primary runner's, shown on the runners page
 };
 
@@ -166,10 +174,13 @@ void applyServerConfig(Options* options) {
   options->state_root = config.state_root;
   options->hook_directory = config.hook_directory;
   options->http_port = config.http_port;
+  options->http_hosts = config.http_hosts;
+  options->http_public_actions = config.http_public_actions;
   options->ssh_clone_target = config.ssh_clone_target;
   options->pages_root = config.pages_root;
   options->pages_http_port = config.pages_http_port;
   options->pages_public_url = config.pages_public_url;
+  options->pages_http_hosts = config.pages_http_hosts;
   options->ci_runner_labels = config.ci_runner_labels;
 }
 
@@ -180,10 +191,13 @@ ckgit::ServerConfig effectiveConfig(const Options& options) {
   config.state_root = options.state_root;
   config.hook_directory = options.hook_directory;
   config.http_port = options.http_port;
+  config.http_hosts = options.http_hosts;
+  config.http_public_actions = options.http_public_actions;
   config.ssh_clone_target = options.ssh_clone_target;
   config.pages_root = options.pages_root;
   config.pages_http_port = options.pages_http_port;
   config.pages_public_url = options.pages_public_url;
+  config.pages_http_hosts = options.pages_http_hosts;
   config.ci_runner_labels = options.ci_runner_labels;
   return config;
 }
@@ -849,71 +863,61 @@ int bindHttpSocket(unsigned short port, unsigned short* bound_port) {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-bool waitHttp(int descriptor, short events, Deadline deadline) {
-  while (!stop_requested) {
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0) return false;
-    pollfd ready{descriptor, events, 0};
-    const int result = poll(&ready, 1, static_cast<int>(std::min<std::int64_t>(remaining.count(), 250)));
-    if (result > 0) return (ready.revents & events) != 0;
-    if (result < 0 && errno != EINTR) return false;
-  }
-  return false;
-}
-bool sendHttpBytes(int descriptor, std::string_view bytes, Deadline deadline) {
-  while (!bytes.empty()) {
-    if (!waitHttp(descriptor, POLLOUT, deadline)) return false;
-    const auto sent = send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent > 0) bytes.remove_prefix(static_cast<std::size_t>(sent));
-    else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
-    else return false;
-  }
-  return true;
-}
-void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool head_only, Deadline deadline,
-              const ckgit::CiStoredFile* file = nullptr, std::string_view range_header = {}) {
-  // A large transfer has a separate total deadline and progress deadline. Limit
-  // the number of long-lived workers so downloads cannot starve the dashboard.
-  static std::atomic<unsigned> downloads{0};
-  struct Slot { std::atomic<unsigned>* count = nullptr; ~Slot() { if (count) --*count; } } slot;
-  if (file && !head_only) {
-    if (downloads.fetch_add(1) >= 3) {
-      --downloads;
-      ckgit::DashboardResponse busy; busy.status = 503; busy.body = "Too many downloads.";
-      sendHttp(descriptor, busy, false, deadline);
-      return;
-    }
-    slot.count = &downloads;
-    deadline = std::chrono::steady_clock::now() + std::chrono::hours(4);
-  }
-  int effective_status = response.status;
-  const std::uint64_t total_length = file ? file->size() : response.body.size();
-  std::uint64_t send_offset = 0;
-  std::uint64_t send_length = total_length;
-  std::string content_range;
-  const bool range_capable = (file != nullptr || response.raw) && response.status == 200;
-  if (range_capable && !range_header.empty()) {
-    const auto parsed_range = ckgit::parseHttpByteRange(range_header, total_length);
-    if (parsed_range.has_value()) {
-      if (!parsed_range->satisfiable) {
-        effective_status = 416;
-        content_range = "bytes */" + std::to_string(total_length);
-        send_length = 0;
-      } else {
-        effective_status = 206;
-        send_offset = parsed_range->start;
-        send_length = parsed_range->end - parsed_range->start + 1;
-        content_range = "bytes " + std::to_string(parsed_range->start) + "-" +
-                        std::to_string(parsed_range->end) + "/" + std::to_string(total_length);
-      }
+// Workers that long answers of one kind may hold, so that they cannot starve
+// the dashboard. Taking one more than `maximum` is answered with 503.
+class WorkerSlot {
+ public:
+  WorkerSlot(std::atomic<int>& active, int maximum, const char* busy) : active_(active) {
+    if (active_.fetch_add(1) >= maximum) {
+      active_.fetch_sub(1);
+      throw ckgit::WebError(503, busy);
     }
   }
-  const auto reason = effective_status == 200 ? "OK" : effective_status == 206 ? "Partial Content" :
-      effective_status == 302 ? "Found" : effective_status == 303 ? "See Other" :
-      effective_status == 304 ? "Not Modified" : effective_status == 400 ? "Bad Request" : effective_status == 403 ? "Forbidden" :
-      effective_status == 404 ? "Not Found" : effective_status == 405 ? "Method Not Allowed" : effective_status == 409 ? "Conflict" :
-      effective_status == 413 ? "Content Too Large" : effective_status == 415 ? "Unsupported Media Type" :
-      effective_status == 416 ? "Range Not Satisfiable" : "Service Unavailable";
+  ~WorkerSlot() { active_.fetch_sub(1); }
+  WorkerSlot(const WorkerSlot&) = delete;
+  WorkerSlot& operator=(const WorkerSlot&) = delete;
+
+ private:
+  std::atomic<int>& active_;
+};
+
+// Artifacts, release assets, archives and large raw files.
+struct DownloadSlot : WorkerSlot {
+  static constexpr int kMaximum = 3;
+  DownloadSlot() : WorkerSlot(running, kMaximum, "Too many downloads are running. Try again shortly.") {}
+  static inline std::atomic<int> running{0};
+};
+
+// A search over all projects keeps a processor busy for up to its time limit.
+struct SiteSearchSlot : WorkerSlot {
+  static constexpr int kMaximum = 2;
+  SiteSearchSlot() : WorkerSlot(running, kMaximum, "Other searches over all projects are running. Try again shortly.") {}
+  static inline std::atomic<int> running{0};
+};
+
+const char* statusReason(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 206: return "Partial Content";
+    case 302: return "Found";
+    case 303: return "See Other";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
+    case 413: return "Content Too Large";
+    case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
+    case 421: return "Misdirected Request";
+    default: return "Service Unavailable";
+  }
+}
+
+// The status line and every header that does not depend on how the body is
+// sent: neither length nor range nor the empty line at the end.
+std::string responseHead(const ckgit::DashboardResponse& response, int status) {
   std::string policy;
   if (!response.csp.empty()) {
     policy = response.csp;  // a page (the log follow view) that needs a scoped relaxation
@@ -922,12 +926,12 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
     if (response.raw) policy += "; sandbox";
     else if (response.body.find("<img ") != std::string::npos) policy += "; img-src 'self'";
   }
-  std::string headers = "HTTP/1.1 " + std::to_string(effective_status) + " " + reason + "\r\nContent-Type: " +
+  std::string headers = "HTTP/1.1 " + std::to_string(status) + " " + statusReason(status) + "\r\nContent-Type: " +
       response.content_type + "\r\nContent-Security-Policy: " + policy;
-  headers += "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n";
+  // Nothing is told to other sites. "no-referrer" would go too far: it also
+  // makes browsers send "Origin: null" with the forms of our own pages.
+  headers += "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n";
   if (!response.etag.empty()) headers += "ETag: " + response.etag + "\r\n";
-  if (range_capable) headers += "Accept-Ranges: bytes\r\n";
-  if (!content_range.empty()) headers += "Content-Range: " + content_range + "\r\n";
   if (response.raw) {
     std::string filename;
     for (const unsigned char c : response.filename) {
@@ -945,38 +949,103 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
   }
   // Redirects are generated by the dashboard from canonical local routes;
   // validate again at the header boundary to exclude external URLs and CRLF.
-  if ((effective_status == 302 || effective_status == 303) && !response.raw && !response.location.empty() &&
-      ckgit::parseHttpRoute(response.location).kind != ckgit::RouteKind::kNotFound) {
+  if ((status == 302 || status == 303) && !response.raw && !response.location.empty() &&
+      ckgit::isLocalAddress(response.location)) {
     headers += "Location: " + response.location + "\r\n";
   }
-  if (effective_status == 405 && !response.allow.empty()) {
-    headers += "Allow: " + response.allow + "\r\n";
+  if (status == 405 && !response.allow.empty()) headers += "Allow: " + response.allow + "\r\n";
+  // Every 503 is a matter of time: something is busy, indexing, or took too long.
+  if (status == 503) headers += "Retry-After: 10\r\n";
+  return headers + "Connection: close\r\n";
+}
+
+// Sends an answer whose length is known: a page, a raw file, or a stored file.
+void sendHttp(ckgit::HttpConnection& connection, const ckgit::HttpRequest& request,
+              const ckgit::DashboardResponse& response, const ckgit::CiStoredFile* file = nullptr) {
+  const bool get = request.method == ckgit::HttpMethod::kGet;
+  const std::uint64_t total_length = file ? file->size() : response.body.size();
+  int status = response.status;
+  std::uint64_t send_offset = 0;
+  std::uint64_t send_length = total_length;
+  std::string range_headers;
+  if ((file != nullptr || response.raw) && status == 200) {
+    range_headers = "Accept-Ranges: bytes\r\n";
+    const auto range = get && ckgit::httpRangeApplies(request, response.etag)
+                           ? ckgit::parseHttpByteRange(request.range, total_length) : std::nullopt;
+    if (range && range->satisfiable) {
+      status = 206;
+      send_offset = range->start;
+      send_length = range->end - range->start + 1;
+      range_headers += "Content-Range: bytes " + std::to_string(range->start) + "-" + std::to_string(range->end) + "/" +
+                       std::to_string(total_length) + "\r\n";
+    } else if (range) {
+      status = 416;
+      send_length = 0;
+      range_headers += "Content-Range: bytes */" + std::to_string(total_length) + "\r\n";
+    }
   }
-  headers += "Connection: close\r\n";
-  if (effective_status != 304) {
-    headers += "Content-Length: " + std::to_string(send_length) + "\r\n";
-  }
-  headers += "\r\n";
-  auto idleDeadline = [&] { return std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(30)); };
-  if (!sendHttpBytes(descriptor, headers, file ? idleDeadline() : deadline) || head_only ||
-      effective_status == 304 || effective_status == 416) return;
+  std::string headers = responseHead(response, status) + range_headers;
+  if (status != 304) headers += "Content-Length: " + std::to_string(send_length) + "\r\n";
+  connection.allow(ckgit::httpAnswerLimit(send_length));
+  if (!connection.send(headers + "\r\n") || request.method == ckgit::HttpMethod::kHead || status == 304 || send_length == 0) return;
   if (!file) {
-    sendHttpBytes(descriptor,
-                  std::string_view(response.body).substr(static_cast<std::size_t>(send_offset),
-                                                         static_cast<std::size_t>(send_length)),
-                  deadline);
+    connection.send(std::string_view(response.body).substr(static_cast<std::size_t>(send_offset),
+                                                           static_cast<std::size_t>(send_length)));
     return;
   }
   if (send_offset > 0 && ::lseek(file->descriptor(), static_cast<off_t>(send_offset), SEEK_SET) < 0) return;
   std::array<char, 64 * 1024> chunk{};
-  std::uint64_t remaining = send_length;
-  while (remaining && !stop_requested) {
-    const auto count = ::read(file->descriptor(), chunk.data(), static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size())));
+  while (send_length > 0) {
+    const auto count = ::read(file->descriptor(), chunk.data(), static_cast<std::size_t>(std::min<std::uint64_t>(send_length, chunk.size())));
     if (count < 0 && errno == EINTR) continue;
-    if (count <= 0 || !sendHttpBytes(descriptor, std::string_view(chunk.data(), static_cast<std::size_t>(count)), idleDeadline())) return;
-    remaining -= static_cast<std::uint64_t>(count);
+    if (count <= 0 || !connection.send(std::string_view(chunk.data(), static_cast<std::size_t>(count)))) return;
+    send_length -= static_cast<std::uint64_t>(count);
   }
 }
+
+// Sends a source archive while Git writes it. Git runs at the speed of the
+// client: while the client is slow, Git waits with a full pipe, so neither the
+// archive nor a part of it is ever held here. Throws WebError as long as
+// nothing was sent; a failure after that breaks the connection visibly.
+void sendArchive(ckgit::HttpConnection& connection, const ckgit::HttpRequest& request,
+                 const ckgit::DashboardResponse& response, const std::filesystem::path& repository,
+                 const std::string& commit, const std::string& format, const std::string& prefix) {
+  const std::string head = responseHead(response, 200) + "Accept-Ranges: none\r\n";
+  if (request.method == ckgit::HttpMethod::kHead) {
+    connection.send(head + "\r\n");
+    return;
+  }
+  const DownloadSlot slot;
+  connection.allow(ckgit::kHttpDownloadLimit);
+  ckgit::HttpStreamedBody body(connection, head, request.http10);
+  // Git has no reason to be silent for long; one that is stuck must not keep
+  // its slot for hours.
+  constexpr std::chrono::minutes kMaximumSilence{2};
+  auto last_output = std::chrono::steady_clock::now();
+  ckgit::ProcessOptions options;
+  options.timeout = ckgit::kHttpDownloadLimit;
+  options.output_limit = 0;
+  options.inherit_stderr = true;  // the reason of a failure belongs in the log, not in the file
+  options.on_output = [&](std::string_view bytes) {
+    body.write(bytes);
+    last_output = std::chrono::steady_clock::now();
+  };
+  options.should_continue = [&] {
+    return !connection.abandoned() && std::chrono::steady_clock::now() - last_output < kMaximumSilence;
+  };
+  // Files above the threshold are copied in pieces instead of loaded whole.
+  const auto git = ckgit::runProcess({"git", "--no-optional-locks", "-c", "core.bigFileThreshold=1m",
+                                      "--git-dir", repository.string(), "archive", "--format=" + format,
+                                      "--prefix=" + prefix, commit}, options);
+  if (git.exit_code == 0 && !git.cancelled && !git.timed_out) {
+    body.finish();
+  } else if (body.untouched() && !connection.failed()) {
+    throw ckgit::WebError(503, "The archive could not be created. Try again shortly.");
+  } else {
+    body.fail();
+  }
+}
+
 // Live log streams occupy a worker for their whole duration, so cap how many run
 // at once; the fixed worker pool always keeps headroom for ordinary requests.
 std::atomic<int> g_active_log_streams{0};
@@ -999,27 +1068,28 @@ std::string generateNonce() {
 // run reaches a terminal state. Each event carries an `id:` byte offset so a
 // reconnect resumes exactly where it left off — no replay, no duplicates. Runs
 // inline on the calling worker (bounded by kMaxLogStreams) and never throws.
-void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& project,
+void streamCiLog(ckgit::HttpConnection& connection, ckgit::ProjectIndex& index, const std::string& project,
                  const std::string& run_id, std::size_t step, std::uint64_t start_offset) noexcept {
   if (g_active_log_streams.fetch_add(1, std::memory_order_relaxed) >= kMaxLogStreams) {
     g_active_log_streams.fetch_sub(1, std::memory_order_relaxed);
     const std::string busy =
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n"
-        "Connection: close\r\nContent-Length: 22\r\n\r\ntoo many live streams\n";
-    sendHttpBytes(descriptor, busy, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        "Retry-After: 10\r\nConnection: close\r\nContent-Length: 22\r\n\r\ntoo many live streams\n";
+    connection.send(busy);
     return;
   }
   struct Release {
     ~Release() { g_active_log_streams.fetch_sub(1, std::memory_order_relaxed); }
   } release;
 
-  const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::minutes(30);
+  constexpr std::chrono::minutes kStreamLimit{30};
+  const Deadline deadline = std::chrono::steady_clock::now() + kStreamLimit;
+  connection.allow(kStreamLimit);
   // `retry` sets the client's reconnect backoff; the opening comment flushes headers.
-  if (!sendHttpBytes(descriptor,
+  if (!connection.send(
                      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                      "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
-                     "retry: 2000\n: stream open\n\n",
-                     deadline)) {
+                     "retry: 2000\n: stream open\n\n")) {
     return;
   }
 
@@ -1091,7 +1161,7 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
       std::string batch;
       drainLines(batch);
       if (!batch.empty()) {
-        if (!sendHttpBytes(descriptor, batch, deadline)) return;
+        if (!connection.send(batch)) return;
         wrote = true;
         idle_ticks = 0;
       }
@@ -1112,15 +1182,15 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
           while (!stop_requested && std::chrono::steady_clock::now() < deadline && pull() != 0) {
             std::string final_batch;
             drainLines(final_batch);
-            if (!final_batch.empty() && !sendHttpBytes(descriptor, final_batch, deadline)) return;
+            if (!final_batch.empty() && !connection.send(final_batch)) return;
           }
           if (!pending.empty()) {  // a final line with no trailing newline
             emitted += pending.size();
             const std::string tail = "id: " + std::to_string(emitted) + "\ndata: " + clean(pending) + "\n\n";
             pending.clear();
-            if (!sendHttpBytes(descriptor, tail, deadline)) return;
+            if (!connection.send(tail)) return;
           }
-          sendHttpBytes(descriptor, "event: done\ndata: end\n\n", deadline);
+          connection.send("event: done\ndata: end\n\n");
           return;
         }
       }
@@ -1131,7 +1201,7 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
     // to hold the connection and detect a closed client without chatty traffic.
     if (!wrote && ++idle_ticks >= 40) {
       idle_ticks = 0;
-      if (!sendHttpBytes(descriptor, ": ping\n\n", deadline)) return;
+      if (!connection.send(": ping\n\n")) return;
     }
     if (std::chrono::steady_clock::now() >= deadline) return;
     for (int tick = 0; tick < 5 && !stop_requested; ++tick) {  // ~250 ms, shutdown-responsive
@@ -1140,63 +1210,266 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
   }
 }
 
-void refreshAboutComponentsCached(const std::optional<std::filesystem::path>& state_root) {
-  static std::mutex cache_mutex;
-  static std::chrono::steady_clock::time_point last_refresh{};
-  static std::filesystem::path last_root;
-  const auto now = std::chrono::steady_clock::now();
-  std::lock_guard lock(cache_mutex);
-  const auto current_root = state_root.value_or(std::filesystem::path{});
-  if (last_refresh.time_since_epoch().count() != 0 && current_root == last_root &&
-      now - last_refresh < std::chrono::seconds(2)) {
-    return;
+// What every HTTP worker needs to answer a request.
+struct HttpService {
+  std::filesystem::path root;
+  std::optional<std::filesystem::path> state_root;
+  ckgit::ProjectIndex& index;
+  const Options& options;
+  ckgit::RequestGuard guard;
+  ckgit::RefusedHosts refused_hosts{};
+  std::mutex components_mutex{};
+  std::vector<ckgit::RuntimeComponent> components{};
+  std::chrono::steady_clock::time_point components_read{};
+  std::mutex health_mutex{};
+  bool control_works{false};
+  std::chrono::steady_clock::time_point control_checked{};
+};
+
+// The answer for monitoring: the two parts that can fail while pages are still
+// served. It names nothing that is stored here. The control socket is asked as
+// a client would ask it, at most every few seconds however often this is
+// requested.
+ckgit::DashboardResponse healthResponse(HttpService& service) {
+  bool control_works;
+  {
+    std::lock_guard lock(service.health_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (service.control_checked.time_since_epoch().count() == 0 || now - service.control_checked >= std::chrono::seconds(5)) {
+      try {
+        service.control_works = ckgit::forwardControlRpc(service.options.control_socket, "healthz", "ping", {}, nullptr, std::chrono::seconds(3));
+      } catch (const std::exception&) {
+        service.control_works = false;
+      }
+      service.control_checked = std::chrono::steady_clock::now();
+    }
+    control_works = service.control_works;
   }
-  ckgit::setAboutServerComponents(state_root.has_value() ? ckgit::readRuntimeComponents(*state_root)
-                                                         : std::vector<ckgit::RuntimeComponent>{});
-  last_root = current_root;
-  last_refresh = now;
+  const auto index = service.index.health();
+  const bool index_works = index != ckgit::ProjectIndex::Health::kFailing;
+  ckgit::DashboardResponse response;
+  response.status = index_works && control_works ? 200 : 503;
+  response.content_type = "text/plain; charset=utf-8";
+  response.body = std::string("status: ") + (response.status == 200 ? "ok" : "failing") +
+      "\nindex: " + (!index_works ? "failing" : index == ckgit::ProjectIndex::Health::kBuilding ? "building" : "ok") +
+      "\ncontrol: " + (control_works ? "ok" : "failing") + "\n";
+  return response;
 }
 
-void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::ProjectIndex& index, Deadline deadline,
-                      const std::string& ssh_clone_target, const std::optional<std::filesystem::path>& state_root,
-                      const std::optional<std::filesystem::path>& pages_root,
-                      const std::optional<unsigned short>& pages_http_port,
-                      const std::optional<std::string>& pages_public_url,
-                      const std::vector<std::string>& primary_labels) {
-  refreshAboutComponentsCached(state_root);
+// The About dialog's component list belongs to the thread that renders the
+// page, so every request sets it; the files behind it are read at most every
+// two seconds.
+void setAboutComponents(HttpService& service) {
+  if (!service.state_root) return;
+  std::lock_guard lock(service.components_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  if (service.components_read.time_since_epoch().count() == 0 || now - service.components_read >= std::chrono::seconds(2)) {
+    service.components = ckgit::readRuntimeComponents(*service.state_root);
+    service.components_read = now;
+  }
+  ckgit::setAboutServerComponents(service.components);
+}
+
+// A strong entity tag for a stored bundle. Bundles are written once and moved
+// into place, so another content is always another file.
+std::string storedFileTag(const ckgit::CiStoredFile& file) {
+  struct stat status{};
+  if (::fstat(file.descriptor(), &status) != 0) return {};
+#ifdef __APPLE__
+  const auto changed = status.st_ctimespec;
+#else
+  const auto changed = status.st_ctim;
+#endif
+  const std::string identity = std::to_string(status.st_dev) + ":" + std::to_string(status.st_ino) + ":" +
+      std::to_string(status.st_size) + ":" + std::to_string(changed.tv_sec) + "." + std::to_string(changed.tv_nsec);
+  return "\"file-" + ckgit::sha256Hex(identity).substr(0, 32) + "\"";
+}
+
+// Everything the dashboard can change. Reached only with a request that
+// RequestGuard admitted as an action.
+ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route& route,
+                                       const ckgit::ProjectSummary& project, std::string_view form) {
+  ckgit::DashboardResponse response;
+  if (route.kind == ckgit::RouteKind::kCiCancel) {
+    // Drops a cancel marker (via the index) that the runner honours; the browser
+    // is sent back to the live run page, which shows the result.
+    const auto existing = service.index.readCiRun(route.project, route.run_id);
+    if (!existing) throw ckgit::WebError(404, "CI run was not found.");
+    if (ckgit::ciRunStatusIsActive(existing->status) ||
+        (service.state_root && ckgit::isCiRunUnpublished(*service.state_root, route.run_id))) {
+      if (!service.index.cancelCiRun(route.project, route.run_id)) {
+        throw ckgit::WebError(409, "CI run could not be cancelled.");
+      }
+      service.index.refreshMetadata(route.project);
+    }
+    response.location = "/project/" + route.project + "/ci/" + route.run_id;
+    response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
+        ckgit::htmlEscape(response.location) + "\">Return to the run</a></p>", &project);
+  } else if ((route.kind == ckgit::RouteKind::kCiStart || route.kind == ckgit::RouteKind::kCiRerun) && service.state_root) {
+    // Leaves a request for the CI service, the only one that queues runs. The
+    // page behind the redirect waits for its answer.
+    const auto field = [&](std::string_view name) { return ckgit::parseQueryParameter(form, name).value_or(std::string()); };
+    ckgit::CiManualRequest request;
+    request.key = field("key");
+    request.project_name = route.project;
+    if (route.kind == ckgit::RouteKind::kCiStart) {
+      request.ref = field("ref");
+    } else {
+      const std::string scope = field("scope");
+      request.action = scope == "all"      ? ckgit::CiManualAction::kRerun
+                       : scope == "failed" ? ckgit::CiManualAction::kRerunFailed
+                                           : ckgit::CiManualAction::kRerunJob;
+      request.run_id = route.run_id;
+      if (request.action == ckgit::CiManualAction::kRerunJob) request.job = field("job");
+    }
+    const auto submission = ckgit::submitCiManualRequest(*service.state_root, std::move(request));
+    if (!submission.request) throw ckgit::WebError(400, submission.problem);
+    response.location = "/ci/requests/" + submission.request->key;
+    response.body = ckgit::pageLayout("CI request", "<p><a href=\"" + ckgit::htmlEscape(response.location) +
+        "\">Continue</a></p>", &project);
+  } else {
+    throw ckgit::WebError(404, "Page was not found.");
+  }
+  response.status = 303;
+  return response;
+}
+
+// What became of a request: on to the run as soon as there is one.
+ckgit::DashboardResponse answerCiRequest(HttpService& service, const std::string& key) {
+  // Usually the CI service answers at once; then the reader never sees this page.
+  constexpr auto kPatience = std::chrono::milliseconds(1500);
+  const auto give_up = std::chrono::steady_clock::now() + kPatience;
+  std::optional<ckgit::CiManualRequest> request;
+  while (true) {
+    if (service.state_root) request = ckgit::loadCiManualRequest(*service.state_root, key);
+    if (!request) throw ckgit::WebError(404, "This request is not known any more. Answers are kept for three days.");
+    if (!ckgit::ciManualRequestIsOpen(*request) || std::chrono::steady_clock::now() >= give_up) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+  const auto project = service.index.find(request->project_name);
+  ckgit::PageContext context{{}, {}, "ci", {}, 0, 0};
+  ckgit::DashboardResponse response;
+  response.body = ckgit::pageLayout("CI request", ckgit::renderCiRequestPage(*request), project ? &*project : nullptr,
+                                    &context, ckgit::ciManualRequestIsOpen(*request) ? 2u : 0u);
+  if (!request->result_run_id.empty() && !ckgit::ciManualRequestIsOpen(*request)) {
+    service.index.refreshMetadata(request->project_name);
+    response.status = 303;
+    response.location = "/project/" + request->project_name + "/ci/" + request->result_run_id;
+    if (request->state == ckgit::CiManualState::kActive) response.location += "?request=" + key;
+  }
+  return response;
+}
+
+// "Start a run": what the chosen branch or tag would build.
+ckgit::DashboardResponse chooseCiStart(HttpService& service, const ckgit::ProjectSummary& project,
+                                       const std::filesystem::path& repository, std::string_view query) {
+  if (!service.state_root) throw ckgit::WebError(404, "CI is not set up on this server.");
+  // A name typed by hand comes before the list, which always has a choice.
+  std::string ref = ckgit::parseQueryParameter(query, "name").value_or(std::string());
+  if (ref.empty()) ref = ckgit::parseQueryParameter(query, "ref").value_or(std::string());
+  if (ref.empty() && !project.default_branch.empty()) ref = "refs/heads/" + project.default_branch;
+  ckgit::CiRunPlan plan;
+  std::string active;
+  if (!ref.empty() && ckgit::pageActionsOffered()) {
+    plan = ckgit::planCiStart(*service.state_root, repository, project.name, ref);
+    plan.publishes_site = plan.publishes_site && service.options.pages_root.has_value();
+    if (plan.problem.empty()) active = ckgit::activeCiRunFor(*service.state_root, project.name, plan);
+  }
+  ckgit::PageContext context{{}, {}, "ci", {}, 0, 0};
+  ckgit::DashboardResponse response;
+  response.body = ckgit::pageLayout(project.name + " \xc2\xb7 Start a CI run",
+                                    ckgit::renderCiStartPage(project, plan, active), &project, &context);
+  return response;
+}
+
+// What repeating a finished run would do, and why the reader was sent here.
+void aroundCiRun(HttpService& service, const ckgit::CiRunRecord& run, const std::filesystem::path& repository,
+                 std::string_view query, ckgit::CiRunPage& page) {
+  if (!service.state_root) return;
+  const auto& state_root = *service.state_root;
+  if (!ckgit::ciRunStatusIsActive(run.status) && ckgit::pageActionsOffered()) {
+    const auto plan = [&](const ckgit::CiRunRecord& whole, ckgit::CiManualAction action, std::string_view job) {
+      auto result = ckgit::planCiRepeat(state_root, repository, whole, action, job);
+      result.publishes_site = result.publishes_site && service.options.pages_root.has_value();
+      return result;
+    };
+    if (run.parent_run_id.empty()) {
+      page.again = plan(run, ckgit::CiManualAction::kRerun, {});
+      if (!page.jobs.empty() && run.status != ckgit::CiRunStatus::Success)
+        page.failed_again = plan(run, ckgit::CiManualAction::kRerunFailed, {});
+    } else if (const auto whole = ckgit::loadCiRun(state_root, run.project_name, run.parent_run_id)) {
+      page.again = plan(*whole, ckgit::CiManualAction::kRerunJob, run.workflow_job);
+    }
+  }
+  if (const auto key = ckgit::parseQueryParameter(query, "request")) {
+    const auto request = ckgit::loadCiManualRequest(state_root, *key);
+    if (request && request->state == ckgit::CiManualState::kActive && request->result_run_id == run.run_id)
+      page.notice = "This commit was already waiting or running, so no second run was started. This is that run.";
+  }
+}
+
+void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
+  ckgit::HttpConnection connection(descriptor, stop_requested);
+  const auto& root = service.root;
+  const auto& state_root = service.state_root;
+  auto& index = service.index;
+  const std::string ssh_clone_target = service.options.ssh_clone_target.value_or("");
+  const auto& pages_root = service.options.pages_root;
+  const auto& pages_http_port = service.options.pages_http_port;
+  const auto& pages_public_url = service.options.pages_public_url;
+  setAboutComponents(service);
   std::string request;
-  std::array<char, 1024> buffer{};
   const auto header_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5));
-  while (request.size() < 16384 && request.find("\r\n\r\n") == std::string::npos) {
-    if (!waitHttp(descriptor, POLLIN, header_deadline)) return;
-    const std::size_t room = std::min(buffer.size(), static_cast<std::size_t>(16384) - request.size());
-    const ssize_t received = recv(descriptor, buffer.data(), room, MSG_DONTWAIT);
-    if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-    if (received <= 0) return;
-    request.append(buffer.data(), static_cast<std::size_t>(received));
+  constexpr std::size_t kMaximumHeaderBytes = 16384;
+  std::size_t header_end = std::string::npos;
+  while ((header_end = request.find("\r\n\r\n")) == std::string::npos && request.size() < kMaximumHeaderBytes) {
+    if (!connection.receive(&request, kMaximumHeaderBytes - request.size(), header_deadline)) return;
   }
   const auto parsed = ckgit::parseReadOnlyHttpRequest(request);
   ckgit::DashboardResponse response;
   std::optional<ckgit::CiStoredFile> download;
+  std::optional<DownloadSlot> slot;
   if (!parsed) {
-    response.status = 400; response.body = ckgit::pageLayout("Bad Request", "<h1>Bad Request</h1>");
-    sendHttp(descriptor, response, false, deadline); return;
+    sendHttp(connection, ckgit::HttpRequest{}, ckgit::renderError(400, "The server could not understand this request."));
+    connection.drain();
+    return;
   }
+  const std::size_t request_end = header_end + 4 + parsed->content_length;
+  while (request.size() < request_end) {
+    if (!connection.receive(&request, request_end - request.size(), header_deadline)) return;
+  }
+  const std::string_view form = std::string_view(request).substr(header_end + 4, parsed->content_length);
   const bool is_head = parsed->method == ckgit::HttpMethod::kHead;
-  const bool is_post = parsed->method == ckgit::HttpMethod::kPost;
   ckgit::Route route;
   std::optional<ckgit::ProjectSummary> project;
   try {
     route = ckgit::parseHttpRoute(parsed->target);
-    // The dashboard is read-only apart from the CI cancel endpoint; a POST to
-    // anything else is refused rather than silently treated as a GET.
-    if (is_post && route.kind != ckgit::RouteKind::kCiCancel) {
-      throw ckgit::WebError(405, "This resource is read-only.");
+    ckgit::applyRouteQuery(route, parsed->query_string);
+    const auto admission = service.guard.admit(*parsed, route, form);
+    if (admission.status == 421) {
+      // Without a page around it: nothing of this server is shown to a reader
+      // who came through a foreign name.
+      if (service.refused_hosts.firstTime(*parsed)) {
+        std::cerr << "ck-git-hostingd: warning: refused a request: " + admission.message + "\n" << std::flush;
+      }
+      response.status = 421;
+      response.content_type = "text/plain; charset=utf-8";
+      response.body = admission.message + "\n";
+      sendHttp(connection, *parsed, response);
+      return;
     }
+    ckgit::setPageActions(admission.actions_allowed ? std::optional<std::string>(service.guard.formToken()) : std::nullopt);
+    if (!admission.admitted()) throw ckgit::WebError(admission.status, admission.message);
     if (route.kind == ckgit::RouteKind::kTable) {
       auto projects = index.tableSnapshot();
       if (route.sort_by_name) std::sort(projects.begin(), projects.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-      response.body = ckgit::renderProjectTable(projects, route.sort_by_name);
+      response.body = ckgit::renderProjectTable(projects, route.sort_by_name, {route.query, route.only_failing});
+    } else if (route.kind == ckgit::RouteKind::kHealth) {
+      response = healthResponse(service);
+    } else if (route.kind == ckgit::RouteKind::kSearchAll) {
+      std::optional<SiteSearchSlot> searching;
+      if (!route.query.empty()) searching.emplace();
+      response = ckgit::renderSiteSearch(route, index.tableSnapshot(), root);
     } else if (route.kind == ckgit::RouteKind::kCiRunners) {
       std::vector<ckgit::CiRunnerRecord> runners;
       std::vector<ckgit::CiClaim> claims;
@@ -1206,10 +1479,13 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
       }
       response.body = ckgit::pageLayout(
           "CI runners",
-          ckgit::renderCiRunners(runners, claims, static_cast<std::uint64_t>(std::time(nullptr)), primary_labels));
+          ckgit::renderCiRunners(runners, claims, static_cast<std::uint64_t>(std::time(nullptr)), service.options.ci_runner_labels));
+    } else if (route.kind == ckgit::RouteKind::kCiRequest) {
+      response = answerCiRequest(service, route.run_id);
     } else {
+      if (route.kind == ckgit::RouteKind::kNotFound) throw ckgit::WebError(404, "There is no page at this address.");
       project = index.find(route.project);
-      if (route.kind == ckgit::RouteKind::kNotFound || !project) throw ckgit::WebError(404, "Page was not found.");
+      if (!project) throw ckgit::WebError(404, "There is no project of this name on this server.");
       project->ssh_clone_target = ssh_clone_target;
       // Link the project's published Pages site when one exists. It lives on the
       // separate ck-pagesd origin (a distinct port, often a distinct public
@@ -1250,7 +1526,11 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
       const auto repository = ckgit::bareRepositoryPath(root, route.project);
       const auto status = std::filesystem::symlink_status(repository);
       if (!std::filesystem::is_directory(status) || std::filesystem::is_symlink(status)) throw ckgit::WebError(404, "Repository was not found.");
-      if (route.kind == ckgit::RouteKind::kCiLogStream) {
+      if (admission.action) {
+        response = performAction(service, route, *project, form);
+      } else if (route.kind == ckgit::RouteKind::kCiNew) {
+        response = chooseCiStart(service, *project, repository, parsed->query_string);
+      } else if (route.kind == ckgit::RouteKind::kCiLogStream) {
         // A live Server-Sent-Events tail of one step's log. GET only; verify the
         // run exists, then stream directly (the stream writes its own response)
         // and return without the buffered sendHttp path.
@@ -1266,37 +1546,10 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
             const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), start_offset);
             if (error != std::errc{} || end != id.data() + id.size()) start_offset = 0;
           }
-          streamCiLog(descriptor, index, route.project, route.run_id,
+          streamCiLog(connection, index, route.project, route.run_id,
                       static_cast<std::size_t>(std::max(0, route.step)), start_offset);
           return;
         }
-      } else if (route.kind == ckgit::RouteKind::kCiCancel) {
-        // The single mutating endpoint: POST only, same-origin only. It drops a
-        // cancel marker (via the index) that the runner honours; the browser is
-        // sent back to the live run page, which shows the result.
-        if (!is_post) throw ckgit::WebError(405, "Cancelling a run requires a POST request.");
-        // Reject a request that declares a foreign origin. An absent or opaque
-        // ("null", which some embedded and privacy-mode browsers send for a
-        // same-origin form post) Origin is allowed: this endpoint is loopback-
-        // only and carries no credentials, so a run's unguessable id is the real
-        // barrier to a cross-site cancel.
-        if (!parsed->origin.empty() && parsed->origin != "null" &&
-            !ckgit::isSameLoopbackOrigin(parsed->origin, parsed->host)) {
-          throw ckgit::WebError(403, "Cross-origin request refused.");
-        }
-        const auto existing = index.readCiRun(route.project, route.run_id);
-        if (!existing) throw ckgit::WebError(404, "CI run was not found.");
-        if (ckgit::ciRunStatusIsActive(existing->status) ||
-            (state_root && ckgit::isCiRunUnpublished(*state_root, route.run_id))) {
-          if (!index.cancelCiRun(route.project, route.run_id)) {
-            throw ckgit::WebError(409, "CI run could not be cancelled.");
-          }
-          index.refreshMetadata(route.project);
-        }
-        response.status = 303;
-        response.location = "/project/" + route.project + "/ci/" + route.run_id;
-        response.body = ckgit::pageLayout("Cancelling", "<h1>Cancelling\xe2\x80\xa6</h1><p><a href=\"" +
-            ckgit::htmlEscape(response.location) + "\">Return to the run</a></p>", &*project);
       } else if (route.kind == ckgit::RouteKind::kCiRuns && state_root) {
         std::map<std::string, ckgit::CiRunRow> rows;
         const auto queue = ckgit::loadCiQueueSnapshot(*state_root);
@@ -1333,6 +1586,7 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
             page.live_log = tail->bytes;
           }
         }
+        aroundCiRun(service, *run, repository, parsed->query_string, page);
         const bool has_sse_script = page.live_log.has_value();
         if (has_sse_script) page.nonce = generateNonce();
         ckgit::PageContext ci_context{{}, {}, "ci", {}, 0, 0};
@@ -1348,12 +1602,14 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
       } else if (route.kind == ckgit::RouteKind::kCiArtifact) {
         if (state_root) download = ckgit::openCiArtifact(*state_root, route.project, route.run_id, route.path);
         if (!download) throw ckgit::WebError(404, "Artifact was not found.");
+        response.etag = storedFileTag(*download);
         response.raw = true;
         response.content_type = "application/x-tar";
         response.filename = route.path + ".tar";
       } else if (route.kind == ckgit::RouteKind::kReleaseAsset) {
         if (state_root) download = ckgit::openCiReleaseAsset(*state_root, route.project, route.run_id, route.path);
         if (!download) throw ckgit::WebError(404, "Release asset was not found.");
+        response.etag = storedFileTag(*download);
         response.raw = true;
         response.content_type = "application/x-tar";
         response.filename = route.path + ".tar";
@@ -1383,28 +1639,19 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
         ckgit::WebRepository repo(repository, deadline);
         const auto resolved = repo.resolve(route.ref);
         const std::string short_id = resolved.id.substr(0, 12);
-        response.etag = "\"archive-" + resolved.id + "-" + route.path + "\"";
+        // The tag names the contents; the bytes also depend on the installed
+        // Git and gzip, which makes it a weak one.
+        response.etag = "W/\"archive-" + resolved.id + "-" + route.path + "\"";
         if (ckgit::httpEtagMatches(parsed->if_none_match, response.etag)) {
           response.status = 304;
         } else {
-          constexpr std::size_t kMaximumArchiveBytes = 64 * 1024 * 1024;
-          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-              deadline - std::chrono::steady_clock::now());
-          if (remaining.count() <= 0) throw ckgit::WebError(503, "Archive request exceeded its time limit.");
-          const auto archived = ckgit::runProcess(
-              {"git", "--no-optional-locks", "--git-dir", repository.string(),
-               "archive", "--format=" + route.path,
-               "--prefix=" + route.project + "-" + short_id + "/",
-               resolved.id},
-              std::min(remaining, std::chrono::milliseconds(20000)), kMaximumArchiveBytes);
-          if (archived.timed_out) throw ckgit::WebError(503, "Archive generation exceeded the time limit.");
-          if (archived.output_truncated) throw ckgit::WebError(413, "Archive exceeds the 64 MiB download limit.");
-          if (archived.exit_code != 0) throw ckgit::WebError(503, "Archive could not be generated.");
           response.raw = true;
           response.mutable_raw = !ckgit::isObjectId(route.ref);
           response.content_type = route.path == "tar.gz" ? "application/gzip" : "application/x-tar";
           response.filename = route.project + "-" + short_id + "." + route.path;
-          response.body = archived.output;
+          sendArchive(connection, *parsed, response, repository, resolved.id, route.path,
+                      route.project + "-" + short_id + "/");
+          return;
         }
       } else if (route.kind == ckgit::RouteKind::kSearch && route.ref.empty() && !parsed->query_string.empty()) {
         const auto q_param = ckgit::parseQueryParameter(parsed->query_string, "q");
@@ -1418,8 +1665,9 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
             target_ref = !project->default_branch.empty() ? "heads/" + project->default_branch : project->head_id;
           }
           const std::string destination = "/project/" + route.project + "/search/" +
-              ckgit::encodePathSegment(target_ref) + ":" + ckgit::encodeRouteToken(*q_param);
-          if (ckgit::parseHttpRoute(destination).kind != ckgit::RouteKind::kSearch) {
+              ckgit::encodePathSegment(target_ref) + ":" + ckgit::encodeRouteToken(*q_param) +
+              (route.exact_case ? "?case=exact" : "");
+          if (!ckgit::isLocalAddress(destination)) {
             throw ckgit::WebError(400, "Invalid search parameters.");
           }
           response.status = 303;
@@ -1432,9 +1680,12 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
       } else {
         response = ckgit::renderDashboard(route, *project, repository, deadline, parsed->if_none_match);
         if (response.status == 302 && (response.raw || response.location.empty() ||
-            ckgit::parseHttpRoute(response.location).kind == ckgit::RouteKind::kNotFound)) {
+            !ckgit::isLocalAddress(response.location))) {
           throw ckgit::WebError(503, "The destination could not be prepared. Try again shortly.");
         }
+      }
+      if (!is_head && response.status == 200 && (download || response.body.size() > ckgit::kHttpLargeAnswerBytes)) {
+        slot.emplace();
       }
     }
   } catch (const ckgit::WebError& error) {
@@ -1442,33 +1693,26 @@ void handleHttpClient(int descriptor, const std::filesystem::path& root, ckgit::
     if (project.has_value()) {
       response = ckgit::renderDashboardError(route, *project, error.status, error.what());
     } else {
-      response.status = error.status;
-      response.body = ckgit::pageLayout("Repository view unavailable", "<h1>Repository view unavailable</h1><p>" + ckgit::htmlEscape(error.what()) + "</p>");
+      response = ckgit::renderError(error.status, error.what());
     }
     if (error.status == 405) {
-      response.allow = route.kind == ckgit::RouteKind::kCiCancel ? "POST" : "GET, HEAD";
+      response.allow = ckgit::isActionRoute(route.kind) ? "POST" : "GET, HEAD";
     }
-  } catch (const std::exception&) {
+  } catch (const std::exception& error) {
     download.reset();
-    const std::string message = "Repository data exceeded a limit or could not be read. Try again shortly.";
-    if (project.has_value()) {
-      response = ckgit::renderDashboardError(route, *project, 503, message);
-    } else {
-      response.status = 503;
-      response.body = ckgit::pageLayout("View unavailable", "<h1>View unavailable</h1><p>" + message + "</p>");
-    }
+    std::cerr << "ck-git-hostingd: warning: a page failed: " + std::string(error.what()) + "\n" << std::flush;
+    const std::string message = "The data for this page could not be read. Try again shortly.";
+    response = project.has_value() ? ckgit::renderDashboardError(route, *project, 503, message)
+                                   : ckgit::renderError(503, message);
   }
-  sendHttp(descriptor, response, is_head, deadline, download ? &*download : nullptr, parsed->range);
+  sendHttp(connection, *parsed, response, download ? &*download : nullptr);
 }
 
-void serveHttp(int listener, const std::filesystem::path& root, ckgit::ProjectIndex& index,
-                const std::string& ssh_clone_target, std::optional<std::filesystem::path> state_root,
-                std::optional<std::filesystem::path> pages_root, std::optional<unsigned short> pages_http_port,
-                std::optional<std::string> pages_public_url, std::vector<std::string> primary_labels) {
-  // Live log streams (SSE) hold a worker for their duration, bounded by
-  // kMaxLogStreams; the extra workers keep ordinary requests responsive.
-  constexpr std::size_t kHttpWorkerCount = 8;
-  constexpr std::size_t kMaximumQueuedHttpClients = 12;
+void serveHttp(int listener, HttpService& service) {
+  // Live log streams, downloads and searches over all projects hold a worker for
+  // their duration; five more than all of them keep ordinary requests responsive.
+  constexpr std::size_t kHttpWorkerCount = kMaxLogStreams + DownloadSlot::kMaximum + SiteSearchSlot::kMaximum + 5;
+  constexpr std::size_t kMaximumQueuedHttpClients = 24;
   struct Client { int descriptor; Deadline deadline; };
   std::deque<Client> queue;
   std::mutex mutex;
@@ -1484,7 +1728,7 @@ void serveHttp(int listener, const std::filesystem::path& root, ckgit::ProjectIn
         if (stopping) return;
         client = queue.front(); queue.pop_front();
       }
-      try { handleHttpClient(client.descriptor, root, index, client.deadline, ssh_clone_target, state_root, pages_root, pages_http_port, pages_public_url, primary_labels); } catch (...) {}
+      try { handleHttpClient(client.descriptor, service, client.deadline); } catch (...) {}
       close(client.descriptor);
     }
   });
@@ -1496,7 +1740,21 @@ void serveHttp(int listener, const std::filesystem::path& root, ckgit::ProjectIn
     fcntl(client, F_SETFD, FD_CLOEXEC);
     {
       std::lock_guard lock(mutex);
-      if (queue.size() >= kMaximumQueuedHttpClients) { close(client); continue; }
+      if (queue.size() >= kMaximumQueuedHttpClients) {
+        // Say so instead of dropping the connection. Nothing may wait here: the
+        // answer fits into the empty send buffer, and what the client has sent
+        // so far is discarded so that closing does not take the answer along.
+        constexpr std::string_view busy =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n"
+            "Retry-After: 10\r\nConnection: close\r\nContent-Length: 47\r\n\r\nThe server is busy. Try again in a few moments.";
+        std::array<char, 4096> discarded{};
+        fcntl(client, F_SETFL, O_NONBLOCK);
+        static_cast<void>(send(client, busy.data(), busy.size(), MSG_NOSIGNAL));
+        shutdown(client, SHUT_WR);
+        while (recv(client, discarded.data(), discarded.size(), 0) > 0) {}
+        close(client);
+        continue;
+      }
       queue.push_back({client, std::chrono::steady_clock::now() + std::chrono::seconds(30)});
     }
     ready.notify_one();
@@ -1524,10 +1782,12 @@ int serve(const Options& options) {
   unsigned short bound_http_port = 0;
   const int http_listener = options.http_port.has_value() ? bindHttpSocket(*options.http_port, &bound_http_port) : -1;
   std::cout << "ck-git-hostingd: control socket ready\n" << std::flush;
+  HttpService http_service{repository_root, state_root, index, options,
+                           ckgit::RequestGuard(ckgit::HttpHostPolicy(options.http_hosts), options.http_public_actions)};
   std::thread http_thread;
   if (http_listener >= 0) {
     std::cout << "ck-git-hostingd: loopback HTTP ready on " << bound_http_port << "\n" << std::flush;
-    http_thread = std::thread(serveHttp, http_listener, repository_root, std::ref(index), options.ssh_clone_target.value_or(""), state_root, options.pages_root, options.pages_http_port, options.pages_public_url, options.ci_runner_labels);
+    http_thread = std::thread(serveHttp, http_listener, std::ref(http_service));
   }
   while (!stop_requested) {
     pollfd ready{listener, POLLIN, 0};

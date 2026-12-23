@@ -6,13 +6,20 @@
 # the read-only web dashboard (ck-git-hostingd) and Pages (ck-pagesd) on
 # distinct origins so project-generated Pages JavaScript never shares an origin
 # with the dashboard.
+#
+# Both servers check the name they are asked for, and Caddy passes the public one
+# on. Allow it in /etc/ck-git-hosting/server.ini and restart:
+#   http_hosts=git.example.org
+#   pages_public_url=https://pages.example.org
+# Caddy also adds X-Forwarded-For, which marks the readers as remote: they can
+# browse, not act.
 
 git.example.org {
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Frame-Options "DENY"
         X-Content-Type-Options "nosniff"
-        Referrer-Policy "no-referrer"
+        Referrer-Policy "same-origin"
     }
 
     # Live CI log Server-Sent Events require unbuffered, uncompressed flushing.
@@ -24,10 +31,13 @@ git.example.org {
         }
     }
 
-    # Refuse public POST requests to loopback-only CI cancel unless restricted
-    # by your own reverse-proxy authentication layer.
-    @cancel method POST
-    handle @cancel {
+    # Actions work on the server's loopback address only; the dashboard refuses
+    # them for proxied readers too. To start and cancel CI runs through this
+    # name, first ask everybody for a login here (basic_auth, forward_auth or
+    # client certificates), then remove this block and set
+    # http_public_actions=true in server.ini.
+    @action method POST
+    handle @action {
         respond "Forbidden" 403
     }
 

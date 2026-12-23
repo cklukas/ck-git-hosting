@@ -89,7 +89,9 @@ sudo ck-git-hostingd --config /etc/ck-git-hosting/server.ini --check
 
 `server.ini` is strict: `schema_version=1`, absolute `repo_root` and
 `control_socket`, optional absolute `state_root` and `hook_directory`, and an
-optional `http_port` and `ssh_clone_target=user@host`. Unknown keys, relative paths, and duplicates are
+optional `http_port`, `http_hosts` (the names a reverse proxy forwards),
+`http_public_actions` (`true` lets the CI buttons work through those names; the
+proxy must then ask for a login) and `ssh_clone_target=user@host`. Unknown keys, relative paths, and duplicates are
 rejected, and the daemon refuses to combine `--config` with individual path
 options.
 
@@ -123,7 +125,12 @@ Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy
 templates in `deploy/caddy/Caddyfile.example` or
 `deploy/nginx/ck-git-hosting.conf.example` (which keep the dashboard and Pages
 on separate origins, disable buffering on live CI SSE streams, and block public
-`POST` requests). If a LAN read-only dashboard is ever enabled directly without
+`POST` requests). Add the dashboard's public name to `http_hosts` in
+`server.ini`, or every request through the proxy is answered with `421`. To use
+the CI buttons through the proxy, see
+[Actions through a reverse proxy](../reference/dashboard.md#actions-through-a-reverse-proxy).
+If a
+LAN read-only dashboard is ever enabled directly without
 a local proxy, adjust `IPAddressAllow` together with the daemon bind address in
 the same change.
 

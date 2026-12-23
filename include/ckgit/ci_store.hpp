@@ -139,7 +139,11 @@ struct CiJobRequest {
   // The first run of the chain when this one repeats an earlier run: what it
   // publishes ranks with that run, never above a newer one's results.
   std::string rerun_of;
+  // How the run was started, when that was not a push, a schedule or the
+  // command line: kCiOriginDashboard. The jobs of a workflow carry it, too.
+  std::string origin;
 };
+inline constexpr char kCiOriginDashboard[] = "dashboard";
 
 struct CiStepResult {
   std::string name;              // the step's label, or empty
@@ -208,6 +212,7 @@ struct CiRunRecord {
   std::uint64_t queued_epoch_seconds = 0;
   std::uint64_t idle_seconds = 0;
   std::string rerun_of;  // the original run when this one repeats it
+  std::string origin;    // see CiJobRequest::origin
 };
 
 // A released version: a tag with durable assets, produced by a tag build.

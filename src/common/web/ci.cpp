@@ -9,6 +9,7 @@
 #include "ckgit/ci_store.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
+#include "ckgit/web_ci_actions.hpp"
 #include "ckgit/web_renderer.hpp"
 
 namespace ckgit {
@@ -162,6 +163,12 @@ std::string runArtifacts(const ProjectSummary& project, const CiRunRecord& run) 
 
 std::string renderCiRuns(const ProjectSummary& project, const std::map<std::string, CiRunRow>& rows) {
   std::string out = "<h1>Continuous integration</h1><p class=\"muted\"><a href=\"/ci/runners\">Runners</a></p>";
+  if (pageActionsOffered()) {
+    // A link to a page of its own: this one reloads itself while a run is
+    // active, which would undo a choice made in a form here.
+    out += "<div class=\"ci-actions\"><a class=\"ci-button ci-button-main\" href=\"/project/" + htmlEscape(project.name) +
+           "/ci/new\">Start a run\xe2\x80\xa6</a></div>";
+  }
   if (project.ci_runs.empty()) {
     return out +
            "<p class=\"empty\">No CI runs recorded yet. A push to a CI-enabled branch queues a run "
@@ -262,6 +269,7 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
     out += "<p>Job <strong>" + htmlEscape(run.workflow_job) + "</strong> of <a href=\"" + project_url +
            "/ci/" + htmlEscape(run.parent_run_id) + "\">run " + htmlEscape(run.parent_run_id) + "</a></p>";
   }
+  if (!page.notice.empty()) out += "<p class=\"notice\" role=\"status\">" + htmlEscape(page.notice) + "</p>";
   out += renderFailures(project, page.failures);
 
   out += "<dl class=\"ci-run-meta\"><dt>Ref</dt><dd>" + htmlEscape(branchLabel(run.ref)) + "</dd>";
@@ -302,6 +310,11 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
         "; timeout: " + (execution.timeout_seconds ? std::to_string(execution.timeout_seconds) + "s" : "not configured") + "</dd>";
   }
   if (!run.detail.empty()) out += "<dt>Detail</dt><dd>" + htmlEscape(run.detail) + "</dd>";
+  if (run.origin == kCiOriginDashboard) {
+    out += "<dt>Origin</dt><dd>Started from the dashboard <span title=\"" +
+           htmlEscape(formatUtcTimestamp(run.queued_epoch_seconds)) + "\">" +
+           htmlEscape(relativeTime(run.queued_epoch_seconds)) + "</span></dd>";
+  }
   if (!page.info.rerun_of.empty()) {
     out += "<dt>Repeats</dt><dd><a href=\"" + runUrl(project.name, page.info.rerun_of) + "\">run " +
            htmlEscape(page.info.rerun_of) + "</a></dd>";
@@ -342,21 +355,25 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
              htmlEscape(waits.empty() ? std::string("waiting for a runner") : describeCiWait(waits.front().reasons)) +
              ".</p>";
     }
-    out += "<div class=\"ci-cancel\"><form method=\"post\" action=\"" + project_url + "/ci/" +
-           htmlEscape(run.run_id) + "/cancel\"><button type=\"submit\" class=\"ci-cancel-button\"" +
-           (page.cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") +
-           "</button></form>";
+    out += "<div class=\"ci-cancel\">" + actionForm("/project/" + project.name + "/ci/" + run.run_id + "/cancel",
+        std::string("<button type=\"submit\" class=\"ci-cancel-button\"") +
+        (page.cancel_requested ? " disabled>Cancellation requested" : ">\xe2\x9b\x94 Cancel run") + "</button>");
     out += "<details class=\"ci-cancel-cli\"><summary>Cancel from the command line</summary><pre><code>"
            "ckgit ci cancel " + htmlEscape(run.run_id) + " --project " + htmlEscape(project.name) +
            "</code></pre></details></div>";
   } else if (display.name == "interrupted") {
     out += "<p class=\"notice\">This run stopped reporting progress; its runner may have been interrupted. "
            "The recorded status settles at the next runner sweep.</p>";
+  } else {
+    out += renderCiRunAgain(project, run, page);
   }
 
   if (!jobs.empty()) {
     out += "<h2>Jobs</h2><table class=\"ci-jobs\"><thead><tr><th>Job</th><th>Status</th><th>Requested labels</th>"
-           "<th>Runner</th><th>Attempt</th></tr></thead><tbody>";
+           "<th>Runner</th><th>Attempt</th>";
+    const bool repeatable = pageActionsOffered() && page.again && page.again->problem.empty();
+    if (repeatable) out += "<th>Run again</th>";
+    out += "</tr></thead><tbody>";
     for (const auto& job : jobs) {
       out += "<tr><td><a href=\"" + project_url + "/ci/" + htmlEscape(job.run_id) + "\">" + htmlEscape(job.name) +
              "</a>" + (job.optional ? std::string(" <span class=\"muted\">(optional)</span>") : std::string()) +
@@ -364,7 +381,8 @@ std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& 
              "</span> " + std::string(ciRunStatusName(job.status)) + "</td><td>" +
              htmlEscape(formatCiLabelList(job.runs_on)) + "</td><td>" +
              jobPlace(job, page.info.waits) +
-             "</td><td>" + std::to_string(job.placement.attempt) + "</td></tr>";
+             "</td><td>" + std::to_string(job.placement.attempt) + "</td>" +
+             (repeatable ? "<td>" + renderCiJobAgain(project, run, job.name) + "</td>" : "") + "</tr>";
     }
     out += "</tbody></table>";
   }

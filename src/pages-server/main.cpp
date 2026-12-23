@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -26,12 +27,13 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
 #include "ckgit/cli_help.hpp"
+#include "ckgit/http_connection.hpp"
+#include "ckgit/http_guard.hpp"
 #include "ckgit/http_request.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/runtime_status.hpp"
@@ -40,8 +42,9 @@
 
 namespace {
 
-volatile std::sig_atomic_t g_stop = 0;
-void onStop(int) { g_stop = 1; }
+// Lock-free, so safe to set from the signal handler.
+std::atomic<bool> g_stop{false};
+void onStop(int) { g_stop = true; }
 
 constexpr std::size_t kMaximumRequestBytes = 16 * 1024;
 // Matches kMaximumPagesFileBytes; files are streamed in bounded 64 KiB chunks.
@@ -63,8 +66,8 @@ int usage(std::ostream& out, int code) {
 
 // Reads the next request header block (up to the blank line), preserving any
 // pipelined trailing bytes in `buffer`, bounded in both bytes and wall-clock time.
-bool readHeaders(int fd, std::string* buffer, std::string* request_out, std::chrono::seconds timeout) {
-  char chunk[4096];
+bool readHeaders(ckgit::HttpConnection& connection, std::string* buffer, std::string* request_out,
+                 std::chrono::seconds timeout) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (true) {
     const std::size_t end = buffer->find("\r\n\r\n");
@@ -74,32 +77,8 @@ bool readHeaders(int fd, std::string* buffer, std::string* request_out, std::chr
       return true;
     }
     if (buffer->size() >= kMaximumRequestBytes) return false;
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline || g_stop != 0) return false;
-    const int remaining_ms = static_cast<int>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-    pollfd pfd{fd, POLLIN, 0};
-    const int ready = ::poll(&pfd, 1, std::min(std::max(1, remaining_ms), 250));
-    if (ready < 0 && errno == EINTR) continue;
-    if (ready < 0) return false;
-    if (ready == 0) continue;
-    const std::size_t room = std::min(sizeof(chunk), kMaximumRequestBytes - buffer->size());
-    const ssize_t received = ::read(fd, chunk, room);
-    if (received < 0 && errno == EINTR) continue;
-    if (received <= 0) return false;
-    buffer->append(chunk, static_cast<std::size_t>(received));
+    if (!connection.receive(buffer, kMaximumRequestBytes - buffer->size(), deadline)) return false;
   }
-}
-
-bool writeAll(int fd, std::string_view data) {
-  std::size_t offset = 0;
-  while (offset < data.size()) {
-    const ssize_t written = ::write(fd, data.data() + offset, data.size() - offset);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) return false;
-    offset += static_cast<std::size_t>(written);
-  }
-  return true;
 }
 
 std::string responseHeaders(int status, std::string_view reason, std::string_view content_type,
@@ -119,29 +98,30 @@ std::string responseHeaders(int status, std::string_view reason, std::string_vie
   return headers;
 }
 
-bool sendResponse(int fd, int status, std::string_view reason, std::string_view content_type,
+bool sendResponse(ckgit::HttpConnection& connection, int status, std::string_view reason, std::string_view content_type,
                   std::string_view body, bool head_only, std::string_view extra_headers = {},
                   bool keep_alive = false) {
   const std::string headers =
       responseHeaders(status, reason, content_type, body.size(), {}, "no-cache", extra_headers, keep_alive);
-  if (!writeAll(fd, headers)) return false;
-  return head_only || writeAll(fd, body);
+  connection.allow(ckgit::httpAnswerLimit(body.size()));
+  if (!connection.send(headers)) return false;
+  return head_only || connection.send(body);
 }
 
-bool sendError(int fd, int status, std::string_view reason, bool head_only,
+bool sendError(ckgit::HttpConnection& connection, int status, std::string_view reason, bool head_only,
                std::string_view extra_headers = {}, bool keep_alive = false) {
   const std::string body = "<!doctype html><meta charset=utf-8><title>" + std::to_string(status) +
                            "</title><p>" + std::string(reason) + "</p>\n";
-  return sendResponse(fd, status, reason, "text/html; charset=utf-8", body, head_only, extra_headers, keep_alive);
+  return sendResponse(connection, status, reason, "text/html; charset=utf-8", body, head_only, extra_headers, keep_alive);
 }
 
-bool sendRedirect(int fd, std::string_view location, bool head_only, bool keep_alive) {
+bool sendRedirect(ckgit::HttpConnection& connection, std::string_view location, bool head_only, bool keep_alive) {
   const std::string body = "<!doctype html><meta charset=utf-8><title>308</title><p>Permanent Redirect</p>\n";
-  return sendResponse(fd, 308, "Permanent Redirect", "text/html; charset=utf-8", body, head_only,
+  return sendResponse(connection, 308, "Permanent Redirect", "text/html; charset=utf-8", body, head_only,
                       "Location: " + std::string(location) + "\r\n", keep_alive);
 }
 
-bool sendCustomNotFound(int fd, const std::filesystem::path& pages_root, std::string_view project,
+bool sendCustomNotFound(ckgit::HttpConnection& connection, const std::filesystem::path& pages_root, std::string_view project,
                         bool head_only, bool keep_alive, bool* headers_sent_out) {
   bool served = false;
   bool write_ok = true;
@@ -150,41 +130,77 @@ bool sendCustomNotFound(int fd, const std::filesystem::path& pages_root, std::st
       [&](const ckgit::PageFileMeta& opened) {
         served = true;
         *headers_sent_out = true;
-        write_ok = writeAll(
-            fd, responseHeaders(404, "Not Found", "text/html; charset=utf-8", opened.size, {},
+        connection.allow(ckgit::httpAnswerLimit(opened.size));
+        write_ok = connection.send(
+            responseHeaders(404, "Not Found", "text/html; charset=utf-8", opened.size, {},
                                 "no-cache", {}, keep_alive));
         if (head_only || !write_ok) return false;
         return true;
       },
       [&](std::string_view chunk) {
-        write_ok = writeAll(fd, chunk);
+        write_ok = connection.send(chunk);
         return write_ok;
       });
   if (!served) return false;
   return write_ok && (head_only || streamed);
 }
 
-void handle(int fd, const std::filesystem::path& pages_root) {
+// The names this server answers to. It is meant to be reached from the whole
+// network under whatever name the machine has there, so every address and every
+// name that only a private network can define is accepted. A public domain name
+// has to be configured: anybody can point one at a private address, and a page
+// opened under it could then read these sites with the visitor's browser.
+ckgit::HttpHostPolicy hostPolicy(const ckgit::ServerConfig& config) {
+  ckgit::HttpHostPolicy policy(config.pages_http_hosts);
+  policy.acceptPrivateNames();
+  if (config.pages_public_url.has_value()) {
+    std::string_view url = *config.pages_public_url;
+    url.remove_prefix(std::min(url.find("://") + 3, url.size()));
+    if (const auto authority = ckgit::parseHttpAuthority(url.substr(0, url.find('/')))) policy.accept(authority->host);
+  }
+  return policy;
+}
+
+struct Site {
+  std::filesystem::path pages_root;
+  ckgit::HttpHostPolicy hosts;
+  ckgit::RefusedHosts refused_hosts{};
+};
+
+void handle(int fd, Site& site) {
+  ckgit::HttpConnection connection(fd, g_stop);
+  const auto& pages_root = site.pages_root;
   constexpr unsigned kMaxKeepAliveRequests = 64;
   std::string buffer;
-  for (unsigned req_num = 0; req_num < kMaxKeepAliveRequests && g_stop == 0; ++req_num) {
+  for (unsigned req_num = 0; req_num < kMaxKeepAliveRequests && !g_stop; ++req_num) {
     std::string raw;
     const auto timeout = req_num == 0 ? std::chrono::seconds(5) : std::chrono::seconds(3);
-    if (!readHeaders(fd, &buffer, &raw, timeout)) return;
+    if (!readHeaders(connection, &buffer, &raw, timeout)) return;
     const std::optional<ckgit::HttpRequest> request =
         ckgit::parseReadOnlyHttpRequest(raw, ckgit::HttpTargetMode::kStaticSite);
     if (!request.has_value()) {
-      sendError(fd, 400, "Bad Request", false, {}, false);
+      sendError(connection, 400, "Bad Request", false, {}, false);
+      connection.drain();
       return;
     }
     if (request->method == ckgit::HttpMethod::kPost) {
       // Force Connection: close on 405 without reusing the socket so any
       // unread request body cannot desync subsequent keep-alive reads.
-      sendError(fd, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n", false);
+      sendError(connection, 405, "Method Not Allowed", false, "Allow: GET, HEAD\r\n", false);
+      connection.drain();
+      return;
+    }
+    if (site.hosts.classify(*request) == ckgit::HttpHostKind::kRefused) {
+      const std::string message = ckgit::refusedHostMessage(*request, "pages_http_hosts");
+      if (site.refused_hosts.firstTime(*request)) {
+        std::cerr << "ck-pagesd: warning: refused a request: " + message + "\n" << std::flush;
+      }
+      sendResponse(connection, 421, "Misdirected Request", "text/plain; charset=utf-8", message + "\n",
+                   request->method == ckgit::HttpMethod::kHead);
       return;
     }
     const bool keep_alive =
-        (req_num + 1 < kMaxKeepAliveRequests) && g_stop == 0 && ckgit::httpKeepAliveRequested(*request);
+        (req_num + 1 < kMaxKeepAliveRequests) && !g_stop && ckgit::httpKeepAliveRequested(*request);
     const bool head_only = request->method == ckgit::HttpMethod::kHead;
 
     std::string_view target = request->target;
@@ -193,7 +209,7 @@ void handle(int fd, const std::filesystem::path& pages_root) {
 
     const std::optional<std::string> decoded = ckgit::decodeRequestPath(target);
     if (!decoded.has_value() || decoded->empty() || decoded->front() != '/') {
-      if (!sendError(fd, 404, "Not Found", head_only, {}, keep_alive) || !keep_alive) return;
+      if (!sendError(connection, 404, "Not Found", head_only, {}, keep_alive) || !keep_alive) return;
       continue;
     }
     std::string_view remainder = std::string_view(*decoded).substr(1);  // drop leading '/'
@@ -201,7 +217,7 @@ void handle(int fd, const std::filesystem::path& pages_root) {
     const std::string_view project = remainder.substr(0, slash);
     const std::string_view path = slash == std::string_view::npos ? std::string_view{} : remainder.substr(slash + 1);
     if (!ckgit::isValidProjectName(project)) {
-      if (!sendError(fd, 404, "Not Found", head_only, {}, keep_alive) || !keep_alive) return;
+      if (!sendError(connection, 404, "Not Found", head_only, {}, keep_alive) || !keep_alive) return;
       continue;
     }
     // WEB-03: redirect directory paths without a trailing slash so relative
@@ -209,15 +225,15 @@ void handle(int fd, const std::filesystem::path& pages_root) {
     if (slash == std::string_view::npos) {
       bool ok = false;
       if (ckgit::inspectCurrentPage(pages_root, project, "", kMaximumServedBytes).has_value()) {
-        ok = sendRedirect(fd, "/" + std::string(project) + "/", head_only, keep_alive);
+        ok = sendRedirect(connection, "/" + std::string(project) + "/", head_only, keep_alive);
       } else {
         bool custom_headers_sent = false;
-        if (sendCustomNotFound(fd, pages_root, project, head_only, keep_alive, &custom_headers_sent)) {
+        if (sendCustomNotFound(connection, pages_root, project, head_only, keep_alive, &custom_headers_sent)) {
           ok = true;
         } else if (custom_headers_sent) {
           return;
         } else {
-          ok = sendError(fd, 404, "Not Found", head_only, {}, keep_alive);
+          ok = sendError(connection, 404, "Not Found", head_only, {}, keep_alive);
         }
       }
       if (!ok || !keep_alive) return;
@@ -236,6 +252,7 @@ void handle(int fd, const std::filesystem::path& pages_root) {
     const bool streamed = ckgit::streamCurrentPageRange(
         pages_root, project, path, kMaximumServedBytes,
         [&](const ckgit::PageFileMeta& opened, std::uintmax_t* offset, std::uintmax_t* length) {
+          connection.allow(ckgit::httpAnswerLimit(opened.size));
           if (!opened.etag.empty() && ckgit::httpEtagMatches(request->if_none_match, opened.etag)) {
             const std::string not_modified = "HTTP/1.1 304 Not Modified\r\nETag: " + opened.etag +
                                              "\r\nX-Content-Type-Options: nosniff"
@@ -243,18 +260,18 @@ void handle(int fd, const std::filesystem::path& pages_root) {
                                              "\r\nCache-Control: " + std::string(cache_control) +
                                              (keep_alive ? "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=3, max=64\r\n\r\n"
                                                          : "\r\nConnection: close\r\n\r\n");
-            write_ok = writeAll(fd, not_modified);
+            write_ok = connection.send(not_modified);
             handled = true;
             return false;
           }
-          if (!request->range.empty()) {
+          if (!head_only && ckgit::httpRangeApplies(*request, opened.etag)) {
             const auto range = ckgit::parseHttpByteRange(request->range, opened.size);
             if (range.has_value()) {
               if (!range->satisfiable) {
                 headers_sent = true;
                 handled = true;
                 write_ok = sendError(
-                    fd, 416, "Range Not Satisfiable", head_only,
+                    connection, 416, "Range Not Satisfiable", head_only,
                     "Accept-Ranges: bytes\r\nContent-Range: bytes */" + std::to_string(opened.size) + "\r\n",
                     keep_alive);
                 return false;
@@ -265,10 +282,10 @@ void handle(int fd, const std::filesystem::path& pages_root) {
               const std::string extra = "Accept-Ranges: bytes\r\nContent-Range: bytes " +
                                         std::to_string(range->start) + "-" + std::to_string(range->end) + "/" +
                                         std::to_string(opened.size) + "\r\n";
-              write_ok = writeAll(
-                  fd, responseHeaders(206, "Partial Content", opened.content_type, *length, opened.etag,
+              write_ok = connection.send(
+                  responseHeaders(206, "Partial Content", opened.content_type, *length, opened.etag,
                                       cache_control, extra, keep_alive));
-              if (head_only || !write_ok) {
+              if (!write_ok) {
                 handled = true;
                 return false;
               }
@@ -276,8 +293,8 @@ void handle(int fd, const std::filesystem::path& pages_root) {
             }
           }
           headers_sent = true;
-          write_ok = writeAll(
-              fd, responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control,
+          write_ok = connection.send(
+              responseHeaders(200, "OK", opened.content_type, opened.size, opened.etag, cache_control,
                                   "Accept-Ranges: bytes\r\n", keep_alive));
           if (head_only || !write_ok) {
             handled = true;
@@ -286,7 +303,7 @@ void handle(int fd, const std::filesystem::path& pages_root) {
           return true;
         },
         [&](std::string_view chunk) {
-          write_ok = writeAll(fd, chunk);
+          write_ok = connection.send(chunk);
           return write_ok;
         });
     if (!write_ok) return;
@@ -295,15 +312,15 @@ void handle(int fd, const std::filesystem::path& pages_root) {
       bool ok = false;
       if (!path.empty() && path.back() != '/' &&
           ckgit::inspectCurrentPage(pages_root, project, std::string(path) + "/", kMaximumServedBytes).has_value()) {
-        ok = sendRedirect(fd, std::string(target) + "/", head_only, keep_alive);
+        ok = sendRedirect(connection, std::string(target) + "/", head_only, keep_alive);
       } else {
         bool custom_headers_sent = false;
-        if (sendCustomNotFound(fd, pages_root, project, head_only, keep_alive, &custom_headers_sent)) {
+        if (sendCustomNotFound(connection, pages_root, project, head_only, keep_alive, &custom_headers_sent)) {
           ok = true;
         } else if (custom_headers_sent) {
           return;
         } else {
-          ok = sendError(fd, 404, "Not Found", head_only, {}, keep_alive);
+          ok = sendError(connection, 404, "Not Found", head_only, {}, keep_alive);
         }
       }
       if (!ok || !keep_alive) return;
@@ -342,7 +359,7 @@ int serve(const std::filesystem::path& config_path) {
     std::cerr << "ck-pagesd: serve requires pages_http_port in the configuration\n";
     return 2;
   }
-  const std::filesystem::path pages_root = *config.pages_root;
+  Site site{*config.pages_root, hostPolicy(config)};
   const unsigned short port = *config.pages_http_port;
   // Record the running version so the dashboard and `ckgit version` can report
   // it; best-effort, and only when a state root is configured and writable.
@@ -402,14 +419,14 @@ int serve(const std::filesystem::path& config_path) {
           queue.pop_front();
         }
         try {
-          handle(client, pages_root);
+          handle(client, site);
         } catch (const std::exception&) {
         }
         ::close(client);
       }
     });
   }
-  while (g_stop == 0) {
+  while (!g_stop) {
     pollfd pending{listener, POLLIN, 0};
     if (::poll(&pending, 1, 250) <= 0) continue;
     const int client = ::accept(listener, nullptr, nullptr);
@@ -418,9 +435,6 @@ int serve(const std::filesystem::path& config_path) {
       break;
     }
     ::fcntl(client, F_SETFD, FD_CLOEXEC);
-    const timeval timeout{10, 0};
-    ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     {
       std::lock_guard lock(mutex);
       if (queue.size() >= kMaximumQueuedClients) {

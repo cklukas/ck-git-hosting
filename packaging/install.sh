@@ -266,11 +266,19 @@ write_server_ini() {
     else
       printf '%s\n' '# Uncomment to serve the read-only dashboard on 127.0.0.1 only:' '#http_port=8420'
     fi
+    printf '%s\n' '# Public names of the dashboard behind a reverse proxy, comma-separated (loopback' \
+      '# names always work; requests for any other name are refused):' \
+      '#http_hosts=git.example.org' \
+      '# Let the CI buttons work through these names, too. The dashboard has no login:' \
+      '# set this only when the proxy asks everybody for one.' \
+      '#http_public_actions=true'
     printf '%s\n' '# Advertise the SSH destination used by visitors, not the loopback dashboard address:' \
       '#ssh_clone_target=ckgit@git-server'
     printf '%s\n' '# Uncomment and restart ck-pages.service to serve project sites on the LAN' \
       '# (the service is already enabled; it stays inactive until this is set):' \
-      '#pages_http_port=8421'
+      '#pages_http_port=8421' \
+      '# Public names of the pages server besides the one in pages_public_url:' \
+      '#pages_http_hosts=pages.example.org'
   } >"$server_ini.new"
   mv "$server_ini.new" "$server_ini"
   chmod 0640 "$server_ini"

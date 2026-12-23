@@ -282,7 +282,8 @@ bool validDependencies(const CiJobRequest& job) {
       job.artifact_sources.size() > kMaximumCiJobs ||
       (job.parent_run_id.empty() ? !job.artifact_sources.empty() : !job.reused_results.empty()) ||
       job.reused_results.size() > kMaximumCiJobs ||
-      (!job.rerun_of.empty() && (!isValidCiId(job.rerun_of) || job.rerun_of == job.job_id))) return false;
+      (!job.rerun_of.empty() && (!isValidCiId(job.rerun_of) || job.rerun_of == job.job_id)) ||
+      (!job.origin.empty() && !isValidClientId(job.origin))) return false;
   std::set<std::string> names;
   for (const auto& sister : job.sisters) {
     if (!isValidProjectName(sister.name) || !isValidObjectId(sister.commit) || !names.insert(sister.name).second)
@@ -361,6 +362,7 @@ std::string serializeJobExtras(const CiJobRequest& job) {
   pairs("artifact_sources=", job.artifact_sources);
   pairs("reused_results=", job.reused_results);
   if (!job.rerun_of.empty()) out += "rerun_of=" + job.rerun_of + "\n";
+  if (!job.origin.empty()) out += "origin=" + job.origin + "\n";
   return out;
 }
 
@@ -382,6 +384,10 @@ void parseJobExtras(const std::vector<std::string_view>& lines, std::size_t next
   if (const auto id = take("rerun_of=")) {
     if (id->empty()) fail("invalid original run");
     job.rerun_of = std::string(*id);
+  }
+  if (const auto name = take("origin=")) {
+    if (name->empty()) fail("invalid origin");
+    job.origin = std::string(*name);
   }
   if (next != lines.size()) fail("a CI job record has the wrong shape");
 }
@@ -462,11 +468,11 @@ std::string serializeRun(const CiRunRecord& run) {
   // schema_version 2 added heartbeat_epoch after finished_epoch, and 3 adds
   // runner and attempt after it; version 4 adds distributed membership.
   // Version 5 adds an optional execution report. Version 6 adds the queue time,
-  // the time spent waiting between jobs, and the run this one repeats, and
-  // carries each of these (and the report) only when it is known; a record
-  // that knows none of them stays v4 or v5. parseRun still reads every earlier
-  // layout, so an upgrade never discards a project's run history.
-  const bool v6 = run.queued_epoch_seconds != 0 || run.idle_seconds != 0 || !run.rerun_of.empty();
+  // the time spent waiting between jobs, the run this one repeats, and how it
+  // was started, and carries each of these (and the report) only when it is
+  // known; a record that knows none of them stays v4 or v5. parseRun still reads
+  // every earlier layout, so an upgrade never discards a project's run history.
+  const bool v6 = run.queued_epoch_seconds != 0 || run.idle_seconds != 0 || !run.rerun_of.empty() || !run.origin.empty();
   std::string out =
       (v6 ? "schema_version=6\n" : run.execution ? "schema_version=5\n" : "schema_version=4\n") +
       std::string("run_id=") + run.run_id + "\n"
@@ -486,6 +492,7 @@ std::string serializeRun(const CiRunRecord& run) {
       (run.queued_epoch_seconds != 0 ? "queued_epoch=" + std::to_string(run.queued_epoch_seconds) + "\n" : "") +
       (run.idle_seconds != 0 ? "idle_seconds=" + std::to_string(run.idle_seconds) + "\n" : "") +
       (!run.rerun_of.empty() ? "rerun_of=" + run.rerun_of + "\n" : "") +
+      (!run.origin.empty() ? "origin=" + run.origin + "\n" : "") +
       "step_count=" + std::to_string(run.steps.size()) + "\n";
   for (const CiStepResult& step : run.steps) {
     out += "step=" + std::to_string(step.exit_code) + "," + (step.timed_out ? "1" : "0") + "," +
@@ -547,6 +554,10 @@ CiRunRecord parseRun(std::string_view content) {
     if (const auto text = take("rerun_of=")) {
       if (!isValidCiId(*text) || *text == run.run_id) fail("a CI run record names an invalid original run");
       run.rerun_of = std::string(*text);
+    }
+    if (const auto text = take("origin=")) {
+      if (!isValidClientId(*text)) fail("a CI run record has an invalid origin");
+      run.origin = std::string(*text);
     }
     if (next >= lines.size()) fail("a CI run record has the wrong shape");
     header = next + 1;
@@ -845,6 +856,7 @@ void cancelQueuedJob(const std::filesystem::path& root, int spool, const CiJobRe
   record.attempt = job.attempt;
   record.queued_epoch_seconds = job.queued_epoch_seconds;
   record.rerun_of = job.rerun_of;
+  record.origin = job.origin;
   record.status = terminal;
   record.finished_epoch_seconds = currentEpoch();
   record.heartbeat_epoch_seconds = record.finished_epoch_seconds;
@@ -1545,6 +1557,7 @@ CiRecordWrite storeRunRecord(const std::filesystem::path& state_root, CiRunRecor
     // of its work does not repeat them.
     if (record.queued_epoch_seconds == 0) record.queued_epoch_seconds = known->queued_epoch_seconds;
     if (record.rerun_of.empty()) record.rerun_of = known->rerun_of;
+    if (record.origin.empty()) record.origin = known->origin;
   }
   const std::string content = serializeRun(record);
   if (known && content == stored) return CiRecordWrite::kStored;
@@ -2170,6 +2183,7 @@ CiRunRecord queuedRecord(const CiJobRequest& job) {
   record.attempt = job.attempt;
   record.queued_epoch_seconds = job.queued_epoch_seconds;
   record.rerun_of = job.rerun_of;
+  record.origin = job.origin;
   record.status = CiRunStatus::Pending;
   return record;
 }

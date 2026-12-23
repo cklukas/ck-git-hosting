@@ -76,7 +76,7 @@ set(PORTABLE_SOURCES
   src/common/ci_workflow.cpp src/common/ci_dependency_lock.cpp src/common/ci_vm_protocol.cpp src/common/cli_help.cpp src/common/control_rpc.cpp
   src/common/docs_i18n.cpp src/common/emoji.cpp src/common/hash.cpp
   src/common/tree_file.cpp src/common/temp_directory.cpp src/common/site_file.cpp
-  src/common/highlight.cpp src/common/http_request.cpp src/common/http_router.cpp
+  src/common/highlight.cpp src/common/http_guard.cpp src/common/http_request.cpp src/common/http_router.cpp
   src/common/markdown.cpp src/common/markdown_blocks.cpp src/common/markdown_inlines.cpp
   src/common/html_entities.cpp src/common/unicode_text.cpp src/common/math.cpp src/common/ref_status.cpp
   src/common/remote_url.cpp src/common/ssh_command.cpp src/common/text.cpp

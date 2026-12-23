@@ -17,6 +17,13 @@ struct ServerConfig {
   std::optional<std::filesystem::path> state_root;
   std::optional<std::filesystem::path> hook_directory;
   std::optional<unsigned short> http_port;
+  // Names besides the loopback ones the dashboard answers to, such as the
+  // public name of a reverse proxy; a request for any other name is refused.
+  std::vector<std::string> http_hosts;
+  // Whether the dashboard's buttons (starting, repeating and cancelling CI runs)
+  // also work through those names. The dashboard has no login of its own, so the
+  // proxy must then ask for one. Off: they work on the loopback address only.
+  bool http_public_actions = false;
   // Public SSH destination used in copyable dashboard clone commands. It is
   // deliberately independent of the loopback HTTP listener or request Host.
   std::optional<std::string> ssh_clone_target{};
@@ -82,6 +89,9 @@ struct ServerConfig {
   // dashboard's per-project "Docs" link. Empty falls back to the advertised
   // clone host and pages_http_port, then to the request Host.
   std::optional<std::string> pages_public_url;
+  // Further public names ck-pagesd answers to; addresses, private network names
+  // and the host of pages_public_url need no entry.
+  std::vector<std::string> pages_http_hosts;
 
   // Scheduled backup, read by `ckgit-admin backup` and the doctor. Without
   // backup_root there is none. See docs/operations/03-backup-and-recovery.md.
