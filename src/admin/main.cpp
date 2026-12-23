@@ -278,7 +278,8 @@ int doctorCommand(int argc, char* argv[]) {
   }
   const auto report = ckgit::runServerDoctor(opts);
   std::cout << (json ? ckgit::renderServerDoctorJson(report) : ckgit::renderServerDoctorText(report));
-  return report.healthy() ? 0 : 1;
+  // 2 is a usage error in this program, so monitoring can tell all four apart.
+  return report.hasErrors() ? 3 : report.hasWarnings() ? 1 : 0;
 }
 
 int keysCommand(int argc, char* argv[]) {

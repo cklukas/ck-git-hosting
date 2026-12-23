@@ -78,7 +78,32 @@ struct ServerConfig {
   // dashboard's per-project "Docs" link. Empty falls back to the advertised
   // clone host and pages_http_port, then to the request Host.
   std::optional<std::string> pages_public_url;
+
+  // Scheduled backup, read by `ckgit-admin backup` and the doctor. Without
+  // backup_root there is none. See docs/operations/03-backup-and-recovery.md.
+  struct Backup {
+    std::optional<std::filesystem::path> root;
+    unsigned keep_daily = 7;
+    unsigned keep_weekly = 4;
+    // Every backup is checked as it is made; this often the newest one is also
+    // read back completely, file by file and object by object.
+    unsigned verify_days = 7;
+    // The doctor calls a backup older than this too old.
+    unsigned max_age_hours = 48;
+    // A second copy: a directory on another disk, or USER@HOST:/DIRECTORY.
+    std::optional<std::string> copy_to;
+    std::optional<std::filesystem::path> copy_key;  // private SSH key for it
+    std::optional<unsigned short> copy_port;
+  } backup;
 };
+
+// The two parts of a second copy's USER@HOST:/DIRECTORY; `target` is empty for
+// a directory on this machine. std::nullopt when the value is neither.
+struct BackupCopyDestination {
+  std::string target;
+  std::filesystem::path directory;
+};
+std::optional<BackupCopyDestination> parseBackupCopyDestination(std::string_view value);
 
 // Loads the strict, bounded version-1 daemon configuration.  Every path must
 // be absolute; unknown fields, duplicate fields, invalid UTF-8, and malformed
