@@ -32,6 +32,14 @@ struct CheckoutWork {
   std::string operation;
 };
 
+// One url.<base>.insteadOf or url.<base>.pushInsteadOf setting: an address that
+// starts with `prefix` starts with `base` instead when Git connects.
+struct UrlRewrite {
+  std::string base;
+  std::string prefix;
+  bool push_only{false};
+};
+
 struct RepositoryAudit {
   std::filesystem::path path;
   std::string current_branch;
@@ -48,14 +56,29 @@ struct RepositoryAudit {
   CheckoutWork work;
   std::vector<RefTip> branches;
   std::vector<RefTip> tags;
+  // Every address of every remote as Git would contact it, and where
+  // `git push` sends that remote's refs: pushurl and pushInsteadOf can name
+  // another place.
   std::vector<RemoteUrl> remotes;
+  std::vector<RemoteUrl> push_remotes;
+  std::vector<UrlRewrite> url_rewrites;
+  // The fetch mapping of the remote named in the inspection leads outside
+  // refs/remotes/<remote>/. `git push` updates what a mapping names, so it
+  // could move a local branch.
+  bool tracking_mapped_elsewhere{false};
   // The remote-tracking branches of the remote named in the inspection, and
   // those among them that are symbolic (usually only <remote>/HEAD).
   std::vector<RefTip> tracking;
   std::vector<std::string> symbolic_tracking;
-  // Branches checked out in any working tree of this repository, with that
-  // working tree's path.
-  std::map<std::string, std::string> checked_out;
+  // Branches that are only another name for a reference (symbolic), with that
+  // reference. Whoever writes one of them moves what it stands for.
+  std::map<std::string, std::string> symbolic_branches;
+  // Branches checked out in any working tree of this repository, with the
+  // paths of those working trees.
+  std::map<std::string, std::vector<std::string>> checked_out;
+  // This disk does not tell upper and lower case apart, so two branches whose
+  // names differ in nothing else share one file.
+  bool ignores_case{false};
   // This working tree's own metadata directory and the one shared by all
   // working trees of the repository; equal unless this is a linked worktree.
   std::filesystem::path git_directory;
@@ -91,7 +114,8 @@ bool hasRepositoryContext(const std::filesystem::path& path);
 // performed by this function.  Like Git itself, a path inside a working tree
 // resolves to that tree's root. `tracking_remote` also lists that remote's
 // remote-tracking branches. A checkout costs a fixed four Git processes,
-// however many remotes and refs it has.
+// however many remotes and refs it has, and a fifth if it has linked working
+// trees.
 RepositoryAudit inspectRepository(const std::filesystem::path& path, const std::string& tracking_remote = {});
 
 // For discovered candidates: the path must be the root of its own working
@@ -101,9 +125,15 @@ RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path,
                                             const std::string& tracking_remote = {});
 
 // Why moving a local branch would disturb a working tree: it is checked out
-// in one, or an unfinished rebase or bisect there will come back to it.
-// nullopt when no working tree of the repository uses the branch.
-std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch);
+// in one, or an unfinished rebase or bisect there will come back to it. The
+// answer covers every name that leads to the same branch. nullopt when no
+// working tree of the repository uses it. For the branch checked out here,
+// `elsewhere` asks about the other working trees only.
+std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch, bool elsewhere = false);
+
+// Where Git connects for an address given to `git fetch` or `git push`, after
+// the user's rewriting rules.
+std::string rewrittenUrl(const RepositoryAudit& audit, const std::string& url, bool push);
 
 // A one-line description of the unfinished operation for people ("a rebase").
 std::string describeOperation(const std::string& operation);

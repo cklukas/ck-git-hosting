@@ -173,6 +173,34 @@ const std::string* trackingTip(const ckgit::RepositoryAudit& audit, const std::s
   return found == audit.tracking.end() ? nullptr : &found->object_id;
 }
 
+// Whether writing this name would write another reference instead, because it
+// is only a symbolic one. Git follows it silently, even to a local branch.
+bool isSymbolicDestination(const ckgit::RepositoryAudit& audit, const std::string& destination) {
+  if (std::find(audit.symbolic_tracking.begin(), audit.symbolic_tracking.end(), destination) !=
+      audit.symbolic_tracking.end()) {
+    return true;
+  }
+  const auto direct = [&](const std::vector<ckgit::RefTip>& refs) {
+    return std::any_of(refs.begin(), refs.end(), [&](const ckgit::RefTip& ref) { return ref.name == destination; });
+  };
+  if (direct(audit.tracking)) return false;
+  // A ref listing omits a symbolic ref that points at nothing, and Git would
+  // create the branch it names. Only a loose ref file can hold one, except in
+  // the newer single-file ref storage, where Git has to be asked.
+  std::error_code error;
+  if (std::filesystem::exists(audit.common_directory / "reftable", error)) {
+    const auto result = inspectGit(audit.path, {"symbolic-ref", "--quiet", destination});
+    if (result.timed_out || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) {
+      throw std::runtime_error("could not inspect fetch destination " + destination + " (" +
+                               describeProcessFailure(result, kInspectionTimeout) + ")");
+    }
+    return result.exit_code == 0;
+  }
+  std::ifstream loose(audit.common_directory / ckgit::pathFromUtf8(destination), std::ios::binary);
+  std::string content;
+  return loose && std::getline(loose, content) && content.rfind("ref:", 0) == 0;
+}
+
 // Compares the checkout with the server's branches and tags. Equal tips cost
 // nothing; a differing branch costs one Git process for its commit counts.
 RefComparison compareWithServer(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,

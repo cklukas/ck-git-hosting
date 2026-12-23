@@ -7,9 +7,12 @@
 #include "ckgit/windows.hpp"
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_remote.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 
 namespace {
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
@@ -64,6 +67,113 @@ void testLocalWork(const Git& git, const std::filesystem::path& repo, const std:
   git({"worktree", "remove", "--force", ckgit::pathToUtf8(linked)});
   git({"branch", "-D", "topic"});
 }
+
+// A branch can be reached under several names and from several working trees.
+// Whoever wants to move it has to learn of every use. Leaves the repository as
+// it was.
+template <typename Git>
+void testBranchNames(const Git& git, const std::filesystem::path& repo, const std::filesystem::path& root) {
+  git({"branch", "other"});
+  git({"symbolic-ref", "refs/heads/first-alias", "refs/heads/main"});
+  git({"symbolic-ref", "refs/heads/second-alias", "refs/heads/first-alias"});
+  git({"symbolic-ref", "refs/heads/other-alias", "refs/heads/other"});
+  auto audit = ckgit::inspectRepository(repo);
+  require(audit.symbolic_branches == std::map<std::string, std::string>{{"first-alias", "refs/heads/main"},
+                                                                        {"second-alias", "refs/heads/main"},
+                                                                        {"other-alias", "refs/heads/other"}},
+          "branches that are only another name");
+  require(ckgit::branchInUse(audit, "first-alias").value_or("").ends_with(" as main") &&
+              ckgit::branchInUse(audit, "second-alias").has_value() && !ckgit::branchInUse(audit, "other-alias").has_value(),
+          "another name for a checked-out branch is in use");
+
+  // Git names one working tree for a branch, and here it is this one.
+  require(!ckgit::branchInUse(audit, "main", true).has_value(), "the only working tree of a branch is not elsewhere");
+  const auto linked = root / "linked";
+  git({"worktree", "add", "--force", ckgit::pathToUtf8(linked), "main"});
+  audit = ckgit::inspectRepository(repo);
+  require(ckgit::branchInUse(audit, "main", true).value_or("").find("linked") != std::string::npos,
+          "the same branch in a second working tree");
+  audit = ckgit::inspectRepository(linked);
+  const auto elsewhere = ckgit::branchInUse(audit, "main", true);
+  require(elsewhere.has_value() && elsewhere->find("linked") == std::string::npos, "and the first one seen from the second");
+  git({"worktree", "remove", "--force", ckgit::pathToUtf8(linked)});
+  for (const char* alias : {"first-alias", "second-alias", "other-alias"}) {
+    git({"symbolic-ref", "--delete", std::string("refs/heads/") + alias});
+  }
+
+  git({"config", "core.ignoreCase", "true"});
+  audit = ckgit::inspectRepository(repo);
+  require(ckgit::branchInUse(audit, "MAIN").has_value() && !ckgit::branchInUse(audit, "OTHER").has_value(),
+          "one file holds both spellings on a disk that ignores case");
+  git({"config", "core.ignoreCase", "false"});
+  require(!ckgit::branchInUse(ckgit::inspectRepository(repo), "MAIN").has_value(), "elsewhere they are two branches");
+  git({"config", "--unset", "core.ignoreCase"});
+  git({"branch", "-D", "other"});
+}
+
+// Where Git connects is computed here instead of asking Git once per remote, so
+// Git's own answer has to be the same for every combination of settings.
+template <typename Git>
+void testRemoteAddresses(const Git& git, const std::filesystem::path& repo) {
+  const auto addresses = [](const std::vector<ckgit::RemoteUrl>& remotes) {
+    std::string text;
+    for (const auto& remote : remotes) text += remote.raw_url + "\n";
+    return text;
+  };
+  const auto compare = [&](const std::string& situation) {
+    const auto audit = ckgit::inspectRepository(repo, "ckgit");
+    for (const bool push : {false, true}) {
+      std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(repo), "remote", "get-url", "--all"};
+      if (push) command.push_back("--push");
+      command.push_back("ckgit");
+      auto expected = ckgit::runProcess(command).output;
+      expected.erase(std::remove(expected.begin(), expected.end(), '\r'), expected.end());
+      const auto actual = addresses(push ? audit.push_remotes : audit.remotes);
+      if (actual != expected) {
+        throw std::runtime_error(situation + (push ? " (push)" : "") + ": Git uses " + expected + "but the audit says " + actual);
+      }
+    }
+    return audit;
+  };
+  require(!compare("no settings").tracking_mapped_elsewhere, "the ordinary fetch mapping");
+  // ckgit@example.invalid:fixture.git is the address of the remote.
+  const std::vector<std::pair<std::string, std::string>> rules{
+      {"url.git@mirror.invalid:.pushInsteadOf", "ckgit@example.invalid:"},
+      {"url.git@longer.invalid:x.pushInsteadOf", "ckgit@example.invalid:fix"},
+      {"url.git@fetch.invalid:.insteadOf", "ckgit@example.invalid:"},
+      {"url.git@later.invalid:.insteadOf", "ckgit@example.invalid:"},
+      {"remote.ckgit.pushurl", "git@away.invalid:other.git"},
+      {"remote.ckgit.pushurl", "ckgit@example.invalid:fixture.git"},
+      {"remote.ckgit.url", "short:second.git"},
+      {"url.ssh://ckgit@second.invalid/.insteadOf", "short:"},
+  };
+  for (unsigned chosen = 0; chosen < (1U << rules.size()); chosen += chosen < 16 ? 1 : 13) {
+    std::string situation = "settings";
+    std::set<std::string> sections{"remote.ckgit"};
+    for (std::size_t index = 0; index < rules.size(); ++index) {
+      if ((chosen >> index & 1U) == 0) continue;
+      git({"config", "--add", rules[index].first, rules[index].second});
+      situation += " " + rules[index].first;
+      sections.insert(rules[index].first.substr(0, rules[index].first.rfind('.')));
+    }
+    compare(situation);
+    for (const auto& section : sections) git({"config", "--remove-section", section});
+    git({"remote", "add", "ckgit", "ckgit@example.invalid:fixture.git"});
+  }
+  git({"config", "url.git@mirror.invalid:.pushInsteadOf", "ckgit@example.invalid:"});
+  auto audit = compare("a push rule");
+  require(ckgit::rewrittenUrl(audit, "ckgit@example.invalid:new.git", true) == "git@mirror.invalid:new.git" &&
+              ckgit::rewrittenUrl(audit, "ckgit@example.invalid:new.git", false) == "ckgit@example.invalid:new.git",
+          "the address of a remote that does not exist yet");
+  git({"config", "--remove-section", "url.git@mirror.invalid:"});
+  git({"config", "--add", "remote.ckgit.fetch", "+refs/heads/theirs:refs/heads/main"});
+  require(ckgit::inspectRepository(repo, "ckgit").tracking_mapped_elsewhere &&
+              !ckgit::inspectRepository(repo, "origin").tracking_mapped_elsewhere,
+          "a fetch mapping into the local branches");
+  git({"config", "--unset", "remote.ckgit.fetch", "refs/heads/main"});
+  require(!ckgit::inspectRepository(repo, "ckgit").tracking_mapped_elsewhere, "the ordinary fetch mapping again");
+}
+
 int run(const std::vector<std::string>& args) {
   if (args.size() > 1 && args[1] == "ssh-shim") {
     std::filesystem::path config;
@@ -110,6 +220,8 @@ int run(const std::vector<std::string>& args) {
   require(std::filesystem::equivalent(audit.path, repo), "Unicode repository path roundtrip");
   require(audit.current_branch == "main" && !audit.detached_head && audit.changed_entries == 0, "clean repository audit");
   testLocalWork(git, repo, root);
+  testBranchNames(git, repo, root);
+  testRemoteAddresses(git, repo);
   audit = ckgit::inspectRepository(repo);
   require(audit.remotes.size() == 1 && !audit.branches.empty(), "remote and ref inspection");
   std::ofstream(repo / "file.txt", std::ios::app) << "changed\n";

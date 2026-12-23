@@ -73,6 +73,22 @@ project, and then stop with the reason SSH gave. `status` still shows
 uncommitted work on this device. Nothing is changed. Run `ckgit doctor`; when it
 succeeds, run the command again.
 
+## An upload would go to another address
+
+Git can use one address for downloads and another for uploads. `ckgit` refuses to
+upload then, because the server would not receive what `sync` reports as
+uploaded; `ckgit status` shows it as soon as there is something to upload. Find
+the setting, and remove it if it is not meant for this remote:
+
+```sh
+git config --show-origin --get-regexp 'pushurl|insteadof'
+git config --unset-all remote.ckgit.pushurl
+```
+
+To upload to a second server as well, give it a remote of its own
+(`git remote add mirror URL`) and push there with Git. `ckgit fetch` and
+`ckgit update` keep working with a separate upload address.
+
 ## A project with this name already exists
 
 `ckgit publish` never adds a repository to an existing project by itself. If the

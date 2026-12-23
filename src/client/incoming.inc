@@ -88,7 +88,8 @@ std::optional<std::string> alteredHistory(const ckgit::RepositoryAudit& audit) {
 }
 
 // Why the checked-out branch cannot be moved right now, if so. Moving it
-// changes working files, so it needs a branch and a clean tree.
+// changes working files, so it needs a branch and a clean tree, and no other
+// working tree that would be left with files of the old commit.
 std::optional<std::string> currentBranchBlocker(const ckgit::RepositoryAudit& audit) {
   if (!audit.work.operation.empty()) {
     return ckgit::describeOperation(audit.work.operation) +
@@ -101,6 +102,10 @@ std::optional<std::string> currentBranchBlocker(const ckgit::RepositoryAudit& au
     return "working tree is not clean: " + describeDirtyFiles(audit) +
            "; commit or stash tracked, staged, and untracked changes yourself before updating "
            "(ckgit does not stash files)";
+  }
+  if (const auto user = ckgit::branchInUse(audit, audit.current_branch, true)) {
+    return "it is also " + *user + ", and would move there without its files; finish what is going on there, or switch one "
+           "of the two working trees to another branch, then retry";
   }
   return std::nullopt;
 }
@@ -120,35 +125,17 @@ struct IncomingPlan {
   // update: local branches the server has newer commits for, and those that
   // are ahead of the server. The checked-out branch comes first.
   std::vector<ComparedRef> candidates;
+  // Among them, branches that are only another name for something else. They
+  // are never moved: they follow, or the user has to decide.
+  std::vector<ComparedRef> aliases;
   std::vector<std::string> ahead;
   std::size_t equal{0};
   std::vector<std::string> attention;  // each needs the user; none stops the others
 };
 
-bool isSymbolicDestination(const ckgit::RepositoryAudit& audit, const std::string& destination) {
-  if (std::find(audit.symbolic_tracking.begin(), audit.symbolic_tracking.end(), destination) !=
-      audit.symbolic_tracking.end()) {
-    return true;
-  }
-  const auto direct = [&](const std::vector<ckgit::RefTip>& refs) {
-    return std::any_of(refs.begin(), refs.end(), [&](const ckgit::RefTip& ref) { return ref.name == destination; });
-  };
-  if (direct(audit.tracking)) return false;
-  // A ref listing omits a symbolic ref that points at nothing, and Git would
-  // create the branch it names. Only a loose ref file can hold one, except in
-  // the newer single-file ref storage, where Git has to be asked.
-  std::error_code error;
-  if (std::filesystem::exists(audit.common_directory / "reftable", error)) {
-    const auto result = inspectGit(audit.path, {"symbolic-ref", "--quiet", destination});
-    if (result.timed_out || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) {
-      throw std::runtime_error("could not inspect fetch destination " + destination + " (" +
-                               describeProcessFailure(result, kInspectionTimeout) + ")");
-    }
-    return result.exit_code == 0;
-  }
-  std::ifstream loose(audit.common_directory / ckgit::pathFromUtf8(destination), std::ios::binary);
-  std::string content;
-  return loose && std::getline(loose, content) && content.rfind("ref:", 0) == 0;
+std::string symbolicDestinationText(const std::string& destination) {
+  return "fetch destination " + destination +
+         " is a symbolic reference; inspect and repair it yourself. Local branches were not changed";
 }
 
 IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string& project,
@@ -167,8 +154,7 @@ IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string
     const auto* known = trackingTip(audit, config.remote_name, branch);
     if (known != nullptr && *known == object_id) return true;
     if (isSymbolicDestination(audit, destination)) {
-      plan.attention.push_back("fetch destination " + destination +
-                               " is a symbolic reference; inspect and repair it yourself. Local branches were not changed");
+      plan.attention.push_back(symbolicDestinationText(destination));
       return false;
     }
     plan.transfer.push_back({"refs/heads/" + branch, destination, object_id, known == nullptr ? std::string{} : *known});
@@ -204,7 +190,8 @@ IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string
         case RefState::kBehind:
         case RefState::kDiverged:
         case RefState::kServerNewer:
-          if (branch == audit.current_branch) plan.candidates.insert(plan.candidates.begin(), ref);
+          if (audit.symbolic_branches.contains(branch)) plan.aliases.push_back(ref);
+          else if (branch == audit.current_branch) plan.candidates.insert(plan.candidates.begin(), ref);
           else plan.candidates.push_back(ref);
           break;
         default: break;
@@ -219,9 +206,11 @@ IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string
         plan.attention.push_back((wanted ? audit.current_branch + " was not updated: " : std::string{}) + *blocker);
       }
     }
-    std::erase_if(plan.candidates, [&](const ComparedRef& ref) {
-      return !transferBranch(ref.shortName(), ref.server_object_id);
-    });
+    for (auto* branches : {&plan.candidates, &plan.aliases}) {
+      std::erase_if(*branches, [&](const ComparedRef& ref) {
+        return !transferBranch(ref.shortName(), ref.server_object_id);
+      });
+    }
   }
 
   if (options.tags) {
@@ -232,8 +221,7 @@ IncomingPlan planIncoming(const ckgit::RepositoryAudit& audit, const std::string
       const auto local = local_tags.find(ref.name);
       if (local == local_tags.end()) {
         if (isSymbolicDestination(audit, ref.name)) {
-          plan.attention.push_back("fetch destination " + ref.name +
-                                   " is a symbolic reference; inspect and repair it yourself. Local branches were not changed");
+          plan.attention.push_back(symbolicDestinationText(ref.name));
         } else {
           plan.transfer.push_back({ref.name, ref.name, ref.object_id, {}});
         }
@@ -260,14 +248,23 @@ void printTransfer(const IncomingPlan& plan, bool verbose, bool dry_run) {
   }
 }
 
-// Fetches exactly the given refs. Remote-tracking branches follow the server
-// wherever it went; a tag is only ever created. Explicit URL and destination
-// refspecs avoid remote.<name>.fetch and remote-specific pruning settings, and
-// the empty refmap also suppresses opportunistic updates from any configured
-// fetch mappings. The refspecs travel on standard input, because a project may
-// have more refs than a command line can hold.
+// Fetches exactly the given refs, and writes exactly the given names: a
+// symbolic one, or an address that leads elsewhere, ends the transfer before it
+// starts. Remote-tracking branches follow the server wherever it went; a tag is
+// only ever created. Explicit URL and destination refspecs avoid
+// remote.<name>.fetch and remote-specific pruning settings, and the empty
+// refmap also suppresses opportunistic updates from any configured fetch
+// mappings. The refspecs travel on standard input, because a project may have
+// more refs than a command line can hold.
 void fetchRefs(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, const std::string& project,
                const std::vector<IncomingRef>& refs) {
+  if (const auto elsewhere = redirectedTo(audit, config, project, false)) {
+    throw std::runtime_error("nothing was fetched: an insteadOf setting makes Git read " + project + " from " + *elsewhere +
+                             " instead of " + config.server + "; remove it before retrying");
+  }
+  for (const auto& ref : refs) {
+    if (isSymbolicDestination(audit, ref.destination)) throw std::runtime_error(symbolicDestinationText(ref.destination));
+  }
   std::vector<std::string> command{"git", "-C", ckgit::pathToUtf8(audit.path), "-c", "fetch.prune=false",
       "-c", "fetch.pruneTags=false", "-c", "core.logAllRefUpdates=true", "fetch", "--atomic", "--no-tags", "--no-prune",
       "--no-prune-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "--stdin"};
@@ -308,7 +305,8 @@ void reportRewrittenBranches(const ckgit::RepositoryAudit& fresh, const ckgit::C
     const auto* now = trackingTip(fresh, config.remote_name, branch);
     if (now == nullptr || *now == ref.previous || isAncestor(fresh.path, ref.previous, *now)) continue;
     const auto kept = "refs/ckgit/replaced/" + branch + "/" + ref.previous.substr(0, 12);
-    const auto result = inspectGit(fresh.path, {"update-ref", "-m", "ckgit: rewritten on the server", kept, ref.previous});
+    const auto result = inspectGit(fresh.path, {"update-ref", "--no-deref", "-m", "ckgit: rewritten on the server", kept,
+                                                ref.previous});
     std::cout << "  " << branch << " was rewritten on the server: " << ref.previous.substr(0, 12) << " → "
               << now->substr(0, 12) << "; "
               << (result.exit_code == 0 && !result.timed_out ? "the previous commits stay available as " + kept
@@ -336,18 +334,37 @@ std::string divergedText(const ckgit::RepositoryAudit& audit, const ckgit::Clien
   return text + ". No merge or rebase was performed";
 }
 
+// What a branch that is only another name stands for; nearly always a branch.
+std::string aliasTarget(const ckgit::RepositoryAudit& audit, const std::string& branch) {
+  const auto& target = audit.symbolic_branches.at(branch);
+  return target.rfind("refs/heads/", 0) == 0 ? target.substr(11) : target;
+}
+
+// Why a branch that is only another name was left alone.
+std::string aliasText(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, const std::string& branch) {
+  const auto target = aliasTarget(audit, branch);
+  return "it is only another name for " + target + " here (a symbolic reference), and moving it would move " + target +
+         ". To give it commits of its own: git symbolic-ref --delete refs/heads/" + branch + ", then git branch " + branch +
+         " " + config.remote_name + "/" + branch;
+}
+
 // Moves one local branch forward to the server's commit, or throws the reason
 // why not. The checked-out branch takes its working files along through Git's
-// own merge; any other branch only changes its name's commit.
-void fastForward(const ckgit::RepositoryAudit& audit, const ComparedRef& ref) {
+// own merge; any other branch only changes its name's commit, and nothing that
+// name might lead to.
+void fastForward(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config, const ComparedRef& ref) {
   const auto branch = ref.shortName();
+  if (audit.symbolic_branches.contains(branch)) {
+    throw std::runtime_error(branch + " was not updated: " + aliasText(audit, config, branch));
+  }
   const auto& target = ref.server_object_id;
   if (audit.detached_head || branch != audit.current_branch) {
     if (const auto user = ckgit::branchInUse(audit, branch)) {
       throw std::runtime_error(branch + " was not updated: it is " + *user);
     }
-    const auto result = inspectGit(audit.path, {"update-ref", "--create-reflog", "-m", "ckgit update: Fast-forward",
-                                                "refs/heads/" + branch, target, ref.local_object_id});
+    const auto result = inspectGit(audit.path, {"update-ref", "--no-deref", "--create-reflog", "-m",
+                                                "ckgit update: Fast-forward", "refs/heads/" + branch, target,
+                                                ref.local_object_id});
     if (result.exit_code != 0 || result.timed_out) {
       throw std::runtime_error(branch + " was not updated (" + describeProcessFailure(result, kInspectionTimeout) + ")");
     }
@@ -391,6 +408,7 @@ ComparedRef compareFetched(const ckgit::RepositoryAudit& fresh, const ckgit::Cli
 }
 
 void previewUpdate(const IncomingPlan& plan, const ckgit::ClientConfig& config, std::vector<std::string>* attention) {
+  std::map<std::string, std::string> moved;
   for (const auto& ref : plan.candidates) {
     const auto branch = ref.shortName();
     if (ref.state == RefState::kDiverged) {
@@ -403,12 +421,22 @@ void previewUpdate(const IncomingPlan& plan, const ckgit::ClientConfig& config, 
         continue;
       }
     }
+    moved.emplace(ref.name, ref.server_object_id);
     std::cout << "  Would update " << ref.name << " @ " << ref.local_object_id.substr(0, 12) << " to "
               << ref.server_object_id.substr(0, 12) << " by fast-forward"
               << (branch == plan.audit->current_branch ? " (checked out)" : "") << ".\n    "
               << (ref.state == RefState::kBehind
                       ? "Fast-forward verified for the advertised commit.\n"
                       : "Ancestry will be checked after fetch; the hosted commit is not available locally yet.\n");
+  }
+  for (const auto& ref : plan.aliases) {
+    const auto target = moved.find(plan.audit->symbolic_branches.at(ref.shortName()));
+    if (target != moved.end() && target->second == ref.server_object_id) {
+      std::cout << "  " << ref.shortName() << " is another name for " << aliasTarget(*plan.audit, ref.shortName())
+                << " and moves with it.\n";
+    } else {
+      attention->push_back(ref.shortName() + " would not be updated: " + aliasText(*plan.audit, config, ref.shortName()));
+    }
   }
 }
 
@@ -420,7 +448,7 @@ int runIncoming(const IncomingPlan& plan, const ckgit::ClientConfig& config, con
     if (!plan.transfer.empty()) printTransfer(plan, options.verbose, options.dry_run);
     if (options.dry_run) {
       if (update) previewUpdate(plan, config, &attention);
-      if (plan.transfer.empty() && plan.candidates.empty()) std::cout << "  Nothing to download.\n";
+      if (plan.transfer.empty() && plan.candidates.empty() && plan.aliases.empty()) std::cout << "  Nothing to download.\n";
       std::cout << "  Preview only; nothing fetched or updated.\n";
     } else {
       const IncomingIdentity identity(*plan.audit);
@@ -456,13 +484,28 @@ int runIncoming(const IncomingPlan& plan, const ckgit::ClientConfig& config, con
                 throw std::runtime_error("current branch changed before fast-forward; review it and retry");
               }
             }
-            fastForward(fresh, ref);
+            fastForward(fresh, config, ref);
             ++updated;
             std::cout << "  Updated " << branch << " by fast-forward: " << ref.local_object_id.substr(0, 12) << " → "
                       << ref.server_object_id.substr(0, 12) << " (" << counted(ref.behind, "commit") << ").\n";
           }
         } catch (const std::exception& error) {
           attention.push_back(error.what());
+        }
+      }
+      if (!plan.aliases.empty()) fresh = identity.recheck(config, plan.project);
+      for (const auto& planned : plan.aliases) {
+        // By now it shows what became of the branch it stands for.
+        const auto branch = planned.shortName();
+        const auto* target = trackingTip(fresh, config.remote_name, branch);
+        const auto local = std::find_if(fresh.branches.begin(), fresh.branches.end(),
+                                        [&](const ckgit::RefTip& tip) { return tip.name == planned.name; });
+        if (target == nullptr || local == fresh.branches.end() || !fresh.symbolic_branches.contains(branch)) {
+          attention.push_back(branch + " changed during the update and was left alone; review it and retry");
+        } else if (!isAncestor(fresh.path, *target, local->object_id)) {
+          attention.push_back(branch + " was not updated: " + aliasText(fresh, config, branch));
+        } else if (local->object_id != planned.local_object_id) {
+          std::cout << "  " << branch << " is another name for " << aliasTarget(fresh, branch) << " and moved with it.\n";
         }
       }
       if (update) {

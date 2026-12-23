@@ -85,6 +85,12 @@ not uploaded either: `sync` names each with the way to resolve it, uploads the
 rest, and exits `3`. What is uploaded goes in one atomic push, so the server
 never holds half of it. With nothing to upload, no transfer is started.
 
+What `sync` and `publish` upload goes to the paired server or nowhere. If Git is
+configured to push the remote to another address (`remote.NAME.pushurl`,
+`url.BASE.pushInsteadOf`, or `url.BASE.insteadOf`), nothing is uploaded and the
+message names that address; see
+[An upload would go to another address](troubleshooting.md#an-upload-would-go-to-another-address).
+
 `--dry-run --json` reports the same plan for scripts: `push` and `held_back` list
 the refs, `preflight` is `ok`, `rejected`, or `not-needed`, and `ready` says
 whether everything is or can be on the server.

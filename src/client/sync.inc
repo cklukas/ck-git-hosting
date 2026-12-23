@@ -118,6 +118,10 @@ SyncItem planSync(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig
   if (conflict.has_value()) {
     item.problem = *conflict;
     item.exit_code = 1;
+  } else if (const auto redirected = uploadRedirected(audit, config, item.name);
+             redirected.has_value() && !item.plan.nothingToPush()) {
+    item.problem = "nothing was uploaded: " + *redirected;
+    item.exit_code = kPartial;
   } else if (!item.plan.held.empty()) {
     item.exit_code = kPartial;
   }
@@ -128,8 +132,8 @@ SyncItem planSync(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig
 // upload would be accepted.
 void checkUpload(SyncItem* item, const ckgit::ClientConfig& config) {
   if (!item->problem.empty() || item->plan.nothingToPush()) return;
-  const auto result = ckgit::runProcess(PushCommand(config, item->path, item->name, true, item->plan).arguments(),
-                                        serverGitOptions(item->audit->ssh_command_configured));
+  const auto result = ckgit::runProcess(PushCommand(config, *item->audit, item->name, true, item->plan).arguments(),
+                                  serverGitOptions(item->audit->ssh_command_configured));
   if (result.exit_code == 0 && !result.timed_out && !result.output_truncated) {
     item->preflight = Preflight::kOk;
     return;
@@ -216,8 +220,8 @@ void uploadSync(SyncItem* item, const ckgit::ClientConfig& config, const ServerS
     fail("checkout registration failed; no refs were pushed: " + reason);
     return;
   }
-  const auto result = ckgit::runProcess(PushCommand(config, item->path, item->name, false, item->plan).arguments(),
-                                        transferOptions(audit.ssh_command_configured));
+  const auto result = ckgit::runProcess(PushCommand(config, audit, item->name, false, item->plan).arguments(),
+                                  transferOptions(audit.ssh_command_configured));
   if (result.exit_code != 0 || result.timed_out) {
     fail("upload failed (" + describeProcessFailure(result, kTransferTimeout) + "); no force push was attempted");
     noteFailedTransfer(config);

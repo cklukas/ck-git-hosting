@@ -454,6 +454,79 @@ expect 0 two link alpha "$test_root/two/w/foreign" --replace-checkout
 contains "$command_output" 'Registered as the main checkout'
 expect 0 two link alpha "$b" --replace-checkout
 
+# A name that stands for a local branch is not written, neither under the
+# remote nor where the server's branches are kept for the comparison.
+advanced=$(git -C "$hosted" -c user.name=Admin -c user.email=admin@example.test commit-tree 'main^{tree}' -p main -m newer)
+git -C "$hosted" update-ref refs/heads/main "$advanced"
+expect 0 one fetch
+git -C "$a" branch -q --force quiet refs/remotes/ckgit/quiet
+pointed="$test_root/two/w/pointed"
+git init -q "$pointed"  # with the first commit only, so that nothing the server names is here
+git -C "$pointed" fetch -q --no-tags "$a" refs/tags/v1
+git -C "$pointed" reset -q --hard FETCH_HEAD
+commit "$pointed" own.txt 'work done elsewhere as well'
+git -C "$pointed" branch keep
+git -C "$pointed" symbolic-ref refs/remotes/ckgit/main refs/heads/main
+git -C "$pointed" symbolic-ref refs/ckgit/link/main refs/heads/keep
+printf 'precious\n' >"$pointed/own.txt"
+before=$(git -C "$pointed" for-each-ref --format='%(refname) %(objectname)' refs/heads)
+expect 1 two link alpha "$pointed"
+contains "$command_output" 'refs/ckgit/link/main is a symbolic reference'
+[ "$(git -C "$pointed" for-each-ref --format='%(refname) %(objectname)' refs/heads)" = "$before" ] ||
+  fail 'a refused link changed a local branch'
+expect 3 two link alpha "$pointed"
+contains "$command_output" 'refs/remotes/ckgit/main is a symbolic reference'
+[ "$(git -C "$pointed" for-each-ref --format='%(refname) %(objectname)' refs/heads)" = "$before" ] ||
+  fail 'link changed a local branch'
+[ "$(git -C "$pointed" status --porcelain)" = ' M own.txt' ] || fail 'link changed the working tree'
+[ "$(ref "$pointed" refs/remotes/ckgit/side)" = "$(ref "$hosted" refs/heads/side)" ] || fail 'one name held back the others'
+rm -rf "$pointed"
+expect 0 two update
+expect 0 one update
+
+# --- an upload goes to this server or nowhere ----------------------------------
+
+elsewhere="$test_root/elsewhere/beta.git"
+git init -q --bare "$elsewhere"
+beta="$test_root/two/w/beta"
+git -C "$beta" config remote.ckgit.pushurl "$elsewhere"
+expect 0 two sync  # nothing to upload, so nothing can go astray
+expect 0 two update
+commit "$beta" file.txt 'for this server'
+beta_before=$(ref "$test_root/repos/beta.git" main)
+expect 3 two sync
+contains "$command_output" "send uploads for ckgit to $elsewhere instead of beta on ckgit@fixture"
+contains "$command_output" 'Synced 2 of 3'
+expect 3 two sync --dry-run --json
+contains "$command_output" "$elsewhere"
+expect 1 two publish --yes "$beta"
+contains "$command_output" 'nothing was uploaded'
+expect 3 two status
+contains "$command_output" 'uploads go to another address'
+expect 3 two status --repo "$beta"
+contains "$command_output" 'upload blocked: Git is configured to send'
+git -C "$beta" config --unset remote.ckgit.pushurl
+git config --global "url.$test_root/elsewhere/.pushInsteadOf" ckgit@fixture:
+expect 3 two sync --repo "$beta"
+contains "$command_output" 'pushInsteadOf'
+expect 0 two fetch --repo "$beta"
+delta="$test_root/two/w/delta"
+git init -q "$delta"
+commit "$delta" file.txt 'a new project'
+expect 1 two publish --yes "$delta"
+contains "$command_output" 'nothing was created'
+mkdir "$test_root/two/several"
+cp -R "$delta" "$test_root/two/several/delta"
+expect 3 two publish --yes "$test_root/two/several"
+contains "$command_output" 'skipping'
+git config --global --unset "url.$test_root/elsewhere/.pushInsteadOf"
+rm -rf "$delta" "$test_root/two/several"
+[ ! -e "$test_root/repos/delta.git" ] || fail 'a project was created that nothing could be uploaded to'
+[ -z "$(all_refs "$elsewhere")" ] || fail 'an upload went to another address'
+[ "$(ref "$test_root/repos/beta.git" main)" = "$beta_before" ] || fail 'a refused upload changed the server'
+expect 0 two sync
+[ "$(ref "$test_root/repos/beta.git" main)" = "$(ref "$beta" main)" ] || fail 'the upload was not made up for'
+
 # --- what cannot be complete is said before anything is created ---------------
 
 git clone -q --depth 1 "file://$a" "$test_root/two/w/shallow"

@@ -274,12 +274,39 @@ UploadPlan planUpload(const RefComparison& comparison, const PushScope& scope = 
   return plan;
 }
 
+// The address Git would really contact for a project, if its configuration
+// sends it anywhere else: a remote can have a separate address for uploads
+// (pushurl), and url.<base>.insteadOf and pushInsteadOf rewrite addresses.
+std::optional<std::string> redirectedTo(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
+                                        const std::string& project, bool push) {
+  auto addresses = std::vector{ckgit::parseRemoteUrl(
+      config.remote_name, ckgit::rewrittenUrl(audit, ckgit::hostedRepositoryUrl(config.server, project), push))};
+  if (push) {
+    std::copy_if(audit.push_remotes.begin(), audit.push_remotes.end(), std::back_inserter(addresses),
+                 [&](const ckgit::RemoteUrl& remote) { return remote.remote_name == config.remote_name; });
+  }
+  for (const auto& address : addresses) {
+    if (ckgit::projectForConfiguredServerRemote(address, config) != project) return address.display_url;
+  }
+  return std::nullopt;
+}
+
+// Why nothing may be uploaded from this checkout, if so.
+std::optional<std::string> uploadRedirected(const ckgit::RepositoryAudit& audit, const ckgit::ClientConfig& config,
+                                            const std::string& project) {
+  const auto elsewhere = redirectedTo(audit, config, project, true);
+  if (!elsewhere.has_value()) return std::nullopt;
+  return "Git is configured to send uploads for " + config.remote_name + " to " + *elsewhere + " instead of " + project +
+         " on " + config.server + "; remove that pushurl, pushInsteadOf, or insteadOf setting (git config --show-origin "
+         "--get-regexp 'pushurl|insteadof' shows where it is), or keep it for a remote with another name";
+}
+
 // The Git push for a plan: the planned refs and no others, no force marker, no
 // deletion, no mirror. It is atomic, so a tag and the branch it belongs to
 // arrive together or not at all. The object must outlive the Git process.
 class PushCommand {
  public:
-  PushCommand(const ckgit::ClientConfig& config, const std::filesystem::path& repository, const std::string& project,
+  PushCommand(const ckgit::ClientConfig& config, const ckgit::RepositoryAudit& audit, const std::string& project,
               bool dry_run, const UploadPlan& plan) {
     // A system refuses a command line that is too long; Windows allows 32767
     // characters for everything. Git reads the refs to push from nowhere else
@@ -288,19 +315,29 @@ class PushCommand {
     constexpr std::size_t kNamedCharacters = 16000;
     std::vector<std::string> refspecs;
     std::size_t characters = 0;
+    // After an upload Git also writes what the remote's fetch mapping says,
+    // and follows a symbolic name while doing so. Either can lead to a local
+    // branch, so then the private remote brings a mapping of its own.
+    bool own_mapping = audit.tracking_mapped_elsewhere;
+    std::vector<std::string> mapping;
     for (const auto* group : {&plan.new_refs, &plan.updated_refs}) {
       for (const auto& name : *group) {
         refspecs.push_back(name + ":" + name);
         characters += refspecs.back().size() + 1;
+        if (name.rfind("refs/heads/", 0) != 0) continue;
+        const auto tracking = "refs/remotes/" + config.remote_name + "/" + name.substr(11);
+        if (isSymbolicDestination(audit, tracking)) own_mapping = true;
+        else mapping.push_back("+" + name + ":" + tracking);
       }
     }
-    arguments_ = {"git", "-C", ckgit::pathToUtf8(repository)};
+    arguments_ = {"git", "-C", ckgit::pathToUtf8(audit.path)};
     std::string remote = config.remote_name;
-    if (characters > kNamedCharacters) {
+    if (characters > kNamedCharacters || own_mapping) {
+      if (!own_mapping) mapping = {"+refs/heads/*:refs/remotes/" + config.remote_name + "/*"};
       remote = "ckgit-upload-" + std::to_string(std::random_device{}());
       std::string section = "[remote \"" + remote + "\"]\n\turl = " +
-                            configValue(ckgit::hostedRepositoryUrl(config.server, project)) + "\n\tfetch = " +
-                            configValue("+refs/heads/*:refs/remotes/" + config.remote_name + "/*") + "\n";
+                            configValue(ckgit::hostedRepositoryUrl(config.server, project)) + "\n";
+      for (const auto& refspec : mapping) section += "\tfetch = " + configValue(refspec) + "\n";
       for (const auto& refspec : refspecs) section += "\tpush = " + configValue(refspec) + "\n";
       refspecs.clear();
       refs_.emplace(config, section);
@@ -1176,6 +1213,10 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
   const auto comparison = compareWithServer(
       audit, config, remote_exists ? projectRefs(config, project, &server) : std::vector<ckgit::RefTip>{});
   const auto plan = planUpload(comparison, scope);
+  if (const auto redirected = uploadRedirected(audit, config, project); redirected.has_value() && !plan.nothingToPush()) {
+    std::cerr << "ckgit: nothing was " << (remote_exists ? "uploaded" : "created") << ": " << *redirected << "\n";
+    return 1;
+  }
   std::cout << "Would " << (remote_exists ? "push to" : "create and push to") << " " << remote_url
             << " from " << ckgit::pathToUtf8(audit.path) << "\n";
   printTransferPlan(config, audit, project, plan, !remote_exists, default_branch, options.replace_checkout,
@@ -1192,8 +1233,8 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
   } else if (plan.nothingToPush()) {
     std::cout << "  Git preflight: not needed; there is nothing to upload.\n";
   } else {
-    const auto preflight = ckgit::runProcess(PushCommand(config, audit.path, project, true, plan).arguments(),
-                                             serverGitOptions(audit.ssh_command_configured));
+    const auto preflight = ckgit::runProcess(PushCommand(config, audit, project, true, plan).arguments(),
+                                       serverGitOptions(audit.ssh_command_configured));
     if (preflight.exit_code != 0 || preflight.timed_out || preflight.output_truncated) {
       std::cerr << "ckgit: Git preflight rejected this plan; no refs changed ("
                 << describeProcessFailure(preflight, kTransferTimeout) << ")\n";
@@ -1247,8 +1288,8 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
     std::cout << "Everything in scope is already published; refreshing the registration only.\n";
   } else {
     std::cout << "Pushing " << describeUpload(plan, options.verbose) << " to " << remote_url << " ...\n" << std::flush;
-    const auto push_result = ckgit::runProcess(PushCommand(config, audit.path, project, false, plan).arguments(),
-                                               transferOptions(audit.ssh_command_configured));
+    const auto push_result = ckgit::runProcess(PushCommand(config, audit, project, false, plan).arguments(),
+                                         transferOptions(audit.ssh_command_configured));
     if (push_result.exit_code != 0 || push_result.timed_out) {
       std::cerr << "ckgit: " << ckgit::pathToUtf8(audit.path) << ": non-destructive publish push failed ("
                 << describeProcessFailure(push_result, kTransferTimeout)
@@ -1313,7 +1354,7 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
   std::size_t skipped = 0;
   for (const auto& path : discovery.repositories) {
     try {
-      auto audit = ckgit::inspectDiscoveredRepository(path);
+      auto audit = ckgit::inspectDiscoveredRepository(path, config.remote_name);
       bool invalid = false;
       const auto paired = pairedProjectForAudit(audit, config, &invalid);
       if (paired.has_value() || invalid) {
@@ -1332,6 +1373,9 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       }
       if (audit.shallow) {
         throw std::runtime_error("a shallow clone has an incomplete history; complete it with git fetch --unshallow first");
+      }
+      if (const auto redirected = uploadRedirected(audit, config, ckgit::pathToUtf8(path.filename()))) {
+        throw std::runtime_error(*redirected);
       }
       for (const auto& branch : scope.branches) {
         if (std::none_of(audit.branches.begin(), audit.branches.end(), [&](const ckgit::RefTip& tip) {
@@ -1405,7 +1449,7 @@ int publishFolder(const ckgit::ClientConfig& config, const std::filesystem::path
       if (std::filesystem::is_symlink(std::filesystem::symlink_status(candidate.path))) {
         throw std::runtime_error("checkout became a symlink; run publish again to review");
       }
-      const auto current = ckgit::inspectDiscoveredRepository(candidate.path);
+      const auto current = ckgit::inspectDiscoveredRepository(candidate.path, config.remote_name);
       if (!samePublishSource(candidate, current) ||
           std::any_of(current.remotes.begin(), current.remotes.end(), [&](const ckgit::RemoteUrl& remote) {
             return remote.remote_name == config.remote_name;

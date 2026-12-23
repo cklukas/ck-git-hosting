@@ -62,6 +62,12 @@ When a local file that Git ignores is in the way of an incoming one, Git
 refuses the update and the message names the file. Move it away and run
 `ckgit update` again.
 
+A branch checked out in a second working tree is left alone as well, since the
+files there would stay at the old commit. A branch that is only another name for
+one of your branches (`git symbolic-ref`) is never moved by itself. It follows
+the branch it stands for; if the server has something else under that name, the
+message gives the commands that make it a branch of its own.
+
 An update interrupted with Ctrl+C or by a lost connection leaves branches and
 files as they were; run it again.
 

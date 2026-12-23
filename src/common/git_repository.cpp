@@ -494,13 +494,14 @@ void readRefs(const std::string& tracking_remote, RepositoryAudit* audit) {
     auto& [name, object_id, head, symbolic, working_tree] = fields;
     if (name.rfind("refs/heads/", 0) == 0) {
       const auto branch = name.substr(11);
+      if (!symbolic.empty()) audit->symbolic_branches.emplace(branch, symbolic);
       if (head == "*" && audit->detached_head) {
         // A branch literally named "(detached)" reads like a detached HEAD in
         // the status header; the ref listing knows better.
         audit->detached_head = false;
         audit->current_branch = branch;
       }
-      if (!working_tree.empty()) audit->checked_out.emplace(branch, working_tree);
+      if (!working_tree.empty()) audit->checked_out[branch].push_back(working_tree);
       audit->branches.push_back({name, object_id});
     } else if (name.rfind("refs/tags/", 0) == 0) {
       audit->tags.push_back({name, object_id});
@@ -514,17 +515,63 @@ void readRefs(const std::string& tracking_remote, RepositoryAudit* audit) {
   }
 }
 
-void readConfiguredRemotes(RepositoryAudit* audit) {
+// The ref listing names one working tree for each branch, but the same branch
+// can be checked out in several.
+void readLinkedWorkingTrees(RepositoryAudit* audit) {
+  std::error_code error;
+  if (std::filesystem::is_empty(audit->common_directory / "worktrees", error) || error) return;
+  constexpr std::string_view kPath{"worktree "};
+  constexpr std::string_view kBranch{"branch refs/heads/"};
+  std::string path;
+  audit->checked_out.clear();
+  for (const auto& line : splitLines(requireGitOutput(audit->path, {"worktree", "list", "--porcelain"},
+                                                      "list the working trees of " + pathToUtf8(audit->path)))) {
+    if (line.rfind(kPath, 0) == 0) path = line.substr(kPath.size());
+    else if (line.rfind(kBranch, 0) == 0) audit->checked_out[line.substr(kBranch.size())].push_back(path);
+  }
+}
+
+// Whether a fetch mapping such as "+refs/heads/*:refs/remotes/ckgit/*" writes
+// anything but the remote's own remote-tracking branches.
+bool mapsElsewhere(const std::string& refspec, const std::string& remote_name) {
+  const auto separator = refspec.find(':');
+  if (separator == std::string::npos || separator + 1 == refspec.size() || refspec.front() == '^') return false;
+  return refspec.compare(separator + 1, 14 + remote_name.size(), "refs/remotes/" + remote_name + "/") != 0;
+}
+
+// The first of the longest matching rules decides, as in Git.
+std::optional<std::string> applyRewrites(const std::vector<UrlRewrite>& rules, const std::string& url, bool push_only) {
+  const UrlRewrite* chosen = nullptr;
+  for (const auto& rule : rules) {
+    if (rule.push_only == push_only && url.rfind(rule.prefix, 0) == 0 &&
+        (chosen == nullptr || rule.prefix.size() > chosen->prefix.size())) {
+      chosen = &rule;
+    }
+  }
+  if (chosen == nullptr) return std::nullopt;
+  return chosen->base + url.substr(chosen->prefix.size());
+}
+
+std::string lowerCase(std::string text) {
+  for (auto& character : text) {
+    if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+  }
+  return text;
+}
+
+void readConfiguration(const std::string& tracking_remote, RepositoryAudit* audit) {
   const ProcessResult listing = git(audit->path, {"config", "--null", "--get-regexp",
-      "^(remote\\..*\\.url|url\\..*\\.insteadof|core\\.sshcommand)$"});
+      "^(remote\\..*\\.(url|pushurl|fetch)|url\\..*\\.(push)?insteadof|core\\.(sshcommand|ignorecase))$"});
   // Exit status 1 means that nothing matched.
   if (listing.timed_out || listing.output_truncated || (listing.exit_code != 0 && listing.exit_code != 1)) {
     throw std::runtime_error("Git could not read remotes for " + pathToUtf8(audit->path) + " (" +
                              describeGitFailure(listing) + ")");
   }
   if (listing.exit_code == 1) return;
-  bool rewrites = false;
-  std::map<std::string, std::vector<std::string>> urls;
+  struct Addresses {
+    std::vector<std::string> url, pushurl;
+  };
+  std::map<std::string, Addresses> remotes;
   for (std::size_t start = 0; start < listing.output.size();) {
     const auto end = listing.output.find('\0', start);
     if (end == std::string::npos) {
@@ -535,27 +582,53 @@ void readConfiguredRemotes(RepositoryAudit* audit) {
     const auto separator = record.find('\n');
     const auto key = record.substr(0, separator);
     const auto value = separator == std::string::npos ? std::string{} : record.substr(separator + 1);
-    if (key == "core.sshcommand") {
+    // <section>.<name>.<variable>: only the name may contain further dots.
+    const auto first = key.find('.');
+    const auto last = key.rfind('.');
+    const auto section = key.substr(0, first);
+    const auto variable = key.substr(last + 1);
+    const auto name = first == last ? std::string{} : key.substr(first + 1, last - first - 1);
+    if (variable == "sshcommand") {
       audit->ssh_command_configured = !value.empty();
-    } else if (key.rfind("url.", 0) == 0) {
-      rewrites = true;
+    } else if (variable == "ignorecase") {
+      // A key without a value means true.
+      const auto word = separator == std::string::npos ? "true" : lowerCase(value);
+      audit->ignores_case = word == "true" || word == "yes" || word == "on" || word == "1";
+    } else if (section == "url") {
+      audit->url_rewrites.push_back({name, value, variable == "pushinsteadof"});
+    } else if (variable == "fetch") {
+      if (name == tracking_remote && mapsElsewhere(value, name)) audit->tracking_mapped_elsewhere = true;
     } else {
-      auto& known = urls[key.substr(7, key.size() - 7 - 4)];
+      auto& known = variable == "url" ? remotes[name].url : remotes[name].pushurl;
       // Since Git 2.46 an empty value clears the addresses given before it.
       if (value.empty()) known.clear();
       else known.push_back(value);
     }
   }
-  for (const auto& [name, configured] : urls) {
-    if (!rewrites) {
-      for (const auto& url : configured) audit->remotes.push_back(parseRemoteUrl(name, url));
-      continue;
+  for (const auto& [name, addresses] : remotes) {
+    for (const auto& url : addresses.url) audit->remotes.push_back(parseRemoteUrl(name, rewrittenUrl(*audit, url, false)));
+    // Addresses for pushing replace the ordinary ones: those configured as
+    // such, else the ones a pushInsteadOf rule makes, else the ordinary ones.
+    std::vector<std::string> push;
+    for (const auto& url : addresses.pushurl) push.push_back(rewrittenUrl(*audit, url, false));
+    if (push.empty()) {
+      for (const auto& url : addresses.url) {
+        if (auto rewritten = applyRewrites(audit->url_rewrites, url, true)) push.push_back(std::move(*rewritten));
+      }
     }
-    if (configured.empty()) continue;
-    // url.<base>.insteadOf rewrites addresses; only Git knows the result.
-    const auto effective = requireGitOutput(audit->path, {"remote", "get-url", "--all", name}, "read remote " + name);
-    for (const auto& url : splitLines(effective)) audit->remotes.push_back(parseRemoteUrl(name, url));
+    if (push.empty()) {
+      for (const auto& url : addresses.url) push.push_back(rewrittenUrl(*audit, url, false));
+    }
+    for (const auto& url : push) audit->push_remotes.push_back(parseRemoteUrl(name, url));
   }
+}
+
+// The full name of what a branch really is, spelled so that two names for one
+// thing compare equal.
+std::string branchIdentity(const RepositoryAudit& audit, const std::string& branch) {
+  const auto target = audit.symbolic_branches.find(branch);
+  const auto name = target == audit.symbolic_branches.end() ? "refs/heads/" + branch : target->second;
+  return audit.ignores_case ? lowerCase(name) : name;
 }
 
 }  // namespace
@@ -568,7 +641,8 @@ RepositoryAudit inspectRepository(const std::filesystem::path& input_path, const
       std::filesystem::symlink_status(audit.path / ".git", error));
   readWorkingTreeStatus(&audit);
   readRefs(tracking_remote, &audit);
-  readConfiguredRemotes(&audit);
+  readLinkedWorkingTrees(&audit);
+  readConfiguration(tracking_remote, &audit);
   audit.work.operation = operationInProgress(audit.git_directory);
   error.clear();
   audit.shallow = std::filesystem::exists(audit.common_directory / "shallow", error) &&
@@ -592,9 +666,23 @@ RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path, c
   return audit;
 }
 
-std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch) {
-  if (const auto found = audit.checked_out.find(branch); found != audit.checked_out.end()) {
-    return "checked out in " + found->second;
+std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch, bool elsewhere) {
+  const auto identity = branchIdentity(audit, branch);
+  const auto is_branch = [&](const std::string& name) { return !name.empty() && branchIdentity(audit, name) == identity; };
+  std::vector<std::pair<std::string, std::string>> users;  // folder and branch name
+  for (const auto& [name, folders] : audit.checked_out) {
+    if (!is_branch(name)) continue;
+    for (const auto& folder : folders) users.emplace_back(folder, name);
+  }
+  // Exactly one of them is this working tree. Git does not necessarily list it
+  // under the path it was found at, so their number decides.
+  if (users.size() > (elsewhere ? 1U : 0U)) {
+    const auto other = std::find_if(users.begin(), users.end(), [&](const auto& user) {
+      std::error_code error;
+      return !elsewhere || !std::filesystem::equivalent(pathFromUtf8(user.first), audit.path, error);
+    });
+    const auto& [folder, name] = other == users.end() ? users.back() : *other;
+    return "checked out in " + folder + (name == branch ? "" : " as " + name);
   }
   std::vector<std::filesystem::path> metadata{audit.common_directory};
   std::error_code error;
@@ -604,7 +692,7 @@ std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::
   }
   for (const auto& directory : metadata) {
     for (const char* rebase : {"rebase-merge", "rebase-apply"}) {
-      if (withoutBranchPrefix(firstLine(directory / rebase / "head-name")) == branch) {
+      if (is_branch(withoutBranchPrefix(firstLine(directory / rebase / "head-name")))) {
         return "being rebased (" + pathToUtf8(directory / rebase) + ")";
       }
     }
@@ -613,15 +701,22 @@ std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::
     std::ifstream pending(directory / "rebase-merge" / "update-refs", std::ios::binary);
     std::string line;
     for (std::size_t index = 0; std::getline(pending, line); ++index) {
-      if (index % 3 == 0 && line == "refs/heads/" + branch) {
+      if (index % 3 == 0 && line.rfind("refs/heads/", 0) == 0 && is_branch(line.substr(11))) {
         return "part of an unfinished rebase (" + pathToUtf8(directory / "rebase-merge") + ")";
       }
     }
-    if (withoutBranchPrefix(firstLine(directory / "BISECT_START")) == branch) {
+    if (is_branch(withoutBranchPrefix(firstLine(directory / "BISECT_START")))) {
       return "being bisected (" + pathToUtf8(directory) + ")";
     }
   }
   return std::nullopt;
+}
+
+std::string rewrittenUrl(const RepositoryAudit& audit, const std::string& url, bool push) {
+  if (push) {
+    if (auto rewritten = applyRewrites(audit.url_rewrites, url, true)) return *rewritten;
+  }
+  return applyRewrites(audit.url_rewrites, url, false).value_or(url);
 }
 
 std::string describeOperation(const std::string& operation) {

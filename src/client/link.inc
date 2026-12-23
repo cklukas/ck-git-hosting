@@ -55,7 +55,7 @@ class CandidateHistory {
  private:
   void remove() noexcept {
     try {
-      for (const auto& name : names_) static_cast<void>(inspectGit(path_, {"update-ref", "-d", name}));
+      for (const auto& name : names_) static_cast<void>(inspectGit(path_, {"update-ref", "--no-deref", "-d", name}));
     } catch (const std::exception&) {
       // Left-over names below refs/ckgit/link are replaced by the next link.
     }
@@ -177,12 +177,17 @@ int linkCommand(const std::vector<std::string>& arguments) {
   // What was downloaded for the comparison becomes the ordinary view of the
   // server's branches.
   std::vector<IncomingRef> tracking;
+  bool attention = false;
   for (const auto& ref : branches) {
     const auto branch = ref.name.substr(11);
-    const auto* known = trackingTip(audit, config.remote_name, branch);
-    if (known == nullptr || *known != ref.object_id) {
-      tracking.push_back({ref.name, "refs/remotes/" + config.remote_name + "/" + branch, ref.object_id, {}});
+    const auto destination = "refs/remotes/" + config.remote_name + "/" + branch;
+    if (isSymbolicDestination(audit, destination)) {
+      std::cerr << "ckgit: " << symbolicDestinationText(destination) << "\n";
+      attention = true;
+      continue;
     }
+    const auto* known = trackingTip(audit, config.remote_name, branch);
+    if (known == nullptr || *known != ref.object_id) tracking.push_back({ref.name, destination, ref.object_id, {}});
   }
   if (!tracking.empty()) fetchRefs(audit, config, project, tracking);
   audit = ckgit::inspectDiscoveredRepository(audit.path, config.remote_name);
@@ -209,5 +214,5 @@ int linkCommand(const std::vector<std::string>& arguments) {
   const auto differences = summarizeDifferences(status);
   std::cout << "Compared with the server: " << (differences.empty() ? "everything is on both sides" : differences) << ".\n"
             << "Nothing was uploaded or merged. ckgit sync uploads, ckgit update downloads.\n";
-  return 0;
+  return attention ? kPartial : 0;
 }

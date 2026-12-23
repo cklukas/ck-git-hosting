@@ -25,7 +25,7 @@ struct PairedStatus {
   RefComparison refs;
   ckgit::CheckoutWork work;
   bool work_truncated{false};
-  std::string problem;  // why the refs could not be compared
+  std::string problem;  // why the refs could not be compared, or an upload is blocked
   bool unreachable{false};  // because the server could not be reached at all
   bool attention{false};
 };
@@ -104,6 +104,12 @@ PairedStatus collectPairedStatus(const ckgit::RepositoryAudit& audit, const ckgi
     status.refs = compareWithServer(audit, config, projectRefs(config, status.project, server));
     status.state = pairedState(status.refs, status.work);
     status.attention = status.state == PairedStatus::State::kDiffers || status.state == PairedStatus::State::kUncommitted;
+    if (status.refs.any(RefState::kAhead) || status.refs.any(RefState::kLocalOnly)) {
+      if (const auto redirected = uploadRedirected(audit, config, status.project)) {
+        status.problem = *redirected;
+        status.attention = true;
+      }
+    }
   } catch (const std::exception& error) {
     status.state = PairedStatus::State::kProblem;
     status.problem = error.what();
@@ -177,6 +183,7 @@ void printPairedStatusBlock(const PairedStatus& status, bool verbose) {
             << " local-only, " << refs.count(RefState::kServerOnly) << " server-only, " << refs.mismatched()
             << " mismatched\n"
             << "  working tree: " << (work.empty() ? "clean" : work) << "\n";
+  if (!status.problem.empty()) std::cout << "  upload blocked: " << status.problem << "\n";
   std::size_t shown = 0;
   std::size_t omitted = 0;
   for (const auto& ref : refs.refs) {
@@ -229,6 +236,8 @@ StatusTableRow statusTableRow(const PairedStatus& status, const std::string& fal
     // The reason was printed once above the table; it is the same for all.
     row.details = (status.unreachable ? "server not reachable" : status.problem) +
                   (row.details.empty() ? "" : "; " + row.details);
+  } else if (!status.problem.empty()) {
+    row.details += ", uploads go to another address";
   }
   if (row.details.empty()) row.details = "-";
   return row;

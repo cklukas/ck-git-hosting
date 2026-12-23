@@ -518,6 +518,120 @@ void testCompletion(const Fixture& fixture, const std::string& ckgit) {
 }
 #endif
 
+// A checked-out branch can be reached under other names: a symbolic one, one
+// that differs only in case, the same one in a second working tree, or what an
+// upload updates on the side. None of them may move it under uncommitted work.
+void testOtherNames(const Fixture& fixture, const std::filesystem::path& first, const std::filesystem::path& second) {
+  const auto git = [](const std::filesystem::path& repository, std::vector<std::string> arguments) {
+    arguments.insert(arguments.begin(), {"git", "-C", pathToUtf8(repository)});
+    auto text = withoutCarriageReturns(run(arguments));
+    while (!text.empty() && text.back() == '\n') text.pop_back();
+    return text;
+  };
+  const auto tip = [&](const std::filesystem::path& repository, const std::string& name) {
+    return git(repository, {"rev-parse", "--verify", name});
+  };
+  const auto status = [&](const std::filesystem::path& repository) { return git(repository, {"status", "--porcelain"}); };
+  const auto publishNewer = [&](const std::string& content) {
+    fixture.commit(first, "file.txt", content);
+    git(first, {"branch", "--force", "twin", "main"});
+    fixture.client("one", {"sync"});
+  };
+  publishNewer("before the names\n");
+  fixture.client("two", {"update"});
+
+  // A symbolic name, with and without uncommitted work.
+  git(second, {"symbolic-ref", "refs/heads/twin", "refs/heads/main"});
+  publishNewer("through a symbolic name\n");
+  auto main = tip(second, "main");
+  writeFile(second / "file.txt", "precious\n");
+  auto work = status(second);
+  requireContains(fixture.client("two", {"update", "--dry-run"}, 3), "twin would not be updated: it is only another name for main");
+  requireContains(fixture.client("two", {"update"}, 3), "twin was not updated: it is only another name for main");
+  require(tip(second, "main") == main && status(second) == work && readFile(second / "file.txt") == "precious\n",
+          "a symbolic name moved the checked-out branch: " + status(second));
+  git(second, {"checkout", "--", "file.txt"});
+  requireContains(fixture.client("two", {"update", "--dry-run"}), "twin is another name for main and moves with it");
+  requireContains(fixture.client("two", {"update"}), "twin is another name for main and moved with it");
+  require(tip(second, "main") == tip(first, "main") && git(second, {"symbolic-ref", "refs/heads/twin"}) == "refs/heads/main" &&
+              status(second).empty(),
+          "the symbolic name did not follow its branch");
+  requireContains(fixture.client("two", {"update"}), "Already up to date");
+  git(second, {"symbolic-ref", "--delete", "refs/heads/twin"});
+
+  // The same branch in a second working tree, seen from both.
+  const auto tree = fixture.root() / "second-tree";
+  git(second, {"worktree", "add", "--force", pathToUtf8(tree), "main"});
+  publishNewer("in two working trees\n");
+  main = tip(second, "main");
+  for (const auto& folder : {second, tree}) {
+    requireContains(fixture.client("two", {"update", "--repo", pathToUtf8(folder)}, 3), "main was not updated: it is also checked out in ");
+  }
+  require(tip(second, "main") == main && status(second).empty() && status(tree).empty(),
+          "a branch moved under a second working tree: " + status(tree));
+  git(second, {"worktree", "remove", "--force", pathToUtf8(tree)});
+  fixture.client("two", {"update"});
+
+  // Two names in one file, where the disk ignores case. Packed references
+  // keep them apart until one of them is written.
+  if (ckgit::runProcess({"git", "-C", pathToUtf8(second), "config", "--type=bool", "core.ignorecase"}).output.rfind("true", 0) == 0) {
+    main = tip(second, "main");
+    git(second, {"pack-refs", "--all"});
+    git(second, {"update-ref", "refs/heads/MAIN", main});
+    git(second, {"pack-refs", "--all"});
+    const auto newer = git(fixture.hosted(), {"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree",
+                                              main + "^{tree}", "-p", main, "-m", "Under the other name"});
+    git(fixture.hosted(), {"pack-refs", "--all"});
+    git(fixture.hosted(), {"update-ref", "refs/heads/MAIN", newer});
+    git(fixture.hosted(), {"pack-refs", "--all"});
+    writeFile(second / "file.txt", "precious\n");
+    work = status(second);
+    requireContains(fixture.client("two", {"update"}, 3), " as main");
+    require(tip(second, "HEAD") == main && status(second) == work, "a name in other letters moved the checked-out branch");
+    git(second, {"checkout", "--", "file.txt"});
+    for (const auto& repository : {second, fixture.hosted()}) {
+      git(repository, {"update-ref", "-d", "refs/heads/MAIN"});
+      require(tip(repository, "refs/heads/main") == main, "the fixture lost main");
+    }
+    std::filesystem::remove(second / ".git" / "refs" / "remotes" / "ckgit" / "MAIN");
+  } else {
+#ifdef _WIN32
+    throw std::runtime_error("this scratch folder is expected to ignore case");
+#endif
+  }
+
+  // An upload writes the remote-tracking branch, and nothing else that a fetch
+  // mapping or a symbolic name puts in its place.
+  main = tip(first, "main");
+  writeFile(first / "file.txt", "precious\n");
+  work = status(first);
+  const auto upload = [&](const std::string& branch) {
+    const auto commit = git(first, {"commit-tree", main + "^{tree}", "-p", main, "-m", "On " + branch});
+    git(first, {"update-ref", "refs/heads/" + branch, commit});
+    fixture.client("one", {"sync"});
+    require(tip(fixture.hosted(), "refs/heads/" + branch) == commit, branch + " was not uploaded");
+    require(tip(first, "main") == main && status(first) == work, "the upload of " + branch + " moved the checked-out branch");
+    return commit;
+  };
+  git(first, {"config", "--add", "remote.ckgit.fetch", "+refs/heads/mapped:refs/heads/main"});
+  const auto mapped = upload("mapped");
+  require(tip(first, "refs/remotes/ckgit/mapped") == mapped, "the upload did not note what the server has");
+  git(first, {"config", "--unset", "remote.ckgit.fetch", "refs/heads/main"});
+  git(first, {"symbolic-ref", "refs/remotes/ckgit/pointed", "refs/heads/main"});
+  upload("pointed");
+  git(first, {"symbolic-ref", "refs/remotes/ckgit/dangling", "refs/heads/unborn"});
+  upload("dangling");
+  require(ckgit::runProcess({"git", "-C", pathToUtf8(first), "rev-parse", "--verify", "refs/heads/unborn"}).exit_code != 0,
+          "the upload created a branch through a symbolic name");
+  for (const char* name : {"pointed", "dangling"}) {
+    git(first, {"symbolic-ref", "--delete", std::string("refs/remotes/ckgit/") + name});
+  }
+  const auto ordinary = upload("ordinary");
+  require(tip(first, "refs/remotes/ckgit/ordinary") == ordinary, "an ordinary upload did not note what the server has");
+  git(first, {"checkout", "--", "file.txt"});
+  fixture.client("two", {"update"});
+}
+
 int test(const std::vector<std::string>& arguments) {
   require(arguments.size() == 3, "a scratch folder and the ckgit program are required");
   const Fixture fixture(pathFromUtf8(arguments[1]), pathToUtf8(std::filesystem::absolute(pathFromUtf8(arguments[0]))), arguments[2]);
@@ -527,6 +641,7 @@ int test(const std::vector<std::string>& arguments) {
   fixture.client("two", {"clone", "alpha", pathToUtf8(second)});
   testManyRefs(fixture, first, second);
   testUpdate(fixture, first, second);
+  testOtherNames(fixture, first, second);
 #ifdef _WIN32
   testInterruption(fixture, first);
   testNoSharedConnection(fixture);
