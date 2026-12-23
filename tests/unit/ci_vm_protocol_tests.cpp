@@ -1,6 +1,7 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "ckgit/ci_vm_protocol.hpp"
+#include "../hang_guard.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -145,10 +146,10 @@ void testCiVmProtocol() {
     std::optional<CiVmAssignment> assigned;
     std::exception_ptr guest_error;
     std::thread worker([&] {
-      try { assigned = ciVmGuestHandshake(guest, std::chrono::seconds(2)); }
+      try { assigned = ciVmGuestHandshake(guest, kHangGuard); }
       catch (...) { guest_error = std::current_exception(); }
     });
-    ciVmHostHandshake(host, parsed_assignment.prepared, host_policy, std::chrono::seconds(2));
+    ciVmHostHandshake(host, parsed_assignment.prepared, host_policy, kHangGuard);
     worker.join();
     if (guest_error) std::rethrow_exception(guest_error);
     require(assigned && assigned->prepared.job.commit_id == parsed_assignment.prepared.job.commit_id &&
@@ -167,10 +168,10 @@ void testCiVmProtocol() {
     const std::string payload(kCiVmChunkPayloadMax, 'z');
     std::exception_ptr send_error;
     std::thread writer([&] {
-      try { sender.send(CiVmFrameType::Chunk, payload, std::chrono::seconds(2)); }
+      try { sender.send(CiVmFrameType::Chunk, payload, kHangGuard); }
       catch (...) { send_error = std::current_exception(); }
     });
-    const auto frame = receiver.receive(std::chrono::seconds(2));
+    const auto frame = receiver.receive(kHangGuard);
     writer.join();
     if (send_error) std::rethrow_exception(send_error);
     require(frame.type == CiVmFrameType::Chunk && frame.payload == payload,

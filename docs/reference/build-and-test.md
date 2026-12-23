@@ -22,9 +22,27 @@ at another commit builds with a warning, or fails with `CKPLOTS_REQUIRE_PIN=ON`.
 [`third_party/ckplots/README.md`](https://github.com/cklukas/ck-git-hosting/blob/master/third_party/ckplots/README.md)
 has the details.
 
-`make check` runs the Mermaid tests (ckdocs' own and ckplots' suite), unit tests, archive tests, and every
-`tests/integration/*.sh` script. Debian packages and the Homebrew installation
+`make check` runs every test: the Mermaid tests (ckdocs' own and ckplots'
+suite), `tests/unit`, the programs in `tests/platform`, the fuzz targets on
+their committed inputs, and the scripts in `tests/integration`. `make
+test-unit`, `test-platform`, `test-mermaid`, `test-fuzz` and `test-integration`
+run one group, `make run-install` runs `tests/integration/install.sh` alone, and
+`make -k check` goes on after a failure. CMake builds the same tests for
+`ctest`; `ctest -L integration` selects the scripts and `-LE integration`
+leaves them out.
+
+A source file in `src/common` and a test file in any of these directories takes
+part by being there; no list needs to be changed. The exceptions are the
+portable layer (`PORTABLE_SOURCES` in `CMakeLists.txt`) and a new program in
+`tests/platform`, whose arguments and libraries `CMakeLists.txt` has to say.
+`tests/integration/build_files.sh` fails when the two build files know
+different tests. Debian packages and the Homebrew installation
 carry the upstream copyright/license notices alongside the project license.
+
+`tests/packages` is not part of `make check`: its two scripts install the Debian
+packages or run `packaging/install.sh` for real and need a throwaway system.
+[CI](../operations/02-packages-and-releases.md#continuous-integration) runs them
+in containers.
 
 The source tree is never used for build products; every build directory must
 lie beneath a build root, and the test suite keeps every scratch file there
@@ -67,6 +85,36 @@ mechanism — see
 [Deploying ck-git-hosting's own release](../operations/releases.md#deploying-ck-git-hostings-own-release)
 and the [self-hosted release and deploy guide](../operations/05-releases-and-deploy.md)
 for the end-to-end flow from a pushed tag to an upgraded server.
+
+## Memory checks and fuzzing
+
+```sh
+make BUILD_DIR=/tmp/ck-git-hosting-my-build test-asan
+make BUILD_DIR=/tmp/ck-git-hosting-my-build CXX=clang++ FUZZ_SECONDS=60 fuzz
+```
+
+`test-asan` builds everything once more, below `BUILD_DIR/asan`, with
+AddressSanitizer and UndefinedBehaviorSanitizer and runs all tests except the
+integration scripts; `SANITIZE_TESTS=check` runs those too. The CMake preset
+`asan` does the same:
+
+```sh
+export TMPDIR=/path/to/scratch
+cmake --preset asan
+cmake --build --preset asan
+ctest --preset asan
+```
+
+`tests/fuzz` has a target for each parser that reads what others write:
+Markdown, formulas, highlighted source, YAML, workflows, request paths, runner
+messages and public keys. `make fuzz` searches for inputs that make one fail,
+`FUZZ_SECONDS` for each, starting from the files in `tests/fuzz/corpus`. It uses
+libFuzzer when the compiler has it. Apple's compiler and GCC do not; the driver
+in `tests/fuzz/standalone_main.cpp` then varies the inputs without feedback,
+which finds less. A failing input is written below `BUILD_DIR/fuzz/found` (or
+`BUILD_DIR/asan/found`); run the target on that file to repeat the failure, and
+add the file to the corpus together with the correction, so every later test run
+includes it.
 
 ## Windows builds
 

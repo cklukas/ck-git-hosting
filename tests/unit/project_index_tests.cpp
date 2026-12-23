@@ -19,6 +19,7 @@
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_store.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 
@@ -69,9 +70,11 @@ class IndexFixture {
   }
 
   static std::string run(const std::vector<std::string>& command) {
-    const auto result = ckgit::runProcess(command, std::chrono::seconds(10), 1024 * 1024);
+    const auto result = ckgit::runProcess(command, kHangGuard, 1024 * 1024);
+    std::string words;
+    for (const auto& word : command) words += word + ' ';
     requireIndex(result.exit_code == 0 && !result.timed_out && !result.output_truncated,
-                 "fixture command failed: " + result.output);
+                 "fixture command " + std::string(result.timed_out ? "timed out: " : "failed: ") + words + result.output);
     auto output = result.output;
     while (!output.empty() && output.back() == '\n') {
       output.pop_back();
@@ -167,7 +170,7 @@ void testRefreshPriority() {
   ckgit::ProjectIndex index(fixture.repos, fixture.state);
   index.refresh("priority-z");
   index.start();
-  const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto startup_deadline = std::chrono::steady_clock::now() + kHangGuard;
   bool finished = false;
   do {
     const auto rows = index.snapshot();
@@ -204,7 +207,7 @@ void testRefreshPriority() {
   std::thread sweeper([&] {
     try { index.sweep(); } catch (...) { sweep_error = std::current_exception(); }
   });
-  const auto sweep_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto sweep_deadline = std::chrono::steady_clock::now() + kHangGuard;
   while (!std::filesystem::exists(entered) && std::chrono::steady_clock::now() < sweep_deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -407,7 +410,7 @@ void testProjectIndex() {
   index.refresh("sample");
   requireIndex(std::chrono::steady_clock::now() - queued_at < std::chrono::seconds(1),
                "refresh queues without waiting for indexing");
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + kHangGuard;
   do {
     sample = requireProject(index, "sample");
     if (sample.last_commit && sample.last_commit->subject == "Large README") {
@@ -457,12 +460,12 @@ void testProjectIndex() {
   std::ofstream(blob_input) << "hello-blob\n";
   const auto hash_res = ckgit::runProcess(
       {"git", "--git-dir", blob_repo.string(), "hash-object", "-w", blob_input.string()},
-      std::chrono::seconds(10));
+      kHangGuard);
   requireIndex(hash_res.exit_code == 0, "created blob object in bare repo");
   std::string blob_oid = hash_res.output;
   while (!blob_oid.empty() && (blob_oid.back() == '\n' || blob_oid.back() == '\r')) blob_oid.pop_back();
   requireIndex(ckgit::runProcess({"git", "--git-dir", blob_repo.string(), "update-ref",
-                                  "refs/tags/v0-blob", blob_oid}, std::chrono::seconds(10)).exit_code == 0,
+                                  "refs/tags/v0-blob", blob_oid}, kHangGuard).exit_code == 0,
                "tagged blob object");
   index.sweep();
   const auto blob_summary = requireProject(index, "blob-tags");
@@ -474,21 +477,21 @@ void testProjectIndex() {
   const auto mt_work = fixture.root / "mt-work";
   std::filesystem::create_directories(mt_work);
   requireIndex(ckgit::runProcess({"git", "init", "-q", "--initial-branch=main", mt_work.string()},
-                                 std::chrono::seconds(10)).exit_code == 0, "init many-tags work");
+                                 kHangGuard).exit_code == 0, "init many-tags work");
   std::ofstream(mt_work / "f.txt") << "x\n";
-  requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "add", "f.txt"}, std::chrono::seconds(10)).exit_code == 0, "add");
+  requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "add", "f.txt"}, kHangGuard).exit_code == 0, "add");
   ckgit::ProcessOptions mt_commit_opts;
-  mt_commit_opts.timeout = std::chrono::seconds(10);
+  mt_commit_opts.timeout = kHangGuard;
   mt_commit_opts.environment = {{"GIT_AUTHOR_DATE", "2020-01-01T00:00:00+0000"},
                                 {"GIT_COMMITTER_DATE", "2020-01-01T00:00:00+0000"}};
   requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "-c", "user.name=T", "-c", "user.email=t@e",
                                   "commit", "-q", "-m", "old main"}, mt_commit_opts).exit_code == 0, "commit");
   requireIndex(ckgit::runProcess({"git", "-C", mt_work.string(), "push", "-q",
                                   (fixture.repos / "many-tags.git").string(), "main"},
-                                 std::chrono::seconds(10)).exit_code == 0, "push");
+                                 kHangGuard).exit_code == 0, "push");
   const auto mt_head_res = ckgit::runProcess(
       {"git", "--git-dir", (fixture.repos / "many-tags.git").string(), "rev-parse", "refs/heads/main"},
-      std::chrono::seconds(10));
+      kHangGuard);
   std::string mt_head = mt_head_res.output;
   while (!mt_head.empty() && (mt_head.back() == '\n' || mt_head.back() == '\r')) mt_head.pop_back();
   const auto tags_dir = fixture.repos / "many-tags.git" / "refs" / "tags";

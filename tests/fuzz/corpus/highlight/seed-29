@@ -1,0 +1,1 @@
+fn f<'a>(x: &'a str) -> u8 { let c = 'c'; let r = r#"x"#; println!("{x}"); 0 }

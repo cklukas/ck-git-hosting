@@ -54,6 +54,12 @@ if [ -n "$staging" ]; then
   esac
 else
   [ "$(id -u)" -eq 0 ] || fail "a real removal must run as root; use --staging DIR to test"
+  # Removing a package's files behind dpkg's back leaves it believing they are
+  # there.
+  if command -v dpkg-query >/dev/null 2>&1 &&
+    [ "$(dpkg-query -W -f '${db:Status-Status}' ck-git-hosting 2>/dev/null)" = installed ]; then
+    fail "the ck-git-hosting Debian package is installed; remove it with: apt remove ck-git-hosting"
+  fi
 fi
 
 bin_dir="$staging/usr/bin"
@@ -61,12 +67,14 @@ hook_parent="$staging/usr/lib/ck-git-hosting"
 etc_dir="$staging/etc/ck-git-hosting"
 srv_dir="$staging/srv/ck-git-hosting"
 lib_dir="$staging/var/lib/ck-git-hosting"
-unit_path="$staging/etc/systemd/system/ck-git-hosting.service"
-runner_unit_path="$staging/etc/systemd/system/ck-ci-runner.service"
-pages_unit_path="$staging/etc/systemd/system/ck-pages.service"
-outbox_unit_path="$staging/etc/systemd/system/ck-outbox.service"
-deploy_unit_path="$staging/etc/systemd/system/ck-git-hosting-deploy.service"
-deploy_timer_path="$staging/etc/systemd/system/ck-git-hosting-deploy.timer"
+doc_dir="$staging/usr/share/doc/ck-git-hosting"
+unit_dir="$staging/etc/systemd/system"
+# In the order they are stopped.  The timer is what carries
+# [Install]/WantedBy=; disabling it also removes its symlink regardless of
+# whether an administrator ever enabled it. The oneshot service it starts is
+# never enabled directly.
+stopped_units='ck-git-hosting-deploy.timer ck-outbox.service ck-pages.service ck-ci-runner.service ck-git-hosting.service'
+units="$stopped_units ck-git-hosting-deploy.service"
 sshd_dropin="$staging/etc/ssh/sshd_config.d/ck-git-hosting.conf"
 mode=plan
 
@@ -85,45 +93,42 @@ remove_path() {
   rm -rf "$1"
 }
 
+remove_empty_dir() {
+  [ ! -d "$1" ] || rmdir "$1" 2>/dev/null || true
+}
+
+# The configuration directory is shared with a remote runner on this machine
+# (the ck-git-runner package), whose runner.ini is not ours to delete.
+remove_configuration() {
+  find "$etc_dir" -mindepth 1 -maxdepth 1 ! -name 'runner.ini*' -exec rm -rf {} +
+  remove_empty_dir "$etc_dir"
+}
+
 reload_sshd() {
+  # sshd -t also fails when its run-time directory is missing, which is normal
+  # where sshd is started by a socket.
+  [ -d /run/sshd ] || install -d -m 0755 -o root -g root /run/sshd
   if sshd -t; then
-    systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service
+    systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
   else
     fail "sshd -t failed after removing the drop-in; review /etc/ssh before reloading"
   fi
 }
 
 steps() {
-  had_unit=0
-  [ -e "$unit_path" ] && had_unit=1
-  had_runner_unit=0
-  [ -e "$runner_unit_path" ] && had_runner_unit=1
-  had_pages_unit=0
-  [ -e "$pages_unit_path" ] && had_pages_unit=1
-  had_outbox_unit=0
-  [ -e "$outbox_unit_path" ] && had_outbox_unit=1
-  had_deploy_unit=0
-  [ -e "$deploy_unit_path" ] && had_deploy_unit=1
-  had_deploy_timer=0
-  [ -e "$deploy_timer_path" ] && had_deploy_timer=1
+  installed_units=''
+  for unit in $units; do
+    [ -e "$unit_dir/$unit" ] && installed_units="$installed_units $unit"
+  done
   if [ -z "$staging" ]; then
-    # The timer is what carries [Install]/WantedBy=; disabling it also
-    # removes its symlink regardless of whether an administrator ever
-    # enabled it. The oneshot service itself is never enabled directly.
-    [ "$had_deploy_timer" -eq 1 ] && act 'systemctl disable --now ck-git-hosting-deploy.timer' systemctl disable --now ck-git-hosting-deploy.timer
-    [ "$had_outbox_unit" -eq 1 ] && act 'systemctl disable --now ck-outbox.service' systemctl disable --now ck-outbox.service
-    [ "$had_pages_unit" -eq 1 ] && act 'systemctl disable --now ck-pages.service' systemctl disable --now ck-pages.service
-    [ "$had_runner_unit" -eq 1 ] && act 'systemctl disable --now ck-ci-runner.service' systemctl disable --now ck-ci-runner.service
-    [ "$had_unit" -eq 1 ] && act 'systemctl disable --now ck-git-hosting.service' systemctl disable --now ck-git-hosting.service
+    for unit in $stopped_units; do
+      [ -e "$unit_dir/$unit" ] && act "systemctl disable --now $unit" systemctl disable --now "$unit"
+    done
   fi
-  [ "$had_deploy_timer" -eq 1 ] && act "remove $deploy_timer_path" remove_path "$deploy_timer_path"
-  [ "$had_deploy_unit" -eq 1 ] && act "remove $deploy_unit_path" remove_path "$deploy_unit_path"
-  [ "$had_outbox_unit" -eq 1 ] && act "remove $outbox_unit_path" remove_path "$outbox_unit_path"
-  [ "$had_pages_unit" -eq 1 ] && act "remove $pages_unit_path" remove_path "$pages_unit_path"
-  [ "$had_runner_unit" -eq 1 ] && act "remove $runner_unit_path" remove_path "$runner_unit_path"
-  [ "$had_unit" -eq 1 ] && act "remove $unit_path" remove_path "$unit_path"
-  if [ -z "$staging" ] && { [ "$had_unit" -eq 1 ] || [ "$had_runner_unit" -eq 1 ] || [ "$had_pages_unit" -eq 1 ] ||
-        [ "$had_outbox_unit" -eq 1 ] || [ "$had_deploy_unit" -eq 1 ] || [ "$had_deploy_timer" -eq 1 ]; }; then
+  for unit in $installed_units; do
+    act "remove $unit_dir/$unit" remove_path "$unit_dir/$unit"
+  done
+  if [ -z "$staging" ] && [ -n "$installed_units" ]; then
     act 'systemctl daemon-reload' systemctl daemon-reload
   fi
   for binary in ck-git-hostingd ck-git-shell ckgit-admin ck-ci-runnerd ck-pagesd ck-outboxd ck-git-hosting-deploy; do
@@ -131,15 +136,18 @@ steps() {
   done
   [ -e "$hook_parent" ] && act "remove $hook_parent" remove_path "$hook_parent"
   for notice in COPYING SOURCE-NOTICES.txt; do
-    archive_notice="$staging/usr/share/doc/ck-git-hosting/libarchive/$notice"
-    [ -f "$archive_notice" ] && act "remove $archive_notice" remove_path "$archive_notice"
+    [ -f "$doc_dir/libarchive/$notice" ] && act "remove $doc_dir/libarchive/$notice" remove_path "$doc_dir/libarchive/$notice"
   done
+  if [ "$mode" = apply ]; then
+    remove_empty_dir "$doc_dir/libarchive"
+    remove_empty_dir "$doc_dir"
+  fi
   if [ -e "$sshd_dropin" ]; then
     act "remove $sshd_dropin" remove_path "$sshd_dropin"
     [ -z "$staging" ] && act 'validate sshd configuration and reload ssh.service' reload_sshd
   fi
   if [ "$remove_state" -eq 1 ]; then
-    [ -e "$etc_dir" ] && act "remove $etc_dir (configuration and authorized keys)" remove_path "$etc_dir"
+    [ -e "$etc_dir" ] && act "remove $etc_dir (configuration and authorized keys)" remove_configuration
     [ -e "$lib_dir" ] && act "remove $lib_dir (checkout metadata and event log)" remove_path "$lib_dir"
   else
     printf '  = keep %s and %s\n' "$etc_dir" "$lib_dir"

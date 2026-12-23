@@ -25,6 +25,7 @@
 #include "ckgit/hash.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/process.hpp"
+#include "../hang_guard.hpp"
 
 namespace {
 
@@ -58,7 +59,7 @@ class RunnerFixture {
   void git(std::initializer_list<std::string> arguments) {
     std::vector<std::string> command{"git", "-C", repo.string()};
     command.insert(command.end(), arguments.begin(), arguments.end());
-    const auto result = ckgit::runProcess(command, std::chrono::seconds(20));
+    const auto result = ckgit::runProcess(command, kHangGuard);
     if (result.exit_code != 0 || result.timed_out) {
       throw std::runtime_error("test git failed: " + result.output);
     }
@@ -72,7 +73,7 @@ class RunnerFixture {
     git({"add", "-A"});
     git({"-c", "user.email=t@example.invalid", "-c", "user.name=Test", "commit", "-q", "-m", "workflow"});
     const auto rev = ckgit::runProcess({"git", "-C", repo.string(), "rev-parse", "HEAD"},
-                                       std::chrono::seconds(10));
+                                       kHangGuard);
     require(rev.exit_code == 0, "rev-parse failed");
     std::string id = rev.output;
     while (!id.empty() && (id.back() == '\n' || id.back() == '\r')) id.pop_back();

@@ -1,0 +1,55 @@
+```html
+<<ul>
+<lcuration i`## Worked examples
+
+**A plain `make` project:**
+
+```yaml
+version: 1
+on: { branches: [main], tags: [v*] }
+jobs:
+  - name: build-and-test
+    steps:
+      - run: [make, all]
+      - name: tests
+        run: make check
+    artifacts:
+      name: build
+      paths: [dist]
+```
+
+**CMake, ccache, and one pinned sister:**
+
+```yaml
+version: 1
+sisters:
+  - name: ckvision
+    ref: v0.5.0
+cache:
+  - name: ccache
+    env: [CCACHE_DIR]
+jobs:
+  - name: build
+    env: { CCACHE_MAXSIZE: "8G" }
+    steps:
+      - script: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build
+      - name: tests
+        run: [ctest, --test-dir, build, --output-on-failure]
+```
+
+**A docs site published fro`m the default branch, with releases on tags:**
+
+```yaml
+
+version: 1
+on: { branches: [main], tags: [v*] }
+jobs:
+  - 
+name: docs    steps:
+      - run: [ckdocs, build, --root, ., --out, public, --strict]
+    artifacts:
+      name: packa

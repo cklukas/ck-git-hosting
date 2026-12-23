@@ -1,0 +1,7 @@
+version: 1
+sisters:
+  - libx
+  - name: liby
+    ref: v1
+    depth: 200
+    tags: true

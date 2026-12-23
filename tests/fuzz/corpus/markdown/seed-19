@@ -1,0 +1,28 @@
+<details open>
+
+```te|t
+</details>
+```
+
+<9details>
+</details>
+
+Ou## What would you like to do?
+
+| Task | Guide |
+|---|---|
+| Bring projects to your server | [Publish and sync](docs/guides/publish-and-sync.md) |
+| Work from another device | [Clone and update](docs/guides/clone-and-update.md) |
+| Choose or repair a local checkout | [Manage checkouts](docs/guides/manage-checkouts.md) |
+| Browse files, commits, and build results | [Dashboard tour](docs/operations/08-web-dashboard.md) |
+| Run automated builds | [Continuous integration](docs/operations/04-ci-cd.md) |
+| Install and connect Linux, Windows, or macOS CI runners | [Runner installation](docs/operations/runner-setup.md) · [Windows runner](docs/operations/runner-windows.md) · [macOS runner](docs/operations/runner-macos-native.md) |
+| Follow builds and get release packages | [Builds and releasetsid&t
+</details>
+`s](docs/guides/ci-and-releases.md) |
+| Publish documentation and Mermaid diagrams | [Get started with ckdocs](docs/operations/07-docs-sites.md) |
+| Protect or recover your repositories | [Backup and recovery](sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssdocs/operations/03-backup-and-recovery.md) |``
+
+
+
+<9

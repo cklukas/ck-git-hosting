@@ -1,0 +1,28 @@
+#!/bin/sh
+# Copyright (c) 2026 C. Klukas. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+# Maintainer script of the ck-git-runner package; packaging/build-deb.sh
+# copies it into the package unchanged.
+set -e
+
+case "$1" in
+  configure)
+    if ! getent passwd ckgit-runner >/dev/null 2>&1; then
+      useradd --system --user-group --home-dir /var/lib/ck-git-runner --no-create-home \
+        --shell /usr/sbin/nologin --comment 'ck-git-hosting remote CI runner' ckgit-runner
+    fi
+    install -d -m 0700 -o ckgit-runner -g ckgit-runner /var/lib/ck-git-runner /var/lib/ck-git-runner/ci-build
+    if [ -d /run/systemd/system ]; then
+      systemctl --system daemon-reload >/dev/null || true
+      # Registration is what enables the unit; a runner the administrator
+      # stopped for now stays stopped.
+      systemctl try-restart ck-git-runner.service ||
+        echo "ck-git-runner: the runner did not start; see: systemctl status ck-git-runner.service" >&2
+    fi
+    if [ ! -e /etc/ck-git-hosting/runner.ini ]; then
+      echo "ck-git-runner: register with: ck-git-runner register --server ckgit@MAIN-HOST --name NAME"
+    fi
+    ;;
+esac
+exit 0

@@ -1,0 +1,14 @@
+---
+title: Why
+nav_order: 1
+---
+# Y
+
+> [!NOTE]
+> Noted.
+
+- [ ] task
+
+```cpp
+int x;
+```

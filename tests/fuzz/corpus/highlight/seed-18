@@ -1,0 +1,3 @@
+$lines = &þÿÿù\Program Files\Git\usr\bin\ssh-keyscan.exe' -t ed25519 main-host
+[IO.File]::WriteAllLines("$root\ssh\known_hosts", [string[]]$lines, (New-Object Text.UTF8Encoding($false)))
+& 'C:\Program Files\Git\usr\bin\ssh-keygen.exe' -lf "$root\ssh\known_hosts"

@@ -5,6 +5,8 @@
 # Rewrites Formula/ckgit.rb for a published release.  The release workflow
 # runs it with the tag version, the SHA-256 of the uploaded source archive,
 # and the GitHub repository in OWNER/NAME form, then commits the result.
+# Running it again changes nothing, and a formula that already names a later
+# version stays as it is: an old release can be repeated after a new one.
 
 set -eu
 
@@ -16,9 +18,11 @@ version=$1
 sha256=$2
 repository=$3
 case "$version" in
-  [0-9]*.[0-9]*.[0-9]*) ;;
-  *) echo "update-formula.sh: version must look like MAJOR.MINOR.PATCH" >&2; exit 1 ;;
+  *[!0-9.]*|.*|*.|*..*|*.*.*.*) version_is_valid=0 ;;
+  *.*.*) version_is_valid=1 ;;
+  *) version_is_valid=0 ;;
 esac
+[ "$version_is_valid" -eq 1 ] || { echo "update-formula.sh: version must look like MAJOR.MINOR.PATCH" >&2; exit 1; }
 case "$sha256" in
   *[!0-9a-f]*|'') echo "update-formula.sh: sha256 must be lowercase hex" >&2; exit 1 ;;
 esac
@@ -31,6 +35,13 @@ esac
 
 formula=$(cd "$(dirname "$0")/../.." && pwd)/Formula/ckgit.rb
 [ -f "$formula" ] || { echo "update-formula.sh: missing $formula" >&2; exit 1; }
+present=$(sed -n 's|^  url ".*/releases/download/v\([0-9.]*\)/.*"$|\1|p' "$formula")
+[ -n "$present" ] || { echo "update-formula.sh: $formula names no released version" >&2; exit 1; }
+later=$(printf '%s\n%s\n' "$version" "$present" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+if [ "$later" != "$version" ]; then
+  printf '%s already names the later v%s\n' "$formula" "$present"
+  exit 0
+fi
 tmp="$formula.new"
 sed \
   -e "s|^  homepage \".*\"$|  homepage \"https://github.com/$repository\"|" \

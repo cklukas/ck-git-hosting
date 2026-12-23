@@ -24,6 +24,11 @@ It checks the restricted control connection and an actual dashboard
 HTTP request through a temporary tunnel, then closes it. SSH keys and trusted
 host keys must already be configured; diagnostic failures explain the next step.
 
+To update the client later, install the new package, run the new Windows
+installer, or run `brew upgrade ckgit`; the configuration stays. `ckgit version`
+shows the client's and the server's versions, and
+[Update](../operations/01-installation.md#update) says which work together.
+
 ## Configuration
 
 On Windows, the x64 client installer bundles `ckgit.exe` and `ckdocs.exe`.
