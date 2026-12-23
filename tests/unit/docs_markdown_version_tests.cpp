@@ -87,7 +87,7 @@ void testSite() {
 
 }  // namespace
 
-void testDocsMarkdown() {
+void testDocsMarkdownVersion() {
   testElements();
   testEveryConstruct();
   testSizes();

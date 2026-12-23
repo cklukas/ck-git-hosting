@@ -1228,7 +1228,7 @@ void testDocsI18n();
 void testDocsSite();
 void testDocsFeatures();
 void testDocsFiles();
-void testDocsMarkdown();
+void testDocsMarkdownVersion();
 void testDocsOutput();
 void testDocsSearch();
 void testDocsLinks();
@@ -1273,9 +1273,13 @@ int main(int argc, char** argv) {
     return failures == 0 ? 0 : 1;
   }
   if (argc > 1 && std::string(argv[1]) == "--docs-only") {
-    try { testDocsI18n(); testDocsSite(); testDocsFeatures(); testDocsFiles(); testDocsMarkdown(); testDocsOutput(); testDocsSearch(); testDocsLinks(); testDocsPages(); }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    return failures == 0 ? 0 : 1;
+    bool failed = false;
+    for (const auto suite : {testDocsI18n, testDocsSite, testDocsFeatures, testDocsFiles, testDocsMarkdownVersion, testDocsOutput,
+                             testDocsSearch, testDocsLinks, testDocsPages}) {
+      try { suite(); }
+      catch (const std::exception& error) { std::cerr << error.what() << '\n'; failed = true; }
+    }
+    return failures == 0 && !failed ? 0 : 1;
   }
   try {
     testProjectIndex();
@@ -1289,7 +1293,7 @@ int main(int argc, char** argv) {
     testDocsSite();
     testDocsFeatures();
     testDocsFiles();
-    testDocsMarkdown();
+    testDocsMarkdownVersion();
     testDocsOutput();
     testDocsSearch();
     testDocsLinks();
