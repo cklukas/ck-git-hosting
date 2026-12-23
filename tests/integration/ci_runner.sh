@@ -411,7 +411,7 @@ case "$lint_output" in
 esac
 printf 'version: 1\njobs:\n  - name: build\n    stepz: []\n' >"$test_root/broken.yml"
 if "$CKGIT" ci lint "$test_root/broken.yml" 2>"$test_root/lint.err"; then fail "ci lint accepted a broken workflow"; fi
-grep -q "unknown key 'stepz' (line 3)" "$test_root/lint.err" || { cat "$test_root/lint.err" >&2; fail "ci lint did not name the error"; }
+grep -q "unknown key 'stepz' (line 4)" "$test_root/lint.err" || { cat "$test_root/lint.err" >&2; fail "ci lint did not name the error"; }
 grep -q '^> 3 ' "$test_root/lint.err" || fail "ci lint did not show the failing line"
 
 cat > "$test_root/schedules.yml" <<'YML'
