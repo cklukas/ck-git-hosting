@@ -15,11 +15,13 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <vector>
 
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/control_rpc.hpp"
+#include "ckgit/repository_settings.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
 
@@ -98,9 +100,11 @@ std::string readUpdates() {
   }
 }
 
-void validateUpdates(std::string_view input) {
+// Returns the names of the updated refs.
+std::vector<std::string> validateUpdates(std::string_view input) {
+  std::vector<std::string> refs;
   if (input.empty()) {
-    return;
+    return refs;
   }
   if (input.back() != '\n') {
     throw std::runtime_error("post-receive input has invalid framing");
@@ -127,8 +131,10 @@ void validateUpdates(std::string_view input) {
         !isValidReceiveRef(ref_name)) {
       throw std::runtime_error("post-receive input contains unsafe ref data");
     }
+    refs.emplace_back(ref_name);
     start = newline + 1;
   }
+  return refs;
 }
 
 // A CI-enabled push queues one job per updated branch head or tag for the
@@ -197,9 +203,19 @@ int run() {
     throw std::runtime_error("post-receive environment is incomplete or unsafe");
   }
   const std::string updates = readUpdates();
-  validateUpdates(updates);
+  const auto refs = validateUpdates(updates);
   if (!updates.empty()) {
+    // The hosted repository, or the one the hook runs inside.
+    const std::filesystem::path repository = repository_root != nullptr
+                                                 ? std::filesystem::path(repository_root) / (std::string(project_name) + ".git")
+                                                 : std::filesystem::path(".");
     std::exception_ptr event_failure;
+    try {
+      ckgit::syncReceivedPush(repository, refs);
+    } catch (const std::exception& error) {
+      std::cerr << "ckgit post-receive: the push was accepted, but it is not certain that it is on the disk: "
+                << error.what() << "\n";
+    }
     if (state_root != nullptr) {
       try {
         if (repository_root != nullptr) {
@@ -213,10 +229,6 @@ int run() {
       }
     }
     try {
-      // The hosted repository, or the one the hook runs inside.
-      const std::filesystem::path repository = repository_root != nullptr
-                                                   ? std::filesystem::path(repository_root) / (std::string(project_name) + ".git")
-                                                   : std::filesystem::path(".");
       enqueueCiJobs(state_root, project_name, client_id, updates, repository);
     } catch (const std::exception& error) {
       std::cerr << "ckgit post-receive: CI enqueue failed: " << error.what() << "\n";
