@@ -3,9 +3,11 @@
 #pragma once
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "ckgit/process.hpp"
 
@@ -49,6 +51,8 @@ struct CommitPage {
   std::vector<WebCommit> commits;
   bool has_more{false};
   bool has_newer{false};
+  // The walk ran out of time after these commits: older ones may exist.
+  bool incomplete{false};
 };
 struct BlameLine {
   std::string commit_id;
@@ -107,8 +111,15 @@ class WebRepository {
   ProcessResult diff(const WebCommit& commit, bool stat) const;
   ProcessResult diff(const std::string& id, bool stat) const;
  private:
+  enum class Walk { kFinished, kStopped, kTimedOut, kFailed };
+  std::vector<std::string> command(std::vector<std::string> arguments) const;
+  std::chrono::milliseconds timeLeft() const;
   ProcessResult git(std::vector<std::string> arguments, std::size_t limit,
                     bool allow_failure = false, bool allow_truncation = false) const;
+  // Hands over Git's output record by record without keeping it. The callback
+  // returns false once it has seen enough, which ends Git at once.
+  Walk walk(std::vector<std::string> arguments, char separator,
+            const std::function<bool(std::string_view)>& record) const;
   std::filesystem::path repository_;
   std::chrono::steady_clock::time_point deadline_;
 };

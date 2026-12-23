@@ -1230,6 +1230,7 @@ void testDocsFeatures();
 void testV1Compatibility();
 void testDeletion();
 void testDashboard();
+void testWebHistory();
 void testBulkPublishDiscovery();
 void testCliHelp();
 void testClientManagement();
@@ -1279,6 +1280,7 @@ int main(int argc, char** argv) {
     testDocsFeatures();
     testDeletion();
     testDashboard();
+    testWebHistory();
     testBulkPublishDiscovery();
     testCliHelp();
     testClientManagement();

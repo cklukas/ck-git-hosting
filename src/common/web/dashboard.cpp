@@ -389,19 +389,27 @@ std::string renderBlameTable(const ProjectSummary& project, const std::string& p
   }
   return out + "</tbody></table></div>";
 }
-std::string renderPagination(const std::string& base_url, const CommitPage& page) {
-  std::string out = "<div class=\"pagination\"><span>" + link(base_url, "Newest");
-  if (page.has_newer && !page.commits.empty()) {
-    out += " · " + link(base_url + "/after/" + page.commits.front().id, "← Newer");
+// The commit in the address stays part of the links even when the page has no
+// rows of its own, so neither end of the history is a dead end.
+std::string renderPagination(const std::string& base_url, const CommitPage& page, const Route& route) {
+  const auto newest = page.commits.empty() ? route.cursor : page.commits.front().id;
+  const auto oldest = page.commits.empty() ? route.cursor : page.commits.back().id;
+  std::string out;
+  if (page.incomplete) {
+    out += "<p class=\"notice\">The history is long, and the search for older changes stopped at the time limit. "
+           "There may be older commits than the ones listed here.</p>";
   }
+  out += "<div class=\"pagination\"><span>" + link(base_url, "Newest");
+  if (page.has_newer && !newest.empty()) out += " · " + link(base_url + "/after/" + newest, "← Newer");
   out += "</span><span>";
-  if (page.has_more && !page.commits.empty()) {
-    out += link(base_url + "/before/" + page.commits.back().id, "Older →");
-  } else {
-    out += "End of history";
-  }
+  if (page.has_more && !oldest.empty()) out += link(base_url + "/before/" + oldest, "Older →");
+  else if (!page.incomplete) out += "End of history";
   out += "</span></div>";
   return out;
+}
+// "Newer" was asked for from the newest commit itself.
+bool nothingNewer(const Route& route, const CommitPage& page) {
+  return route.cursor_after && !route.cursor.empty() && page.commits.empty();
 }
 std::string latestLink(const ProjectSummary& project, const std::string& ref) {
   if (!project.valid_head || project.default_branch.empty() || ref == "heads/" + project.default_branch) return {};
@@ -512,6 +520,13 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
   const auto& ref = resolved.name;
   const bool immutable_ref = isObjectId(route.ref);
   PageContext context{ref, id, sectionForRoute(route), route.path, route.year, route.month};
+  const auto redirect = [&](const std::string& target, const char* label) {
+    DashboardResponse moved;
+    moved.status = 302;
+    moved.location = target;
+    moved.body = pageLayout(project.name, "<p>" + link(target, label) + "</p>", &project, &context);
+    return moved;
+  };
   if (route.kind == RouteKind::kRaw) {
     const auto e = repo.entry(id, route.path);
     response.raw = true; response.content_type = rawContentType(route.path);
@@ -553,19 +568,12 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     if (is_tree && !route.path.empty()) {
       const auto target_entry = repo.entry(id, route.path);
       if (target_entry.type != "tree") {
-        response.status = 302;
-        response.location = sourceUrl(project.name, "blob", ref, route.path);
-        response.body = pageLayout(project.name, "<p>" + link(response.location, "Open file") + "</p>", &project, &context);
-        return response;
+        return redirect(sourceUrl(project.name, "blob", ref, route.path), "Open file");
       }
     }
     if (!is_tree) {
       entry = repo.entry(id, route.path);
-      if (entry.type == "tree") {
-        response.status = 302; response.location = sourceUrl(project.name, "tree", ref, route.path);
-        response.body = pageLayout(project.name, "<p>" + link(response.location, "Open directory") + "</p>", &project, &context);
-        return response;
-      }
+      if (entry.type == "tree") return redirect(sourceUrl(project.name, "tree", ref, route.path), "Open directory");
       if (immutable_ref) {
         std::string key;
         key += (route.kind == RouteKind::kSource ? "source" : "blob");
@@ -612,12 +620,7 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     body += "</section></div>";
   } else if (route.kind == RouteKind::kBlame) {
     const auto entry = repo.entry(id, route.path);
-    if (entry.type == "tree") {
-      response.status = 302;
-      response.location = sourceUrl(project.name, "tree", ref, route.path);
-      response.body = pageLayout(project.name, "<p>" + link(response.location, "Open directory") + "</p>", &project, &context);
-      return response;
-    }
+    if (entry.type == "tree") return redirect(sourceUrl(project.name, "tree", ref, route.path), "Open directory");
     if (immutable_ref) {
       std::string key = "blame";
       key.push_back('\0'); key += id;
@@ -651,6 +654,7 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     }
     const auto page = repo.pathCommits(id, route.path, is_file, route.cursor, route.cursor_after);
     const std::string base_url = sourceUrl(project.name, "history", ref, route.path);
+    if (nothingNewer(route, page)) return redirect(base_url, "Newest commits");
     const std::string back_url = route.path.empty()
         ? sourceUrl(project.name, "tree", ref)
         : sourceUrl(project.name, is_file ? "blob" : "tree", ref, route.path);
@@ -660,7 +664,7 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
         breadcrumbs(project, ref, route.path) +
         "<h1>History · " + htmlEscape(route.path.empty() ? project.name : route.path) + "</h1>" +
         renderCommitRows(project.name, page.commits) +
-        renderPagination(base_url, page);
+        renderPagination(base_url, page, route);
   } else if (route.kind == RouteKind::kSearch) {
     const auto results = repo.search(id, route.query);
     body += "<h1>Search results</h1><div class=\"toolbar\">" + refPicker(project, ref, "tree") +
@@ -691,9 +695,10 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     // keeps working with its own consistent pagination and heading.
     const auto page = repo.commits(id, route.cursor, route.cursor_after);
     const std::string base_url = sourceUrl(project.name, context.section, ref);
+    if (nothingNewer(route, page)) return redirect(base_url, "Newest commits");
     body += "<h1>" + std::string(route.kind == RouteKind::kGraph ? "Commit graph" : "Commits") + "</h1>" +
         refPicker(project, ref, context.section) + renderCommitRows(project.name, page.commits) +
-        renderPagination(base_url, page);
+        renderPagination(base_url, page, route);
   } else if (route.kind == RouteKind::kCommit) {
     if (immutable_ref) {
       std::string key = "commit";

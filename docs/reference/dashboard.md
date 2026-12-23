@@ -95,8 +95,14 @@ anchors. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
 `/commit/<oid>`) emit strong `ETag` headers and answer
 matching `If-None-Match` requests with `304 Not Modified`. Calendar views show UTC commit activity, and day
 pages list up to 200 commits with a link to the tree at the end of that day.
-Activity and cursor traversal are bounded to 200000 commits. Limit notices
-identify abbreviated output; time and output failures return a bounded error.
+Commit lists and per-file histories show 50 commits a page; **Older** and
+**Newer** reach every commit exactly once, also across renames and merges, and
+a page's address keeps working because it names the commit it starts at. Each
+page is one walk through the history with a 10-second limit; if a rarely
+changed file in a very long history does not fill a page in that time, the
+commits found so far are shown with a note. Activity counts cover the newest
+200000 commits. Limit notices identify abbreviated output; time and output
+failures return a bounded error.
 
 Every page works without JavaScript and shares one layout with inline CSS;
 active single-job CI run pages additionally attach a small nonce-scoped inline

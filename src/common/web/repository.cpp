@@ -5,6 +5,8 @@
 #include <charconv>
 #include <cctype>
 #include <ctime>
+#include <deque>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <unordered_map>
@@ -59,6 +61,12 @@ std::vector<WebCommit> parseCommits(std::string_view data) {
   return result;
 }
 const std::string kFormat = "--format=%H%x00%P%x00%an%x00%ct%x00%s%x00%cn%x00%at%x00%B%x00";
+// The same fields for lists, which show no message body: fifty long messages
+// must not push a page over its output limit.
+const std::string kListFormat = "--format=%H%x00%P%x00%an%x00%ct%x00%s%x00%cn%x00%at%x00%x00";
+constexpr std::chrono::milliseconds kGitTimeLimit{10000};
+// No object name, path or number Git lists comes near this.
+constexpr std::size_t kMaximumRecordBytes = 64 * 1024;
 std::string lower(std::string s) {
   for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
   return s;
@@ -72,18 +80,53 @@ WebRepository::WebRepository(std::filesystem::path repository, std::chrono::stea
   if (error || !std::filesystem::is_directory(status) || std::filesystem::is_symlink(status))
     throw WebError(404, "Repository is no longer available.");
 }
-ProcessResult WebRepository::git(std::vector<std::string> arguments, std::size_t limit,
-                                 bool allow_failure, bool allow_truncation) const {
+std::vector<std::string> WebRepository::command(std::vector<std::string> arguments) const {
+  // Paths come from tree listings and URLs, so a name such as "*.txt" or
+  // ":(top)" always means exactly that file, never a pattern.
+  std::vector<std::string> result{"git", "--no-optional-locks", "--literal-pathspecs", "--git-dir",
+      repository_.string(), "-c", "core.quotePath=false", "-c", "log.showSignature=false"};
+  result.insert(result.end(), std::make_move_iterator(arguments.begin()), std::make_move_iterator(arguments.end()));
+  return result;
+}
+std::chrono::milliseconds WebRepository::timeLeft() const {
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - std::chrono::steady_clock::now());
   if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
-  std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
-      "-c", "core.quotePath=false", "-c", "log.showSignature=false"};
-  command.insert(command.end(), arguments.begin(), arguments.end());
-  auto result = runProcess(command, std::min(remaining, std::chrono::milliseconds(10000)), limit);
+  return remaining;
+}
+ProcessResult WebRepository::git(std::vector<std::string> arguments, std::size_t limit,
+                                 bool allow_failure, bool allow_truncation) const {
+  auto result = runProcess(command(std::move(arguments)), std::min(timeLeft(), kGitTimeLimit), limit);
   if (result.timed_out || (result.output_truncated && !allow_truncation))
     throw WebError(503, "Repository data exceeded the time or output limit.");
   if (result.exit_code != 0 && !allow_failure) throw WebError(503, "Repository data could not be read.");
   return result;
+}
+WebRepository::Walk WebRepository::walk(std::vector<std::string> arguments, char separator,
+                                        const std::function<bool(std::string_view)>& record) const {
+  bool stopped = false;
+  std::string pending;
+  ProcessOptions options;
+  options.timeout = std::min(timeLeft(), kGitTimeLimit);
+  options.output_limit = 0;
+  // Only records may reach the callback; Git's messages go to the server log.
+  options.inherit_stderr = true;
+  options.on_output = [&](std::string_view chunk) {
+    while (!stopped && !chunk.empty()) {
+      const auto end = chunk.find(separator);
+      if (pending.size() + std::min(end, chunk.size()) > kMaximumRecordBytes)
+        throw WebError(503, "Repository data could not be read.");
+      pending.append(chunk.substr(0, end));
+      if (end == std::string_view::npos) return;
+      chunk.remove_prefix(end + 1);
+      stopped = !record(pending);
+      pending.clear();
+    }
+  };
+  options.should_continue = [&] { return !stopped; };
+  const auto result = runProcess(command(std::move(arguments)), options);
+  if (stopped) return Walk::kStopped;
+  if (result.timed_out) return Walk::kTimedOut;
+  return result.exit_code == 0 ? Walk::kFinished : Walk::kFailed;
 }
 ResolvedRef WebRepository::resolve(const std::string& ref) const {
   if (!isObjectId(ref) && !isValidBranchName(ref)) throw WebError(404, "Invalid ref.");
@@ -173,100 +216,59 @@ CommitPage WebRepository::commits(const std::string& id, const std::string& curs
 }
 CommitPage WebRepository::pathCommits(const std::string& id, const std::string& path, bool is_file,
                                       const std::string& cursor, bool after) const {
-  if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
-  const bool has_path = !path.empty();
-  const bool follow = has_path && is_file;
-  std::size_t skip = 0;
-  std::size_t page_limit = kCommitPageSize;
-  bool known_has_more = false;
-  if (!cursor.empty()) {
-    // Stream the pinned tip's bounded date-order traversal and stop as soon as
-    // the cursor is located rather than walking all 200k commits on every click.
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline_ - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
-    std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
-        "-c", "core.quotePath=false", "-c", "log.showSignature=false"};
-    if (has_path) {
-      command.push_back("log");
-      command.push_back("--date-order");
-      command.push_back("--no-notes");
-      if (follow) command.push_back("--follow");
-      command.push_back("--format=%H");
-      command.push_back("--max-count=" + std::to_string(kHistoryLimit + 1));
-      command.push_back("--end-of-options");
-      command.push_back(id);
-      command.push_back("--");
-      command.push_back(path);
-    } else {
-      command.push_back("rev-list");
-      command.push_back("--date-order");
-      command.push_back("--max-count=" + std::to_string(kHistoryLimit + 1));
-      command.push_back(id);
-      command.push_back("--");
-    }
-    std::size_t count = 0;
-    std::optional<std::size_t> found_index;
-    std::string line_buf;
-    ProcessOptions opts;
-    opts.timeout = std::min(remaining, std::chrono::milliseconds(10000));
-    opts.output_limit = 0;
-    opts.on_output = [&](std::string_view chunk) {
-      if (found_index.has_value()) return;
-      line_buf.append(chunk.data(), chunk.size());
-      std::size_t pos = 0;
-      while (pos < line_buf.size()) {
-        const auto nl = line_buf.find('\n', pos);
-        if (nl == std::string::npos) break;
-        const std::string_view oid(line_buf.data() + pos, nl - pos);
-        if (oid == cursor) {
-          found_index = count;
-          break;
-        }
-        ++count;
-        pos = nl + 1;
-      }
-      if (pos > 0) line_buf.erase(0, pos);
-    };
-    opts.should_continue = [&]() { return !found_index.has_value(); };
-    const auto result = runProcess(command, opts);
-    if (!found_index.has_value() && !line_buf.empty() && line_buf == cursor) found_index = count;
-    if (!found_index.has_value()) {
-      if (result.timed_out) throw WebError(503, "Repository data exceeded the time or output limit.");
-      if (result.exit_code != 0) throw WebError(503, "Repository data could not be read.");
-      throw WebError(404, "Paging cursor is not in this history.");
-    }
-    if (*found_index >= kHistoryLimit)
-      throw WebError(503, "History exceeds the 200000-commit paging limit.");
-    if (after) {
-      if (*found_index == 0) {
-        return {{}, true, false};
-      }
-      skip = *found_index > kCommitPageSize ? (*found_index - kCommitPageSize) : 0;
-      page_limit = *found_index - skip;
-      known_has_more = true;
-    } else {
-      skip = *found_index + 1;
-    }
+  if (!isObjectId(id) || (!cursor.empty() && !isObjectId(cursor))) throw WebError(404, "Invalid commit.");
+  // Every page is cut from one and the same walk of the pinned tip, found by
+  // the commit it starts at. Git's own --skip and --max-count cannot do that:
+  // with --follow the first counts every commit walked and the second only
+  // those shown, so a page addressed by numbers lands somewhere else.
+  std::vector<std::string> list;
+  if (path.empty()) {
+    list = {"rev-list", "--date-order", id, "--"};
+  } else {
+    list = {"log", "--date-order", "--no-notes", "--no-color", "--format=%H"};
+    // A rename is followed for a file only; Git accepts no folder there.
+    if (is_file) list.push_back("--follow");
+    list.insert(list.end(), {"--end-of-options", id, "--", path});
   }
-  if (skip >= kHistoryLimit) throw WebError(503, "History exceeds the 200000-commit paging limit.");
-  const std::size_t remaining_budget = kHistoryLimit - skip;
-  page_limit = std::min(page_limit, remaining_budget);
-  const std::size_t fetch_limit = known_has_more ? page_limit : std::min(page_limit + 1, remaining_budget);
-  std::vector<std::string> log_args{"log", "--date-order", "--no-notes"};
-  if (follow) log_args.push_back("--follow");
-  log_args.push_back("-n");
-  log_args.push_back(std::to_string(fetch_limit));
-  if (skip > 0) log_args.push_back("--skip=" + std::to_string(skip));
-  log_args.push_back(kFormat);
-  log_args.push_back("--end-of-options");
-  log_args.push_back(id);
-  log_args.push_back("--");
-  if (has_path) log_args.push_back(path);
-  auto rows = parseCommits(git(std::move(log_args), 1024 * 1024).output);
-  const bool more = known_has_more || rows.size() > page_limit;
-  if (rows.size() > page_limit) rows.resize(page_limit);
-  return {std::move(rows), more, skip > 0};
+  // At most one page of names is held, however long the history is.
+  std::deque<std::string> ids;
+  bool reached = cursor.empty();
+  CommitPage page;
+  const auto outcome = walk(std::move(list), '\n', [&](std::string_view commit) {
+    if (after && !cursor.empty()) {
+      if (commit == cursor) {
+        reached = page.has_more = true;
+        return false;
+      }
+      if (ids.size() == kCommitPageSize) {
+        ids.pop_front();
+        page.has_newer = true;
+      }
+    } else if (!reached) {
+      reached = page.has_newer = commit == cursor;
+      return true;
+    } else if (ids.size() == kCommitPageSize) {
+      page.has_more = true;
+      return false;
+    }
+    ids.emplace_back(commit);
+    return true;
+  });
+  if (outcome == Walk::kFailed) throw WebError(503, "Repository data could not be read.");
+  if (outcome == Walk::kTimedOut) {
+    // What was found is shown and marked as unfinished, unless it is not yet
+    // the requested page.
+    if (!reached || ids.empty()) throw WebError(503, "This part of the history could not be read within the time limit.");
+    page.incomplete = true;
+  }
+  if (!reached) throw WebError(404, "Paging cursor is not in this history.");
+  if (ids.empty()) return page;
+  std::vector<std::string> details{"log", "--no-walk=unsorted", "--no-notes", "--no-color", kListFormat, "--end-of-options"};
+  details.insert(details.end(), ids.begin(), ids.end());
+  details.push_back("--");
+  page.commits = parseCommits(git(std::move(details), 1024 * 1024).output);
+  if (page.commits.size() != ids.size()) throw WebError(503, "Incomplete commit data.");
+  return page;
 }
 BlamePage WebRepository::blame(const std::string& id, const std::string& path, const TreeEntry& e) const {
   if (!isObjectId(id)) throw WebError(404, "Invalid commit.");
@@ -361,7 +363,7 @@ CompareData WebRepository::compare(const std::string& base_ref, const std::strin
   }
   auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "-n",
                                 std::to_string(kMaximumCompareCommits + 1),
-                                kFormat, "--end-of-options", range, "--"}, 2 * 1024 * 1024).output);
+                                kListFormat, "--end-of-options", range, "--"}, 2 * 1024 * 1024).output);
   data.commits_truncated = rows.size() > kMaximumCompareCommits;
   if (data.commits_truncated) rows.resize(kMaximumCompareCommits);
   data.commits = std::move(rows);
@@ -387,13 +389,8 @@ SearchResult WebRepository::search(const std::string& id, const std::string& que
   for (const unsigned char c : query) {
     if (c < 0x20 || c == 0x7f) throw WebError(400, "Search query contains invalid control characters.");
   }
-  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline_ - std::chrono::steady_clock::now());
-  if (remaining.count() <= 0) throw WebError(503, "Repository request exceeded its time limit.");
-  std::vector<std::string> command{"git", "--no-optional-locks", "--git-dir", repository_.string(),
-      "-c", "core.quotePath=false", "grep", "-I", "-n", "-z", "--fixed-strings",
-      "--max-count=20", "-e", query, id, "--"};
-  const auto result = runProcess(command, std::min(remaining, std::chrono::milliseconds(2000)), 512 * 1024);
+  const auto result = runProcess(command({"grep", "-I", "-n", "-z", "--fixed-strings",
+      "--max-count=20", "-e", query, id, "--"}), std::min(timeLeft(), std::chrono::milliseconds(2000)), 512 * 1024);
   if (result.timed_out) throw WebError(503, "Repository search exceeded the 2-second time limit.");
   if (result.exit_code != 0 && result.exit_code != 1) {
     throw WebError(503, "Repository search could not be completed.");
@@ -462,10 +459,13 @@ ActivityData WebRepository::activity(const std::string& id) const {
 }
 CommitPage WebRepository::day(const std::string& id, const std::string& date) const {
   auto rows = parseCommits(git({"log", "--date-order", "--no-notes", "--since-as-filter=" + date + "T00:00:00Z",
-      "--until=" + date + "T23:59:59Z", "-n", "201", kFormat, "--end-of-options", id, "--"}, 4 * 1024 * 1024).output);
+      "--until=" + date + "T23:59:59Z", "-n", std::to_string(kMaximumDayCommits + 1), kListFormat, "--end-of-options", id, "--"}, 4 * 1024 * 1024).output);
   const bool more = rows.size() > kMaximumDayCommits;
   if (more) rows.resize(kMaximumDayCommits);
-  return {std::move(rows), more};
+  CommitPage page;
+  page.commits = std::move(rows);
+  page.has_more = more;
+  return page;
 }
 std::string WebRepository::asOf(const std::string& id, const std::string& date) const {
   // Walk the first-parent timeline: a side branch committed earlier but
