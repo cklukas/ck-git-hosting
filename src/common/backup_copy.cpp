@@ -48,8 +48,12 @@ class Destination {
     if (!parsed.has_value()) throw std::runtime_error("the destination is neither a directory nor USER@HOST:/DIRECTORY");
     directory_ = parsed->directory.string();
     if (parsed->target.empty()) return;
-    shell_ = {"ssh", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ControlPath=none", "-o", "ConnectTimeout=30",
-              "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10"};
+    // Everything the connection depends on is in server.ini. A configuration
+    // file of the account could name programs to run, and an unknown host key
+    // is refused, never asked about.
+    shell_ = {"ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+              "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=30",
+              "-o", "ServerAliveCountMax=10"};
     if (copy.key.has_value()) {
       shell_.insert(shell_.end(), {"-o", "IdentitiesOnly=yes", "-i", copy.key->string()});
     }
@@ -158,16 +162,16 @@ Remote look(Destination& destination) {
   return remote;
 }
 
-// Runs `command` for many names at a time: one process for each file would
-// take minutes for a few ten thousand of them.
-void forNames(std::string& script, const std::string& before, const std::vector<std::string>& names, const std::string& after) {
-  for (std::size_t start = 0; start < names.size(); start += kNamesPerCommand) {
 std::vector<BackupSet> setsOf(const Remote& remote) {
   std::vector<BackupSet> sets;
   for (const auto& [name, digest] : remote.sets) sets.push_back({name, *parseBackupSetName(name)});
   return sets;
 }
 
+// Runs `command` for many names at a time: one process for each file would
+// take minutes for a few ten thousand of them.
+void forNames(std::string& script, const std::string& before, const std::vector<std::string>& names, const std::string& after) {
+  for (std::size_t start = 0; start < names.size(); start += kNamesPerCommand) {
     script += before;
     for (std::size_t index = start; index < std::min(start + kNamesPerCommand, names.size()); ++index) script += " " + names[index];
     script += after + "\n";
@@ -320,10 +324,6 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
     destination.run("echo " + result.root_id + " > .ckgit-copy-id\nmv .ckgit-copy-id " + std::string(kMarker) + "\n",
                     "the destination cannot be written");
   }
-  Transfer transfer(copy, destination, remote);
-  result.bytes = transfer.bytes();
-  if (!transfer.present()) result.new_bytes = transfer.place({});
-  if (copy.verify) {
   // The same dates that are settled here can be on the backups there.
   const auto dates = settleBackupDates(setsOf(remote), copy.now, copy.clock_is_right);
   result.clock_doubt = dates.doubt;
@@ -336,6 +336,10 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
     if (copy.log) copy.log("the clock was wrong when the copy " + from + " was made; it is now " + to);
   }
   if (!renames.empty()) destination.run(renames, "copies with wrong dates could not be renamed");
+  Transfer transfer(copy, destination, remote);
+  result.bytes = transfer.bytes();
+  if (!transfer.present()) result.new_bytes = transfer.place({});
+  if (copy.verify) {
     if (copy.log) copy.log("reading back the copy of " + copy.set);
     if (const auto damaged = transfer.damage(); !damaged.empty()) {
       result.repaired = damaged.size();

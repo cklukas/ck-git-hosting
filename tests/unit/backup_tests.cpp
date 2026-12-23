@@ -411,6 +411,8 @@ void testCopyOverSsh(const fs::path& scratch) {
   require(copied, "a copy over ssh succeeds");
   ckgit::verifyBackup(copies / "20260105T000000Z", BackupCheck::kFull, false);
   const auto asked = readFile(server.root / "asked");
+  require(asked.starts_with("-F /dev/null ") && contains(asked, "StrictHostKeyChecking=yes"),
+          "no configuration file of the account has a say, and an unknown host is refused");
   require(contains(asked, "BatchMode=yes") && contains(asked, "-i " + (server.root / "key").string()) && contains(asked, "IdentitiesOnly=yes") &&
               contains(asked, "-p 2222 -- backup@nas.example "), "ssh is asked for the configured machine and key, without questions");
   const auto status = ckgit::loadBackupStatus(server.state);
@@ -477,8 +479,6 @@ void testIntegrityCheck(const fs::path& scratch) {
   fs::remove_all(server.bare("gamma"));
   ckgit::checkRepositories(check);
   require(ckgit::loadIntegrityResults(server.state).size() == 2, "a removed project is forgotten");
-}
-
 
   // A deleted branch is forgotten for its age only with a clock that is right.
   server.push("alpha", "old");
@@ -500,6 +500,8 @@ void testIntegrityCheck(const fs::path& scratch) {
   order.clear();
   ckgit::checkRepositories(check);
   require(order == std::vector<std::string>({"alpha", "beta"}), "a check from the future does not count");
+}
+
 // Every directory below the state root is either in the backup or one of those
 // that are left out on purpose. A part of the server that adds one later is
 // saved without any change here; if it must not be, it has to be named.

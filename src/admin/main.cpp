@@ -1963,6 +1963,10 @@ int main(int argc, char* argv[]) {
           }
         }
       }
+    // As in the units of the services: what Git does to the repositories does
+    // not depend on the settings of whoever runs a command by hand. Root keeps
+    // them, because Git may need its safe.directory there.
+    if (geteuid() != 0) setenv("GIT_CONFIG_GLOBAL", "/dev/null", 0);
     }
     if (const auto result = maintenanceCommand(argc, argv)) return *result;
     if (argc >= 2) {

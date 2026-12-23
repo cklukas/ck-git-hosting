@@ -127,7 +127,9 @@ mkdir -m 0700 /volume1/ckgit-backup
 
 Connect once by hand, compare the fingerprint of the host key with the one the
 other machine shows, and accept it. The backup itself never accepts an unknown
-or changed host key.
+or changed host key. It uses only the settings below and the known host keys of
+the account, not its `~/.ssh/config`: name a machine that is reached through
+another port there with `backup_copy_port`.
 
 ```sh
 sudo -u ckgit ssh -i /var/lib/ck-git-hosting/.ssh/backup_ed25519 backup@nas.example true
