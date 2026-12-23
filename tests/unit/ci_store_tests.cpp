@@ -3,13 +3,16 @@
 
 #include "ckgit/ci_store.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -62,6 +65,52 @@ void testIdsAndStatus() {
   require(ckgit::isValidCiId(generated), "generateCiId produces a valid id");
   require(ckgit::ciRunStatusFromName("success") == ckgit::CiRunStatus::Success, "status round trip");
   require(!ckgit::ciRunStatusFromName("bogus").has_value(), "unknown status rejected");
+}
+
+// The clock of a small computer is often set back a little. A run of a later
+// push must still count as the later one.
+void testIdsKeepTheirOrderWhenTheClockIsSetBack() {
+  StoreFixture fixture;
+  const auto time = [](const std::string& id) { return std::stoll(id.substr(0, 20)); };
+  const std::string first = ckgit::nextCiId(fixture.state);
+  require(ckgit::isValidCiId(first) && first < ckgit::nextCiId(fixture.state), "ids are given out in order");
+  // The last id was given out by a clock that was an hour ahead.
+  const auto last = fixture.state / "ci" / "last-id";
+  const long long ahead = time(first) + 3'600'000'000;
+  std::ofstream(last, std::ios::trunc) << ahead << "\n";
+  auto older = sampleJob(ckgit::nextCiId(fixture.state));
+  auto newer = sampleJob(ckgit::nextCiId(fixture.state));
+  require(time(older.job_id) == ahead + 1 && time(newer.job_id) == ahead + 2, "the clock does not take the count back");
+  older.auto_cancel = newer.auto_cancel = true;
+  ckgit::enqueueCiJob(fixture.state, older);
+  ckgit::enqueueCiJob(fixture.state, newer);
+  require(ckgit::loadCiRun(fixture.state, "demo", older.job_id)->status == ckgit::CiRunStatus::Cancelled &&
+          ckgit::loadCiRun(fixture.state, "demo", newer.job_id)->status == ckgit::CiRunStatus::Pending,
+          "the run of the later push stays");
+  // Several at once, from several processes or threads, never meet.
+  std::vector<std::vector<std::string>> given(4);
+  {
+    std::vector<std::thread> threads;
+    for (auto& ids : given)
+      threads.emplace_back([&] {
+        for (int round = 0; round < 10; ++round)
+          for (auto& id : ckgit::nextCiIds(fixture.state, 3)) ids.push_back(std::move(id));
+      });
+    for (auto& thread : threads) thread.join();
+  }
+  std::set<long long> times;
+  for (const auto& ids : given) {
+    require(ids.size() == 30 && std::is_sorted(ids.begin(), ids.end()), "each caller gets its ids in order");
+    for (const auto& id : ids) times.insert(time(id));
+  }
+  require(times.size() == 120, "no time is given out twice");
+  // A file that cannot be read costs the memory of the clock, not the run.
+  for (const char* content : {"", "soon\n", "12", "-5\n", "99999999999999999999999\n"}) {
+    std::ofstream(last, std::ios::trunc) << content;
+    const std::string next = ckgit::nextCiId(fixture.state);
+    require(ckgit::isValidCiId(next) && next.size() == first.size() && first < next && next < ckgit::nextCiId(fixture.state),
+            "a damaged count starts again from the clock");
+  }
 }
 
 void testAutoCancel() {
@@ -830,6 +879,7 @@ void testPruneCiRuns() {
 void testCiStore() {
   testIdsAndStatus();
   testSpoolFifo();
+  testIdsKeepTheirOrderWhenTheClockIsSetBack();
   testAutoCancel();
   testAutoCancelClaimedAndLostRunner();
   testEnqueuePublishesPendingRun();

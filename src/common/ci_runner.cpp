@@ -58,16 +58,24 @@ std::string branchOf(const std::string& ref) {
   return ref.rfind(prefix, 0) == 0 ? ref.substr(prefix.size()) : ref;
 }
 
+std::string firstLine(const std::string& text) {
+  const std::size_t newline = text.find('\n');
+  std::string line = newline == std::string::npos ? text : text.substr(0, newline);
+  if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
+  return line;
+}
+
 // The repository's default branch, taken from its HEAD symbolic ref (e.g.
 // "main"). std::nullopt when HEAD does not name a branch (an unborn or detached
 // bare HEAD), in which case the caller runs the workflow rather than guessing.
+// Throws when Git did not answer, which says nothing about the branch.
 std::optional<std::string> defaultBranch(const std::filesystem::path& repository) {
   ProcessOptions options;
-  options.timeout = std::chrono::seconds(20);
   options.output_limit = 4096;
   const ProcessResult result = runProcess(
       {"git", "--git-dir", repository.string(), "symbolic-ref", "--short", "HEAD"}, options);
-  if (result.timed_out || result.exit_code != 0) return std::nullopt;
+  if (result.timed_out) throw std::runtime_error("reading the default branch took too long");
+  if (result.exit_code != 0) return std::nullopt;
   std::string branch = result.output;
   while (!branch.empty() && (branch.back() == '\n' || branch.back() == '\r')) branch.pop_back();
   if (branch.empty()) return std::nullopt;
@@ -91,17 +99,24 @@ bool anyTagMatches(const std::string& tag, const std::vector<std::string>& patte
 }
 
 // Reads .ckgit/ci.yml from the commit object; std::nullopt means the commit has
-// no workflow (a non-CI push), which the caller records as Skipped.
+// no workflow (a non-CI push), which the caller records as Skipped. Throws when
+// Git could not tell: a run without its labels would go to the wrong runner, and
+// one without its `auto_cancel: false` would end the runs before it.
 std::optional<std::string> readWorkflowBlob(const std::filesystem::path& repository,
                                             const std::string& commit) {
   ProcessOptions options;
-  options.timeout = std::chrono::seconds(20);
   options.output_limit = kMaximumCiWorkflowBytes + 4096;
   const ProcessResult result = runProcess(
       {"git", "--git-dir", repository.string(), "cat-file", "-p", commit + ":.ckgit/ci.yml"}, options);
-  if (result.timed_out) throw std::runtime_error("reading .ckgit/ci.yml timed out");
-  if (result.exit_code != 0) return std::nullopt;  // path absent in this commit
-  return result.output;
+  if (result.timed_out) throw std::runtime_error("reading .ckgit/ci.yml took too long");
+  if (result.exit_code == 0) return result.output;
+  // Git ends in the same way for a path that is not in the commit and for a
+  // repository it cannot read. Its list of the path is empty in the first case.
+  const ProcessResult listed = runProcess(
+      {"git", "--git-dir", repository.string(), "ls-tree", "--name-only", commit, ".ckgit/ci.yml"}, options);
+  if (listed.exit_code == 0 && !listed.timed_out && listed.output.empty()) return std::nullopt;
+  throw std::runtime_error("could not read .ckgit/ci.yml: " +
+                           firstLine(listed.exit_code == 0 ? result.output : listed.output));
 }
 
 
@@ -160,13 +175,6 @@ struct StepOutcome {
   std::string note;          // what happened to background processes the step left
   std::optional<CiExecutionReport> execution;
 };
-
-std::string firstLine(const std::string& text) {
-  const std::size_t newline = text.find('\n');
-  std::string line = newline == std::string::npos ? text : text.substr(0, newline);
-  if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
-  return line;
-}
 
 // The runner's own architecture as execution reports name it; empty when it is
 // one they do not know, in which case a run carries no report.
@@ -475,8 +483,12 @@ std::optional<CiPreparation> readJobDefinition(const std::filesystem::path& repo
     prepared.release_tag = job.ref.substr(std::string_view("refs/tags/").size());
   } else {
     // Only the default branch may replace the live Pages site.
-    const std::optional<std::string> def = defaultBranch(repository);
-    prepared.is_default_branch = def.has_value() && branchOf(job.ref) == *def;
+    try {
+      const std::optional<std::string> def = defaultBranch(repository);
+      prepared.is_default_branch = def.has_value() && branchOf(job.ref) == *def;
+    } catch (const std::exception& error) {
+      return outcome(CiRunStatus::Error, error.what());
+    }
   }
   return std::nullopt;
 }
@@ -1233,17 +1245,6 @@ CiRunRecord LocalCiSink::finish(CiRunRecord record) {
   return stored;
 }
 
-CiQueuePolicy ciWorkflowQueuePolicy(const std::filesystem::path& repository, const std::string& commit) {
-  try {
-    if (const std::optional<std::string> text = readWorkflowBlob(repository, commit)) {
-      const auto workflow = parseCiWorkflow(*text);
-      return {workflow.runs_on, workflow.auto_cancel};
-    }
-  } catch (const std::exception&) {
-  }
-  return {};
-}
-
 CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, const CiJobRequest& parent,
                                     const CiJob& job, std::string id) {
   CiJobRequest child = parent;
@@ -1262,17 +1263,17 @@ CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, con
 
 void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::filesystem::path& repository,
                        CiJobRequest parent) {
-  const auto policy = ciWorkflowQueuePolicy(repository, parent.commit_id);
-  parent.runs_on = policy.runs_on;
-  parent.auto_cancel = parent.auto_cancel && policy.auto_cancel;
+  // What cannot be read stops here and is told to whoever asked for the run.
+  const auto text = readWorkflowBlob(repository, parent.commit_id);
   std::optional<CiWorkflow> workflow;
   try {
-    const auto text = readWorkflowBlob(repository, parent.commit_id);
     if (text) workflow = parseCiWorkflow(*text);
   } catch (const std::exception&) {
-    // Preserve legacy handling of invalid definitions: the queued run gets
-    // the ordinary error record when prepared by a runner.
+    // An invalid definition is queued like any other: the run gets the ordinary
+    // error record when a runner prepares it.
   }
+  parent.runs_on = workflow ? workflow->runs_on : std::vector<std::string>{};
+  parent.auto_cancel = parent.auto_cancel && (!workflow || workflow->auto_cancel);
   if (!workflow || workflow->version == 1) {
     try {
       if (workflow) parent.sisters = resolveSisters(repository, parent.project_name, *workflow);
@@ -1291,7 +1292,8 @@ void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::files
   }
   parent.sisters = preparation.prepared->job.sisters;
   std::map<std::string, std::string> ids;
-  for (const auto& job : workflow->jobs) ids.emplace(job.name, generateCiId());
+  const auto new_ids = nextCiIds(state_root, workflow->jobs.size());
+  for (std::size_t index = 0; index < new_ids.size(); ++index) ids.emplace(workflow->jobs[index].name, new_ids[index]);
   std::vector<CiJobRequest> children;
   for (const auto& job : workflow->jobs) {
     auto child = ciWorkflowChildRequest(repository, parent, job, ids.at(job.name));
@@ -1323,7 +1325,7 @@ std::string triggerCiWorkflow(const std::filesystem::path& state_root,
   const auto rev = runProcess(
       {"git", "--no-optional-locks", "--git-dir", repository.string(),
        "rev-parse", "--verify", "--end-of-options", resolved_ref + "^{commit}"},
-      std::chrono::seconds(10), 256);
+      kProcessTimeout, 256);
   if (rev.timed_out || rev.exit_code != 0) {
     throw std::runtime_error("could not resolve ref '" + resolved_ref + "' to a commit");
   }
@@ -1338,7 +1340,7 @@ std::string triggerCiWorkflow(const std::filesystem::path& state_root,
     throw std::runtime_error("workflow does not enable on.workflow_dispatch");
   }
   CiJobRequest job;
-  job.job_id = generateCiId();
+  job.job_id = nextCiId(state_root);
   job.project_name = std::string(project_name);
   job.ref = resolved_ref;
   job.commit_id = commit;
@@ -1368,7 +1370,7 @@ CiRepositorySchedules readCiSchedules(const std::filesystem::path& repository) {
   const auto ask = [&repository](std::vector<std::string> question) -> std::string {
     std::vector<std::string> argv = {"git", "--no-optional-locks", "--git-dir", repository.string()};
     argv.insert(argv.end(), question.begin(), question.end());
-    const auto answer = runProcess(argv, std::chrono::seconds(20), 4096);
+    const auto answer = runProcess(argv, kProcessTimeout, 4096);
     if (answer.timed_out) throw std::runtime_error("git did not answer in time");
     if (answer.exit_code != 0) return {};
     return firstLine(answer.output);
@@ -1391,7 +1393,7 @@ CiRepositorySchedules readCiSchedules(const std::filesystem::path& repository) {
 CiRunRecord runCiWorkflow(const CiRunnerOptions& options, CiSandboxReport* sandbox) {
   if (!isValidProjectName(options.project_name)) throw std::runtime_error("ci runner: invalid project name");
   CiJobRequest job;
-  job.job_id = options.run_id.empty() ? generateCiId() : options.run_id;
+  job.job_id = options.run_id.empty() ? nextCiId(options.state_root) : options.run_id;
   job.project_name = options.project_name;
   job.ref = options.ref;
   job.commit_id = options.commit_id;

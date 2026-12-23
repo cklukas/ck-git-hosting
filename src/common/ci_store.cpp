@@ -685,16 +685,64 @@ CiReleaseRecord parseRelease(std::string_view content) {
 
 }  // namespace
 
-std::string generateCiId() {
-  const auto now = std::chrono::system_clock::now().time_since_epoch();
-  const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+namespace {
+
+std::int64_t microsecondsNow() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string idAt(std::int64_t microseconds) {
   std::random_device device;
   const std::uint32_t noise = device();
   char buffer[40];
-  std::snprintf(buffer, sizeof(buffer), "%020lld-%08x", static_cast<long long>(micros),
+  std::snprintf(buffer, sizeof(buffer), "%020lld-%08x", static_cast<long long>(microseconds),
                 static_cast<unsigned>(noise));
   return std::string(buffer);
 }
+
+// The time in the last id given out; 0 when there is none that can be read.
+std::int64_t lastIdTime(int ci) {
+  bool missing = false;
+  std::string content;
+  try {
+    content = readCappedAt(ci, "last-id", 64, &missing);
+  } catch (const DamagedRecord& error) {
+    reportOnce(std::string("ci/last-id: ") + error.what());
+    return 0;
+  }
+  std::int64_t time = 0;
+  const auto [end, error] = std::from_chars(content.data(), content.data() + content.size(), time);
+  // Beyond this an id would need another digit, or the count overflow.
+  constexpr std::int64_t kLatest = 9'000'000'000'000'000'000;
+  if (error != std::errc{} || std::string_view(end, content.data() + content.size() - end) != "\n" || time < 0 ||
+      time > kLatest) {
+    if (!missing) reportOnce("ci/last-id is damaged and starts again from the clock");
+    return 0;
+  }
+  return time;
+}
+
+}  // namespace
+
+std::string generateCiId() { return idAt(microsecondsNow()); }
+
+std::vector<std::string> nextCiIds(const std::filesystem::path& state_root, std::size_t count) {
+  std::vector<std::string> ids;
+  if (count == 0) return ids;
+  Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+  Descriptor lock(::openat(ci_fd, "last-id.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, kPrivateFileMode));
+  if (lock < 0) fail("could not open the lock of the run numbers");
+  verifyPrivate(lock, false);
+  lockExclusive(lock);
+  std::int64_t time = std::max(microsecondsNow(), lastIdTime(ci_fd) + 1);
+  for (std::size_t index = 0; index < count; ++index) ids.push_back(idAt(time++));
+  atomicWriteAt(ci_fd, "last-id", std::to_string(time - 1) + "\n");
+  return ids;
+}
+
+std::string nextCiId(const std::filesystem::path& state_root) { return nextCiIds(state_root, 1).front(); }
 
 namespace {
 void supersedeCiJobs(const std::filesystem::path& root, int spool, int working, const CiJobRequest& request);

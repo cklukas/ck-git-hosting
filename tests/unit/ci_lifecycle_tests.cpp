@@ -164,6 +164,31 @@ void testPartOfAWorkflowIsPublishedAsAPart() {
   check(after && after->job.parent_run_id == next, "the next run of the tag starts");
 }
 
+// A repository Git cannot read just now is not a commit without a workflow: a
+// run queued like that would have lost its labels, and would end the runs that
+// its workflow wants to keep.
+void testUnreadableWorkflowQueuesNothing() {
+  Lab lab;
+  const auto commit = lab.commit("version: 1\nauto_cancel: false\nruns_on: [special]\njobs:\n  - name: build\n"
+                                 "    steps:\n      - run: [make]\n");
+  const auto first = lab.push(commit, "refs/heads/main", "demo", true);
+  check(lab.run(first).detail.find("special") != std::string::npos, "a run asks for the labels of its workflow");
+  const auto objects = lab.repository() / "objects";
+  fs::rename(objects, lab.root / "objects");
+  std::string said;
+  try {
+    lab.push(commit, "refs/heads/main", "demo", true);
+  } catch (const std::exception& error) {
+    said = error.what();
+  }
+  fs::rename(lab.root / "objects", objects);
+  check(said.find("could not read .ckgit/ci.yml") != std::string::npos, "whoever pushed is told: " + said);
+  check(lab.run(first).status == CiRunStatus::Pending && !lab.claim(), "nothing is queued, and nothing is replaced");
+  const auto second = lab.push(commit, "refs/heads/main", "demo", true);
+  check(lab.run(first).status == CiRunStatus::Pending && lab.run(second).status == CiRunStatus::Pending,
+        "auto_cancel: false keeps both");
+}
+
 // Jobs behind a failed one end with it, in whatever order they are declared,
 // and the run with them: nobody has to ask for more work first.
 void testRunEndsWithItsLastJob() {
@@ -725,6 +750,7 @@ void testCiLifecycle() {
       {"testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain},
       {"testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled},
       {"testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart},
+      {"testUnreadableWorkflowQueuesNothing", testUnreadableWorkflowQueuesNothing},
       {"testRunEndsWithItsLastJob", testRunEndsWithItsLastJob},
       {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
       {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},

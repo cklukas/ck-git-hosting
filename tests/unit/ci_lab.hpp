@@ -133,7 +133,7 @@ class Lab {
   ckgit::CiJobRequest request(const std::string& commit_id, const std::string& ref = "refs/heads/main",
                               const std::string& project = "demo") const {
     ckgit::CiJobRequest job;
-    job.job_id = ckgit::generateCiId();
+    job.job_id = ckgit::nextCiId(state);
     job.project_name = project;
     job.ref = ref;
     job.commit_id = commit_id;

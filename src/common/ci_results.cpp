@@ -184,7 +184,6 @@ std::string firstLine(const std::string& text) {
 std::vector<std::string> refTargets(const std::filesystem::path& repository, const std::string& ref) {
   std::vector<std::string> targets;
   ProcessOptions options;
-  options.timeout = std::chrono::seconds(10);
   options.output_limit = 4096;
   for (const std::string& suffix : {std::string(), std::string("^{commit}")}) {
     const ProcessResult found = runProcess({"git", "--no-optional-locks", "--git-dir", repository.string(), "rev-parse",
@@ -217,7 +216,6 @@ std::string siteRank(const std::filesystem::path& state_root, const std::string&
 std::string readTagNotes(const std::filesystem::path& repository, const std::string& id) {
   if (repository.empty()) return {};
   ProcessOptions options;
-  options.timeout = std::chrono::seconds(10);
   options.output_limit = 64 * 1024;
   const ProcessResult type = runProcess({"git", "--git-dir", repository.string(), "cat-file", "-t", id}, options);
   if (type.exit_code != 0 || type.timed_out) return {};

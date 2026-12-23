@@ -213,7 +213,7 @@ CiScheduleResult CiScheduler::evaluate(std::uint64_t now_epoch_seconds, Clock::t
           if (const auto time = cron->latest(after * 60 + 59, minute * 60)) due = std::max(due, *time / 60);
         }
         // A run still waiting to be queued stands for this one too.
-        if (due != 0 && !state.pending.count(project)) state.pending[project] = Pending{generateCiId(), due};
+        if (due != 0 && !state.pending.count(project)) state.pending[project] = Pending{nextCiId(state_root_), due};
       } catch (const std::exception& error) {
         late[project] = after;
         if (behind == state.late.end()) {

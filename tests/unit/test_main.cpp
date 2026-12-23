@@ -1371,7 +1371,7 @@ int main(int argc, char** argv) {
     return failures == 0 ? 0 : 1;
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-lifecycle-only") {
-    for (void (*const group)() : {testCiLifecycle, testCiRerun, testCiWait, testCiArtifactFetch}) {
+    for (void (*const group)() : {testCiStore, testCiLifecycle, testCiRerun, testCiWait, testCiArtifactFetch}) {
       try { group(); }
       catch (const std::exception& error) { std::cerr << error.what() << '\n'; ++failures; }
     }

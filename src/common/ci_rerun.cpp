@@ -204,7 +204,7 @@ CiRerun rerunCi(const std::filesystem::path& state_root, const std::filesystem::
     throw std::runtime_error("CI is not enabled for project '" + request.project_name + "'");
   auto decision = decide(state_root, repository, request);
   CiJobRequest parent;
-  parent.job_id = request.new_run_id.empty() ? generateCiId() : request.new_run_id;
+  parent.job_id = request.new_run_id.empty() ? nextCiId(state_root) : request.new_run_id;
   parent.project_name = decision.prior.project_name;
   parent.ref = decision.prior.ref;
   parent.commit_id = decision.prior.commit_id;
@@ -228,7 +228,8 @@ CiRerun rerunCi(const std::filesystem::path& state_root, const std::filesystem::
   }
   parent.reused_results = decision.plan.reused;
   std::map<std::string, std::string> ids;
-  for (const auto& name : decision.plan.jobs) ids.emplace(name, generateCiId());
+  const auto new_ids = nextCiIds(state_root, decision.plan.jobs.size());
+  for (std::size_t index = 0; index < new_ids.size(); ++index) ids.emplace(decision.plan.jobs[index], new_ids[index]);
   std::vector<CiJobRequest> children;
   for (const CiJob& job : decision.definition->workflow.jobs) {
     if (!decision.repeated.count(job.name)) continue;

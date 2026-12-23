@@ -371,15 +371,11 @@ class LocalCiSink : public CiResultSink {
 CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, const CiJobRequest& parent,
                                     const CiJob& job, std::string id);
 
-// Scheduling policy from the existing workflow at the pushed commit. Missing
-// or invalid workflows use no labels and auto_cancel=true; execution still
-// records the usual skipped/error result.
-struct CiQueuePolicy {
-  std::vector<std::string> runs_on;
-  bool auto_cancel = true;
-};
-CiQueuePolicy ciWorkflowQueuePolicy(const std::filesystem::path& repository, const std::string& commit);
-// Queue the pushed workflow as one legacy job or a durable distributed graph.
+// Queue the pushed workflow as one legacy job or a durable distributed graph,
+// with the labels and the auto_cancel of the workflow at its commit. A missing
+// or invalid workflow has no labels and auto_cancel=true; execution still
+// records the usual skipped or error result. Throws, and queues nothing, when
+// the workflow cannot be read.
 void enqueueCiWorkflow(const std::filesystem::path& state_root, const std::filesystem::path& repository,
                        CiJobRequest parent);
 

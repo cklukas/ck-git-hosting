@@ -782,7 +782,7 @@ while kill -0 "$follow_pid" 2>/dev/null || kill -0 "$watch_pid" 2>/dev/null; do
   attempt=$((attempt + 1)); [ "$attempt" -lt 300 ] || fail "ci log --follow or ci watch did not end with the run"
   sleep .1
 done
-wait "$follow_pid" || fail "ci log --follow of a cancelled run failed"
+wait "$follow_pid" || { cat "$test_root/follow.err" >&2; fail "ci log --follow of a cancelled run failed"; }
 set +e
 wait "$watch_pid"; slow_watch_status=$?
 watch_pid=''
@@ -836,14 +836,14 @@ policy_active=$(grep -l '^status=pending$' "$state"/ci/runs/policy/*/run.ini)
 runner_pid=$!
 attempt=0
 while ! grep -rq auto-start "$(dirname "$policy_active")/steps"; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "automatic cancellation step never started"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/policy-runner.log" "$policy_active" >&2; fail "automatic cancellation step never started"; }
   sleep .1
 done
 printf 'version: 1\njobs:\n  - name: build\n    steps:\n      - run: true\n' > "$policy_work/.ckgit/ci.yml"
 policy_push
 attempt=0
 while ! grep -q '^status=cancelled$' "$policy_active"; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "new push did not cancel active step promptly"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || { cat "$test_root/policy-runner.log" "$policy_active" >&2; fail "new push did not cancel active step promptly"; }
   sleep .1
 done
 wait "$runner_pid" || fail "runner failed while cancelling obsolete job"

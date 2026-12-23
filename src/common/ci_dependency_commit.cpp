@@ -23,7 +23,6 @@ CiDependencyCommitLock readCiDependencyCommitLock(const std::filesystem::path& r
   if (!std::filesystem::is_directory(metadata) || std::filesystem::is_symlink(metadata))
     throw std::runtime_error("dependency project repository is unavailable");
   ProcessOptions options;
-  options.timeout = std::chrono::seconds(20);
   options.output_limit = 4 * 1024 * 1024;
   options.inherit_stderr = true;
   // A std::string, since GCC 12 reports a false -Wrestrict for the literal.

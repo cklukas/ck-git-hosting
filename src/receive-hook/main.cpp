@@ -176,13 +176,13 @@ void enqueueCiJobs(const char* state_root, const std::string& project, const std
     }
     if (!ci_enabled || deletion) continue;                                  // disabled CI or branch deletion queues nothing
     ckgit::CiJobRequest job;
-    job.job_id = ckgit::generateCiId();
     job.project_name = project;
     job.ref = std::string(ref);
     job.commit_id = std::string(new_id);
     job.client_id = client_id;
     job.queued_epoch_seconds = now;
     try {
+      job.job_id = ckgit::nextCiId(state_root);
       ckgit::enqueueCiWorkflow(state_root, repository, job);
     } catch (const std::exception& error) {
       std::cerr << "ckgit post-receive: CI enqueue failed for " << ref << ": " << error.what() << "\n";

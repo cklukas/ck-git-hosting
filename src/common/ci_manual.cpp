@@ -35,7 +35,7 @@ constexpr std::size_t kMaximumRefBytes = 512;
 constexpr std::string_view kSuffix = ".ini";
 constexpr std::string_view kBranchPrefix = "refs/heads/";
 constexpr std::string_view kTagPrefix = "refs/tags/";
-constexpr auto kGitTimeout = std::chrono::seconds(20);
+constexpr auto kGitTimeout = kProcessTimeout;
 // A clock that was set back a little must not make a fresh page unusable.
 constexpr std::uint64_t kClockToleranceSeconds = 300;
 
@@ -640,7 +640,7 @@ void answer(const std::filesystem::path& state_root, const std::filesystem::path
   // finds this file after a crash can tell whether the run exists.
   if (request.state == CiManualState::kWaiting) {
     request.state = CiManualState::kTaken;
-    request.result_run_id = generateCiId();
+    request.result_run_id = nextCiId(state_root);
     store();
   }
   const auto repository = bareRepositoryPath(repository_root, request.project_name);

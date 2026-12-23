@@ -254,6 +254,13 @@ bool isValidCiArtifactName(std::string_view name);
 // a random suffix) suitable for a job or a run.
 std::string generateCiId();
 
+// Ids for new jobs and runs of this state root, in order, each later than all
+// it gave before, whatever the clock says. Runs of a branch replace each other
+// by the order of their ids: were the clock alone to decide, the push after it
+// was set back would lose to the one before, and its commit never be built.
+std::vector<std::string> nextCiIds(const std::filesystem::path& state_root, std::size_t count);
+std::string nextCiId(const std::filesystem::path& state_root);
+
 // --- hook side --------------------------------------------------------------
 
 // Atomically queues a job under <state_root>/ci/spool. Fails closed if the
