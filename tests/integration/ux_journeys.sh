@@ -311,17 +311,25 @@ commit "$cloned" 'Second device change'
 capture second sync --dry-run --verbose
 succeeded
 contains "$command_output" refs/heads/main
-contains "$command_output" 'differing tips'
-contains "$command_output" preflight
+contains "$command_output" 'to update: 1 (refs/heads/main)'
+contains "$command_output" 'Git preflight: ref updates permitted'
 same_before_upload=$(git --git-dir "$test_root/repos/hosted.git" rev-parse refs/heads/main)
 [ "$same_before_upload" = "$initial" ] || fail 'sync preview uploaded a changed branch'
 capture second sync
 succeeded
 same_ref "$cloned" refs/heads/main
+# The first checkout is only behind now: nothing to upload, and nothing wrong.
+first_before=$(git -C "$source" rev-parse main)
 capture client sync --dry-run --verbose
-[ "$command_status" -eq 3 ] || fail "outdated checkout must report rejected upload: $command_output"
+succeeded
+contains "$command_output" 'newer on the server'
 contains "$command_output" refs/heads/main
-contains "$command_output" preflight
+contains "$command_output" 'there is nothing to upload'
+capture client sync
+succeeded
+contains "$command_output" 'nothing to upload'
+same_ref "$cloned" refs/heads/main
+[ "$(git -C "$source" rev-parse main)" = "$first_before" ] || fail 'sync changed a local branch'
 capture second publish --dry-run "$cloned"
 succeeded
 contains "$command_output" hosted

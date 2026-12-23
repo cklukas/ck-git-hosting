@@ -40,11 +40,43 @@ ckgit update --project my-project
 
 `ckgit fetch` downloads all hosted branches into the configured remote-tracking
 namespace and downloads tags, without changing local branches or working files.
-`--branch NAME` and `--no-tags` limit that operation. `ckgit update` downloads
-the current branch and tags, then fast-forwards only a clean, attached checkout.
-It never switches branches, rebases, or creates a merge commit. Dirty files,
-diverged history, missing branches, and conflicting tags require attention;
-other projects continue. Both commands use managed checkouts by default, accept
-`--repo PATH` or `--project NAME`, and offer read-only `--dry-run`. When incoming
-objects are absent locally, a preview explains that ancestry requires a fetch.
-`sync` continues to upload committed local refs only.
+`ckgit update` does the same for the branches that also exist locally, and then
+fast-forwards every one of them that is only behind, including branches that
+are not checked out. It never switches branches, rebases, or creates a merge
+commit. `--no-tags` leaves tags out of either command; `--branch NAME` limits
+`fetch`. Both use managed checkouts by default, accept `--repo PATH` or
+`--project NAME`, and offer a read-only `--dry-run`. When incoming commits are
+not in the checkout, a preview explains that comparing them requires a fetch.
+`sync` uploads committed local refs only.
+
+`update` leaves these alone, says why, and exits `3`. Everything else in the
+project, and every other project, still moves:
+
+- the checked-out branch while files are changed or untracked, or while a
+  merge, rebase, or similar operation is unfinished; the files are named;
+- a branch checked out in another working tree of the repository;
+- a branch that has commits here and others on the server: merge or rebase it;
+- a tag that names another object here than on the server.
+
+When a local file that Git ignores is in the way of an incoming one, Git
+refuses the update and the message names the file. Move it away and run
+`ckgit update` again.
+
+An update interrupted with Ctrl+C or by a lost connection leaves branches and
+files as they were; run it again.
+
+## When a branch was rewritten on the server
+
+An administrator can replace a hosted branch by one with other commits. The
+remote-tracking branch then follows the server, and `fetch` and `update` say
+which branch was rewritten. The replaced commit stays in the checkout as
+`refs/ckgit/replaced/BRANCH/COMMIT`, so nothing is lost to garbage collection:
+
+```sh
+git log refs/ckgit/replaced/main/0123456789ab
+git update-ref -d refs/ckgit/replaced/main/0123456789ab
+```
+
+The second command removes the name once you no longer need it. Your local
+branch is not moved. If it holds no commits of your own, the message gives the
+command that sets it to the server's version; otherwise rebase your commits.

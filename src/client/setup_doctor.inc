@@ -270,6 +270,7 @@ int doctorCommand(const std::vector<std::string>& arguments) {
   bool failed = false;
   struct DoctorCheck { std::string check; bool ok; std::string detail; std::string next; };
   std::vector<DoctorCheck> checks;
+  std::string server_version;
   const auto report = [&](bool success, const std::string& check, const std::string& detail,
                           const std::string& recovery = "") {
     if (!success) failed = true;
@@ -325,7 +326,7 @@ int doctorCommand(const std::vector<std::string>& arguments) {
           const auto version_response = ckgit::runProcess(version_command, std::chrono::seconds(seconds), 8192);
           if (version_response.exit_code == 0 && !version_response.timed_out && !version_response.output_truncated &&
               version_response.output.starts_with("ok ") && version_response.output.ends_with("\n")) {
-            const auto server_version = version_response.output.substr(3, version_response.output.size() - 4);
+            server_version = version_response.output.substr(3, version_response.output.size() - 4);
             if (!server_version.empty()) detail += " (server " + server_version + ")";
           }
         } catch (const std::exception&) { /* Version reporting is optional. */ }
@@ -338,6 +339,9 @@ int doctorCommand(const std::vector<std::string>& arguments) {
   } else {
     report(false, "Git server", "not checked because configuration is invalid", "complete setup before checking restricted SSH access");
   }
+  // A difference between the versions is worth knowing and no failure.
+  const auto version_note = versionAdvice(server_version);
+  if (!json && !version_note.empty()) std::cout << "NOTE Versions: " << version_note << "\n";
   const std::string target = web_host.value_or(config ? (config->web_host.empty() ? config->server.substr(config->server.find('@') + 1) : config->web_host) : "");
   if (target.empty()) {
     report(false, "Dashboard", "no forwarding-capable SSH host is configured", "set web_host with setup or pass doctor --web-host user@host");
@@ -380,7 +384,8 @@ int doctorCommand(const std::vector<std::string>& arguments) {
       if (!checks[i].next.empty()) std::cout << ",\"next\":\"" << jsonEscape(checks[i].next) << "\"";
       std::cout << "}";
     }
-    std::cout << "]}\n";
+    std::cout << "],\"server_version\":" << (server_version.empty() ? "null" : "\"" + jsonEscape(server_version) + "\"")
+              << ",\"version_note\":" << (version_note.empty() ? "null" : "\"" + jsonEscape(version_note) + "\"") << "}\n";
   } else {
     std::cout << (failed ? "Some checks need attention. No configuration or server data was changed.\n"
                          : "All checks passed. Git access and dashboard forwarding both work.\n");

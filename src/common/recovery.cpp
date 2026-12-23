@@ -389,8 +389,9 @@ void validateState(const fs::path& state, const std::vector<std::string>& names,
     }
     for (const auto& record : fs::directory_iterator(project.path())) {
       const auto filename = record.path().filename().string();
-      if (!fs::is_regular_file(record.symlink_status()) || !filename.ends_with(".ini") ||
-          !isValidClientId(filename.substr(0, filename.size() - 4))) {
+      const std::size_t suffix = filename.ends_with(".ini") ? 4 : filename.ends_with(".work") ? 5 : 0;
+      if (!fs::is_regular_file(record.symlink_status()) || suffix == 0 ||
+          !isValidClientId(filename.substr(0, filename.size() - suffix))) {
         throw std::runtime_error("unsupported checkout metadata record");
       }
     }

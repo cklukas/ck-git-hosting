@@ -33,6 +33,7 @@ unset GIT_SSH GIT_SSH_COMMAND
 
 fail() { echo "incoming updates: $*" >&2; exit 1; }
 contains() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in: $1" ;; esac; }
+lacks() { case "$1" in *"$2"*) fail "did not expect '$2' in: $1" ;; esac; }
 capture() {
   set +e
   "$@" >"$test_root/command.out" 2>"$test_root/command.err"
@@ -152,7 +153,7 @@ capture client update --project alpha --dry-run --verbose
 succeeded
 contains "$command_output" 'Would fetch'
 contains "$command_output" refs/heads/main
-contains "$command_output" 'Would update only refs/heads/main'
+contains "$command_output" 'Would update refs/heads/main'
 contains "$command_output" 'Ancestry will be checked after fetch'
 [ "$(all_refs "$alpha")" = "$before_refs" ] || fail 'update preview changed refs'
 [ "$(git_file_hash "$alpha" FETCH_HEAD)" = "$before_fetch" ] || fail 'preview wrote FETCH_HEAD'
@@ -205,12 +206,12 @@ contains "$command_output" 'is a symbolic reference'
 absent "$alpha" refs/heads/not-created
 git -C "$alpha" symbolic-ref --delete refs/remotes/ckgit/main
 git -C "$alpha" update-ref refs/remotes/ckgit/main "$initial"
-git -C "$alpha" symbolic-ref refs/tags/release/one refs/heads/feature/local
+git -C "$alpha" symbolic-ref refs/tags/release/two refs/heads/not-created
 capture client fetch --repo "$alpha"
 refused
 contains "$command_output" 'is a symbolic reference'
-[ "$(ref "$alpha" refs/heads/feature/local)" = "$initial" ] || fail 'fetch followed a symbolic tag'
-git -C "$alpha" symbolic-ref --delete refs/tags/release/one
+absent "$alpha" refs/heads/not-created
+git -C "$alpha" symbolic-ref --delete refs/tags/release/two
 capture client fetch --project alpha --verbose
 succeeded
 [ "$(head "$alpha")" = "$initial" ] || fail 'fetch advanced current branch'
@@ -260,17 +261,24 @@ refused
 [ "$(head "$alpha")" = "$second" ] || fail 'untracked refusal moved HEAD'
 rm "$alpha/new-file.txt"
 
-# Detached and unpublished local branches need an explicit user choice.
+# Detached and unpublished local branches need an explicit user choice. The
+# other branches, which nobody is working on, advance meanwhile.
 git -C "$alpha" checkout -q --detach "$second"
 capture client update --repo "$alpha"
 refused
 contains "$command_output" 'detached HEAD'
 [ "$(head "$alpha")" = "$second" ] || fail 'detached HEAD was moved'
+[ "$(ref "$alpha" refs/heads/main)" = "$third" ] || fail 'a branch that is not checked out was not fast-forwarded'
+[ "$(cat "$alpha/README.md")" = 'second alpha' ] || fail 'updating another branch changed working files'
+git -C "$alpha" update-ref refs/heads/main "$second"
+git -C "$alpha" update-ref refs/remotes/ckgit/main "$second"
 git -C "$alpha" checkout -q -b local-only
 capture client update --repo "$alpha"
 refused
 contains "$command_output" 'hosted branch local-only is missing'
 [ "$(head "$alpha")" = "$second" ] || fail 'missing branch refusal moved HEAD'
+git -C "$alpha" update-ref refs/heads/main "$second"
+git -C "$alpha" update-ref refs/remotes/ckgit/main "$second"
 git -C "$alpha" checkout -q main
 capture client fetch --repo "$alpha" --branch not-published --no-tags
 refused
@@ -324,22 +332,24 @@ git -C "$alpha" add ahead.txt
 commit "$alpha" 'Local branch ahead of its hosted counterpart'
 ahead=$(head "$alpha")
 capture client update --repo "$alpha"
-succeeded
-contains "$command_output" 'Local branch is ahead'
+refused  # because of main, which is still diverged
+contains "$command_output" 'Local branch is ahead: ahead'
+lacks "$command_output" 'branches ahead have diverged'
 [ "$(head "$alpha")" = "$ahead" ] || fail 'ahead branch was moved backwards'
 git -C "$alpha" checkout -q main
 
-# Existing tag names are immutable. A conflict rejects the whole atomic fetch
-# and a subsequent branch-only fetch remains available as the recovery path.
+# Existing tag names are immutable. A conflict is reported and leaves the tag
+# alone, without holding back the rest of the project.
 git -C "$alpha_source" tag conflicting "$third"
+git -C "$alpha_source" tag independent "$third"
 capture producer sync --repo "$alpha_source"
 succeeded
 git -C "$alpha" tag conflicting "$initial"
-before_conflict=$(all_refs "$alpha")
 capture client fetch --repo "$alpha"
 refused
 contains "$command_output" 'tag conflicting differs'
-[ "$(all_refs "$alpha")" = "$before_conflict" ] || fail 'tag conflict modified refs'
+[ "$(ref "$alpha" refs/tags/conflicting)" = "$initial" ] || fail 'fetch replaced a tag'
+[ "$(ref "$alpha" refs/tags/independent)" = "$third" ] || fail 'one tag held back another'
 capture client fetch --repo "$alpha" --no-tags
 succeeded
 [ "$(ref "$alpha" refs/tags/conflicting)" = "$initial" ] || fail 'branch-only fetch overwrote tag'
@@ -360,6 +370,7 @@ printf 'ignored.txt\n' >>"$beta/.git/info/exclude"
 printf 'ignored local work\n' >"$beta/ignored.txt"
 capture client update --repo "$beta"
 refused
+contains "$command_output" 'ignored.txt'
 [ "$(head "$beta")" = "$beta_initial" ] || fail 'ignored-file collision moved HEAD'
 [ "$(cat "$beta/ignored.txt")" = 'ignored local work' ] || fail 'ignored local data was overwritten'
 [ "$(cat "$beta/README.md")" = 'initial beta' ] || fail 'failed update partially changed tracked files'

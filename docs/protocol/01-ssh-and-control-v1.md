@@ -28,6 +28,7 @@ ckgit-rpc 1 version
 ckgit-rpc 1 versions
 ckgit-rpc 1 list-projects
 ckgit-rpc 1 checkouts
+ckgit-rpc 1 checkout-refs
 ckgit-rpc 1 refs project
 ckgit-rpc 1 refresh project
 ckgit-rpc 1 create project branch
@@ -35,6 +36,7 @@ ckgit-rpc 1 default-branch project
 ckgit-rpc 1 set-default-branch project branch
 ckgit-rpc 1 register project path-hex
 ckgit-rpc 1 replace-checkout project path-hex
+ckgit-rpc 1 report-checkout project path-hex work
 ckgit-rpc 1 forget-checkout project
 ckgit-rpc 1 releases project
 ckgit-rpc 1 ci-overview
@@ -119,13 +121,13 @@ The request line is at most 768 bytes including its final newline and holds
 at most six space-separated tokens after the prefix: the client ID, the
 operation, and at most four arguments.
 For version 1, `operation` is `ping`, `version`, `versions`, `list-projects`,
-`checkouts`, `refs`, `refresh`, `create`, `default-branch`,
-`set-default-branch`, `register`, `replace-checkout`, `forget-checkout`,
-`releases`, `ci-overview`, `ci-status`, `ci-status-info`, `ci-run`, `ci-run-info`, `ci-placement`, `ci-jobs`, `ci-jobs2`, `ci-log`, or
+`checkouts`, `checkout-refs`, `refs`, `refresh`, `create`, `default-branch`,
+`set-default-branch`, `register`, `replace-checkout`, `report-checkout`,
+`forget-checkout`, `releases`, `ci-overview`, `ci-status`, `ci-status-info`, `ci-run`, `ci-run-info`, `ci-placement`, `ci-jobs`, `ci-jobs2`, `ci-log`, or
 `ci-cancel`,
 each with exactly the arguments the SSH forms above
-show. `ping`, `version`, `versions`, `list-projects`, `checkouts`, and
-`ci-overview` take none.
+show. `ping`, `version`, `versions`, `list-projects`, `checkouts`,
+`checkout-refs`, and `ci-overview` take none.
 `refs`, `refresh`, `forget-checkout`, `releases`, `ci-status`, `ci-status-info`, and
 `default-branch` add one validated project-name argument and reject any
 further arguments. `create` and `set-default-branch` add a validated project
@@ -144,6 +146,13 @@ boundary, the 768-byte printable line and client ID at the daemon). The daemon
 answers every operation from its own branch and refuses an operation it does
 not implement with `error request`, never with another operation's reply.
 
+A refusal is one line, `error <code> <message>`. The codes `noproject` (no such
+project), `exists` (`create` with a name that is taken), `conflict` (another
+main checkout is registered), `nostate` (the server has no `state_root`), and
+`toolarge` (a project has more branches and tags than one reply can list) state
+a reason the client may know. `internal` covers everything else: its cause is
+written to the server's log only, because it may name paths.
+
 A host keeps one main checkout per project. Registration requires an existing,
 non-symlink hosted repository; its existence check, metadata write, and event
 append share the repository lifecycle lock with removal and orphan cleanup.
@@ -158,6 +167,40 @@ refresh that reports only the name keeps the previously stored full path. The
 client additionally compares a stored full path exactly against its own real
 path, so the name-only equivalence never hides a different folder from the
 host that owns it.
+
+`report-checkout` is `register` with one more argument: what the checkout
+holds that the server lacks, as six counts in the fixed order
+`c<changed>.u<untracked>.s<stashes>.l<unpublished refs>.d<commits on no
+branch>.o<0|1>`, for example `c3.u1.s0.l2.d0.o0`. Each count is a canonical
+decimal of at most 999999; `o1` says that a merge, rebase, or similar operation
+is unfinished. The report names no file, branch, or commit. It is stored beside
+the registration and replaced by the next one; a plain `register` removes it,
+so an older client never leaves an outdated report behind. Unlike `register`
+and `replace-checkout`, it queues no index refresh.
+
+`checkout-refs` answers in one reply what `status`, `sync`, `fetch`, and
+`update` need to know about all projects of the requesting device:
+
+```text
+ok <server-epoch> <server-version> <checkout-count>
+checkout <project> <path-hex> <last-seen> <work|-> <ref-count|-|gone>
+<refname> <object-id>
+```
+
+Every `checkout` line is followed by exactly `ref-count` lines of the project's
+branches and tags, as `refs` returns them. `-` instead of a count means that
+this project's refs did not fit the response limit, or that listing them would
+have kept the daemon busy for more than five seconds in all; the client asks
+for them with `refs`. `gone` means that the project is no longer hosted. The
+version is the one `version` reports, so a client can notice that it is older
+than its server without another connection. The reply holds only the requesting
+client's own registrations.
+
+Both operations are additions to version 1. An older server's SSH dispatcher
+refuses them (`denied: command is not an allowed ckgit-rpc operation`), and
+clients then use `checkouts`, `refs`, and `register`. Negative tests cover
+missing, extra, and damaged arguments, an unknown project, and replies whose
+records do not match their counts.
 
 `forget-checkout` idempotently removes only the authenticated client's
 registration for the named project under the repository lifecycle and metadata
@@ -415,8 +458,8 @@ anything on disk. `checkouts`
 uses `ok <count>` followed by `project path-hex` lines and lists only the
 registrations made under the requesting client ID, which the dispatcher fixes
 from the forced command; a host can therefore retrieve its own checkout
-folders on every machine it owns but never another host's. Apart from that
-reply to its own author, no response contains a secret, checkout path, or raw
+folders on every machine it owns but never another host's. Apart from this
+reply and `checkout-refs`, both to their own author, no response contains a secret, checkout path, or raw
 remote URL. `create` responds with
 `ok created` only after the bare repository and receive settings are in place.
 `register` responds with `ok registered` only after a staged, fsynced, atomic

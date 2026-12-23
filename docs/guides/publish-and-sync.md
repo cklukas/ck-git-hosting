@@ -17,25 +17,36 @@ Creation and a project's first publish choose its default branch; change it
 later with `ckgit default-branch BRANCH` (see
 [Manage hosted projects](../operations/manage-projects.md#change-the-default-branch)).
 
-Inside a Git repository, `ckgit publish` previews by default. With `--yes`, it
-creates the paired project only when the configured remote name is absent,
-adds only that remote, and pushes all local branches and tags atomically
-without force or deletion refspecs. `--branch NAME` (repeatable) limits the
+Inside a Git repository, `ckgit publish` shows its plan and asks before it
+creates or uploads anything. `--yes` answers in advance, `--dry-run` only shows
+the plan, and without a terminal the command stops after the plan unless
+`--yes` is given. It creates the paired project only when the configured remote
+name is absent, adds only that remote, and pushes local branches and tags in
+one atomic push without force or deletion refspecs. `--branch NAME` (repeatable) limits the
 push to those local branches, and `--no-tags` leaves tags out. Repeated branch
 names are counted once. Existing project identity comes from the validated
 configured remote, so a custom publication name or clone destination keeps
 working. `--name` must agree with that identity; an incompatible server remote
-causes a failure without being overwritten.
+causes a failure without being overwritten. When the name is already taken by a
+hosted project, nothing is created; use
+[`ckgit link`](manage-checkouts.md#pair-a-clone-that-came-from-elsewhere) if
+the repository is another clone of that project.
 
-Both `publish` and `sync` show the project and server, source folder, default
-branch for creation, new/differing/unchanged/excluded refs, server-only refs
-retained, uncommitted entries excluded, and the proposed main-checkout and
-server path report. `--verbose` expands every ref name in long lists. A differing
-tip is identified as needing Git's preflight; it is not presented as a verified
-permissible update. The non-forcing preflight checks an existing project's
-actual update before execution. `--dry-run` shows this plan without changing
-refs or checkout management. When no selected refs differ, publication only
-refreshes management.
+A shallow clone cannot be published, because its older commits are missing;
+`git fetch --unshallow` completes it. Submodules are separate projects:
+`publish` and `sync` warn when a submodule's project is not hosted or when the
+recorded commit is not known to be on the server, since a clone made elsewhere
+could not check it out.
+
+The preview of `publish` and `sync` shows the project and server, the source
+folder, the default branch for creation, which refs are new, updated, unchanged,
+or left out, which are newer on the server or cannot be uploaded and why, the
+server-only refs that are kept, uncommitted entries left behind, and the proposed
+main checkout and server path report. `--verbose` expands every ref name in long
+lists. When there is something to upload, a preview also asks Git and the server
+whether they would accept it. `--dry-run` changes neither refs nor checkout
+management. When nothing needs uploading, only the management records are
+refreshed.
 
 Outside a Git repository, `ckgit publish` checks the current folder's immediate
 subdirectories, lists unpublished projects in name order, and asks for one
@@ -62,10 +73,22 @@ ckgit sync --repo . --dry-run
 ckgit sync --repo .
 ```
 
-`ckgit sync` preflights Git's atomic branch/tag update before pushing. It has no
-force or deletion refspecs, never writes a commit, and reports dirty worktree
-entries without transferring their uncommitted contents. It uploads committed
-local changes; it does not fetch, pull, or merge changes from another device.
+`ckgit sync` uploads every local branch and tag that has something the server
+lacks. It has no force or deletion refspecs, never writes a commit, and reports
+uncommitted files without transferring them. It does not fetch, pull, or merge
+changes from another device.
+
+One branch does not hold back the others. A branch that is only behind the server
+is skipped, since there is nothing to upload; `ckgit update` downloads it. A
+branch that has diverged and a tag that names another object on the server are
+not uploaded either: `sync` names each with the way to resolve it, uploads the
+rest, and exits `3`. What is uploaded goes in one atomic push, so the server
+never holds half of it. With nothing to upload, no transfer is started.
+
+`--dry-run --json` reports the same plan for scripts: `push` and `held_back` list
+the refs, `preflight` is `ok`, `rejected`, or `not-needed`, and `ready` says
+whether everything is or can be on the server.
+
 By default, it uses the private managed-project inventory, supplemented by
 legacy server reports. It requires no scan roots for managed folders. Missing
 folders, stale repository roots, incompatible remotes, and unresolved legacy

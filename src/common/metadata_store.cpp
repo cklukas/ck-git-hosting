@@ -182,7 +182,7 @@ CheckoutMetadata parseRecord(std::string_view content, std::string_view project,
       !decoded_path.has_value() || parse_error != std::errc{} || end != epoch_text.data() + epoch_text.size()) {
     throw DamagedRecord("checkout metadata record contains invalid data");
   }
-  return CheckoutMetadata{std::string(client), *decoded_path, epoch};
+  return CheckoutMetadata{std::string(client), *decoded_path, epoch, std::nullopt};
 }
 
 std::uint64_t currentEpochSeconds() {
@@ -247,6 +247,29 @@ class Descriptor {
   int value_;
 };
 
+constexpr std::string_view kWorkReportHeader{"schema_version=1\nwork="};
+
+// The work report lives beside the registration instead of inside it: the
+// registration's strict record stays readable for every version, and a damaged
+// report costs only the report.
+std::optional<CheckoutWorkReport> loadWorkReportAt(int project, std::string_view client_id) {
+  try {
+    const auto content = readRecordAt(project, std::string(client_id) + ".work");
+    if (content.rfind(kWorkReportHeader, 0) != 0 || content.back() != '\n') return std::nullopt;
+    return decodeCheckoutWork(std::string_view(content).substr(
+        kWorkReportHeader.size(), content.size() - kWorkReportHeader.size() - 1));
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+void removeWorkReportAt(int project, std::string_view client_id) {
+  const auto filename = std::string(client_id) + ".work";
+  if (unlinkat(project, filename.c_str(), 0) != 0 && errno != ENOENT) {
+    throw std::runtime_error("could not remove the checkout's work report");
+  }
+}
+
 bool isFullReportedPath(std::string_view path) {
   return path.find('/') != std::string_view::npos || path.find('\\') != std::string_view::npos;
 }
@@ -278,6 +301,7 @@ std::vector<CheckoutMetadata> loadCheckoutMetadataLocked(int root, std::string_v
       }
       try {
         records.push_back(parseRecord(readRecordAt(project, filename), project_name, client));
+        records.back().work = loadWorkReportAt(project, client);
       } catch (const DamagedRecord&) {
         if (damaged != nullptr) damaged->emplace_back(client);
       }
@@ -607,6 +631,7 @@ bool forgetCheckout(const std::filesystem::path& state_root, std::string_view pr
   }
   if (!S_ISREG(status.st_mode) || status.st_uid != geteuid() || (status.st_mode & 0077) != 0)
     throw std::runtime_error("checkout report is not a private regular file owned by this user");
+  removeWorkReportAt(project, client_id);
   if (unlinkat(project, filename.c_str(), 0) != 0 || fsync(project) != 0)
     throw std::runtime_error("could not remove checkout report");
   // Leave an empty metadata directory in place: another client may register
@@ -614,8 +639,9 @@ bool forgetCheckout(const std::filesystem::path& state_root, std::string_view pr
   return true;
 }
 
-void registerCheckout(const std::filesystem::path& state_root, std::string_view project_name,
-                      std::string_view client_id, std::string_view encoded_path, bool replace) {
+bool registerCheckout(const std::filesystem::path& state_root, std::string_view project_name,
+                      std::string_view client_id, std::string_view encoded_path, bool replace,
+                      const std::optional<CheckoutWorkReport>& work) {
   if (!isValidProjectName(project_name) || !isValidClientId(client_id) ||
       !isValidCheckoutPathToken(encoded_path)) {
     throw std::invalid_argument("invalid checkout metadata");
@@ -623,21 +649,22 @@ void registerCheckout(const std::filesystem::path& state_root, std::string_view 
   const Descriptor root(openPrivateDirectory(validatedMetadataRoot(state_root)));
   lockMetadata(root, LOCK_EX);
   std::string stored_path(encoded_path);
-  if (!replace) {
-    const auto requested = decodeCheckoutPathToken(encoded_path);
-    for (const auto& existing : loadCheckoutMetadataLocked(root, project_name)) {
-      if (existing.client_id != client_id || !requested.has_value()) {
-        continue;
-      }
-      if (!sameReportedCheckout(existing.reported_path, *requested)) {
-        throw CheckoutConflict("this host already registered a different checkout for " +
-                               std::string(project_name));
-      }
-      // A name-only report of the same folder must not erase a full path the
-      // host reported earlier (POSIX or Windows); the more specific form is kept.
-      if (!isFullReportedPath(*requested) && isFullReportedPath(existing.reported_path)) {
-        stored_path = encodeCheckoutPath(existing.reported_path);
-      }
+  const auto requested = decodeCheckoutPathToken(encoded_path);
+  bool changed = true;
+  for (const auto& existing : loadCheckoutMetadataLocked(root, project_name)) {
+    if (existing.client_id != client_id || !requested.has_value()) {
+      continue;
+    }
+    if (sameReportedCheckout(existing.reported_path, *requested)) {
+      changed = false;
+    } else if (!replace) {
+      throw CheckoutConflict("this host already registered a different checkout for " +
+                             std::string(project_name));
+    }
+    // A name-only report of the same folder must not erase a full path the
+    // host reported earlier (POSIX or Windows); the more specific form is kept.
+    if (!replace && !isFullReportedPath(*requested) && isFullReportedPath(existing.reported_path)) {
+      stored_path = encodeCheckoutPath(existing.reported_path);
     }
   }
   const Descriptor checkouts(ensurePrivateDirectoryAt(root, "checkouts"));
@@ -646,7 +673,14 @@ void registerCheckout(const std::filesystem::path& state_root, std::string_view 
   const std::string record = "schema_version=1\nclient_id=" + std::string(client_id) + "\nproject=" +
       std::string(project_name) + "\npath_hex=" + stored_path + "\nlast_seen_epoch=" +
       std::to_string(currentEpochSeconds()) + "\n";
+  if (!work.has_value()) removeWorkReportAt(project, client_id);
   atomicReplacePrivateFileAt(project, client_filename, record, "checkout metadata");
+  if (work.has_value()) {
+    atomicReplacePrivateFileAt(project, std::string(client_id) + ".work",
+                               std::string(kWorkReportHeader) + encodeCheckoutWork(*work) + "\n",
+                               "checkout work report");
+  }
+  return changed;
 }
 
 std::vector<CheckoutMetadata> loadCheckoutMetadata(const std::filesystem::path& state_root,
@@ -680,7 +714,8 @@ std::vector<RegisteredCheckout> loadClientCheckouts(const std::filesystem::path&
   for (const auto& project : projects) {
     for (const auto& checkout : loadCheckoutMetadataLocked(root, project)) {
       if (checkout.client_id == client_id) {
-        records.push_back(RegisteredCheckout{project, checkout.reported_path, checkout.last_seen_epoch_seconds});
+        records.push_back(RegisteredCheckout{project, checkout.reported_path, checkout.last_seen_epoch_seconds,
+                                             checkout.work});
       }
     }
   }

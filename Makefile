@@ -241,6 +241,7 @@ $(TEST_BIN): $(COMMON_LINK_INPUTS) $(TEST_OBJECTS) | $(BUILD_DIR_ABS)/bin
 # A platform test is a program of its own that gets a directory for its files,
 # or what PLATFORM_TEST_ARGUMENTS_<name> says instead.
 PLATFORM_TEST_NAMES := $(patsubst tests/platform/%_tests.cpp,%,$(PLATFORM_TESTS))
+PLATFORM_TEST_ARGUMENTS_client_transfer = $(BUILD_DIR_ABS)/test-tmp $(CKGIT)
 PLATFORM_TEST_ARGUMENTS_git_repository = $(BUILD_DIR_ABS)/test-tmp $(CKGIT)
 PLATFORM_TEST_ARGUMENTS_process =
 PLATFORM_TEST_BINS := $(patsubst %,$(BUILD_DIR_ABS)/bin/platform-%-tests,$(PLATFORM_TEST_NAMES))

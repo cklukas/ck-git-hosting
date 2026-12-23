@@ -76,9 +76,28 @@ lookup. The client does not change the parent's environment or Git settings.
 `schema_version=1`, `client_id`, `display_name`, `server` (`user@host`), and
 `remote_name`; it may also contain repeated `scan_root` and `exclude` entries.
 `ckgit status` recognizes only a remote whose name, SSH user, and host exactly
-match that configuration.  It compares local branch/tag object IDs against the
-paired server without fetching, changing a checkout, or guessing whether a
-mismatched tip is fast-forwardable.
+match that configuration.  It compares local branches and tags with the paired
+server without fetching or changing a checkout, and says so when the server's
+commits are not here to be counted.
+
+## Shell completion
+
+```sh
+source <(ckgit completion zsh)    # after compinit
+source <(ckgit completion bash)   # also in Git Bash on Windows
+ckgit completion fish | source
+```
+
+In PowerShell:
+
+```powershell
+ckgit completion powershell | Out-String | Invoke-Expression
+```
+
+Completion covers commands and options as well as names: hosted projects, local
+branches, CI runs, and jobs. Names that come from the server are kept beside
+`client.ini` for up to five minutes, so pressing Tab stays quick, and offline the
+last known ones are offered without an error.
 
 ## SSH connections
 
@@ -90,7 +109,8 @@ already configured, transfers use `ssh` with batch mode, a connect timeout,
 and keepalives, so a dead connection fails within minutes. Transfers show
 Git's own progress when standard error is a terminal and are bounded by a
 four-hour limit; control round trips by one minute; local inspection by two
-minutes. When a limit is hit, or when `ckgit` itself is interrupted or
+minutes. When one command needs several connections, they share one SSH
+session on macOS and Linux; it ends with the command. When a limit is hit, or when `ckgit` itself is interrupted or
 terminated, the whole child process tree is ended, so no orphaned push keeps
 running, and failure messages name the repository and Git's most specific
 line. Discovery ignores a `.git` directory without `HEAD` (leftover debris)

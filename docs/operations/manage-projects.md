@@ -53,9 +53,12 @@ only bounded, bodyless HTTP/1.1 `GET` and `HEAD` requests, with a single
 CSRF-protected loopback-only `POST` route for cancelling an active CI run.
 
 Successful confirmed publishing refreshes that registration after its Git push.
-A non-dry-run `ckgit sync` refreshes registration after its atomic preflight and
-before pushing refs; if registration fails, it skips the push. `--dry-run` does
-not alter registration metadata or Git refs.
+`ckgit sync` records the checkout before pushing refs; if that fails, it skips
+the push. With nothing to push, it refreshes the record only when something
+changed or the record is a day old. The record includes how much work exists
+only on that device (changed and untracked files, stashes, unpublished refs), as
+numbers without names, for the project page. `--dry-run` does not alter
+registration metadata or Git refs.
 
 The same private state root keeps event logs for server project creation,
 checkout registrations, pushes, CI cancellations, and default-branch changes. The active log rotates before exceeding

@@ -99,4 +99,49 @@ bool hasControlCharacter(std::string_view value) {
   });
 }
 
+std::string closestMatch(std::string_view word, const std::vector<std::string>& choices) {
+  constexpr std::size_t kMaximumLength = 40;
+  if (word.size() < 2 || word.size() > kMaximumLength) return {};
+  const std::size_t tolerated = word.size() <= 3 ? 1 : word.size() <= 7 ? 2 : 3;
+  std::string best;
+  std::size_t best_distance = tolerated + 1;
+  bool tied = false;
+  std::string abbreviated;
+  std::size_t abbreviations = 0;
+  for (const auto& choice : choices) {
+    if (choice.empty() || choice.size() > kMaximumLength) continue;
+    if (choice.size() > word.size() && choice.compare(0, word.size(), word) == 0) {
+      abbreviated = choice;
+      ++abbreviations;
+    }
+    // Three rows of the usual edit-distance table; the oldest one is needed
+    // for two swapped neighbours.
+    std::vector<std::size_t> before(choice.size() + 1), previous(choice.size() + 1), current(choice.size() + 1);
+    for (std::size_t column = 0; column <= choice.size(); ++column) previous[column] = column;
+    for (std::size_t row = 1; row <= word.size(); ++row) {
+      current[0] = row;
+      for (std::size_t column = 1; column <= choice.size(); ++column) {
+        const std::size_t replaced = previous[column - 1] + (word[row - 1] == choice[column - 1] ? 0 : 1);
+        current[column] = std::min({replaced, previous[column] + 1, current[column - 1] + 1});
+        if (row > 1 && column > 1 && word[row - 1] == choice[column - 2] && word[row - 2] == choice[column - 1]) {
+          current[column] = std::min(current[column], before[column - 2] + 1);
+        }
+      }
+      std::swap(before, previous);
+      std::swap(previous, current);
+    }
+    const std::size_t distance = previous[choice.size()];
+    if (distance < best_distance) {
+      best = choice;
+      best_distance = distance;
+      tied = false;
+    } else if (distance == best_distance && choice != best) {
+      tied = true;
+    }
+  }
+  if (best_distance <= 1 && !tied) return best;
+  if (abbreviations == 1) return abbreviated;
+  return best_distance <= tolerated && !tied ? best : std::string{};
+}
+
 }  // namespace ckgit

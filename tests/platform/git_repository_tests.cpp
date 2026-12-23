@@ -13,6 +13,57 @@
 
 namespace {
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+
+// Everything that would be lost with the folder is counted, and a branch that
+// some working tree still needs is recognized. Leaves the repository as it was.
+template <typename Git>
+void testLocalWork(const Git& git, const std::filesystem::path& repo, const std::filesystem::path& root) {
+  const auto start = ckgit::inspectRepository(repo);
+  const auto& none = start.work;
+  require(none.changed == 0 && none.untracked == 0 && none.stashes == 0 && none.detached_commits == 0 &&
+              none.operation.empty() && !start.shallow && start.head_commit == start.branches.at(0).object_id,
+          "a clean checkout holds no local work");
+  std::ofstream(repo / "file.txt", std::ios::binary) << "changed\n";
+  std::ofstream(repo / ckgit::pathFromUtf8("new \xc3\xbc.txt"), std::ios::binary) << "new\n";
+  auto audit = ckgit::inspectRepository(repo);
+  require(audit.work.changed == 1 && audit.work.untracked == 1 && audit.changed_entries == 2, "changed and untracked files");
+  git({"stash", "push", "--include-untracked"});
+  audit = ckgit::inspectRepository(repo);
+  require(audit.work.stashes == 1 && audit.changed_entries == 0, "a stash");
+  git({"stash", "drop"});
+
+  git({"checkout", "--detach"});
+  require(ckgit::inspectRepository(repo).work.detached_commits == 0, "a detached HEAD on a branch loses nothing");
+  git({"commit", "--allow-empty", "-m", "Only here"});
+  audit = ckgit::inspectRepository(repo);
+  require(audit.detached_head && audit.work.detached_commits == 1, "a commit on no branch");
+  git({"update-ref", "refs/remotes/ckgit/kept", "HEAD"});
+  audit = ckgit::inspectRepository(repo, "ckgit");
+  require(audit.work.detached_commits == 0 && audit.tracking.size() == 1 &&
+              audit.tracking.at(0).name == "refs/remotes/ckgit/kept",
+          "a remote-tracking branch names it as well");
+  git({"update-ref", "-d", "refs/remotes/ckgit/kept"});
+  git({"checkout", "main"});
+
+  const auto linked = root / "linked";
+  git({"worktree", "add", "-b", "topic", ckgit::pathToUtf8(linked)});
+  audit = ckgit::inspectRepository(repo);
+  require(ckgit::branchInUse(audit, "topic").has_value() && ckgit::branchInUse(audit, "main").has_value() &&
+              !ckgit::branchInUse(audit, "other").has_value(),
+          "a branch checked out in a linked working tree is in use");
+  const auto linked_audit = ckgit::inspectRepository(linked);
+  require(linked_audit.linked_worktree && linked_audit.git_directory != linked_audit.common_directory &&
+              std::filesystem::equivalent(linked_audit.common_directory, audit.git_directory),
+          "a linked working tree has its own metadata");
+  // A rebase detaches HEAD, and comes back to its branch when it ends.
+  std::filesystem::create_directory(linked_audit.git_directory / "rebase-merge");
+  std::ofstream(linked_audit.git_directory / "rebase-merge" / "head-name", std::ios::binary) << "refs/heads/rebased\n";
+  require(ckgit::inspectRepository(linked).work.operation == "rebase", "an unfinished rebase");
+  require(ckgit::branchInUse(audit, "rebased").has_value(), "the branch being rebased is in use");
+  std::filesystem::remove_all(linked_audit.git_directory / "rebase-merge");
+  git({"worktree", "remove", "--force", ckgit::pathToUtf8(linked)});
+  git({"branch", "-D", "topic"});
+}
 int run(const std::vector<std::string>& args) {
   if (args.size() > 1 && args[1] == "ssh-shim") {
     std::filesystem::path config;
@@ -58,6 +109,8 @@ int run(const std::vector<std::string>& args) {
   auto audit = ckgit::inspectRepository(repo);
   require(std::filesystem::equivalent(audit.path, repo), "Unicode repository path roundtrip");
   require(audit.current_branch == "main" && !audit.detached_head && audit.changed_entries == 0, "clean repository audit");
+  testLocalWork(git, repo, root);
+  audit = ckgit::inspectRepository(repo);
   require(audit.remotes.size() == 1 && !audit.branches.empty(), "remote and ref inspection");
   std::ofstream(repo / "file.txt", std::ios::app) << "changed\n";
   require(ckgit::inspectRepository(repo).changed_entries == 1, "dirty status inspection");

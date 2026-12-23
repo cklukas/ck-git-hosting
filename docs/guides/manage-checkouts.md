@@ -25,19 +25,43 @@ server. `--repo .` explicitly selects the current repository for status or sync.
 `status` prints one row per project, then a summary line:
 
 ```text
-PROJECT         STATE          REFS                            CHECKOUT
-ck-git-hosting  ✓ in sync      19 equal                        /Users/me/git/ck-git-hosting
-notes           ↑ unpublished  3 equal, 1 local-only           /Users/me/git/notes
-website         ! differs      11 equal, 1 mismatched          /Users/me/git/website
-3 checkout(s): 1 in sync, 1 unpublished, 1 need attention (!); ckgit status --repo PATH shows one in full
+PROJECT         STATE          DETAILS                                    CHECKOUT
+ck-git-hosting  ✓ in sync      -                                          /Users/me/git/ck-git-hosting
+notes           ↑ unpublished  main 2 ahead, 1 tag only here              /Users/me/git/notes
+recipes         ↓ behind       main 4 behind                              /Users/me/git/recipes
+thesis          ! uncommitted  3 changed, 1 untracked, 1 stash            /Users/me/git/thesis
+website         ! differs      main diverged (1 here, 2 on the server)    /Users/me/git/website
+5 checkout(s): 1 in sync, 1 unpublished, 1 behind, 2 need attention (!); ckgit status --repo PATH shows one in full
+ckgit sync uploads what is unpublished.
+ckgit update downloads what is behind.
 ```
 
-**Unpublished** means the checkout has branches or tags the server lacks;
-`sync` uploads them. A row marked `!` needs a look: a branch differs from the
-server, the server has refs the checkout lacks, or the folder or the server
-is unavailable. `--verbose` shows every checkout in the detailed form that
-`--repo` uses for one repository, and the command exits `3` whenever a row
-needs attention.
+A checkout has the first of these states that applies:
+
+| State | Meaning | Needs attention |
+| --- | --- | --- |
+| `! unavailable`, `! missing`, `! unpaired` | The folder, its remote, or the server cannot be compared | yes |
+| `! differs` | A branch has commits here and others on the server, or a tag names another object | yes: merge, rebase, or decide on the tag |
+| `! uncommitted` | Work that no upload carries: changed or untracked files, stashes, commits on no branch, or an unfinished merge, rebase, cherry-pick, revert, or bisect | yes: commit it, or decide to drop it |
+| `↑ unpublished` | Commits, branches, or tags the server lacks | no: `ckgit sync` uploads them |
+| `↓ behind` | The server has newer commits | no: `ckgit update` downloads them |
+| `✓ in sync` | Nothing exists only here, and every branch here is current | no |
+
+The command exits `3` whenever a row needs attention and `0` otherwise, so a
+script can rely on `0` meaning that `sync` and `update` settle everything.
+Branches and tags that exist only on the server are normal, for example after
+a fresh clone; `--verbose` and `ckgit branches` list them.
+
+`status` never downloads commits. When the server's commits are not in the
+checkout yet, they cannot be counted, and the row says that the server has
+newer commits; `ckgit fetch` makes the numbers exact. `--verbose` shows every
+checkout in the detailed form that `--repo` uses for one repository. `--json`
+adds the counts, the uncommitted work, and each differing branch and tag.
+
+`sync` also tells the server, as numbers only, what stays behind in a
+checkout. The dashboard shows it beside the device's name, so unfinished work
+on another computer is visible before you travel without it.
+
 Discovery stays explicit: `status --scan` inspects configured roots;
 `checkout list --scan` also lists additional paired copies without selecting
 them. `sync --scan` discovers paired checkouts under those roots and obeys
@@ -57,6 +81,29 @@ configured `scan_root` directories using the folder name and validated remote.
 Only a unique match is adopted. Missing or ambiguous matches remain unresolved
 and list how to select a folder with `checkout set-canonical`. Migration never
 uploads refs or changes the path privacy setting.
+
+## Pair a clone that came from elsewhere
+
+A clone of the same project from GitHub or another computer has no remote for
+your server yet. Connect it to the hosted project:
+
+```sh
+cd ~/code/my-project
+ckgit link my-project --dry-run
+ckgit link my-project
+```
+
+`ckgit link` first checks that the repository and the hosted project have
+history in common. It then adds the configured remote, downloads the hosted
+branches into the remote-tracking namespace, and registers the folder. Other
+remotes such as `origin`, your branches, tags, and files stay as they are. If
+this device already has a main checkout of the project, the folder becomes a
+secondary copy unless `--replace-checkout` is given. Afterwards `ckgit status`
+shows what differs, `ckgit update` downloads, and `ckgit sync` uploads. Two
+repositories without a common commit are refused: publish such a repository
+under another name.
+
+`ckgit register` is for a checkout that already has the remote.
 
 ## Stop managing a checkout
 

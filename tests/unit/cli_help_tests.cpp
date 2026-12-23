@@ -6,6 +6,9 @@
 #include "ckgit/validation.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,6 +40,42 @@ void expectError(const std::vector<std::string>& arguments, const std::string& d
           "error should point to relevant help: " + help_topic);
 }
 
+// docs/reference/commands.md shows each command with its options; the help
+// text is generated from the parser's own table, so it decides what exists.
+void expectReferenceIsComplete(const std::vector<std::vector<std::string>>& command_paths) {
+  const char* source = std::getenv("CKGIT_SOURCE_ROOT");
+  const auto root = source != nullptr && *source != '\0' ? std::filesystem::path(source) : std::filesystem::current_path();
+  std::ifstream input(root / "docs" / "reference" / "commands.md");
+  require(input.good(), "docs/reference/commands.md is readable");
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(input, line);) lines.push_back(line + " ");
+  for (const auto& path : command_paths) {
+    std::string prefix = "ckgit";
+    for (const auto& word : path) prefix += " " + word;
+    prefix += " ";
+    std::string shown;
+    for (const auto& line : lines) {
+      if (line.starts_with(prefix)) shown += line;
+    }
+    auto arguments = path;
+    arguments.push_back("--help");
+    const auto help = ckgit::prepareClientInvocation(arguments).standard_output;
+    // A command with subcommands is shown through them.
+    if (help.find("\nCommands:\n") != std::string::npos) continue;
+    require(!shown.empty(), "the reference lacks the command '" + prefix + "'");
+    std::size_t line_start = help.find("\nOptions:\n");
+    while (line_start != std::string::npos) {
+      ++line_start;
+      if (help.compare(line_start, 4, "  --") == 0) {
+        const auto option = help.substr(line_start + 2, help.find_first_of(" ,\n", line_start + 2) - line_start - 2);
+        require(option == "--config" || option == "--help" || shown.find(option) != std::string::npos,
+                "the reference lacks " + option + " of '" + prefix + "'");
+      }
+      line_start = help.find('\n', line_start);
+    }
+  }
+}
+
 }  // namespace
 
 void testCliHelp() {
@@ -45,7 +84,7 @@ void testCliHelp() {
       {"publish"}, {"sync"}, {"status"}, {"branches"}, {"clone"}, {"scan"}, {"web"}, {"open"},
       {"release"}, {"release", "list"}, {"release", "download"},
       {"checkout"}, {"checkout", "list"}, {"checkout", "set-canonical"},
-      {"checkout", "migrate"}, {"register"}, {"create"}, {"default-branch"}, {"config"},
+      {"checkout", "migrate"}, {"register"}, {"link"}, {"create"}, {"default-branch"}, {"config"},
       {"config", "show"}, {"completion"}, {"version"},
       {"ci"}, {"ci", "status"}, {"ci", "list"}, {"ci", "show"}, {"ci", "log"}, {"ci", "watch"},
       {"ci", "artifacts"}, {"ci", "download"}, {"ci", "lint"}, {"ci", "cancel"}};
@@ -66,6 +105,7 @@ void testCliHelp() {
                 ckgit::prepareClientInvocation(help_command).standard_output,
             "all help spellings should share a definition");
   }
+  expectReferenceIsComplete(command_paths);
   const auto global = ckgit::prepareClientInvocation({"--help"});
   require(global.exit_code == 0 && global.standard_error.empty(), "global help should use stdout");
   require(global.standard_output == ckgit::prepareClientInvocation({"-h"}).standard_output &&
@@ -271,7 +311,8 @@ void testCliHelp() {
           "ci --project status should report missing option value rather than treating status as value");
   const auto zsh_comp = ckgit::prepareClientInvocation({"completion", "zsh"});
   require(zsh_comp.standard_output.find("if ((in_help)); then") != std::string::npos &&
-              zsh_comp.standard_output.find("if [[ $PREFIX != -* && $in_help == 0 ]]; then _files; fi") != std::string::npos,
+              zsh_comp.standard_output.find("if [[ $PREFIX != -* && $in_help == 0 ]]; then") != std::string::npos &&
+              zsh_comp.standard_output.find("else _files; fi") != std::string::npos,
           "zsh completion should restrict help completion to subcommands and guard _files");
 
   // CLI-13: branch validation & shared SSH target validator.

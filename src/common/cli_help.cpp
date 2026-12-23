@@ -5,6 +5,7 @@
 
 #include "ckgit/ci_store.hpp"
 #include "ckgit/control_rpc.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
 #include <algorithm>
@@ -121,7 +122,7 @@ const std::vector<Command>& commands() {
        {"ckgit doctor", "ckgit doctor --json", "ckgit doctor --web-host admin@server --timeout 15"}},
       {{"version"}, "Show this CLI's version and the versions running on the server.",
        "Print this ckgit build, then query the configured server for the running versions of the host daemon and its CI-runner and Pages services, so all four are visible at once.",
-       "Read-only: sends one control query over the restricted SSH transport. With no configured or reachable server it prints only the local build. `ckgit --version` prints just the local build without contacting the server.",
+       "Read-only: sends one control query over the restricted SSH transport, and says when this client or the server is the older one. With no configured or reachable server it prints only the local build. `ckgit --version` prints just the local build without contacting the server.",
        {}, {},
        {"ckgit version"}},
       {{"projects"}, "Discover projects hosted on the configured server.",
@@ -133,19 +134,20 @@ const std::vector<Command>& commands() {
        {"ckgit projects", "ckgit projects --uncloned", "ckgit projects --json"}},
       {{"fetch"}, "Download hosted branches and tags without changing working files.",
        "Use all managed main checkouts by default, or select --repo PATH or --project NAME. --all explicitly selects the default scope.",
-       "Fetch hosted heads into the configured remote-tracking namespace and fetch tags. Does not change local branches, working files, or delete refs. Conflicting tags fail safely. Projects needing attention are skipped while others continue. Dry-run compares remote tips without downloading objects.",
+       "Fetch hosted heads into the configured remote-tracking namespace and fetch new tags. Does not change local branches, working files, or delete refs. A branch that was rewritten on the server is followed; its previous commits stay available under refs/ckgit/replaced and are named. A tag that differs is reported and left alone while everything else is fetched. Dry-run compares remote tips without downloading objects.",
        {kRepo, {"--project", "NAME", "Select one managed project.", ValueKind::kProject}, {"--all", "", "Use all managed projects."},
         {"--branch", "NAME", "Fetch this hosted branch; repeat to select several (default: all).", ValueKind::kBranch, true},
         {"--no-tags", "", "Exclude tags from this fetch."}, kDryRun, kVerbose}, {},
        {"ckgit fetch --dry-run", "ckgit fetch", "ckgit fetch --repo . --branch main"}},
-      {{"update"}, "Fast-forward clean checked-out branches from the server.",
+      {{"update"}, "Fast-forward local branches from the server.",
        "Use all managed main checkouts by default, or select --repo PATH or --project NAME. --all explicitly selects the default scope.",
-       "Fetch each checkout's current branch and tags, then fast-forward only. Never switches branches, rebases, creates a merge commit, or discards local changes. Dirty, detached, missing, and diverged checkouts need attention and are skipped while others continue. Dry-run makes no changes and explains when ancestry requires a fetch.",
-       {kRepo, {"--project", "NAME", "Select one managed project.", ValueKind::kProject}, {"--all", "", "Use all managed projects."}, kDryRun, kVerbose}, {},
+       "Fetch new commits for every local branch the server has, and new tags, then fast-forward each branch that is only behind. The checked-out branch moves only in a clean working tree; the others move without touching any file. Never switches branches, rebases, creates a merge commit, or discards local changes. What cannot move - a dirty tree, a diverged branch, a branch in use by another working tree, a differing tag - is named with the way out, needs attention, and does not hold back the rest. Dry-run makes no changes and explains when ancestry requires a fetch.",
+       {kRepo, {"--project", "NAME", "Select one managed project.", ValueKind::kProject}, {"--all", "", "Use all managed projects."},
+        {"--no-tags", "", "Neither fetch nor compare tags."}, kDryRun, kVerbose}, {},
        {"ckgit update --dry-run", "ckgit update --repo .", "ckgit update --all"}},
       {{"publish"}, "Publish committed local branches and tags.",
        "Inside a Git working tree, use that repository (or the explicit path). Outside Git, inspect only immediate child folders and list unpublished repositories; already published projects are skipped.",
-       "A single repository is previewed unless --yes is given. Folder mode asks for confirmation on a terminal; use --yes for automation. Publishing creates the hosted project if needed, adds its configured remote, uploads selected committed refs, and makes the checkout managed on this device. New projects use the current committed branch as their default when it is selected; otherwise the first --branch becomes the default. Existing project identity comes from its configured remote. Uploads never force-update or delete server refs. Uncommitted files and remote-tracking branches (such as origin/main) are excluded. Earlier --branch and --no-tags choices are not a saved policy.",
+       "Shows the plan and asks for confirmation on a terminal; --yes publishes without asking, and without a terminal the plan is only shown. Publishing creates the hosted project if needed, adds its configured remote, uploads selected committed refs, and makes the checkout managed on this device. New projects use the current committed branch as their default when it is selected; otherwise the first --branch becomes the default. Existing project identity comes from its configured remote. Uploads never force-update or delete server refs. A name the server already has is refused; ckgit link pairs a copy of an existing project instead. Submodule commits the server does not have are named. Uncommitted files and remote-tracking branches (such as origin/main) are excluded. Earlier --branch and --no-tags choices are not a saved policy.",
        {{"--name", "NAME", "Hosted name for a new project (default: folder name); must agree with an existing remote. Repository mode only.", ValueKind::kProject},
         {"--branch", "NAME", "Upload this local branch; repeat for multiple branches (default: all local branches).", ValueKind::kBranch, true},
         {"--no-tags", "", "Exclude local tags (default: include all local tags)."},
@@ -154,20 +156,20 @@ const std::vector<Command>& commands() {
        {"ckgit publish", "ckgit publish --dry-run --verbose", "ckgit publish --yes", "ckgit publish /path/to/projects", "ckgit publish --branch main --no-tags --yes"}},
       {{"sync"}, "Upload committed changes from managed checkouts to the server.",
        "By default, use the private managed-project inventory for this configuration and device, with one main checkout per project. --repo selects one checkout; --scan explicitly discovers paired repositories under configured scan roots.",
-       "Upload all local branches and tags after a non-forcing Git preflight. This does not fetch, pull, merge, copy uncommitted files, or upload remote-tracking branches. Earlier publish --branch/--no-tags choices do not limit sync. A conflicting project is skipped while other projects continue. --dry-run shows the same ref and management plan without changing either.",
+       "Upload every local branch and tag that is new or ahead of the server, never by force. A diverged branch or a differing tag is named with the way out and left alone, while the others are uploaded; a branch that is only behind is left to ckgit update. This does not fetch, pull, merge, copy uncommitted files, or upload remote-tracking branches. Earlier publish --branch/--no-tags choices do not limit sync. The server also learns how much uncommitted work stays behind (counts only). --dry-run shows the same plan, checked by Git with the server, without changing either side.",
        {kRepo, {"--scan", "", "Discover paired checkouts under configured scan roots; use each project's effective main selection."},
         kReplace, kDryRun, kVerbose, kJson}, {},
        {"ckgit sync --dry-run", "ckgit sync --dry-run --json", "ckgit sync", "ckgit sync --repo . --dry-run --verbose", "ckgit sync --repo /path/to/moved-project --replace-checkout"}},
-      {{"status"}, "Show managed projects, checkout availability, and local/server ref differences.",
-       "By default, report the same managed projects and main checkout selections as sync, including missing folders, as one table row each: in sync, unpublished (local-only refs that sync would push), or marked ! when it needs attention, then a summary line. Use --repo . for the current repository in full, or --scan to inspect additional discovered checkouts.",
-       "Read-only: compares committed refs with the configured server. A differing tip is not a verified safe update; sync --dry-run performs Git's preflight. Missing folders, unresolved legacy registrations, and connection failures need attention and remain visible.",
+      {{"status"}, "Show what is only on this device, and how managed projects compare with the server.",
+       "By default, report the same managed projects and main checkout selections as sync, including missing folders, as one table row each: in sync, behind (ckgit update downloads), unpublished (ckgit sync uploads), or marked ! when it needs attention, then a summary. Use --repo . for the current repository in full, or --scan to inspect additional discovered checkouts.",
+       "Read-only. Reports uncommitted and untracked files, stashes, an unfinished merge or rebase, and commits on no branch, and for each branch how many commits are only here or only on the server, as far as this device knows them without downloading. Exit 3 means that something needs attention because neither sync nor update settles it: such work, a diverged branch, a differing tag, a missing folder, an unresolved legacy registration, or an unreachable server. Unpublished and behind projects, and branches that exist only on the server, exit 0.",
        {kRepo, {"--scan", "", "Inspect repositories under configured scan roots instead of the managed inventory."},
         {"--verbose", "", "Show each checkout as a detailed block (paired remote and every ref count) instead of the table."},
         kJson}, {},
        {"ckgit status", "ckgit status --json", "ckgit status --verbose", "ckgit status --repo .", "ckgit status --scan"}},
       {{"branches"}, "Show local and hosted branches for a paired checkout.",
        "Inspect the current repository (or --repo PATH) and compare its local branches with the hosted branches on the configured server.",
-       "Read-only: queries the hosted project's refs over SSH and prints each branch with its local/server relation (equal, local-only, server-only, mismatched). Does not fetch, push, or modify any ref.",
+       "Read-only: queries the hosted project's refs over SSH and prints each branch with its relation: up to date, ahead, behind, diverged, only here, or only on the server. Does not fetch, push, or modify any ref.",
        {kRepo, kJson}, {},
        {"ckgit branches", "ckgit branches --json", "ckgit branches --repo /path/to/project"}},
       {{"clone"}, "Download a hosted project into a new local folder.",
@@ -308,6 +310,13 @@ const std::vector<Command>& commands() {
        {{"--yes", "", "Execute without a confirmation prompt."}, kDryRun},
        {{"NAME", "Hosted project to forget on this device.", ValueKind::kProject, true}},
        {"ckgit checkout forget my-project --dry-run", "ckgit checkout forget my-project", "ckgit checkout forget my-project --yes"}},
+      {{"link"}, "Pair an existing clone with a project already on the server.",
+       "Use the current repository, or REPOSITORY: a clone that came from elsewhere, for example from GitHub, of a project NAME that is already hosted here.",
+       "Checks that both histories share a commit, downloading the server's branches if needed, then adds the configured Git remote and makes the checkout managed on this device. Unrelated histories are refused and leave no trace. Other remotes stay as they are, and nothing is uploaded or merged: afterwards ckgit status shows the differences.",
+       {kReplace, kDryRun},
+       {{"NAME", "Hosted project to pair with.", ValueKind::kProject, true},
+        {"REPOSITORY", "Local clone of the project (default: current directory).", ValueKind::kPath}},
+       {"ckgit link my-project", "ckgit link my-project /path/to/clone --dry-run"}},
       {{"register"}, "Make an existing paired checkout managed on this device.",
        "Use the current repository, or --repo PATH. The configured remote must identify a project on the configured server.",
        "Records the checkout privately and reports it with the configured path privacy. Does not create projects or upload commits. Another existing main checkout is protected unless --replace-checkout is supplied.",
@@ -335,7 +344,7 @@ const std::vector<Command>& commands() {
        {}, {}, {"ckgit config show", "ckgit --config /path/to/client.ini config show"}},
       {{"completion"}, "Print shell completion definitions.",
        "Generate completion for bash, zsh, fish, or powershell from the same command and option definitions used by help and argument parsing.",
-       "Writes shell code to stdout without reading configuration or contacting the server. Load it into the named shell; it completes commands, options, and local paths without publishing anything.",
+       "Writes shell code to stdout without reading configuration or contacting the server. Load it into the named shell; it completes commands, options, local paths, project names, branches, CI runs, and CI jobs. Names from the server are kept briefly beside the client configuration, and nothing is offered, without a message, when it cannot be reached.",
        {}, {{"SHELL", "Shell to generate for: bash, zsh, fish, or powershell.", ValueKind::kShell, true}},
        {"source <(ckgit completion bash)", "source <(ckgit completion zsh)", "ckgit completion fish | source", "ckgit completion powershell | Out-String | Invoke-Expression"}, false},
   };
@@ -426,6 +435,53 @@ CliInvocation failure(const std::vector<std::string>& path, const std::string& m
   return result;
 }
 
+// "; did you mean 'ckgit sync'?" for a word that is none of the commands below
+// `path`: another tool's name for the same thing, a name one level down, or a
+// close spelling. Empty when there is nothing sensible to suggest.
+std::string commandSuggestion(const std::vector<std::string>& path, const std::string& word) {
+  static const std::vector<std::pair<std::string, std::string>> kAliases{
+      {"push", "sync"}, {"upload", "sync"}, {"pull", "update"}, {"download", "fetch"}, {"diff", "status"},
+      {"list", "projects"}, {"ls", "projects"}, {"repos", "projects"}, {"init", "publish"}, {"add", "publish"},
+      {"pair", "link"}, {"connect", "link"}, {"login", "setup"}, {"forget", "checkout forget"},
+      {"remove", "checkout forget"}, {"dashboard", "web"}, {"browse", "web"}, {"branch", "branches"},
+      {"log", "ci log"}, {"logs", "ci log"}, {"runs", "ci list"}, {"ci runs", "ci list"}, {"ci tail", "ci log"},
+      {"ci stop", "ci cancel"}, {"ci abort", "ci cancel"}, {"ci check", "ci lint"}};
+  const auto prefix = path.empty() ? std::string{} : join(path) + " ";
+  std::string suggested;
+  for (const auto& [alias, meant] : kAliases) {
+    if (alias == prefix + word) suggested = meant;
+  }
+  if (suggested.empty() && path.empty()) {
+    std::size_t matches = 0;
+    for (const auto& command : commands()) {
+      if (command.path.size() != 2 || command.path.back() != word) continue;
+      suggested = join(command.path);
+      ++matches;
+    }
+    if (matches != 1) suggested.clear();
+  }
+  if (suggested.empty()) {
+    std::vector<std::string> choices;
+    for (const auto* child : children(path)) choices.push_back(child->path.back());
+    if (path.empty()) choices.push_back("help");
+    const auto close = closestMatch(word, choices);
+    if (!close.empty()) suggested = prefix + close;
+  }
+  return suggested.empty() ? suggested : "; did you mean 'ckgit " + suggested + "'?";
+}
+
+std::string optionSuggestion(const Command* command, const std::string& name) {
+  std::vector<std::string> choices{"--help"};
+  if (command == nullptr) choices.push_back("--version");
+  if (command == nullptr || command->uses_config) choices.push_back(kConfig.name);
+  if (command != nullptr) {
+    for (const auto& option : command->options)
+      if (!option.hidden) choices.push_back(option.name);
+  }
+  const auto close = closestMatch(name, choices);
+  return close.empty() ? close : "; did you mean '" + close + "'?";
+}
+
 CliInvocation success(std::string output) {
   CliInvocation result;
   result.exit_code = 0;
@@ -479,6 +535,27 @@ std::vector<std::string> completionChoices(const std::vector<std::string>& path)
   return choices;
 }
 
+// The names that can be completed for a value, if any. A name for something
+// that does not exist yet is not one of them.
+CompletionRequest::Kind completionKind(const Command& command, const std::string& value_name, ValueKind kind) {
+  using Kind = CompletionRequest::Kind;
+  if (value_name == "--job") return Kind::kJobs;
+  if (value_name == "--name" || command.path.front() == "create") return Kind::kNone;
+  if (kind == ValueKind::kProject) return Kind::kProjects;
+  if (kind == ValueKind::kBranch) return Kind::kBranches;
+  if (kind == ValueKind::kRunId) return Kind::kRuns;
+  return Kind::kNone;
+}
+
+bool completesNames(const Command& command) {
+  return std::any_of(command.options.begin(), command.options.end(), [&](const Option& option) {
+           return completionKind(command, option.name, option.kind) != CompletionRequest::Kind::kNone;
+         }) ||
+         std::any_of(command.arguments.begin(), command.arguments.end(), [&](const Argument& argument) {
+           return completionKind(command, argument.name, argument.kind) != CompletionRequest::Kind::kNone;
+         });
+}
+
 std::string shellCompletion(const std::string& shell) {
   // All interpolated strings below come from the fixed command schema, never
   // from configuration, user paths, branch names, or server responses.
@@ -487,11 +564,15 @@ std::string shellCompletion(const std::string& shell) {
     for (const auto& option : command.options)
       if (option.kind != ValueKind::kFlag && !option.hidden) value_options.insert(option.name);
   const std::vector<std::string> valued(value_options.begin(), value_options.end());
+  // The commands for which asking ckgit itself can find a name.
+  std::vector<std::string> naming;
+  for (const auto& command : commands())
+    if (completesNames(command)) naming.push_back("'" + join(command.path) + "'");
   std::ostringstream output;
   if (shell == "bash") {
-    output << "# Generated by ckgit completion bash; no server access.\n"
+    output << "# Generated by ckgit completion bash.\n"
               "_ckgit_complete() {\n"
-              "  local cur=${COMP_WORDS[COMP_CWORD]} context='' word candidate choices index skip=0 in_help=0\n"
+              "  local cur=${COMP_WORDS[COMP_CWORD]} context='' word candidate choices index skip=0 in_help=0 named=0\n"
               "  COMPREPLY=()\n"
               "  for ((index=1; index<COMP_CWORD; ++index)); do\n"
               "    word=${COMP_WORDS[index]}\n"
@@ -522,15 +603,22 @@ std::string shellCompletion(const std::string& shell) {
               "    while IFS= read -r word; do COMPREPLY+=(\"$word\"); done < <(compgen -W \"$choices\" -- \"$cur\")\n"
               "  fi\n"
               "  if [[ $cur != -* && $in_help == 0 ]]; then\n"
-              "    while IFS= read -r word; do COMPREPLY+=(\"$word\"); done < <(compgen -f -- \"$cur\")\n"
+              "    case $context in\n"
+              "      " << join(naming, "|") << ")\n"
+              "        while IFS= read -r word; do COMPREPLY+=(\"$word\"); named=1; done < <(\n"
+              "          command ckgit __complete \"--prefix=$cur\" \"${COMP_WORDS[@]:1:COMP_CWORD-1}\" 2>/dev/null) ;;\n"
+              "    esac\n"
+              "    if ((!named)); then\n"
+              "      while IFS= read -r word; do COMPREPLY+=(\"$word\"); done < <(compgen -f -- \"$cur\")\n"
+              "    fi\n"
               "  fi\n"
               "}\n"
               "complete -o filenames -F _ckgit_complete ckgit\n";
   } else if (shell == "zsh") {
-    output << "#compdef ckgit\n# Generated by ckgit completion zsh; no server access.\n"
+    output << "#compdef ckgit\n# Generated by ckgit completion zsh.\n"
               "_ckgit_complete() {\n"
               "  local context='' word candidate index skip=0 in_help=0\n"
-              "  local -a choices\n"
+              "  local -a choices names\n"
               "  for ((index=2; index<CURRENT; ++index)); do\n"
               "    word=$words[index]\n"
               "    if ((skip)); then skip=0; continue; fi\n"
@@ -557,11 +645,18 @@ std::string shellCompletion(const std::string& shell) {
     }
     output << "  esac\n"
               "  if ((!skip)); then compadd -- $choices; fi\n"
-              "  if [[ $PREFIX != -* && $in_help == 0 ]]; then _files; fi\n"
+              "  if [[ $PREFIX != -* && $in_help == 0 ]]; then\n"
+              "    case $context in\n"
+              "      " << join(naming, "|") << ")\n"
+              "        names=(${(f)\"$(command ckgit __complete \"--prefix=$PREFIX\" \"${(@)words[2,CURRENT-1]}\" 2>/dev/null)\"}) ;;\n"
+              "    esac\n"
+              "    if (($#names)); then compadd -- $names; else _files; fi\n"
+              "  fi\n"
               "}\n"
               "compdef _ckgit_complete ckgit\n";
   } else if (shell == "fish") {
-    output << "# Generated by ckgit completion fish; no server access.\n";
+    const std::string names = "-a '(command ckgit __complete --prefix=(commandline -ct) (commandline -opc)[2..] 2>/dev/null)'";
+    output << "# Generated by ckgit completion fish.\n";
     for (const auto* child : children({})) {
       output << "complete -c ckgit -f -n '__fish_use_subcommand' -a '" << child->path.front()
              << "' -d '" << child->purpose << "'\n";
@@ -589,20 +684,29 @@ std::string shellCompletion(const std::string& shell) {
       if (command.path == std::vector<std::string>{"completion"}) {
         output << "complete -c ckgit -f -n '" << cond << "' -a 'bash zsh fish powershell'\n";
       }
+      if (std::any_of(command.arguments.begin(), command.arguments.end(), [&](const Argument& argument) {
+            return completionKind(command, argument.name, argument.kind) != CompletionRequest::Kind::kNone;
+          })) {
+        output << "complete -c ckgit -n '" << cond << "' " << names << "\n";
+      }
       for (const auto& option : command.options) {
         if (option.hidden) continue;
         const std::string opt_name = option.name.rfind("--", 0) == 0 ? option.name.substr(2) : option.name;
         output << "complete -c ckgit -n '" << cond << "' -l '" << opt_name << "'";
-        if (option.kind == ValueKind::kPath) output << " -r -F";
+        if (completionKind(command, option.name, option.kind) != CompletionRequest::Kind::kNone)
+          output << " -r -f " << names;
+        else if (option.kind == ValueKind::kPath) output << " -r -F";
         else if (option.kind != ValueKind::kFlag) output << " -r";
         output << "\n";
       }
     }
   } else if (shell == "powershell") {
-    output << "# Generated by ckgit completion powershell; no server access.\n"
+    output << "# Generated by ckgit completion powershell.\n"
               "Register-ArgumentCompleter -Native -CommandName ckgit -ScriptBlock {\n"
               "  param($wordToComplete, $commandAst, $cursorPosition)\n"
-              "  $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })\n"
+              "  $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object {\n"
+              "    if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }\n"
+              "  })\n"
               "  if ($wordToComplete -ne '' -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {\n"
               "    if ($tokens.Count -gt 1) { $tokens = $tokens[0..($tokens.Count - 2)] } else { $tokens = @() }\n"
               "  }\n"
@@ -640,6 +744,11 @@ std::string shellCompletion(const std::string& shell) {
               "      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
               "    }\n"
               "  }\n"
+              "  if (-not $wordToComplete.StartsWith('-') -and @(" << join(naming, ", ") << ") -contains $context) {\n"
+              "    & ckgit __complete \"--prefix=$wordToComplete\" @tokens 2>$null | ForEach-Object {\n"
+              "      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
+              "    }\n"
+              "  }\n"
               "}\n";
   }
   return output.str();
@@ -669,6 +778,7 @@ std::string clientHelp(const std::vector<std::string>& command_path) {
               "  ckgit projects              Discover hosted projects to clone.\n"
               "  ckgit publish --dry-run     Preview this repository, or unpublished child repositories.\n"
               "  ckgit publish --yes         Publish the displayed scope.\n"
+              "  ckgit link NAME             Pair a clone from elsewhere with a hosted project.\n"
               "  ckgit status                Inspect managed projects on this device.\n"
               "  ckgit sync --dry-run        Preview uploading committed branches and tags.\n"
               "  ckgit ci status             Check CI for this repository's hosted project.\n"
@@ -680,7 +790,7 @@ std::string clientHelp(const std::vector<std::string>& command_path) {
               "  status, sync, and checkout list share a private managed-checkout inventory.\n"
               "  Use --repo . for the current repository; scan discovers additional folders.\n"
               "  sync uploads committed local branches and tags; it does not download or merge.\n\n"
-              "  fetch downloads refs; update fast-forwards clean current branches.\n\n"
+              "  fetch downloads refs; update also fast-forwards local branches.\n\n"
               "Help and conventions:\n"
               "  ckgit help publish, ckgit publish --help, and ckgit publish -h are equivalent.\n"
               "  Help and --version work offline without configuration.\n"
@@ -724,6 +834,62 @@ std::string clientHelp(const std::vector<std::string>& command_path) {
   return output.str();
 }
 
+CompletionRequest completionRequest(const std::vector<std::string>& arguments) {
+  CompletionRequest request;
+  constexpr std::string_view kPrefixOption{"--prefix="};
+  std::size_t index = 0;
+  if (!arguments.empty() && arguments.front().rfind(kPrefixOption, 0) == 0) {
+    request.prefix = arguments.front().substr(kPrefixOption.size());
+    ++index;
+  }
+  std::vector<std::string> path;
+  const Command* command = nullptr;
+  std::string pending;  // an option whose value is at the cursor
+  std::vector<std::string> positionals;
+  for (; index < arguments.size(); ++index) {
+    auto [name, value] = splitOption(arguments[index]);
+    if (!looksLikeOption(arguments[index])) {
+      auto deeper = path;
+      deeper.push_back(arguments[index]);
+      if (const auto* found = findCommand(deeper); found != nullptr && positionals.empty()) {
+        command = found;
+        path = std::move(deeper);
+      } else {
+        positionals.push_back(arguments[index]);
+      }
+      continue;
+    }
+    const Option* option = command != nullptr ? findOption(*command, name) : name == kConfig.name ? &kConfig : nullptr;
+    if (option == nullptr || option->kind == ValueKind::kFlag) continue;
+    if (!value.has_value()) {
+      if (index + 1 == arguments.size()) {
+        pending = name;
+        break;
+      }
+      value = arguments[++index];
+    }
+    if (name == "--config") request.config_path = *value;
+    if (name == "--project") request.project = *value;
+    if (name == "--repo") request.repository = *value;
+  }
+  if (command == nullptr) return request;
+  if (!pending.empty()) {
+    const auto* option = findOption(*command, pending);
+    if (option != nullptr) request.kind = completionKind(*command, pending, option->kind);
+  } else {
+    const auto position = std::min(positionals.size(), command->arguments.empty() ? 0 : command->arguments.size() - 1);
+    if (position < command->arguments.size() &&
+        (positionals.size() == position || command->arguments[position].repeatable)) {
+      request.kind = completionKind(*command, command->arguments[position].name, command->arguments[position].kind);
+    }
+  }
+  for (std::size_t argument = 0; argument < std::min(command->arguments.size(), positionals.size()); ++argument) {
+    if (command->arguments[argument].kind == ValueKind::kRunId) request.run = positionals[argument];
+    if (command->arguments[argument].kind == ValueKind::kProject) request.project = positionals[argument];
+  }
+  return request;
+}
+
 CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
   if (input.empty()) return failure({}, "a command is required");
   std::vector<std::string> global_arguments;
@@ -748,11 +914,24 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
   if (first == "help" || first == "--help" || first == "-h") {
     std::vector<std::string> path(input.begin() + static_cast<std::ptrdiff_t>(offset + 1), input.end());
     if (path.empty() || findCommand(path)) return success(clientHelp(path));
-    return failure({}, "unknown help topic '" + join(path) + "'");
+    const std::vector<std::string> parent(path.begin(), path.end() - 1);
+    return failure({}, "unknown help topic '" + join(path) + "'" +
+                           (parent.empty() || findCommand(parent) ? commandSuggestion(parent, path.back()) : std::string{}));
   }
   std::vector<std::string> path{first};
   const Command* command = findCommand(path);
-  if (!command) return failure({}, (looksLikeOption(first) ? "unknown option '" : "unknown command '") + first + "'");
+  if (first == "__complete") {
+    // The generated completion scripts ask for names this way; see completionRequest.
+    CliInvocation result;
+    result.command = first;
+    result.arguments.assign(input.begin() + static_cast<std::ptrdiff_t>(offset + 1), input.end());
+    return result;
+  }
+  if (!command) {
+    return looksLikeOption(first)
+               ? failure({}, "unknown option '" + first + "'" + optionSuggestion(nullptr, splitOption(first).first))
+               : failure({}, "unknown command '" + first + "'" + commandSuggestion({}, first));
+  }
   std::vector<std::string> arguments = global_arguments;
   arguments.insert(arguments.end(), input.begin() + static_cast<std::ptrdiff_t>(offset + 1), input.end());
 
@@ -783,7 +962,7 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
       }
       if (looksLikeOption(arguments[index])) {
         if (!option && name != "--help" && name != "-h" && name != "--")
-          return failure(path, "unknown option '" + name + "' for " + join(path));
+          return failure(path, "unknown option '" + name + "' for " + join(path) + optionSuggestion(command, name));
         continue;
       }
       subcommand_index = index;
@@ -792,7 +971,10 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
     if (subcommand_index) {
       path.push_back(arguments[*subcommand_index]);
       const auto* selected = findCommand(path);
-      if (!selected) return failure(command->path, "unknown " + first + " command '" + path.back() + "'");
+      if (!selected) {
+        return failure(command->path, "unknown " + first + " command '" + path.back() + "'" +
+                                          commandSuggestion(command->path, path.back()));
+      }
       command = selected;
       arguments.erase(arguments.begin() + static_cast<std::ptrdiff_t>(*subcommand_index));
     }
@@ -813,7 +995,8 @@ CliInvocation prepareClientInvocation(const std::vector<std::string>& input) {
     if (!positional_only && looksLikeOption(token)) {
       const auto [name, attached] = splitOption(token);
       const auto* option = findOption(*command, name);
-      if (!option) return failure(path, "unknown option '" + name + "' for " + join(path));
+      if (!option)
+        return failure(path, "unknown option '" + name + "' for " + join(path) + optionSuggestion(command, name));
       const bool first_occurrence = present_options.insert(name).second;
       if (option->kind == ValueKind::kFlag) {
         if (attached) return failure(path, name + " does not take a value");
