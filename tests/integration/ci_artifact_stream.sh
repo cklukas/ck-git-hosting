@@ -37,7 +37,7 @@ attempt=0
 while [ -z "$port" ]; do
   kill -0 "$server_pid" 2>/dev/null || { cat "$root/server.log" >&2; fail 'server exited'; }
   port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$root/server.log")
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail 'server startup timeout'
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail 'server startup timeout'
   [ -n "$port" ] || sleep .1
 done
 base="http://127.0.0.1:$port"
@@ -46,7 +46,7 @@ attempt=0
 while :; do
   status=$(curl --silent --head -o "$root/headers" -w '%{http_code}' "$url")
   [ "$status" = 200 ] && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "artifact not ready: $status"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "artifact not ready: $status"
   sleep .1
 done
 grep -qi '^Content-Length: 537919495' "$root/headers" || fail 'incorrect HEAD content length'

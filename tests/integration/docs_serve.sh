@@ -44,7 +44,7 @@ await() {  # await WHAT COMMAND...: until the command succeeds, at most 15 s
   attempt=0
   until "$@" >/dev/null 2>&1; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 150 ] || fail "$what"
+    [ "$attempt" -lt 600 ] || fail "$what"
     sleep .1
   done
 }

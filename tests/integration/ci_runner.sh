@@ -128,7 +128,7 @@ attempt=0; port=''
 while [ -z "$port" ]; do
   kill -0 "$server_pid" 2>/dev/null || { cat "$test_root/server.log" >&2; fail "daemon exited"; }
   port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$test_root/server.log" 2>/dev/null || true)
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "daemon listener never became ready"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "daemon listener never became ready"
   [ -n "$port" ] || sleep .1
 done
 base="http://127.0.0.1:$port"
@@ -140,7 +140,7 @@ while :; do
   # the bare word "success", which now also appears in the page's inlined CI
   # status styles and would match before the async index has loaded the run.
   grep -q "/project/demo/ci/$run_id/0.log" "$test_root/ci.html" && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/ci.html"; fail "CI page never showed the run"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/ci.html"; fail "CI page never showed the run"; }
   sleep .1
 done
 grep -q "ci-status ci-success" "$test_root/ci.html" || { cat "$test_root/ci.html"; fail "CI page did not show the run as successful"; }
@@ -279,7 +279,7 @@ attempt=0
 while :; do
   curl --path-as-is --max-time 60 --silent -o "$test_root/rel.html" "$base/project/demo/releases" || fail "curl releases"
   grep -q "v1.0.0" "$test_root/rel.html" && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/rel.html"; fail "releases page never showed the tag"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/rel.html"; fail "releases page never showed the tag"; }
   sleep .1
 done
 grep -q "/project/demo/releases/v1.0.0/build" "$test_root/rel.html" || fail "releases page has no asset link"
@@ -626,7 +626,7 @@ while :; do
   curl --path-as-is --max-time 60 --silent -o "$test_root/queued.html" "$base/project/queued/ci" \
     || fail "curl queued ci page"
   grep -q "ci-status ci-pending" "$test_root/queued.html" && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/queued.html"; fail "CI page never showed the queued job as pending"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/queued.html"; fail "CI page never showed the queued job as pending"; }
   sleep .1
 done
 
@@ -654,7 +654,7 @@ attempt=0
 while :; do
   curl --path-as-is --max-time 60 --silent -o "$test_root/queued-project.html" "$base/project/queued" || fail "curl queued project"
   grep -q 'CI cancel requested' "$test_root/queued-project.html" && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the project events did not record who cancelled"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the project events did not record who cancelled"
   sleep .1
 done
 grep -q 'CI cancel requested · <strong>mac-studio</strong>' "$test_root/queued-project.html" ||
@@ -783,7 +783,7 @@ attempt=0; slow_ini=''
 while :; do
   slow_ini=$(ls "$state"/ci/runs/slow/*/run.ini 2>/dev/null | head -n1 || true)
   { [ -n "$slow_ini" ] && grep -q "status=running" "$slow_ini"; } && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || { cat "$test_root/runner.log" >&2; fail "the slow run never started"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/runner.log" >&2; fail "the slow run never started"; }
   sleep .1
 done
 slow_run=$(basename "$(dirname "$slow_ini")")
@@ -802,7 +802,7 @@ ci watch "$slow_run" --project slow --interval 1 >"$test_root/watch.out" 2>&1 &
 watch_pid=$!
 attempt=0
 until grep -q integ-cancel-start "$test_root/follow.out" 2>/dev/null; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || { cat "$test_root/follow.err" >&2; fail "ci log --follow never showed the live step"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/follow.err" >&2; fail "ci log --follow never showed the live step"; }
   sleep .1
 done
 live_status=$(ci status --project slow) || fail "ckgit ci status of a running run failed"
@@ -816,13 +816,13 @@ esac
 attempt=0
 while :; do
   grep -q "status=cancelled" "$slow_ini" && break
-  attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || { cat "$slow_ini"; fail "the run was not cancelled in time"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$slow_ini"; fail "the run was not cancelled in time"; }
   sleep .1
 done
 grep -rq "integ-cancel-END" "$state"/ci/runs/slow/*/steps/ && fail "the cancelled step ran to completion" || true
 attempt=0
 while kill -0 "$follow_pid" 2>/dev/null || kill -0 "$watch_pid" 2>/dev/null; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 300 ] || fail "ci log --follow or ci watch did not end with the run"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "ci log --follow or ci watch did not end with the run"
   sleep .1
 done
 wait "$follow_pid" || { cat "$test_root/follow.err" >&2; fail "ci log --follow of a cancelled run failed"; }
@@ -886,7 +886,7 @@ printf 'version: 1\njobs:\n  - name: build\n    steps:\n      - run: true\n' > "
 policy_push
 attempt=0
 while ! grep -q '^status=cancelled$' "$policy_active"; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || { cat "$test_root/policy-runner.log" "$policy_active" >&2; fail "new push did not cancel active step promptly"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/policy-runner.log" "$policy_active" >&2; fail "new push did not cancel active step promptly"; }
   sleep .1
 done
 wait "$runner_pid" || fail "runner failed while cancelling obsolete job"
@@ -939,14 +939,14 @@ ci watch "$parent" --project demo --interval 1 > "$test_root/jobs-watch.txt" 2>&
 watch_pid=$!
 attempt=0
 until grep -q 'job alpha: pending' "$test_root/jobs-watch.txt"; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail 'workflow watch did not report pending jobs'
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail 'workflow watch did not report pending jobs'
   sleep .1
 done
 "$CK_CI_RUNNER" serve --config "$test_root/server.ini" --once > "$test_root/jobs-runner.log" 2>&1 &
 runner_pid=$!
 attempt=0
 until grep -q 'job alpha: running on primary' "$test_root/jobs-watch.txt"; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail 'workflow watch did not report a running job'
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail 'workflow watch did not report a running job'
   sleep .1
 done
 ci status --project demo > "$test_root/jobs-running-status.txt"

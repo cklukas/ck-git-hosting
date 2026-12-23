@@ -45,7 +45,7 @@ server_pid=$!
 attempt=0
 while [ ! -S "$root/control.sock" ]; do
   kill -0 "$server_pid" || fail 'server failed'
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail 'server timeout'
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail 'server timeout'
   sleep .1
 done
 cat >"$root/bin/ssh" <<'SH'

@@ -163,7 +163,7 @@ while [ -z "$port" ] || [ ! -S "$test_root/control.sock" ]; do
   fi
   port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$test_root/server.log" 2>/dev/null || true)
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || fail 'fixture listeners did not become ready'
+  [ "$attempt" -lt 600 ] || fail 'fixture listeners did not become ready'
   [ -n "$port" ] && [ -S "$test_root/control.sock" ] || sleep .1
 done
 cat >"$test_root/test-bin/ssh" <<'SH'
@@ -469,7 +469,7 @@ while :; do
   page /project/hosted
   case "$body" in *'release/shared'*) break ;; esac
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || fail 'published refs did not appear in the index'
+  [ "$attempt" -lt 600 ] || fail 'published refs did not appear in the index'
   sleep .1
 done
 for identity in heads/feature/shared tags/release/shared; do

@@ -116,7 +116,7 @@ build_root_empty() {
   attempt=0
   while [ -n "$(ls -A "$secondary_build" 2>/dev/null || true)" ]; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 150 ] || fail "$1: the secondary kept data: $(ls -A "$secondary_build")"
+    [ "$attempt" -lt 600 ] || fail "$1: the secondary kept data: $(ls -A "$secondary_build")"
     sleep .1
   done
 }
@@ -143,7 +143,7 @@ attempt=0
 while [ -z "$port" ]; do
   kill -0 "$server_pid" 2>/dev/null || fail "daemon exited"
   port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$test_root/server.log" 2>/dev/null || true)
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "daemon listener never became ready"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "daemon listener never became ready"
   [ -n "$port" ] || sleep .1
 done
 

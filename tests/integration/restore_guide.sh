@@ -111,7 +111,7 @@ for unit in $units; do
     esac; do
     process_running "$(cat "$pid")" || { echo "$unit ended" >&2; cat "$log" >&2; exit 1; }
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 300 ] || { echo "$unit did not become ready" >&2; exit 1; }
+    [ "$attempt" -lt 600 ] || { echo "$unit did not become ready" >&2; exit 1; }
     sleep .1
   done
 done

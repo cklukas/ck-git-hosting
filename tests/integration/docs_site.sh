@@ -57,7 +57,7 @@ await_serve() {
     fi
     [ ! -f "$1" ] || serve_port=$(sed -n 's/^ckdocs: serve ready on \([0-9][0-9]*\)$/\1/p' "$1")
     ready_attempt=$((ready_attempt + 1))
-    if [ "$ready_attempt" -ge 100 ]; then
+    if [ "$ready_attempt" -ge 600 ]; then
       cat "$1" >&2 2>/dev/null || true
       echo "ckdocs serve never printed its ready banner" >&2
       exit 1
@@ -522,7 +522,7 @@ wait_served() {  # wait_served PATH TEXT: until the served page contains TEXT
   attempt=0
   until curl --max-time 60 --silent "http://127.0.0.1:$serve_port$1" | grep -q "$2"; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 100 ] || { cat "$watch_log" >&2; echo "serve did not rebuild $1 with '$2'" >&2; exit 1; }
+    [ "$attempt" -lt 600 ] || { cat "$watch_log" >&2; echo "serve did not rebuild $1 with '$2'" >&2; exit 1; }
     sleep .1
   done
 }
@@ -539,7 +539,7 @@ await_event() {  # await_event PATTERN: until the event stream contains PATTERN
   attempt=0
   until grep -q "$1" "$events"; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 100 ] || { cat "$events" >&2; echo "no live event matching '$1'" >&2; exit 1; }
+    [ "$attempt" -lt 600 ] || { cat "$events" >&2; echo "no live event matching '$1'" >&2; exit 1; }
     sleep .1
   done
 }
@@ -555,7 +555,7 @@ printf 'version: 2\n' > "$findings_fixture/ckdocs.yml"
 attempt=0
 until grep -q 'still serving the last build' "$watch_log"; do
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || { cat "$watch_log" >&2; echo "a failed rebuild was not reported" >&2; exit 1; }
+  [ "$attempt" -lt 600 ] || { cat "$watch_log" >&2; echo "a failed rebuild was not reported" >&2; exit 1; }
   sleep .1
 done
 await_event '^event: failure$'

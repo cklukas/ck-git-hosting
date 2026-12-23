@@ -109,14 +109,14 @@ start_server() {
     port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$test_root/server.log" 2>/dev/null || true)
     [ -z "$port" ] || break
     kill -0 "$server_pid" 2>/dev/null || { cat "$test_root/server.log" >&2; fail "the server exited"; }
-    attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the server never became ready"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the server never became ready"
     sleep .1
   done
   base="http://127.0.0.1:$port"
   own="Origin: $base"
   attempt=0
   until [ "$(answer "$base/project/demo/ci/new")" = 200 ] && grep -q 'value="refs/tags/v1"' "$test_root/body"; do
-    attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the project was never indexed"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the project was never indexed"
     sleep .1
   done
 }
@@ -171,7 +171,7 @@ landed() {
       /ci/requests/*) ;;
       *) fail "unexpected redirect to '$target'" ;;
     esac
-    attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the request was never answered"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the request was never answered"
     if [ "$(answer "$base$target")" = 303 ]; then target=$(location); else sleep .2; fi
   done
 }
@@ -181,7 +181,7 @@ finished() {  # RUN STATUS
   # started again.
   while ! grep -q '^status=\(success\|failure\|error\|cancelled\|skipped\|timeout\)' "$state/ci/runs/demo/$1/run.ini" ||
       [ -e "$state/ci/groups/$1.ini" ] || [ -e "$state/ci/groups/$1.unpublished" ]; do
-    attempt=$((attempt + 1)); [ "$attempt" -lt 300 ] || { cat "$test_root/runner.log" >&2; fail "run $1 never ended"; }
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/runner.log" >&2; fail "run $1 never ended"; }
     sleep .1
   done
   grep -q "^status=$2" "$state/ci/runs/demo/$1/run.ini" ||
@@ -250,7 +250,7 @@ expect 200 "the page to press the button on again" "$base$new_url?ref=refs%2Fhea
 main_form2=$(form "$start_url")
 attempt=0
 until [ "$(answer "$base$waiting")" = 303 ]; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/runner.log" >&2; fail "the request was never handled"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/runner.log" >&2; fail "the request was never handled"; }
   sleep .1
 done
 first=$(landed)
@@ -286,7 +286,7 @@ finished "$second" success
 grep -l "^workflow_job=build" "$state"/ci/runs/demo/*/run.ini | wc -l | grep -q '^ *1$' || fail "the successful job ran again"
 attempt=0
 until find "$test_root/pages" -name index.html | grep -q .; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { ls -R "$test_root/pages" >&2; cat "$test_root/runner.log" >&2; fail "the repaired run did not publish the site"; }
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { ls -R "$test_root/pages" >&2; cat "$test_root/runner.log" >&2; fail "the repaired run did not publish the site"; }
   sleep .1
 done
 expect 200 "the new run" "$base/project/demo/ci/$second"

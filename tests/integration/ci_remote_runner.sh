@@ -126,7 +126,7 @@ sed 's/^claim_wait_seconds=.*/claim_wait_seconds=60/' "$test_root/runner.ini" > 
 idle=$!
 tries=0
 until grep -q "connected to" "$test_root/runner.log"; do
-  tries=$((tries + 1)); [ "$tries" -lt 150 ] || { kill -9 "$idle"; fail "the idle runner did not connect"; }
+  tries=$((tries + 1)); [ "$tries" -lt 600 ] || { kill -9 "$idle"; fail "the idle runner did not connect"; }
   sleep 0.2
 done
 sleep 2

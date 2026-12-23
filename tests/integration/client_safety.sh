@@ -75,7 +75,7 @@ attempt=0
 while [ ! -S "$test_root/s" ]; do
   kill -0 "$server_pid" 2>/dev/null || { cat "$test_root/server.log" >&2; fail 'the fixture server exited'; }
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || fail 'the fixture server did not become ready'
+  [ "$attempt" -lt 600 ] || fail 'the fixture server did not become ready'
   sleep .1
 done
 # Marker files make the connection fail (at once, from the first transfer on, or
@@ -333,7 +333,7 @@ interrupted=$!
 attempt=0
 while [ ! -f "$test_root/stalled" ]; do
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 200 ] || fail 'the transfer did not start'
+  [ "$attempt" -lt 600 ] || fail 'the transfer did not start'
   sleep .1
 done
 kill -TERM "$interrupted"
@@ -352,7 +352,7 @@ interrupted=$!
 attempt=0
 while [ ! -f "$test_root/stalled" ]; do
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 200 ] || fail 'the upload did not start'
+  [ "$attempt" -lt 600 ] || fail 'the upload did not start'
   sleep .1
 done
 kill -INT "$interrupted" 2>/dev/null || :

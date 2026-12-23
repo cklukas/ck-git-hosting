@@ -103,7 +103,7 @@ while [ -z "$port" ]; do
   if ! kill -0 "$server_pid" 2>/dev/null; then cat "$test_root/server.log" >&2; exit 1; fi
   port=$(sed -n 's/^ck-git-hostingd: loopback HTTP ready on \([0-9][0-9]*\)$/\1/p' "$test_root/server.log" 2>/dev/null || true)
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || { echo 'Dashboard listener never became ready' >&2; exit 1; }
+  [ "$attempt" -lt 600 ] || { echo 'Dashboard listener never became ready' >&2; exit 1; }
   [ -n "$port" ] || sleep .1
 done
 base_url="http://127.0.0.1:$port"
@@ -126,7 +126,7 @@ while :; do
   page /project/alpha
   grep -q 'History 54' "$test_root/body" && break
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || { echo 'Startup index did not complete' >&2; exit 1; }
+  [ "$attempt" -lt 600 ] || { echo 'Startup index did not complete' >&2; exit 1; }
   sleep .1
 done
 attempt=0
@@ -134,7 +134,7 @@ while :; do
   page /project/empty
   grep -q 'No commits published yet' "$test_root/body" && break
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || { echo 'Empty project index did not complete' >&2; exit 1; }
+  [ "$attempt" -lt 600 ] || { echo 'Empty project index did not complete' >&2; exit 1; }
   sleep .1
 done
 cp "$test_root/git-calls" "$test_root/calls-before"

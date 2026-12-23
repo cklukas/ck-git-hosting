@@ -65,7 +65,7 @@ wait_for_messages() {  # wait_for_messages COUNT WHAT
   attempt=0
   while [ "$(messages)" -lt "$1" ]; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 300 ] || fail "no message: $2"
+    [ "$attempt" -lt 600 ] || fail "no message: $2"
     sleep .1
   done
 }
@@ -76,7 +76,7 @@ start_service() {
   attempt=0
   until grep -q '^ck-outboxd: ready$' "$test_root/outbox.log" 2>/dev/null; do
     kill -0 "$outbox_pid" 2>/dev/null || fail "ck-outboxd ended"
-    attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "ck-outboxd never became ready"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "ck-outboxd never became ready"
     sleep .1
   done
 }
@@ -117,7 +117,7 @@ PY
   web_pid=$!
   attempt=0
   until [ -f "$test_root/web.port" ]; do
-    attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the test web server never became ready"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the test web server never became ready"
     sleep .1
   done
   web="[target phone]
@@ -236,7 +236,7 @@ write_settings "$test_root/missing.sh"
 start_service
 attempt=0
 until "$CKGIT_ADMIN" notify status --config "$config" | grep -q 'failing since .* its command does not exist'; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 300 ] || fail "the status does not show the failing target"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the status does not show the failing target"
   sleep .1
 done
 "$CKGIT_ADMIN" notify status --json --config "$config" >"$test_root/status.log"

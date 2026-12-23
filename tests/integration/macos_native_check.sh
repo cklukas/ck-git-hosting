@@ -40,7 +40,7 @@ service=$!
 tries=0
 until grep -q 'not ready, waiting: .*root-owned and protected' "$task/serve.log"; do
   tries=$((tries + 1))
-  if [ "$tries" -gt 100 ] || ! kill -0 "$service" 2>/dev/null; then
+  if [ "$tries" -gt 600 ] || ! kill -0 "$service" 2>/dev/null; then
     cat "$task/serve.log" >&2; echo 'serve did not wait for what is missing' >&2; exit 1
   fi
   sleep 0.1

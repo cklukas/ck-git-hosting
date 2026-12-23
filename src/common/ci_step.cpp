@@ -52,6 +52,8 @@ using Clock = std::chrono::steady_clock;
 // How long ending a step's processes may take before the runner gives up on
 // them. SIGKILL is immediate except for a process stuck in the kernel.
 constexpr std::chrono::seconds kEndLimit{10};
+// How long the process that closed the output last has to end by itself.
+constexpr auto kLastWriterGrace = std::chrono::seconds(1);
 
 class Descriptor {
  public:
@@ -1360,6 +1362,7 @@ CiStepOutcome runCiStep(const CiStepCommand& command, const std::function<void(s
   const auto deadline = Clock::now() + std::chrono::seconds(command.timeout_seconds);
   auto last_hook = Clock::now();
   std::optional<Clock::time_point> grace_end;
+  bool background_output = false;  // the output is still open after the main process
   std::optional<Clock::time_point> give_up;
   const auto end = [&]() {
     tree.end();
@@ -1383,8 +1386,17 @@ CiStepOutcome runCiStep(const CiStepCommand& command, const std::function<void(s
     if (!give_up && tree.mainEnded()) {
       // Give background processes a moment to finish the output, but only those
       // that still hold it.
-      if (!grace_end) grace_end = now + kCiStepOutputGrace;
-      if (!stream.read || now >= *grace_end) end();
+      if (!grace_end) {
+        background_output = static_cast<bool>(stream.read);
+        grace_end = background_output ? now + kCiStepOutputGrace : now;
+      }
+      // Whoever wrote the last of it is most likely ending: a process closes its
+      // output a moment before it is gone, and was then not left running.
+      if (background_output && !stream.read) {
+        background_output = false;
+        grace_end = std::min(*grace_end, now + kLastWriterGrace);
+      }
+      if (now >= *grace_end) end();
     }
     if (hooks.tick) hooks.tick();
     pollfd events[2] = {{stream.read.get(), POLLIN, 0}, {tree.events(), POLLIN, 0}};  // a negative fd is ignored

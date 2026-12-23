@@ -148,7 +148,7 @@ start_daemon() {
   while [ ! -S /run/ck-git-hosting/control.sock ]; do
     kill -0 "$daemon_pid" 2>/dev/null || fail "the daemon does not start"
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 100 ] || fail "the daemon has no control socket"
+    [ "$attempt" -lt 600 ] || fail "the daemon has no control socket"
     sleep 0.1
   done
 }

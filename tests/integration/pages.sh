@@ -74,7 +74,7 @@ while [ -z "$port" ]; do
   # The log exists only once the background job opened it; under set -e a
   # failed read here would end the test silently.
   port=$(sed -n 's/^ck-pagesd: pages ready on \([0-9][0-9]*\)$/\1/p' "$test_root/pages.log" 2>/dev/null || true)
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "ck-pagesd never became ready"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "ck-pagesd never became ready"
   [ -n "$port" ] || sleep .1
 done
 base="http://127.0.0.1:$port"

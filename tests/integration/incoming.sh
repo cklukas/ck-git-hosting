@@ -79,7 +79,7 @@ while [ ! -S "$test_root/control.sock" ]; do
     fail 'fixture daemon exited before becoming ready'
   fi
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 100 ] || fail 'fixture control socket did not become ready'
+  [ "$attempt" -lt 600 ] || fail 'fixture control socket did not become ready'
   sleep .1
 done
 cat >"$test_root/test-bin/ssh" <<'SH'

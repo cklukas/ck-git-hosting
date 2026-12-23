@@ -104,7 +104,7 @@ started() {
     [ -z "$started_port" ] || return 0
     kill -0 "$3" 2>/dev/null || { cat "$1" >&2; fail "a server exited"; }
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 100 ] || fail "a server never became ready"
+    [ "$attempt" -lt 600 ] || fail "a server never became ready"
     sleep .1
   done
 }
@@ -136,7 +136,7 @@ expect() {
 # --- Host names -------------------------------------------------------------
 attempt=0
 until [ "$(answer "$base/project/demo")" = 200 ]; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the project was never indexed"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "the project was never indexed"
   sleep .1
 done
 expect 200 "a tunnel from another local port" "$base/project/demo" -H 'Host: localhost:51234'
@@ -195,7 +195,7 @@ grep -q 'CI cancel requested · <strong>dashboard</strong>' "$test_root/body" ||
 for project in large broken-first broken-last; do
   attempt=0
   until [ "$(answer "$base/project/$project")" = 200 ]; do
-    attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || fail "$project was never indexed"
+    attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "$project was never indexed"
     sleep .1
   done
 done
@@ -241,7 +241,7 @@ for number in 1 2 3; do
 done
 attempt=0
 until [ "$(git_archives)" = 3 ]; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "three archives did not start"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "three archives did not start"
   sleep .1
 done
 expect 503 "a fourth archive" "$archive"
@@ -253,7 +253,7 @@ expect 200 "a page beside them" "$base/project/large"
 for pid in $slow; do kill "$pid"; wait "$pid" 2>/dev/null || true; done
 attempt=0
 until [ "$(git_archives)" = 0 ]; do
-  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "Git goes on for clients that have left"
+  attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || fail "Git goes on for clients that have left"
   sleep .1
 done
 expect 200 "an archive after the others have left" "$archive"

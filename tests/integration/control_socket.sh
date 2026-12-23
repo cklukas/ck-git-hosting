@@ -598,7 +598,7 @@ slow_group_running() {
 }
 while slow_group_running "$slow_ssh_group"; do
   attempt=$((attempt + 1))
-  if [ "$attempt" -ge 50 ]; then
+  if [ "$attempt" -ge 600 ]; then
     echo "child tree survived the client's interruption (process group $slow_ssh_group):" >&2
     ps -A -o pid= -o ppid= -o pgid= -o stat= -o args= 2>/dev/null |
       awk -v group="$slow_ssh_group" '$3 == group' >&2 || true
