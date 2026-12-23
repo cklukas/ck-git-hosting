@@ -24,6 +24,7 @@
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/dir_watch.hpp"
+#include "ckgit/durable_file.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/pages_store.hpp"
@@ -600,16 +601,9 @@ class StreamSession {
     if (skip < bytes.size() && size < max_log_) {
       std::string_view fresh = bytes.substr(static_cast<std::size_t>(skip));
       if (size + fresh.size() > max_log_) fresh = fresh.substr(0, static_cast<std::size_t>(max_log_ - size));
-      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-      if (fd < 0) throw std::runtime_error("could not open a step log");
-      std::size_t done = 0;
-      while (done < fresh.size()) {
-        const ssize_t written = ::write(fd, fresh.data() + done, fresh.size() - done);
-        if (written < 0 && errno == EINTR) continue;
-        if (written <= 0) break;
-        done += static_cast<std::size_t>(written);
-      }
-      ::close(fd);
+      // Output that could not be stored must not be acknowledged: this ends the
+      // session, and the runner sends it again in its next one.
+      appendToFile(path, fresh, "a step log");
     }
     const auto now_size = std::filesystem::file_size(path, error);
     // Acknowledge what the runner sent even past the cap: those bytes are

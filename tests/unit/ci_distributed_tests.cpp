@@ -43,6 +43,7 @@
 #include "ckgit/macos_vm_storage.hpp"
 #include "ckgit/macos_vm_workspace.hpp"
 #include "../hang_guard.hpp"
+#include "test_support.hpp"
 #ifdef __APPLE__
 #include "ckgit/macos_sdk_guard.hpp"
 #endif
@@ -713,6 +714,19 @@ void testStagedUploadResume() {
   require(ckgit::appendCiStagedUpload(fixture.state, "demo", run, CiUploadKind::kArtifact, "bundle", 10, sha, 4,
                                       data.substr(4), 100) == 10,
           "the upload resumes where the server's bytes end");
+  // A full disk: the chunk is held as a whole or not at all, and the next
+  // attempt goes on where the last complete one ended.
+  const std::string full = ckgit::generateCiId();
+  const std::string large(5000, 'z');
+  const std::string large_sha = ckgit::sha256Hex(large);
+  const auto send = [&](std::size_t offset, std::size_t length) {
+    return ckgit::appendCiStagedUpload(fixture.state, "demo", full, CiUploadKind::kArtifact, "large", large.size(), large_sha,
+                                       offset, std::string_view(large).substr(offset, length), 10000);
+  };
+  require(send(0, 2000) == 2000, "the first chunk is held");
+  require(ckgit_test::failsWithFileLimit(3000, [&] { send(2000, 3000); }), "a chunk that does not fit is reported");
+  require(ckgit::listCiStagedUploads(fixture.state, "demo", full).at(0).held == 2000, "and no part of it is held");
+  require(send(2000, 3000) == 5000, "it is sent again as a whole");
   require(throws([&]() {
             ckgit::appendCiStagedUpload(fixture.state, "demo", run, CiUploadKind::kArtifact, "huge", 1000, sha, 0,
                                         "x", 100);
@@ -2043,6 +2057,20 @@ void testStreamEdges() {
   require(capped.find("held 0 1024\n") != std::string::npos, "a gap is answered with where the held bytes end");
   const auto log = ckgit::readCiRunLog(fixture.state, "demo", job.job_id, 0, 1u << 20);
   require(log.has_value() && log->size() == 1024, "the step log stops at the server's cap");
+
+  // A full disk: what could not be stored is not acknowledged, and no part of it
+  // stays, so that the runner's next session can send it again.
+  config.ci_max_log_bytes = 8192;
+  const std::string more = "log 0 1024 2500\n" + std::string(2500, 'y');
+  require(ckgit_test::failsWithFileLimit(3000, [&] {
+            int failed = 0;
+            const auto answer = gateway(config, "uconsole", "ckgit-runner 1 stream " + tail, more, fixture, &failed);
+            if (failed == 1 && answer.find("ack") == std::string::npos) throw std::runtime_error("refused");
+          }),
+          "output that does not fit ends the session");
+  require(ckgit::readCiRunLog(fixture.state, "demo", job.job_id, 0, 1u << 20)->size() == 1024, "and is not held in part");
+  require(gateway(config, "uconsole", "ckgit-runner 1 stream " + tail, more, fixture).find("ack 0 3524\n") != std::string::npos,
+          "it is stored once there is room");
 
   int code = 0;
   const std::string unknown =

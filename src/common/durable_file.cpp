@@ -74,6 +74,26 @@ void writeAllBytes(int descriptor, std::string_view bytes, std::string_view desc
   }
 }
 
+void appendAllBytes(int descriptor, std::string_view bytes, std::string_view description) {
+  struct stat status {};
+  if (fstat(descriptor, &status) != 0 || lseek(descriptor, status.st_size, SEEK_SET) != status.st_size) {
+    fail("inspect", description, errno);
+  }
+  try {
+    writeAllBytes(descriptor, bytes, description);
+  } catch (...) {
+    // Nothing more can be done should this fail, too: the first error is told.
+    if (ftruncate(descriptor, status.st_size) != 0) lseek(descriptor, status.st_size, SEEK_SET);
+    throw;
+  }
+}
+
+void appendToFile(const fs::path& path, std::string_view bytes, std::string_view description) {
+  const Descriptor file(open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+  if (file.get() < 0) fail("open", description, errno);
+  appendAllBytes(file.get(), bytes, description);
+}
+
 CopiedFile copyRegularFile(const fs::path& from, const fs::path& to, mode_t mode, bool keep_time) {
   const Descriptor in(open(from.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
   if (in.get() < 0) fail("open", from.string(), errno);

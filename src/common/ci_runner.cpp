@@ -30,6 +30,7 @@
 #include "ckgit/ci_step.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/ci_workflow.hpp"
+#include "ckgit/durable_file.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/process.hpp"
@@ -1108,12 +1109,14 @@ void LocalCiSink::stepStarted(const CiRunRecord& record, std::size_t index) {
 
 void LocalCiSink::appendLog(std::size_t, std::string_view bytes) {
   if (log_fd_ < 0 || lease_lost_) return;
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t written = ::write(log_fd_, bytes.data() + offset, bytes.size() - offset);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) return;
-    offset += static_cast<std::size_t>(written);
+  try {
+    appendAllBytes(log_fd_, bytes, "a step log");
+  } catch (const std::exception& error) {
+    // What is there is the beginning of the output. Going on after a gap that
+    // nobody can see would make it something the step never wrote.
+    std::cerr << "ck-ci-runnerd: the rest of a step's output is not kept: " << error.what() << "\n";
+    ::close(log_fd_);
+    log_fd_ = -1;
   }
 }
 

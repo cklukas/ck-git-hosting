@@ -285,8 +285,16 @@ struct ServiceLog {
     const auto attributes = GetFileAttributesW(path.c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
       throw std::runtime_error("service log must be an ordinary file");
+    // A process that was ended while it wrote leaves an unfinished line; this
+    // one starts its own.
+    bool line_open = false;
+    if (std::ifstream before(path, std::ios::binary | std::ios::ate); before && before.tellg() > 0) {
+      before.seekg(-1, std::ios::end);
+      line_open = before.get() != '\n';
+    }
     stream.open(path, std::ios::app);
     if (!stream) throw std::runtime_error("cannot open service log");
+    if (line_open) stream << '\n';
     out = std::cout.rdbuf(stream.rdbuf());
     err = std::cerr.rdbuf(stream.rdbuf());
   }
