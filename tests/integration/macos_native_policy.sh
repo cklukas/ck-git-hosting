@@ -5,6 +5,11 @@ bin=$1
 parent=$2
 export TMPDIR="$parent"
 [ -d "$TMPDIR" ]
+# The sandbox rightly hides the library that such a build loads at its start.
+if otool -L "$bin" | grep -q 'libclang_rt\.asan'; then
+  echo "macos_native_policy: skipped, a build with memory checks cannot start in the sandbox"
+  exit 0
+fi
 fixture=$(mktemp -d "$TMPDIR/native-policy.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT HUP INT TERM
 ulimit -c 0
