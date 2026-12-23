@@ -159,6 +159,24 @@ void testPartOfAWorkflowIsPublishedAsAPart() {
   check(after && after->job.parent_run_id == next, "the next run of the tag starts");
 }
 
+// Jobs behind a failed one end with it, in whatever order they are declared,
+// and the run with them: nobody has to ask for more work first.
+void testRunEndsWithItsLastJob() {
+  Lab lab;
+  const std::string step = "    runs_on: [primary]\n    steps:\n      - run: [make]\n";
+  const auto id = lab.push(lab.commit("version: 2\njobs:\n  - name: deploy\n    needs: [test]\n" + step +
+                                      "  - name: test\n    needs: [build]\n" + step + "  - name: build\n" + step +
+                                      "  - name: extra\n    optional: true\n    runs_on: [nowhere]\n" +
+                                      "    steps:\n      - run: [make]\n"));
+  const auto claim = lab.claim();
+  check(claim && claim->job.workflow_job == "build" && !lab.claim(), "one job can start");
+  lab.finish(*claim, CiRunStatus::Failure);
+  for (const char* job : {"test", "deploy", "extra"})
+    check(lab.run(lab.child(id, job)).status == CiRunStatus::Skipped, std::string(job) + " is skipped at once");
+  check(lab.run(id).status == CiRunStatus::Failure && fs::exists(lab.runDirectory(id) / "outputs-committed"),
+        "the run has its result, and is published");
+}
+
 void testPublicationFailureIsLimitedAndSaid() {
   Lab lab;
   const auto commit = lab.commit(kTwoJobs);
@@ -543,6 +561,7 @@ void testCiLifecycle() {
       {"testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain},
       {"testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled},
       {"testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart},
+      {"testRunEndsWithItsLastJob", testRunEndsWithItsLastJob},
       {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
       {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
       {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},

@@ -2372,6 +2372,40 @@ std::uint64_t idleSeconds(std::vector<std::pair<std::uint64_t, std::uint64_t>> b
   return idle;
 }
 
+// Ends the queued jobs whose needed jobs did not succeed, and those behind them
+// in turn, whatever order they are declared in. Done here and not when a runner
+// next asks for work, so that a workflow is over as soon as its last job is.
+void skipJobsBehindFailures(const GroupDirs& dirs, const WorkflowGroup& group) {
+  if (std::all_of(group.children.begin(), group.children.end(), [](const auto& child) { return child.needs.empty(); }))
+    return;
+  std::map<std::string, CiRunRecord> records;
+  for (const auto& child : group.children) {
+    if (auto record = loadCiRun(dirs.root, child.project_name, child.job_id))
+      records.emplace(child.job_id, std::move(*record));
+  }
+  const auto failed = [&](const std::string& id) {
+    const auto found = records.find(id);
+    return found != records.end() && !ciRunStatusIsActive(found->second.status) &&
+           found->second.status != CiRunStatus::Success;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto& child : group.children) {
+      const auto own = records.find(child.job_id);
+      if (own == records.end() || own->second.status != CiRunStatus::Pending ||
+          std::none_of(child.needs.begin(), child.needs.end(), failed) ||
+          isCiCancelRequested(dirs.root, child.project_name, child.job_id) ||
+          readJobAt(dirs.working, child.job_id + ".ini"))
+        continue;
+      auto queued = child;
+      queued.attempt = own->second.attempt;
+      cancelQueuedJob(dirs.root, dirs.spool, queued, "skipped: a required job did not succeed", CiRunStatus::Skipped);
+      own->second.status = CiRunStatus::Skipped;
+      changed = true;
+    }
+  }
+}
+
 void reconcileActiveGroup(const GroupDirs& dirs, const std::string& file) {
   std::string bytes;
   const auto loaded = loadJournal(dirs, file, &bytes);
@@ -2399,6 +2433,7 @@ void reconcileActiveGroup(const GroupDirs& dirs, const std::string& file) {
   bool was_damaged = false;
   if (!readRunOrSetAside(root, parent.project_name, parent.job_id, &was_damaged))
     writeCiRunRecord(root, queuedRecord(parent));
+  skipJobsBehindFailures(dirs, group);
   CiRunRecord summary = queuedRecord(parent);
   std::size_t done = 0;
   bool running = false;
