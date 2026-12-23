@@ -147,7 +147,9 @@ argument=--loud
 
 It runs as the service account, without a shell, in a service that can write
 nowhere but to its own queue and a private `/tmp`. It has 30 seconds and reports
-success with exit status 0. What it prints is thrown away.
+success with exit status 0. What it prints is thrown away. Every user of the
+server can see the arguments of a running program, so a password does not
+belong into an `argument` but into a file that only `ckgit` can read.
 
 **Anything else on the web**: `type=json` sends the same JSON with `POST` to
 `url`; `token=...` becomes the header `Authorization: Bearer ...`.
