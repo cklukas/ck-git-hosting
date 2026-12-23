@@ -13,6 +13,7 @@
 #include "ckgit/ci_control.hpp"
 #include "ckgit/ci_health.hpp"
 #include "ckgit/ci_wait.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/web_renderer.hpp"
 
 namespace {
@@ -193,6 +194,8 @@ void testWaitingIsNotCountedAsRunning() {
   check(display.seconds == 600 && display.waited_seconds == 6600,
         "running and waiting are told apart: " + std::to_string(display.seconds) + "/" +
             std::to_string(display.waited_seconds));
+  check(ckgit::formatDuration(59) == "0:59" && ckgit::formatDuration(3723) == "1:02:03" && ckgit::formatDuration(86399) == "23:59:59" &&
+            ckgit::formatDuration(86400) == "1 d 0:00:00" && ckgit::formatDuration(484610) == "5 d 14:36:50", "a duration at every scale");
   check(ckgit::ciRunTiming(display) == "10:00 min" && !ckgit::ciRunWaitTiming(display).empty(), "both are shown");
 }
 

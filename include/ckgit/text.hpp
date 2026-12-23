@@ -27,8 +27,9 @@ std::string_view utf8Prefix(std::string_view value, std::size_t maximum_bytes);
 bool hasControlCharacter(std::string_view value);
 
 // A compact clock rendering of a duration for CI timings: "M:SS" under an hour
-// (e.g. "3:20"), "H:MM:SS" from an hour up (e.g. "1:02:03"). Shared by the web
-// dashboard and the CLI so a run's elapsed or total time reads the same
+// (e.g. "3:20"), "H:MM:SS" from an hour up (e.g. "1:02:03"), and with the days
+// in front from a day up (e.g. "5 d 14:36:50"). Shared by the web dashboard and
+// the CLI so a run's elapsed or total time reads the same
 // everywhere. Callers add any unit suffix ("min") themselves.
 std::string formatDuration(std::uint64_t seconds);
 

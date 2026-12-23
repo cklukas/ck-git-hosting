@@ -121,13 +121,13 @@ void testSiteSearch() {
   const auto form = search("");
   require(form.find("action=\"/search\"") != std::string::npos && form.find("search-match") == std::string::npos, "the form alone");
   const auto found = search("q=needle");
-  require(found.find("in 2 of 2 projects searched") != std::string::npos && found.find("<mark>Needle</mark> &lt;0&gt;") != std::string::npos &&
+  require(found.find("in 2 of the 2 searched projects") != std::string::npos && found.find("<mark>Needle</mark> &lt;0&gt;") != std::string::npos &&
               found.find("/project/tools/source/heads/main:src/u.txt#L1") != std::string::npos, "matches of every project, linked to their lines");
   require(found.find("&lt;9&gt;") != std::string::npos && found.find("&lt;10&gt;") == std::string::npos &&
               linkTo(found, "More matches in notes") == "/project/notes/search/heads/main:needle", "a project with many matches shows the first ones");
   require(found.find("12+ lines contain") != std::string::npos, "the count says that there are more");
   const auto exact = search("q=needle&case=exact");
-  require(exact.find("2 lines contain") != std::string::npos && exact.find("in 1 of 2 projects") != std::string::npos, "matching case");
+  require(exact.find("2 lines contain") != std::string::npos && exact.find("in 1 of the 2 searched projects") != std::string::npos, "matching case");
   require(search("q=nowhere-at-all").find("No matching text lines found") != std::string::npos, "no match");
   const auto late = search("q=needle", std::chrono::milliseconds(0));
   require(late.find("Not searched") != std::string::npos && linkTo(late, "notes") == "/project/notes/search" &&

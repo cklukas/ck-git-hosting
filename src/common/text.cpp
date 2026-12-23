@@ -9,16 +9,17 @@
 namespace ckgit {
 
 std::string formatDuration(std::uint64_t seconds) {
-  const std::uint64_t hours = seconds / 3600;
-  const std::uint64_t minutes = (seconds % 3600) / 60;
-  const std::uint64_t secs = seconds % 60;
-  char buffer[32];
-  if (hours > 0) {
-    std::snprintf(buffer, sizeof(buffer), "%llu:%02llu:%02llu", static_cast<unsigned long long>(hours),
-                  static_cast<unsigned long long>(minutes), static_cast<unsigned long long>(secs));
+  const auto days = static_cast<unsigned long long>(seconds / 86400);
+  const auto hours = static_cast<unsigned long long>(seconds % 86400 / 3600);
+  const auto minutes = static_cast<unsigned long long>(seconds % 3600 / 60);
+  const auto secs = static_cast<unsigned long long>(seconds % 60);
+  char buffer[48];
+  if (days > 0) {
+    std::snprintf(buffer, sizeof(buffer), "%llu d %llu:%02llu:%02llu", days, hours, minutes, secs);
+  } else if (hours > 0) {
+    std::snprintf(buffer, sizeof(buffer), "%llu:%02llu:%02llu", hours, minutes, secs);
   } else {
-    std::snprintf(buffer, sizeof(buffer), "%llu:%02llu", static_cast<unsigned long long>(minutes),
-                  static_cast<unsigned long long>(secs));
+    std::snprintf(buffer, sizeof(buffer), "%llu:%02llu", minutes, secs);
   }
   return buffer;
 }

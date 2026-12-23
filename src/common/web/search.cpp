@@ -120,8 +120,8 @@ DashboardResponse renderSiteSearch(const Route& route, const std::vector<Project
   }
   more = more || !partly.empty() || !skipped.empty();
   body += "<p class=\"muted\">" + std::to_string(lines) + (more ? "+" : "") + (lines == 1 && !more ? " line contains" : " lines contain") +
-      " <code>" + htmlEscape(route.query) + "</code> in " + std::to_string(with_matches) + " of " + std::to_string(searched) +
-      (searched == 1 ? " project" : " projects") + " searched" + (route.exact_case ? ", matching case" : "") + ".</p>";
+      " <code>" + htmlEscape(route.query) + "</code> in " + std::to_string(with_matches) + " of the " + std::to_string(searched) + " searched" +
+      (searched == 1 ? " project" : " projects") + (route.exact_case ? ", matching case" : "") + ".</p>";
   if (!skipped.empty()) {
     body += "<p class=\"notice\">Not searched, because the search is limited to " + std::to_string(limit.count() / 1000) + " seconds and " +
         std::to_string(kMaximumSiteSearchLines) + " lines, or because the project is still being indexed or could not be read: " + projectNames(skipped) + ".</p>";
