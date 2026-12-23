@@ -267,7 +267,12 @@ After a power cut or a closed terminal, run the same command with the same backu
 again. It replaces what the interrupted run had installed, unless something
 changed there since: then it names the project or file, and you decide what to
 keep. A backup other than the first one is refused as long as parts of the first
-are installed.
+are installed. If the repeated run fails, for example because the disk is full,
+it can be repeated in the same way.
+
+If the command says that a project exists already, although the first run was
+interrupted, that run had finished its work. What it left behind is removed by
+the next backup or check.
 
 To begin from nothing instead, with the services stopped, remove
 

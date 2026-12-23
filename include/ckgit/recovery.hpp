@@ -108,8 +108,12 @@ void removeBackupDirectory(const std::filesystem::path& backup);
 
 // Every copy is built in a private directory beside its destination. A run
 // that was killed leaves that directory behind; this removes the ones that no
-// process uses any more, and returns their number.
-std::size_t removeAbandonedRecoveryStages(const std::filesystem::path& parent);
+// process uses any more, and returns their number. The one of a restore that
+// has to be repeated says which backup the installed projects come from; it goes
+// only if `marked` ones are to go too.
+std::size_t removeAbandonedRecoveryStages(const std::filesystem::path& parent, bool marked = false);
+// Removes what killed restores left in the roots of a server and nobody needs.
+void removeRestoreLeftovers(const std::filesystem::path& repo_root, const std::filesystem::path& state_root);
 
 // Such a directory for other work on the same disk; removed at the end.
 class RecoveryScratch {

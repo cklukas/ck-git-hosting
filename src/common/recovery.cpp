@@ -80,9 +80,17 @@ class DirectoryLock {
     }
   }
   ~DirectoryLock() { close(fd_); }
+  // Nothing when somebody holds it, or the directory is gone.
+  static std::unique_ptr<DirectoryLock> ifFree(const fs::path& path) {
+    const int descriptor = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0) return nullptr;
+    std::unique_ptr<DirectoryLock> lock(new DirectoryLock(descriptor));
+    return flock(descriptor, LOCK_EX | LOCK_NB) == 0 ? std::move(lock) : nullptr;
+  }
   DirectoryLock(const DirectoryLock&) = delete;
   DirectoryLock& operator=(const DirectoryLock&) = delete;
  private:
+  explicit DirectoryLock(int descriptor) : fd_(descriptor) {}
   int fd_{-1};
 };
 
@@ -143,6 +151,23 @@ bool isRecoveryData(const fs::path& name) {
   return name.string().starts_with(kStagePrefix) || name.string().starts_with(kRetainedPrefix);
 }
 
+// In the stage of a restore, from its first moment: which backup is restored.
+// As long as it is there, the restore is to be repeated.
+constexpr char kRestoreMark[] = "restoring.txt";
+
+// Everything else goes before the mark: a removal that is interrupted, or that
+// fails, must not make a restore look complete.
+void removeStage(const fs::path& stage, bool keep_mark = false) {
+  std::vector<fs::path> entries;
+  for (const auto& entry : fs::directory_iterator(stage)) {
+    if (entry.path().filename() != kRestoreMark) entries.push_back(entry.path());
+  }
+  for (const auto& path : entries) fs::remove_all(path);
+  if (keep_mark) return;
+  fs::remove(stage / kRestoreMark);
+  fs::remove(stage);
+}
+
 class Stage {
  public:
   explicit Stage(const fs::path& parent) {
@@ -157,10 +182,19 @@ class Stage {
     }
     throw std::runtime_error("could not create a private directory in " + parent.string() + ": " + std::strerror(errno));
   }
-  ~Stage() { if (!keep_) { std::error_code error; fs::remove_all(path_, error); } }
+  ~Stage() {
+    if (keep_) return;
+    try {
+      removeStage(path_, keep_mark_);
+    } catch (const std::exception&) {
+      // removeAbandonedRecoveryStages() tries again.
+    }
+  }
   Stage(const Stage&) = delete;
   Stage& operator=(const Stage&) = delete;
   const fs::path& path() const { return path_; }
+  // Whether its mark stays when everything else is removed.
+  void keepMark(bool keep) { keep_mark_ = keep; }
   // It was moved to its destination.
   void published() { keep_ = true; }
   // Leaves it for the administrator.
@@ -175,6 +209,7 @@ class Stage {
   fs::path path_;
   std::unique_ptr<DirectoryLock> lock_;
   bool keep_{false};
+  bool keep_mark_{false};
 };
 
 std::string readFile(const fs::path& path, std::size_t maximum = kManifestLimit) {
@@ -993,19 +1028,43 @@ void removeBackupDirectory(const fs::path& requested) {
   fs::remove_all(stage.path() / "removed");
 }
 
-std::size_t removeAbandonedRecoveryStages(const fs::path& parent) {
-  std::vector<fs::path> abandoned;
+namespace {
+
+// Stages that no process uses any more, locked so that none is removed twice.
+using AbandonedStages = std::map<fs::path, std::unique_ptr<DirectoryLock>>;
+
+// Those of interrupted restores are among them only when they are asked for.
+AbandonedStages abandonedStages(const fs::path& parent, bool marked) {
+  AbandonedStages result;
   for (const auto& entry : fs::directory_iterator(parent)) {
     if (!entry.path().filename().string().starts_with(kStagePrefix) || !fs::is_directory(entry.symlink_status())) continue;
     // Its owner and the Git commands it started hold a lock on it for as long
     // as they run.
-    const int descriptor = open(entry.path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (descriptor < 0) continue;
-    if (flock(descriptor, LOCK_EX | LOCK_NB) == 0) abandoned.push_back(entry.path());
-    close(descriptor);
+    auto lock = DirectoryLock::ifFree(entry.path());
+    if (lock != nullptr && (marked || !entryExists(entry.path() / kRestoreMark))) result.emplace(entry.path(), std::move(lock));
   }
-  for (const auto& path : abandoned) fs::remove_all(path);
+  return result;
+}
+
+}  // namespace
+
+std::size_t removeAbandonedRecoveryStages(const fs::path& parent, bool marked) {
+  const auto abandoned = abandonedStages(parent, marked);
+  for (const auto& [path, lock] : abandoned) removeStage(path);
   return abandoned.size();
+}
+
+void removeRestoreLeftovers(const fs::path& repo_root, const fs::path& state_root) {
+  for (const auto& root : {repo_root, state_root}) {
+    AbandonedStages abandoned;
+    {
+      // Without it, a stage could be taken between its creation and its lock.
+      // Nobody has to wait for the removal itself.
+      const DirectoryLock lifecycle(root);
+      abandoned = abandonedStages(root, false);
+    }
+    for (const auto& [path, lock] : abandoned) removeStage(path);
+  }
 }
 
 struct RecoveryScratch::State { Stage stage; };
@@ -1283,9 +1342,16 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
     summary.projects = names;
     return summary;
   }
+  std::string leftovers;
+  try {
+    removeRestoreLeftovers(paths.repo_root, paths.state_root);
+  } catch (const std::exception& error) {
+    leftovers = std::string("what an interrupted restore left behind could not be removed: ") + error.what();
+  }
   const PrivateMask mask;
   Stage stage(parent);
   auto summary = BackupRun(paths, stage.path(), options).run();
+  if (!leftovers.empty()) summary.notes.push_back(leftovers);
   for (const auto& [name, path] : options.server_files) {
     if (!fs::exists(stage.path() / "server")) privateDirectory(stage.path() / "server");
     copyRegularFile(path, stage.path() / "server" / name, 0600, true);
@@ -1396,9 +1462,6 @@ std::optional<fs::path> firstRecord(const fs::path& state, const std::map<std::s
   return std::nullopt;
 }
 
-// In the stage of a restore, from its first moment: which backup is restored.
-constexpr char kRestoreMark[] = "restoring.txt";
-
 std::string restoreMark(const fs::path& backup) { return "manifest " + sha256Hex(readFile(backup / "manifest.sha256")) + "\n"; }
 
 // Whether a restore of the same backup, or of another one, was killed here.
@@ -1411,7 +1474,9 @@ InterruptedRestore interruptedRestore(const fs::path& repo_root, const std::stri
   for (const auto& entry : fs::directory_iterator(repo_root)) {
     const auto file = entry.path() / kRestoreMark;
     if (!entry.path().filename().string().starts_with(kStagePrefix) || !fs::is_directory(entry.symlink_status()) || !entryExists(file)) continue;
-    (readFile(file, 4096) == mark ? result.same : result.other) = true;
+    const auto text = readFile(file, 4096);
+    if (!text.ends_with('\n')) continue;  // killed while it wrote the mark, and so before it installed anything
+    (text == mark ? result.same : result.other) = true;
   }
   return result;
 }
@@ -1465,8 +1530,10 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   writeFile(stage.path() / kRestoreMark, mark);
   syncDirectory(stage.path());
   syncDirectory(paths.repo_root);
+  // What an interrupted restore had installed is still there if this one fails.
+  stage.keepMark(interrupted.same);
   // Only now: the mark says for the next attempt what the ones before it left.
-  removeAbandonedRecoveryStages(paths.repo_root);
+  removeAbandonedRecoveryStages(paths.repo_root, true);
   removeAbandonedRecoveryStages(paths.state_root);
   const auto prepared = stage.path() / "backup";
   privateDirectory(prepared);
@@ -1489,6 +1556,7 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
     for (const auto& name : installed) fs::rename(paths.repo_root / (name + ".git"), stage.path() / "replaced" / (name + ".git"));
   }
   install(paths, stage, prepared / "repositories", summary.projects, state_stage.path() / "state", &state_stage);
+  stage.keepMark(false);
   return summary.projects;
 }
 
