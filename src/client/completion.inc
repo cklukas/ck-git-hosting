@@ -75,7 +75,8 @@ std::vector<std::string> namesFor(const ckgit::CompletionRequest& request, const
     std::vector<std::string> names;
     const auto tracking = "refs/remotes/" + config.remote_name + "/";
     const auto listed = ckgit::runProcess({"git", "-C", request.repository.value_or("."), "for-each-ref",
-                                           "--format=%(refname)", "refs/heads/", tracking});
+                                           "--format=%(refname)", "refs/heads/", tracking},
+                                          std::chrono::seconds(5));  // somebody waits at the prompt
     if (listed.exit_code != 0 || listed.timed_out) return names;
     std::istringstream input(listed.output);
     for (std::string line; std::getline(input, line);) {

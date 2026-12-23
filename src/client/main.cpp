@@ -1281,7 +1281,7 @@ int publishRepository(const ckgit::ClientConfig& config, const ckgit::Repository
         {"git", "-C", ckgit::pathToUtf8(audit.path), "remote", "add", config.remote_name, remote_url});
     if (add_result.exit_code != 0 || add_result.timed_out || add_result.output_truncated) {
       std::cerr << "ckgit: remote project was created but the local remote could not be added ("
-                << describeProcessFailure(add_result, std::chrono::seconds(5)) << "); retry with ckgit link " << project
+                << describeProcessFailure(add_result, ckgit::kProcessTimeout) << "); retry with ckgit link " << project
                 << "\n";
       return 1;
     }

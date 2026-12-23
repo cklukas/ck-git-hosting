@@ -44,8 +44,13 @@ struct ProcessResult {
   std::string output;
 };
 
+// For a command that is done in a moment, unless the machine is busy or its
+// disk stands still. The limit guards against one that hangs; it says nothing
+// about how long the work should take. Longer work states its own.
+inline constexpr std::chrono::seconds kProcessTimeout{60};
+
 struct ProcessOptions {
-  std::chrono::milliseconds timeout{std::chrono::seconds(5)};
+  std::chrono::milliseconds timeout{kProcessTimeout};
   std::size_t output_limit{256 * 1024};
   // When set, the child's standard error stays on this process's own standard
   // error (for Git's live transfer progress); only standard output is captured.
@@ -95,8 +100,7 @@ ProcessResult runProcess(const std::vector<std::string>& arguments, const Proces
 // active child tree before the signal's default action ends the client.
 void installChildTerminationForwarding();
 ProcessResult runProcess(const std::vector<std::string>& arguments,
-                         std::chrono::milliseconds timeout =
-                             std::chrono::seconds(5),
+                         std::chrono::milliseconds timeout = kProcessTimeout,
                          std::size_t output_limit = 256 * 1024);
 
 // Starts a long-running child that shares this process's terminal, again

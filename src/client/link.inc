@@ -168,7 +168,7 @@ int linkCommand(const std::vector<std::string>& arguments) {
                                           ckgit::hostedRepositoryUrl(config.server, project)});
     if (added.exit_code != 0 || added.timed_out) {
       std::cerr << "ckgit: could not add the remote " << config.remote_name << " ("
-                << describeProcessFailure(added, std::chrono::seconds(5)) << ")\n";
+                << describeProcessFailure(added, ckgit::kProcessTimeout) << ")\n";
       return 1;
     }
     std::cout << "Linked " << shown_path << " with " << project << " on " << config.server << " (remote "
