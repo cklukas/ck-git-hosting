@@ -1387,6 +1387,9 @@ CiStepOutcome runCiStep(const CiStepCommand& command, const std::function<void(s
       // Give background processes a moment to finish the output, but only those
       // that still hold it.
       if (!grace_end) {
+        // The main process no longer holds the output: once what it wrote is
+        // read, the pipe is still open only if a background process has it.
+        readOutput(1u << 20);
         background_output = static_cast<bool>(stream.read);
         grace_end = background_output ? now + kCiStepOutputGrace : now;
       }
