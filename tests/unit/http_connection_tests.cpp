@@ -68,7 +68,7 @@ struct Pair {
 void testTime() {
   require(ckgit::httpAnswerLimit(0) == 30s && ckgit::httpAnswerLimit(4 * 1024 * 1024) > 17min &&
               ckgit::httpAnswerLimit(4 * 1024 * 1024 + 1) == 4h, "the time for an answer grows with its size");
-  const std::string body(1024 * 1024, 'x');
+  const std::string body(2 * 1024 * 1024, 'x');
   {
     // A slow reader who makes progress gets everything, however long it takes.
     Pair pair;
