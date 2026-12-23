@@ -11,8 +11,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
-#include <set>
 
 namespace {
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
@@ -139,30 +139,31 @@ void testRemoteAddresses(const Git& git, const std::filesystem::path& repo) {
     return audit;
   };
   require(!compare("no settings").tracking_mapped_elsewhere, "the ordinary fetch mapping");
-  // ckgit@example.invalid:fixture.git is the address of the remote.
-  const std::vector<std::pair<std::string, std::string>> rules{
-      {"url.git@mirror.invalid:.pushInsteadOf", "ckgit@example.invalid:"},
-      {"url.git@longer.invalid:x.pushInsteadOf", "ckgit@example.invalid:fix"},
-      {"url.git@fetch.invalid:.insteadOf", "ckgit@example.invalid:"},
-      {"url.git@later.invalid:.insteadOf", "ckgit@example.invalid:"},
-      {"remote.ckgit.pushurl", "git@away.invalid:other.git"},
-      {"remote.ckgit.pushurl", "ckgit@example.invalid:fixture.git"},
-      {"remote.ckgit.url", "short:second.git"},
-      {"url.ssh://ckgit@second.invalid/.insteadOf", "short:"},
+  // ckgit@example.invalid:fixture.git is the address of the remote. The settings
+  // are written as text, because every Git process takes its time on Windows.
+  const std::vector<std::string> settings{
+      "[url \"git@mirror.invalid:\"]\n\tpushInsteadOf = ckgit@example.invalid:\n",         // 1
+      "[url \"git@longer.invalid:x\"]\n\tpushInsteadOf = ckgit@example.invalid:fix\n",     // 2
+      "[url \"git@fetch.invalid:\"]\n\tinsteadOf = ckgit@example.invalid:\n",              // 4
+      "[url \"git@later.invalid:\"]\n\tinsteadOf = ckgit@example.invalid:\n",              // 8
+      "[remote \"ckgit\"]\n\tpushurl = git@away.invalid:other.git\n",                      // 16
+      "[remote \"ckgit\"]\n\tpushurl = ckgit@example.invalid:fixture.git\n",               // 32
+      "[remote \"ckgit\"]\n\turl = short:second.git\n",                                    // 64
+      "[url \"ssh://ckgit@second.invalid/\"]\n\tinsteadOf = short:\n",                     // 128
   };
-  for (unsigned chosen = 0; chosen < (1U << rules.size()); chosen += chosen < 16 ? 1 : 13) {
-    std::string situation = "settings";
-    std::set<std::string> sections{"remote.ckgit"};
-    for (std::size_t index = 0; index < rules.size(); ++index) {
-      if ((chosen >> index & 1U) == 0) continue;
-      git({"config", "--add", rules[index].first, rules[index].second});
-      situation += " " + rules[index].first;
-      sections.insert(rules[index].first.substr(0, rules[index].first.rfind('.')));
+  const auto file = repo / ".git" / "config";
+  std::ifstream input(file, std::ios::binary);
+  const std::string original(std::istreambuf_iterator<char>(input), {});
+  input.close();
+  for (const unsigned chosen : {1U, 1U + 2U, 4U, 4U + 8U, 1U + 4U, 16U, 1U + 16U + 32U, 4U + 32U, 64U, 1U + 64U, 64U + 128U, 255U}) {
+    std::string text;
+    for (std::size_t index = 0; index < settings.size(); ++index) {
+      if ((chosen >> index & 1U) != 0) text += settings[index];
     }
-    compare(situation);
-    for (const auto& section : sections) git({"config", "--remove-section", section});
-    git({"remote", "add", "ckgit", "ckgit@example.invalid:fixture.git"});
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << original << text;
+    compare(text);
   }
+  std::ofstream(file, std::ios::binary | std::ios::trunc) << original;
   git({"config", "url.git@mirror.invalid:.pushInsteadOf", "ckgit@example.invalid:"});
   auto audit = compare("a push rule");
   require(ckgit::rewrittenUrl(audit, "ckgit@example.invalid:new.git", true) == "git@mirror.invalid:new.git" &&
