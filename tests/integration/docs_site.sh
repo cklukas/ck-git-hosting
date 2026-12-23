@@ -81,6 +81,13 @@ if ! "$CKDOCS" build --root "$repo_root" --out "$site" --strict >"$test_root/bui
 fi
 
 # A publishing host override must change both indexes without editing config.
+# A page of the diagram gallery shows the source of the diagram it draws.
+for page in "$repo_root"/docs/ckdocs/diagrams/*.md; do
+  awk '/^```mermaid$/ { block += 1; inside = 1; next } /^```$/ { inside = 0 } inside { text[block] = text[block] $0 "\n" }
+       END { exit !(block == 2 && text[1] != "" && text[1] == text[2]) }' "$page" ||
+    { echo "$page does not draw the source it shows" >&2; exit 1; }
+done
+
 "$CKDOCS" build --root "$repo_root" --site-url https://publish.example.test/project --out "$test_root/host-site" --strict >"$test_root/host-build.log" 2>&1
 grep -qF '(https://publish.example.test/project/hosting/index.html.md)' "$test_root/host-site/llms.txt" ||
   { echo "--site-url did not override llms.txt URLs" >&2; exit 1; }
