@@ -103,8 +103,10 @@ says for each finding what to do:
 - each repository: a default branch that exists, the `post-receive` hook, the
   settings that bring a push to the disk before it is confirmed, and the result
   of its last integrity check;
-- damaged records, projects without a repository, CI jobs that nobody works on,
-  and runners older than the server;
+- damaged records and projects without a repository;
+- CI runs whose results cannot be published, that lost their runner, or that have
+  waited for more than an hour for a runner that is not there, and runners older
+  than the server;
 - on a Raspberry Pi, too little power or throttling, now or since the last start,
   and on every Linux system a clock that is not synchronised.
 
