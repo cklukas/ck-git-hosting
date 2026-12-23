@@ -35,7 +35,6 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 RestrictSUIDSGID=yes
@@ -48,7 +47,10 @@ AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+# Asking whether the clock is synchronised uses the same calls as setting it,
+# which ProtectClock= would forbid too. Setting it needs a capability this
+# service does not have.
+SystemCallFilter=@system-service adjtimex clock_adjtime clock_adjtime64
 # The result goes to the state directory; deleted branches whose 90 days are
 # over are forgotten in the repositories.
 ReadWritePaths=/var/lib/ck-git-hosting /srv/ck-git-hosting/repos

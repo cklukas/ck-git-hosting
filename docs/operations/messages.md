@@ -236,6 +236,7 @@ These are the names for `ignore`, and `kind` in the [JSON message](#the-json-mes
 | `runner-version` | a runner is older than the server |
 | `ci-state`, `damaged-ci-records` | the records of the CI cannot be read, or damaged ones were set aside |
 | `backup`, `backup-copy`, `backup-check` | the backup, its second copy, or the complete check of a backup failed or is too old |
+| `backup-clock` | the dates of the backups and the clock contradict each other, so none is removed |
 | `backup-disk`, `backup-disk-full` | the backup is on the same disk as the projects or its disk is missing; its disk is nearly full |
 | `disk` | a disk of the server is nearly full |
 | `power`, `clock` | low voltage or too much heat; a clock that is not synchronised |

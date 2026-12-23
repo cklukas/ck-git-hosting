@@ -130,6 +130,7 @@ ckgit::BackupSchedule backupSchedule(const Arguments& arguments) {
   schedule.paths = {config.repo_root, *config.state_root, std::nullopt};
   schedule.settings = config.backup;
   schedule.new_directory = arguments.has("--new-directory");
+  schedule.trust_clock = arguments.has("--trust-clock");
   if (!arguments.has("--no-server-config")) schedule.server_files = ckgit::serverConfigurationFiles(*arguments.value("--config"));
   schedule.log = [](const std::string& text) { std::cout << text << std::endl; };
   return schedule;
@@ -171,7 +172,10 @@ int backupStatus(int argc, char* argv[]) {
     std::cout << "{\"schema_version\":1,\"configured\":" << (config.backup.root.has_value() ? "true" : "false")
               << ",\"running_since_epoch_seconds\":" << status.running_since << ",\"backup\":" << outcomeJson(status.backup)
               << ",\"copy\":" << outcomeJson(status.copy) << ",\"verified_epoch_seconds\":" << status.verified_at << ",\"verified_backup\":\""
-              << ckgit::escapeJson(status.verified_set) << "\",\"note\":\"" << ckgit::escapeJson(status.note) << "\",\"backups\":[";
+              << ckgit::escapeJson(status.verified_set) << "\",\"note\":\"" << ckgit::escapeJson(status.note) << "\",\"clock_doubt\":\""
+              << ckgit::escapeJson(status.clock_doubt) << "\",\"missing_projects\":[";
+    for (std::size_t index = 0; index < status.missing.size(); ++index) std::cout << (index ? "," : "") << "\"" << status.missing[index] << "\"";
+    std::cout << "],\"backups\":[";
     for (std::size_t index = 0; index < sets.size(); ++index) std::cout << (index ? "," : "") << "\"" << sets[index].name << "\"";
     std::cout << "]}\n";
     return failing ? 1 : 0;
@@ -185,6 +189,15 @@ int backupStatus(int argc, char* argv[]) {
   if (config.backup.copy_to.has_value()) printOutcome("Last second copy to " + *config.backup.copy_to, status.copy);
   std::cout << "Last complete check: " << timeText(status.verified_at) << (status.verified_set.empty() ? "" : " (" + status.verified_set + ")") << "\n";
   if (!status.note.empty()) std::cout << "Note: " << status.note << "\n";
+  if (!status.clock_doubt.empty()) {
+    std::cout << "No backup is removed for its age: " << status.clock_doubt
+              << ". If the clock is right, run the backup once with --trust-clock.\n";
+  }
+  if (!status.missing.empty()) {
+    std::cout << "These projects are gone, although nobody removed them. Bring them back with\n"
+              << "`ckgit-admin restore-project PROJECT --from BACKUP`, or confirm it with `ckgit-admin remove-project PROJECT`:\n";
+    for (const auto& project : status.missing) std::cout << "  " << project << "\n";
+  }
   if (!unreadable.empty()) std::cout << "backup_root cannot be read: " << unreadable << "\n";
   std::cout << "Backups in " << config.backup.root->string() << ":\n";
   for (const auto& set : sets) std::cout << "  " << set.name << "\n";
@@ -192,7 +205,7 @@ int backupStatus(int argc, char* argv[]) {
 }
 
 int scheduledBackup(int argc, char* argv[]) {
-  const auto arguments = parse(argc, argv, 2, "backup", {"--config"}, {"--verify", "--new-directory", "--no-server-config"});
+  const auto arguments = parse(argc, argv, 2, "backup", {"--config"}, {"--verify", "--new-directory", "--trust-clock", "--no-server-config"});
   if (!arguments.names.empty()) throw UsageError("backup takes no names; see ckgit-admin --help");
   const auto schedule = backupSchedule(arguments);
   return (arguments.has("--verify") ? ckgit::verifyNewestBackup(schedule) : ckgit::runScheduledBackup(schedule)) ? 0 : 1;
@@ -309,7 +322,8 @@ int adoptRepoRoot(int argc, char* argv[]) {
   if (missing.empty()) {
     std::cout << "Every project this server knows is there.\n";
   } else {
-    std::cout << "These projects are not there. Their checkout registrations, settings and events will be deleted for good:\n";
+    std::cout << "These projects are not there. What the server knows about them is kept until you bring them back with\n"
+              << "`ckgit-admin restore-project` or give them up with `ckgit-admin remove-project`:\n";
     for (const auto& project : missing) std::cout << "  " << project << "\n";
   }
   if (!confirmed(arguments)) return 0;
@@ -321,7 +335,7 @@ int adoptRepoRoot(int argc, char* argv[]) {
 }  // namespace
 
 void maintenanceUsage(std::ostream& output) {
-  output << "  ckgit-admin backup --config FILE [--verify] [--new-directory] [--no-server-config]\n"
+  output << "  ckgit-admin backup --config FILE [--verify] [--new-directory] [--trust-clock] [--no-server-config]\n"
          << "  ckgit-admin backup status --config FILE [--json]\n"
          << "  ckgit-admin check-repositories [PROJECT] --config FILE [--minutes N]\n"
          << "  ckgit-admin delete-ref PROJECT (--branch NAME | --tag NAME) --config FILE [--dry-run] [--yes]\n"

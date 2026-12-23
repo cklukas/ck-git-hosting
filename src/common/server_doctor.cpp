@@ -22,9 +22,6 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#ifdef __linux__
-#include <sys/timex.h>
-#endif
 #include <unistd.h>
 
 #include "ckgit/backup_status.hpp"
@@ -44,6 +41,7 @@
 #include "ckgit/repository_store.hpp"
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/server_config.hpp"
+#include "ckgit/system_clock.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 #include "ckgit/web_renderer.hpp"
@@ -155,20 +153,6 @@ std::set<std::string> branchesOf(const fs::path& repository) {
     if (entry.is_regular_file() && !name.ends_with(".lock")) branches.insert(name);
   }
   return branches;
-}
-
-// What the kernel says about the clock; nothing where it cannot be asked.
-std::optional<bool> systemClockSynchronised() {
-#ifdef __linux__
-  struct timex state {};
-  if (adjtimex(&state) < 0) return std::nullopt;  // for instance forbidden to a sandboxed service
-  // The same test as systemd's: without a time source the error estimate grows
-  // to this limit and stays there.
-  constexpr long kUnsynchronised = 16000000;
-  return state.maxerror < kUnsynchronised;
-#else
-  return std::nullopt;
-#endif
 }
 
 class Doctor {
@@ -453,24 +437,31 @@ class Doctor {
 
   void checkMetadataConsistency() {
     if (!repositories_ok_) return;
+    // The last backup knows projects without metadata as well.
+    std::set<std::string> known;
+    for (const auto& project : listProjectMetadataNames(state_root_)) known.insert(project);
+    for (const auto& project : loadBackupStatus(state_root_).missing) known.insert(project);
     std::vector<std::string> orphans;
-    for (const auto& project : listProjectMetadataNames(state_root_)) {
+    for (const auto& project : known) {
       struct stat status {};
-      if (lstat((repo_root_ / (project + ".git")).c_str(), &status) != 0 && errno == ENOENT) orphans.push_back(project);
+      if (lstat((repo_root_ / (project + ".git")).c_str(), &status) != 0 && errno == ENOENT &&
+          !wasProjectRemoved(state_root_, project)) orphans.push_back(project);
     }
     const auto identity = inspectRepositoryRoot(repo_root_, state_root_);
     if (orphans.empty()) {
       add("metadata.consistency", DoctorSeverity::Ok, "All state metadata records match existing hosted repositories.");
     } else if (identity.confirmed) {
-      add("metadata.consistency", DoctorSeverity::Warn, "Orphaned metadata found for missing repositories: " + joined(orphans),
-          "The server removes it within a minute. If these projects should exist, stop ck-git-hostingd now and restore "
-          "their repositories.");
+      add("metadata.consistency", DoctorSeverity::Error,
+          "The repositories of " + std::to_string(orphans.size()) + " project(s) are gone, although nobody removed them with "
+              "remove-project: " + joined(orphans) + ".",
+          "Bring each back with `ckgit-admin restore-project PROJECT --from BACKUP" + configArgument() + "`, or, if it was "
+          "deleted on purpose, confirm that with `ckgit-admin remove-project PROJECT" + configArgument() + "`.");
     } else {
       add("metadata.consistency", DoctorSeverity::Error,
           "The repositories of " + std::to_string(orphans.size()) + " known project(s) are missing (" + joined(orphans) +
               "), and " + identity.doubt + ".",
-          "Nothing was deleted. Check that the disk with the repositories is mounted. If the directory is right and the "
-          "projects are really gone, run `ckgit-admin adopt-repo-root" + configArgument() + "`.");
+          "Nothing was deleted. Check that the disk with the repositories is mounted. If this is the right directory, although "
+          "the projects are missing from it, run `ckgit-admin adopt-repo-root" + configArgument() + "`.");
     }
   }
 
@@ -715,6 +706,16 @@ class Doctor {
               (status.note.empty() ? "." : ". " + status.note));
     }
     if (backup.success_at == 0) return;
+
+    const std::string trust = "If the clock is right now, run `ckgit-admin backup --trust-clock" + configArgument() +
+                              "` once as the service user. Otherwise set the clock, for instance with `sudo timedatectl set-ntp true`.";
+    if (!status.clock_doubt.empty()) {
+      add("backup.clock", DoctorSeverity::Warn,
+          "No backup is removed for its age at the moment: " + status.clock_doubt + ". Backups go on, and need more and more space.", trust);
+    } else if (backup.success_at > now_ + kClockTolerance) {
+      add("backup.clock", DoctorSeverity::Warn,
+          "The last backup, " + backup.success_set + ", was made later than the clock says it is now, so its age is not known.", trust);
+    }
 
     const std::uint64_t verify_within = (std::uint64_t{settings.verify_days} * 2 + 1) * kDay;
     if (status.verified_at + verify_within < now_) {

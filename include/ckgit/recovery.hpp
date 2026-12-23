@@ -4,8 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstddef>
-#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -33,6 +31,9 @@ struct BackupSummary {
   // With BackupOptions::keep_going: what could not be copied, and why. The
   // project's last good copy is in the backup if there was one.
   std::map<std::string, std::string> failures;
+  // The projects among them whose repositories are gone although nobody removed
+  // them with removeProject().
+  std::vector<std::string> missing;
   std::vector<std::string> notes;
 };
 
@@ -54,7 +55,7 @@ struct BackupOptions {
   std::filesystem::path previous;
   // Files of `previous` that went bad: they are copied from the server again.
   std::set<std::string> distrusted;
-  // Save the others when one project cannot be read.
+  // Save the rest when a project or a metadata file cannot be read.
   bool keep_going{false};
   // Name in the backup's "server" directory and the file to copy.
   std::vector<std::pair<std::string, std::filesystem::path>> server_files;
@@ -129,7 +130,9 @@ class RecoveryScratch {
 void checkRepository(const std::filesystem::path& repository, bool allow_legacy_fsck);
 
 // Full recovery requires target metadata without records and absent project
-// destinations.
+// destinations. What the services write when they are started for the first
+// time is no record. A restore that was interrupted can be repeated with the
+// same backup: what it had installed is replaced if it is still as it was.
 // Target root directories retain their inodes and cross-process locks.
 std::vector<std::string> restoreBackup(const RecoveryPaths& paths,
                                        const std::filesystem::path& backup, bool dry_run = false,
@@ -141,6 +144,14 @@ struct TrashedRepository {
   std::string project;
 };
 std::vector<TrashedRepository> listTrashedRepositories(const RecoveryPaths& paths);
+
+// Restores the Git repository of one project from a backup, with fresh hosting
+// settings and target hooks. The project must not exist. If its repository was
+// lost, the metadata the server still has of it stays as it is; otherwise it
+// has none, as after restoreTrashedRepository().
+std::filesystem::path restoreProjectFromBackup(const RecoveryPaths& paths, std::string_view project,
+                                               const std::filesystem::path& backup, bool dry_run = false,
+                                               bool allow_legacy_fsck = false);
 
 // Restore Git only, using fresh hosting settings and target hooks. The retained
 // trash entry is kept as a recovery copy; removed metadata is never recreated.

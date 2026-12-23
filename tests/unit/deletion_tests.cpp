@@ -178,6 +178,10 @@ void testDeletion() {
     std::filesystem::create_directory_symlink(outside, state / "projects" / "orphan" / "link");
     std::filesystem::create_directory_symlink(outside, state / "checkouts" / "linked");
     ckgit::adoptRepositoryRoot(repos, state);
+    // Removals that a crash interrupted before they reached the metadata.
+    for (const auto& name : ckgit::listProjectMetadataNames(state)) {
+      privateFile(state / "runtime" / "removed-projects" / name, "1700000000\n");
+    }
     const auto swept = ckgit::sweepOrphanProjectMetadata(repos, state).removed;
     require(std::find(swept.begin(), swept.end(), "orphan") != swept.end() &&
                 std::find(swept.begin(), swept.end(), "old") != swept.end(), "sweep missed directory or archived-only orphan");

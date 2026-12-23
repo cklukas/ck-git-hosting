@@ -57,7 +57,7 @@ ckgit completion bash|zsh|fish|powershell
 ckgit-admin create NAME --config SERVER-CONFIG [--default-branch BRANCH] [--hook-directory PATH] [--dry-run]
 ckgit-admin default-branch NAME [BRANCH] --config SERVER-CONFIG [--dry-run]
 ckgit-admin remove-project NAME --config SERVER-CONFIG [--control-socket PATH] [--dry-run] [--yes]
-ckgit-admin backup --config SERVER-CONFIG [--verify] [--new-directory] [--no-server-config]
+ckgit-admin backup --config SERVER-CONFIG [--verify] [--new-directory] [--trust-clock] [--no-server-config]
 ckgit-admin backup status --config SERVER-CONFIG [--json]
 ckgit-admin backup --output NEW-DIR --config SERVER-CONFIG [--no-server-config] [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin verify-backup BACKUP [--allow-legacy-fsck]
@@ -65,6 +65,7 @@ ckgit-admin restore-backup BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [
 ckgit-admin trash list --config SERVER-CONFIG [--json]
 ckgit-admin trash purge [ENTRY | --all] [--older-than-days N] --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin restore-project TRASH-ENTRY --config SERVER-CONFIG [--name NAME] [--allow-legacy-fsck] [--dry-run] [--yes]
+ckgit-admin restore-project PROJECT --from BACKUP --config SERVER-CONFIG [--allow-legacy-fsck] [--dry-run] [--yes]
 ckgit-admin delete-ref PROJECT (--branch NAME | --tag NAME) --config SERVER-CONFIG [--dry-run] [--yes]
 ckgit-admin deleted-refs PROJECT --config SERVER-CONFIG [--json]
 ckgit-admin restore-ref PROJECT (--branch NAME | --tag NAME) [--as NAME] --config SERVER-CONFIG

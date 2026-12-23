@@ -24,143 +24,12 @@
 #include <thread>
 #include <unistd.h>
 
-#include "test_support.hpp"
+#include "backup_fixture.hpp"
 
 namespace {
 
 using namespace ckgit_test;
 using ckgit::BackupCheck;
-
-std::string run(std::vector<std::string> command, bool must_succeed = true) {
-  const auto result = ckgit::runProcess(command, std::chrono::seconds(120), 4 * 1024 * 1024);
-  std::string text;
-  for (const auto& part : command) text += part + " ";
-  require(!must_succeed || result.exit_code == 0, text + "failed: " + result.output);
-  auto output = result.output;
-  while (!output.empty() && output.back() == '\n') output.pop_back();
-  return result.exit_code == 0 ? output : std::string{};
-}
-
-std::string git(const fs::path& repository, std::vector<std::string> arguments, bool must_succeed = true) {
-  arguments.insert(arguments.begin(), {"git", "-C", repository.string(), "-c", "user.name=Test", "-c", "user.email=test@example.org"});
-  return run(arguments, must_succeed);
-}
-
-ino_t inodeOf(const fs::path& path) {
-  struct stat status {};
-  require(lstat(path.c_str(), &status) == 0, "cannot inspect " + path.string());
-  return status.st_ino;
-}
-
-template <typename Action>
-std::string errorOf(Action action) {
-  try {
-    action();
-  } catch (const std::exception& error) {
-    return error.what();
-  }
-  return {};
-}
-
-bool contains(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
-
-// A server with hosted projects and one checkout that pushes to them.
-struct Server {
-  fs::path root, repos, state, work, backups;
-  int commits = 0;
-
-  explicit Server(const fs::path& directory) : root(privateDirectory(directory)) {
-    repos = privateDirectory(root / "repos");
-    state = privateDirectory(root / "state");
-    backups = privateDirectory(root / "backups");
-    work = root / "work";
-    run({"git", "init", "-q", "--initial-branch=main", work.string()});
-    commit();
-  }
-
-  fs::path bare(const std::string& project) const { return repos / (project + ".git"); }
-  ckgit::RecoveryPaths paths() const { return {repos, state, std::nullopt}; }
-
-  void create(const std::string& project) {
-    ckgit::createBareRepository(repos, project, "main");
-    push(project);
-  }
-
-  std::string commit() {
-    ++commits;
-    writeFile(work / ("file" + std::to_string(commits)), std::string(4000, 'a') + std::to_string(commits) + "\n");
-    git(work, {"add", "-A"});
-    git(work, {"commit", "-q", "-m", "commit " + std::to_string(commits)});
-    return git(work, {"rev-parse", "HEAD"});
-  }
-
-  // A push the way the SSH dispatcher runs one: Git, then the event, which
-  // needs the lock on the repository root.
-  void push(const std::string& project, const std::string& target = "main") {
-    git(work, {"push", "-q", bare(project).string(), "HEAD:refs/heads/" + target});
-    static_cast<void>(ckgit::appendHostedStateEvent(repos, state, "git-push", project, "laptop"));
-  }
-
-  std::string tip(const std::string& project, const std::string& ref = "refs/heads/main") const {
-    return git(bare(project), {"rev-parse", "--verify", "--quiet", ref}, false);
-  }
-
-  ckgit::BackupSchedule schedule(std::uint64_t time) const {
-    ckgit::BackupSchedule result;
-    result.paths = paths();
-    result.settings.root = backups;
-    result.clock = [time] { return time; };
-    return result;
-  }
-};
-
-std::string backedUp(const fs::path& backup, const std::string& project, const std::string& ref = "refs/heads/main") {
-  return git(backup / "repositories" / (project + ".git"), {"rev-parse", "--verify", "--quiet", ref}, false);
-}
-
-std::vector<fs::path> packs(const fs::path& repository) {
-  std::vector<fs::path> result;
-  for (const auto& entry : fs::directory_iterator(repository / "objects" / "pack")) {
-    if (entry.path().extension() == ".pack") result.push_back(entry.path());
-  }
-  std::sort(result.begin(), result.end());
-  return result;
-}
-
-std::vector<std::string> setNames(const fs::path& root) {
-  std::vector<std::string> result;
-  for (const auto& set : ckgit::listBackupSets(root)) result.push_back(set.name);
-  return result;
-}
-
-bool holdsLeftovers(const fs::path& root) {
-  return std::any_of(fs::directory_iterator(root), fs::directory_iterator{}, [](const fs::directory_entry& entry) {
-    const auto name = entry.path().filename().string();
-    return name.starts_with(".ckgit-recovery-") || name.starts_with(".ckgit-copy-");
-  });
-}
-
-// Flips one byte and keeps the size and the time. The first object of a pack is
-// a commit, the last one the content of a file.
-enum class Damage { kFirstObject, kLastObject };
-void damage(const fs::path& path, Damage where = Damage::kLastObject) {
-  const auto time = fs::last_write_time(path);
-  auto content = readFile(path);
-  const auto offset = where == Damage::kFirstObject ? std::size_t{30} : content.size() - 28;
-  content[offset] = static_cast<char>(content[offset] ^ 0x55);
-  require(chmod(path.c_str(), 0600) == 0, "cannot make a file writable");
-  std::ofstream(path, std::ios::binary | std::ios::in).write(content.data(), static_cast<std::streamsize>(content.size()));
-  fs::last_write_time(path, time);
-}
-
-std::string incompressible(std::size_t size) {
-  std::string result;
-  for (unsigned value = 1; result.size() < size; value = value * 1664525U + 1013904223U) result += static_cast<char>(value >> 24);
-  return result;
-}
-
-constexpr std::uint64_t kDay = 86400;
-constexpr std::uint64_t kStart = 1767571200;  // Monday, 5 January 2026
 
 void testNamesAndRotation() {
   require(ckgit::backupSetName(kStart) == "20260105T000000Z", "a backup is named after its UTC time");
@@ -379,7 +248,7 @@ void testSchedule(const fs::path& scratch) {
   // newest for ever.
   fs::rename(server.backups / status.backup.success_set, server.backups / "20990101T000000Z");
   require(ckgit::runScheduledBackup(server.schedule(kStart + 9 * kDay)), "a backup after a wrong clock succeeds");
-  require(setNames(server.backups).back() == ckgit::backupSetName(kStart + 9 * kDay + 1), "the newest backup is today's");
+  require(setNames(server.backups).back() == ckgit::backupSetName(kStart + 9 * kDay), "the newest backup is today's");
   require(!holdsLeftovers(server.backups), "nothing is left behind");
 
   // The disk with the repositories, then the one with the backups, is missing.
@@ -542,6 +411,8 @@ void testCopyOverSsh(const fs::path& scratch) {
   require(copied, "a copy over ssh succeeds");
   ckgit::verifyBackup(copies / "20260105T000000Z", BackupCheck::kFull, false);
   const auto asked = readFile(server.root / "asked");
+  require(asked.starts_with("-F /dev/null ") && contains(asked, "StrictHostKeyChecking=yes"),
+          "no configuration file of the account has a say, and an unknown host is refused");
   require(contains(asked, "BatchMode=yes") && contains(asked, "-i " + (server.root / "key").string()) && contains(asked, "IdentitiesOnly=yes") &&
               contains(asked, "-p 2222 -- backup@nas.example "), "ssh is asked for the configured machine and key, without questions");
   const auto status = ckgit::loadBackupStatus(server.state);
@@ -608,6 +479,27 @@ void testIntegrityCheck(const fs::path& scratch) {
   fs::remove_all(server.bare("gamma"));
   ckgit::checkRepositories(check);
   require(ckgit::loadIntegrityResults(server.state).size() == 2, "a removed project is forgotten");
+
+  // A deleted branch is forgotten for its age only with a clock that is right.
+  server.push("alpha", "old");
+  ckgit::deleteHostedRef(server.repos, "alpha", "refs/heads/old", kStart);
+  time = kStart + 2 * ckgit::kDeletedRefSeconds;
+  check.clock_synchronised = [] { return false; };
+  ckgit::checkRepositories(check);
+  require(ckgit::listDeletedRefs(server.repos, "alpha").size() == 1, "a clock that may be ahead forgets nothing");
+  check.clock_synchronised = [] { return true; };
+  ckgit::checkRepositories(check);
+  require(ckgit::listDeletedRefs(server.repos, "alpha").empty(), "with the right time it is forgotten");
+  // Checks with a date in the future were made with a wrong clock, and count
+  // as the oldest.
+  time = kStart;
+  order.clear();
+  check.project = "beta";
+  ckgit::checkRepositories(check);
+  check.project.reset();
+  order.clear();
+  ckgit::checkRepositories(check);
+  require(order == std::vector<std::string>({"alpha", "beta"}), "a check from the future does not count");
 }
 
 // Every directory below the state root is either in the backup or one of those

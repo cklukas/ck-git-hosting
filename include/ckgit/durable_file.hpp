@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -29,6 +30,13 @@ void appendToFile(const std::filesystem::path& path, std::string_view bytes, std
 struct CopiedFile {
   std::uint64_t bytes{};
   std::string sha256;
+};
+
+// What copyRegularFile() throws when the reason lies with the file that is read,
+// and not with the disk that is written to.
+class UnreadableFile : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 // Copies one regular file (never through a symbolic link) to a path that must

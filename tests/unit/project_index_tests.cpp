@@ -448,9 +448,14 @@ void testProjectIndex() {
   std::filesystem::remove_all(fixture.repos / "sample.git");
   index.sweep();
   requireIndex(!index.find("sample"), "sweep drops hand-deleted repositories");
+  requireIndex(!ckgit::loadCheckoutMetadata(fixture.state, "sample").empty() &&
+                   !ckgit::loadProjectEvents(fixture.state, "sample").empty(),
+               "the sweep keeps what is known about a project that nobody removed");
+  ckgit::removeProject(fixture.repos, fixture.state, "sample");
+  index.sweep();
   requireIndex(ckgit::loadCheckoutMetadata(fixture.state, "sample").empty() &&
                    ckgit::loadProjectEvents(fixture.state, "sample").empty(),
-               "orphan sweep removes registrations and events of a deleted project");
+               "its removal is confirmed afterwards");
 
   // WEB-12: a tag-only repo whose tags point only to non-commit objects (e.g. a blob)
   // must index cleanly without failing on empty git log output.

@@ -1294,6 +1294,9 @@ void testV1Compatibility();
 void testStateDamage();
 void testServerDoctor();
 void testBackups();
+void testBackupClock();
+void testLostProjects();
+void testRestore();
 void testDeletion();
 void testDashboard();
 void testHttpConnection();
@@ -1394,7 +1397,7 @@ int main(int argc, char** argv) {
     return failures == 0 && !failed ? 0 : 1;
   }
   if (argc > 1 && std::string(argv[1]) == "--storage-only") {
-    try { testDeletion(); testStateDamage(); testServerDoctor(); testBackups(); failures += testRecovery(); }
+    try { testDeletion(); testStateDamage(); testServerDoctor(); testBackups(); testBackupClock(); testLostProjects(); testRestore(); failures += testRecovery(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1478,6 +1481,9 @@ int main(int argc, char** argv) {
     testStateDamage();
     testServerDoctor();
     testBackups();
+    testBackupClock();
+    testLostProjects();
+    testRestore();
   } catch (const std::exception& error) {
     ++failures;
     std::cerr << "FAIL: unexpected exception: " << error.what() << "\n";

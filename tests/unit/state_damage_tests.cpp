@@ -179,9 +179,12 @@ void testMissingRepositoryRoot(const fs::path& scratch) {
 
   fs::remove_all(repos / "beta.git");
   swept = ckgit::sweepOrphanProjectMetadata(repos, state);
-  require(swept.removed == std::vector<std::string>{"beta"} &&
+  require(swept.removed.empty() && swept.kept == std::vector<std::string>{"beta"} && swept.doubt.empty() &&
+              ckgit::listProjectMetadataNames(state) == known,
+          "in the right root, a repository that nobody removed is missing, not deleted");
+  require(ckgit::removeProject(repos, state, "beta").empty() && ckgit::sweepOrphanProjectMetadata(repos, state).kept.empty() &&
               ckgit::listProjectMetadataNames(state) == std::vector<std::string>{"alpha"},
-          "in the right root, a project deleted by hand is still cleaned up");
+          "until the administrator says that it was meant");
   fs::rename(repos / "alpha.git", scratch / "alpha.git");
   fs::create_directory_symlink(scratch / "alpha.git", repos / "alpha.git");
   require(ckgit::sweepOrphanProjectMetadata(repos, state).removed.empty(), "a project that became a link is not swept");

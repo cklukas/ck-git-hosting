@@ -22,9 +22,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
+std::string failure(std::string_view action, std::string_view what, int error) {
+  return "could not " + std::string(action) + " " + std::string(what) + ": " + std::strerror(error);
+}
+
 [[noreturn]] void fail(std::string_view action, std::string_view what, int error) {
-  throw std::runtime_error("could not " + std::string(action) + " " + std::string(what) + ": " +
-                           std::strerror(error));
+  throw std::runtime_error(failure(action, what, error));
 }
 
 class Descriptor {
@@ -96,10 +99,10 @@ void appendToFile(const fs::path& path, std::string_view bytes, std::string_view
 
 CopiedFile copyRegularFile(const fs::path& from, const fs::path& to, mode_t mode, bool keep_time) {
   const Descriptor in(open(from.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-  if (in.get() < 0) fail("open", from.string(), errno);
+  if (in.get() < 0) throw UnreadableFile(failure("open", from.string(), errno));
   struct stat status {};
-  if (fstat(in.get(), &status) != 0) fail("inspect", from.string(), errno);
-  if (!S_ISREG(status.st_mode)) throw std::runtime_error("not a regular file: " + from.string());
+  if (fstat(in.get(), &status) != 0) throw UnreadableFile(failure("inspect", from.string(), errno));
+  if (!S_ISREG(status.st_mode)) throw UnreadableFile("not a regular file: " + from.string());
   // Created readable by its owner from the start: some FUSE-backed mounts
   // (seen with virtiofs) refuse to create a file that has no read bit.
   Descriptor out(open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
@@ -110,7 +113,7 @@ CopiedFile copyRegularFile(const fs::path& from, const fs::path& to, mode_t mode
   for (;;) {
     const ssize_t received = read(in.get(), buffer.data(), buffer.size());
     if (received < 0 && errno == EINTR) continue;
-    if (received < 0) fail("read", from.string(), errno);
+    if (received < 0) throw UnreadableFile(failure("read", from.string(), errno));
     if (received == 0) break;
     const std::string_view chunk(buffer.data(), static_cast<std::size_t>(received));
     writeAllBytes(out.get(), chunk, to.string());

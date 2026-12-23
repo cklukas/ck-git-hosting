@@ -496,10 +496,11 @@ int testRecovery() {
               fs::exists(embedded_trash),
           "embedded .git. project name survives removal and retained-copy restoration exactly");
   requireSafeRepository(embedded_repository, target_hooks);
+  const auto state_before_rejection = contents(source.state_root);
   fs::create_directory_symlink(removed, source.repo_root / ".trash/unsafe.git.123");
   rejected([&] { ckgit::restoreTrashedRepository(trash_target, "unsafe.git.123"); },
            "trash restore rejects a symlink entry");
-  require(refs(removed) == removed_refs && contents(source.state_root) == state_after_removal &&
+  require(refs(removed) == removed_refs && contents(source.state_root) == state_before_rejection &&
               !fs::exists(fixture.root / "untrusted-hook-ran"),
           "rejected trash operations preserve every source and never run archived hooks");
 

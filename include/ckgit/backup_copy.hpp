@@ -27,6 +27,11 @@ struct BackupCopy {
   bool verify{false};          // read the whole backup back, not only what was sent
   unsigned keep_daily{};
   unsigned keep_weekly{};
+  // For backups there that are dated later than the present, see
+  // settleBackupDates(). `keep_all` when the dates here are in doubt already.
+  std::uint64_t now{};
+  bool clock_is_right{false};
+  bool keep_all{false};
   std::filesystem::path scratch;  // a private directory for the lists
   std::function<void(const std::string&)> log;
 };
@@ -36,6 +41,7 @@ struct BackupCopyResult {
   std::uint64_t bytes{};
   std::uint64_t new_bytes{};
   std::size_t repaired{};  // files that had gone bad there and were sent again
+  std::string clock_doubt;  // why no copy was removed for its age, or empty
 };
 
 BackupCopyResult copyBackup(const BackupCopy& copy);

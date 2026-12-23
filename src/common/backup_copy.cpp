@@ -48,8 +48,12 @@ class Destination {
     if (!parsed.has_value()) throw std::runtime_error("the destination is neither a directory nor USER@HOST:/DIRECTORY");
     directory_ = parsed->directory.string();
     if (parsed->target.empty()) return;
-    shell_ = {"ssh", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ControlPath=none", "-o", "ConnectTimeout=30",
-              "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10"};
+    // Everything the connection depends on is in server.ini. A configuration
+    // file of the account could name programs to run, and an unknown host key
+    // is refused, never asked about.
+    shell_ = {"ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+              "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=30",
+              "-o", "ServerAliveCountMax=10"};
     if (copy.key.has_value()) {
       shell_.insert(shell_.end(), {"-o", "IdentitiesOnly=yes", "-i", copy.key->string()});
     }
@@ -156,6 +160,12 @@ Remote look(Destination& destination) {
     if (kind == "set" && parseBackupSetName(first).has_value() && isValidSha256Hex(second)) remote.sets[first] = second;
   }
   return remote;
+}
+
+std::vector<BackupSet> setsOf(const Remote& remote) {
+  std::vector<BackupSet> sets;
+  for (const auto& [name, digest] : remote.sets) sets.push_back({name, *parseBackupSetName(name)});
+  return sets;
 }
 
 // Runs `command` for many names at a time: one process for each file would
@@ -314,6 +324,18 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
     destination.run("echo " + result.root_id + " > .ckgit-copy-id\nmv .ckgit-copy-id " + std::string(kMarker) + "\n",
                     "the destination cannot be written");
   }
+  // The same dates that are settled here can be on the backups there.
+  const auto dates = settleBackupDates(setsOf(remote), copy.now, copy.clock_is_right);
+  result.clock_doubt = dates.doubt;
+  std::string renames;
+  for (const auto& [from, to] : dates.renames) {
+    renames += "mv " + shellQuoted(from) + " " + shellQuoted(to) + "\n";
+    auto entry = remote.sets.extract(from);
+    entry.key() = to;
+    remote.sets.insert(std::move(entry));
+    if (copy.log) copy.log("the clock was wrong when the copy " + from + " was made; it is now " + to);
+  }
+  if (!renames.empty()) destination.run(renames, "copies with wrong dates could not be renamed");
   Transfer transfer(copy, destination, remote);
   result.bytes = transfer.bytes();
   if (!transfer.present()) result.new_bytes = transfer.place({});
@@ -328,10 +350,12 @@ BackupCopyResult copyBackup(const BackupCopy& copy) {
     }
   }
 
-  std::vector<BackupSet> sets;
-  for (const auto& [name, digest] : remote.sets) sets.push_back({name, *parseBackupSetName(name)});
   std::string cleanup = "rm -rf .ckgit-copy-*\n";
-  for (const auto& name : expiredBackupSets(sets, copy.keep_daily, copy.keep_weekly)) {
+  std::vector<std::string> expired;
+  if (!copy.keep_all && result.clock_doubt.empty()) expired = expiredBackupSets(setsOf(remote), copy.keep_daily, copy.keep_weekly);
+  // Whatever its date: the backup that was just brought there stays.
+  std::erase(expired, copy.set);
+  for (const auto& name : expired) {
     // First out of the way, so that half a backup never carries its name.
     cleanup += "mv " + shellQuoted(name) + " .ckgit-copy-old\nrm -rf .ckgit-copy-old\n";
   }

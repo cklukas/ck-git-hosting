@@ -31,8 +31,13 @@ struct BackupSchedule {
   std::vector<std::pair<std::string, std::filesystem::path>> server_files;
   // The administrator says that a directory without identity is a new one.
   bool new_directory{false};
+  // The administrator says that the clock is right, whatever the dates of the
+  // backups are.
+  bool trust_clock{false};
   std::function<void(const std::string&)> log;
   std::function<std::uint64_t()> clock;  // seconds since 1970; empty: the real one
+  // Whether the clock is known to be right; empty: systemClockSynchronised().
+  std::function<std::optional<bool>()> clock_synchronised;
 };
 
 struct BackupSet {
@@ -44,6 +49,19 @@ std::string backupSetName(std::uint64_t epoch_seconds);
 std::optional<std::uint64_t> parseBackupSetName(std::string_view name);
 // The finished backups in `root`, the oldest first.
 std::vector<BackupSet> listBackupSets(const std::filesystem::path& root);
+
+// Backups that are dated later than the present: either the clock was wrong
+// when they were made, or it is wrong now. Rotation goes by these dates, so
+// nothing is removed before that is settled.
+struct BackupDates {
+  // With a clock that is known to be right: new names for them, to be given in
+  // this order. They keep their order, the time of day and the days between
+  // them, so that every day that had a backup of its own has one afterwards.
+  std::vector<std::pair<std::string, std::string>> renames;
+  // Otherwise: what contradicts what. Nothing may be removed then.
+  std::string doubt;
+};
+BackupDates settleBackupDates(const std::vector<BackupSet>& sets, std::uint64_t now, bool clock_is_right);
 
 // What rotation removes: everything but the newest backup of each of the last
 // `daily` days and of each of the last `weekly` ISO weeks that have one. The
