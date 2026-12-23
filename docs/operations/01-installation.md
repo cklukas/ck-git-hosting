@@ -202,7 +202,10 @@ control connection and a real HTTP request through a temporary dashboard
 tunnel, reporting connection failures separately. `setup --overwrite` is
 required to edit an existing configuration; add `--dry-run` to preview it.
 
-The dashboard listens on the server's loopback address only. From a paired
+The dashboard is off until `server.ini` sets `http_port`, for example
+`http_port=8420` (the installer writes it for `--http-port 8420`), and listens on
+the server's loopback address only. Restart `ck-git-hosting.service` after
+changing it. From a paired
 workstation with a client configuration in place, one command opens it:
 
 ```text
@@ -262,8 +265,8 @@ current job when it is stopped. Afterwards, compare the versions:
 ckgit version
 ```
 
-It prints the client's version and those of the daemon, the CI runner, and the
-Pages server on the configured server. On the server itself,
+It prints the client's version and, for the configured server, those of the
+daemon and of the CI runner and Pages server if they run. On the server itself,
 `ck-git-hostingd --version` and `dpkg -l 'ck*'` work too.
 
 ### Which versions work together
