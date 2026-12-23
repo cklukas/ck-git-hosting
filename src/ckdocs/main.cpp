@@ -388,7 +388,10 @@ int run(const std::string& command_name, int argc, char** argv) {
     // every change, and a second run must be able to replace it as well.
     build_options.clean = options.clean || command == Command::kServe;
   }
-  if (command == Command::kServe) build_options.clean = true;  // rebuilds replace the served site
+  if (command == Command::kServe) {
+    build_options.clean = true;  // rebuilds replace the served site
+    build_options.served_under = "/";
+  }
 
   // One complete build: configuration, model, site, report. Throws on
   // anything that must stop a build; returns the exit status otherwise and
@@ -467,6 +470,7 @@ int run(const std::string& command_name, int argc, char** argv) {
       return kFailed;
     }
     if (!options.quiet) {
+      for (const auto& note : report.notes) std::cout << "note: " << note << "\n";
       for (const auto& problem : problems) std::cout << "warning: " << problem << "\n";
       const std::string in_sites = sites > 0 ? " in " + std::to_string(sites) + " site(s)" : std::string();
       if (command == Command::kCheck) {

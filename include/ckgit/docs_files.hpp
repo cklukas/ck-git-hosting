@@ -30,21 +30,29 @@ namespace ckgit {
 //  - never a file of a site ckdocs wrote into the same tree.
 class DocsTree {
  public:
+  // The commits the files are from: a directory of a repository, the commit
+  // to look back from, and where the files lie in the repository.
+  struct Origin {
+    std::filesystem::path directory;
+    std::string revision;  // "HEAD", or a commit's id
+    std::string prefix;    // "" or "docs/site/"
+    bool shallow = false;  // the repository lacks a part of its history
+  };
+
   // Finds the repository the way Git does: in `root` or any directory above
   // it, with `.git` a directory (a clone) or a file (a worktree, a
   // submodule). `complete` says that the directory was unpacked from a commit
   // (`git archive`), or that its caller vouches for it: then only a `.git` in
-  // `root` itself counts, not one of a repository the directory lies in.
-  // Throws std::runtime_error ("ckdocs: ...") when Git cannot list the files.
-  static std::shared_ptr<const DocsTree> open(const std::filesystem::path& root, bool complete = false);
+  // `root` itself counts, not one of a repository the directory lies in;
+  // `origin` then says which commit, when that is known. Throws std::runtime_error ("ckdocs: ...") when Git cannot list the files.
+  static std::shared_ptr<const DocsTree> open(const std::filesystem::path& root, bool complete = false,
+                                              std::optional<Origin> origin = std::nullopt);
 
   const std::filesystem::path& root() const { return root_; }
   // Whether Git's list of tracked files decides.
   bool repository() const { return repository_; }
-  // Where `root` lies in its repository: "" or "docs/site/".
-  const std::string& repositoryPrefix() const { return prefix_; }
-  // A clone without its full history (CI often makes one).
-  bool shallow() const { return shallow_; }
+  // The files' history; nothing outside Git.
+  const std::optional<Origin>& origin() const { return origin_; }
   // The files whose change can alter the list: Git's index. Empty outside Git.
   const std::vector<std::filesystem::path>& watchedFiles() const { return watched_; }
 
@@ -69,8 +77,7 @@ class DocsTree {
 
   std::filesystem::path root_;
   bool repository_ = false;
-  bool shallow_ = false;
-  std::string prefix_;
+  std::optional<Origin> origin_;
   std::vector<std::filesystem::path> watched_;
   std::vector<std::string> tracked_;       // sorted; the files of submodules too
   std::vector<std::string> own_;           // the same without submodules, when there are any

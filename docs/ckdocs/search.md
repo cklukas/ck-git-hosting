@@ -82,8 +82,10 @@ switched off.
 ## sitemap.xml
 
 With [`site.url`](configuration.md#ckdocsyml-reference) set, the build also
-writes `sitemap.xml`: every page's absolute URL in navigation order, with a
-page's front matter `date` as its `<lastmod>`, and every
+writes `sitemap.xml`: every page's absolute URL in navigation order, with the
+day a page last changed as its `<lastmod>` (from Git with
+[`site.last_changed`](publishing.md#the-source-of-a-page), else its front matter
+`date`), and every
 [translated](translations.md) page (fallbacks are not listed, nor are
 [`unlisted`](front-matter.md#front-matter) pages). A sitemap needs
 absolute URLs, so without `site.url` there is none; `--site-url` sets it for

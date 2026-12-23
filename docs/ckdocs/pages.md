@@ -74,3 +74,44 @@ description: How ckdocs finds pages, names and orders them, and builds the tabs,
   and third-level heading as plain nested lists, with each page's
   [`description`](front-matter.md#page-descriptions) as a short line under
   its link.
+
+## Moved pages
+
+A page that gets a new file name, directory or [`slug`](front-matter.md#front-matter)
+leaves its old address behind, in bookmarks and in other people's links. Name
+the old address in the page, and ckdocs writes a small page there that leads
+on:
+
+```yaml
+---
+redirect_from:
+  - setup.md               # the file it was, beside this one
+  - /guide/first-steps.html  # or the address, from the site root
+  - /start/                # or a directory's index page
+---
+```
+
+For a page that no longer exists, or for a part of one, say where its readers
+should go in `ckdocs.yml`:
+
+```yaml
+redirects:
+  - from: guide/linux.html
+    to: docs/install.md#linux
+  - from: chat.html
+    to: https://chat.example.org/
+```
+
+`to` is a page's path in the repository, as in `nav`, with an optional heading,
+or a URL. `from` is an address of the site: `guide/linux.md` and `guide/linux`
+mean `guide/linux.html`.
+
+The page written there leads on at once, keeps the heading an old link named
+(`old.html#part` leads to `new.html#part`), and shows a link for a browser that
+does not follow. It works on any web server and from the disk, and it asks
+search engines to use the new address. With [translations](translations.md),
+an entry in `ckdocs.yml` holds for every language.
+
+An old address that a page of the site has now, or that is named twice, stops
+the build if `ckdocs.yml` names it; in a page's front matter it is ignored with
+a warning. A `#heading` that does not exist is reported like that of any link.

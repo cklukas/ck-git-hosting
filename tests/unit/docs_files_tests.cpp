@@ -81,7 +81,7 @@ void testRepository() {
   write(root / "build/.cache", "c");
 
   const auto tree = ckgit::DocsTree::open(root);
-  require(tree->repository() && tree->repositoryPrefix().empty() && !tree->shallow() && tree->watchedFiles().size() == 1 &&
+  require(tree->repository() && tree->origin() && tree->origin()->prefix.empty() && !tree->origin()->shallow && tree->watchedFiles().size() == 1 &&
               fs::is_regular_file(tree->watchedFiles()[0]),
           "the repository around the root, and its index to watch");
   require(tree->pageFiles("docs") == Paths({"README.md", "docs/a.md", "docs/pic.png"}), "tracked, visible files of the source and the root's README");
@@ -124,7 +124,7 @@ void testRepositoryLayouts() {
   write(root / "site/generated/a.png", "a");
 
   const auto below = ckgit::DocsTree::open(root / "site");
-  require(below->repository() && below->repositoryPrefix() == "site/" && below->pageFiles("") == Paths({"README.md"}) &&
+  require(below->repository() && below->origin() && below->origin()->prefix == "site/" && below->pageFiles("") == Paths({"README.md"}) &&
               contains(below->refusal("secret.txt", kNothing), "not tracked"),
           "a folder of a repository");
   const auto generated = ckgit::DocsTree::open(root / "site/generated");

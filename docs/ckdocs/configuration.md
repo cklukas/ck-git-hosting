@@ -26,13 +26,17 @@ line can override two settings for one run: `--source` (the page tree) and
 | `site.selector.icon_size` | integer, 12–48 | `20` | Size in CSS pixels for icons in the site selector. |
 | `site.selector.links` | list of `{title, url, icon?}` | none | External destinations in the left-side site selector; up to 8, with absolute `http://` or `https://` URLs and optional icons. In a portal these follow the generated sites; in a standalone site they are the selector's entries. See [Portals](portals.md#the-header-of-a-sites-pages). |
 | `site.stylesheet` | path | none | An extra stylesheet, copied as-is and linked after the built-in one. |
+| `site.image` | path | none | The picture a link preview shows for every page of the site, copied into it. Used with `site.url`; see [Search engines and link previews](publishing.md#search-engines-and-link-previews). |
+| `site.edit_url` | `http://` or `https://` URL with `{path}` | none | Adds "Edit this page" below every page; `{path}` is the page's path in the repository. See [The source of a page](publishing.md#the-source-of-a-page). |
+| `site.last_changed` | `true`/`false` | `false` | Shows below every page the day its file last changed, as Git's history has it. See [The source of a page](publishing.md#the-source-of-a-page). |
 | `site.lang` | language tag | `en` | The pages' language: `<html lang>`, the [interface text](#interface-text), and right-to-left layout for Arabic, Hebrew, Persian and Urdu. |
-| `site.url` | absolute `http://` or `https://` URL | none | Where the site is published, such as `https://example.github.io/project/`; a missing trailing `/` is added. With it, the build also writes `sitemap.xml`, and `llms.txt` links are absolute. See [sitemap.xml](search.md#sitemapxml). |
+| `site.url` | absolute `http://` or `https://` URL | none | Where the site is published, such as `https://example.github.io/project/`; a missing trailing `/` is added. With it, the build also writes `sitemap.xml` and [`404.html`](publishing.md#the-page-for-a-missing-address), gives every page a [canonical link and preview tags](publishing.md#search-engines-and-link-previews), and makes `llms.txt` links absolute. See [sitemap.xml](search.md#sitemapxml). |
 | `source` | path | `docs/` if it exists, else the repository root | The page tree, relative to the repository root. |
 | `home` | path to a Markdown page | see [page discovery](pages.md#how-pages-are-found-named-and-ordered) | Overrides which page becomes the site's `index.html`. |
 | `exclude` | list of [patterns](#patterns) | none | Files that are not pages. Matched against both the repository-relative and the source-relative form of every candidate, so `docs/drafts` and, with `source: docs`, plain `drafts` both work. Up to 64 entries. |
 | `publish` | list of [patterns](#patterns) | none | Files a page may show or link to although Git does not track them, or although they are hidden: generated images, `.well-known/security.txt`. See [What may be published](security.md#what-may-be-published). Relative to the repository root; up to 64 entries. |
 | `nav` | list of entries (below) | derived from pages | Names the tabs and groups explicitly. Nesting is bounded to 4 levels; every path named must be a page the site would otherwise build. |
+| `redirects` | list of `{from, to}` | none | Old addresses that lead to where the content is now; see [Moved pages](pages.md#moved-pages). Up to 4,096 entries. |
 | `search` | `true`/`false` | `false` | Adds client-side search — see [Search](search.md#search). |
 | `llms` | `true`/`false` | `true` | Generates llms.txt and Markdown page versions, adds v2 discovery links and a footer Markdown link. Set `false` to disable all four together. In a portal this setting belongs to the portal and overrides each child site. See [llms.txt and Markdown versions](search.md#llmstxt-and-markdown-versions). |
 | `toc.min_level`, `toc.max_level` | 1–6 | 2, 3 | The heading levels "On this page" lists; a page's [front matter](front-matter.md#front-matter) may choose others. |
@@ -60,12 +64,19 @@ nav:
     title: Reference                 # optional here: the page names the group
     pages:
       - docs/reference/cli.md
+  - title: Forum                     # a link out of the site
+    url: https://forum.example.org/
 ```
 
 In a menu, the name of a group with a page of its own opens that page, and the
 arrow beside the name opens the group's list. Do not list the page again under
 `pages`. In automatic navigation, a directory's `index.md` or `README.md` is
 its group's page.
+
+An entry with a `url` (`http://`, `https://` or `mailto:`) and a `title` may
+stand anywhere a page may, also inside a group. It is shown in the tabs, the
+sidebar and the site index, and nowhere else: it is not a page of the site, so
+search, the pager and the sitemap pass over it.
 
 Every path is repository-root-relative and must name an existing page.
 Nesting depth counts a tab as level 1: a group may nest to level 3, so its
@@ -122,6 +133,8 @@ ui:
 | `tags`, `tagged`, `page_count`, `page_count_one` | Tag lists and pages; `{tag}` and `{count}` are filled in. |
 | `copy_code`, `copied` | The copy button and its confirmation. |
 | `note`, `tip`, `important`, `warning`, `caution`, `info`, `danger`, `details`, `footnotes`, `back_to_reference` | Default titles of alerts and containers, the footnotes' accessible name and their back links. |
+| `edit_page`, `last_changed` | The lines below a page: the link to its source, and when that last changed (`{date}`). |
+| `not_found`, `not_found_text` | The title and text of the page for a missing address. |
 | `languages`, `not_translated`, `sites`, `documentation_sites`, `moved` | The language menu, a translation's fallback notice (`{language}`, `{default}`), a portal's site selector, and its redirect pages. |
 | `overview`, `features` | The label of a category's own page in its menu, and the accessible name of a landing page's feature cards. |
 | `search_open`, `search_close` | The search button's accessible names. |

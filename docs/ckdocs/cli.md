@@ -28,7 +28,7 @@ ckdocs --help
 |---|---|---|
 | `--root DIR` | all | The repository to read. Default: the current directory. |
 | `--source DIR` | all | The page tree, relative to `--root`, instead of the configuration's `source` (or `docs/`). Not for a portal: each site sets its own. |
-| `--site-url URL` | all | `site.url` for this run — the address the site is published at — so one source can be published to several hosts with correct sitemaps and llms.txt links. Validated like `site.url`. Also for portals. |
+| `--site-url URL` | all | `site.url` for this run — the address the site is published at — so one source can be published to several hosts with the right addresses in the sitemap, `llms.txt`, `404.html` and link previews. Validated like `site.url`. Also for portals. |
 | `--config FILE` | all | Read this configuration instead of `<root>/ckdocs.yml`. |
 | `--ref-tree REF=DIR` | all | Use `DIR` (relative to the current directory) as the tree of Git ref `REF` for the portal sites that name it, instead of extracting it from the repository. Repeatable; portals only. See [Sites from other branches](portals.md#sites-from-other-branches). |
 | `--out DIR` | build, serve | Where to write the site; missing parent directories are made. `serve` without it uses a private directory removed on exit. |
@@ -88,6 +88,13 @@ A build finishes with warnings, and `--strict` or `check` fails, on any of:
 - a page an explicit `nav` does not mention;
 - a Markdown file left out because it is over the page limit, unreadable or
   not UTF-8.
+
+Links to other websites are not opened: a build uses no network, so its result
+depends on the repository alone. Check those with a tool made for it, on the
+built site.
+
+A line that begins with `note:` is not a warning; it tells about the build's
+surroundings, such as a clone without the history `site.last_changed` needs.
 
 The site is written all the same (a broken link stays visible as text), so a
 warning never costs you the rest of the site; a configuration error, a

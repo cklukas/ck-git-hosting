@@ -301,8 +301,9 @@ bool docsPatternMatches(std::string_view pattern, std::string_view path, bool ex
   return at == wanted.size();
 }
 
-std::shared_ptr<const DocsTree> DocsTree::open(const fs::path& root, bool complete) {
+std::shared_ptr<const DocsTree> DocsTree::open(const fs::path& root, bool complete, std::optional<Origin> origin) {
   const std::shared_ptr<DocsTree> tree(new DocsTree(root));
+  tree->origin_ = std::move(origin);
   std::error_code error;
   if (fs::exists(fs::symlink_status(root / kDocsSiteMarker, error))) {
     treeError("'" + pathToUtf8(root) + "' is a site ckdocs wrote, not the source of one");
@@ -335,9 +336,8 @@ std::shared_ptr<const DocsTree> DocsTree::open(const fs::path& root, bool comple
     start = end + 1;
   }
   if (lines.size() < 2) treeError("git rev-parse gave no usable answer: " + firstLine(facts.output));
-  tree->shallow_ = lines[0] == "true";
+  const std::string prefix = lines.size() > 2 ? lines[2] : std::string();
   tree->watched_.push_back(root / pathFromUtf8(lines[1]));
-  if (lines.size() > 2) tree->prefix_ = lines[2];
 
   auto listing = git;
   listing.insert(listing.end(), {"ls-files", "-z", "--stage"});
@@ -360,7 +360,7 @@ std::shared_ptr<const DocsTree> DocsTree::open(const fs::path& root, bool comple
     std::sort(files->begin(), files->end());
     files->erase(std::unique(files->begin(), files->end()), files->end());
   }
-  if (tree->tracked_.empty() && !tree->prefix_.empty()) {
+  if (tree->tracked_.empty() && !prefix.empty()) {
     // A directory the repository ignores as a whole -- generated
     // documentation in a build folder -- is not part of it.
     const auto ignored = run({"check-ignore", "--quiet", "."});
@@ -368,6 +368,7 @@ std::shared_ptr<const DocsTree> DocsTree::open(const fs::path& root, bool comple
     if (ignored.exit_code == 0) return std::shared_ptr<DocsTree>(new DocsTree(root));
   }
   tree->repository_ = true;
+  tree->origin_ = Origin{root, "HEAD", prefix, lines[0] == "true"};
   return tree;
 }
 

@@ -37,6 +37,7 @@
 #include "ckgit/cli_help.hpp"
 #include "ckgit/docs_article.hpp"
 #include "ckgit/docs_files.hpp"
+#include "ckgit/docs_history.hpp"
 #include "ckgit/docs_i18n.hpp"
 #include "ckgit/docs_html.hpp"
 #include "ckgit/docs_icons.hpp"
@@ -146,11 +147,19 @@ void parseNavEntries(const Node& sequence, std::vector<DocsNavEntry>& out, std::
     if (item.kind == Node::Kind::Scalar) {
       entry.page = pathOf(item, "a nav page");
     } else if (item.kind == Node::Kind::Mapping) {
-      rejectUnknownKeys(item, {"title", "page", "pages"});
+      rejectUnknownKeys(item, {"title", "page", "pages", "url"});
       if (const Node* title = findEntry(item, "title")) entry.title = titleOf(*title, "a nav title");
       const Node* page = findEntry(item, "page");
       const Node* pages = findEntry(item, "pages");
-      if (page == nullptr && pages == nullptr) malformed("a nav entry needs a 'page', 'pages' or both", item.line);
+      if (const Node* url = findEntry(item, "url")) {
+        if (page != nullptr || pages != nullptr) malformed("a nav entry with a 'url' has no 'page' or 'pages'", item.line);
+        if (entry.title.empty()) malformed("a nav entry with a 'url' needs a 'title'", item.line);
+        entry.url = scalarOf(*url, "a nav url");
+        if (!isValidLinkUrl(entry.url)) malformed("nav url '" + entry.url + "' must be http(s) or mailto", url->line);
+        out.push_back(std::move(entry));
+        continue;
+      }
+      if (page == nullptr && pages == nullptr) malformed("a nav entry needs a 'page', 'pages' or both, or a 'url'", item.line);
       if (page != nullptr) entry.page = pathOf(*page, "a nav page");
       if (pages != nullptr) {
         // A group with a page of its own takes that page's title by default.
@@ -258,7 +267,8 @@ DocsHome parseHome(const Node& front) {
 }
 
 // The front matter keys ckdocs reads itself; no project may declare one
-// foreign. Several are the names other generators use for the same thing
+// foreign (`redirect_from`, which came later, still may be: a site that
+// declared it keeps it). Several are the names other generators use for the same thing
 // (Docusaurus's `sidebar_position`, `hide_table_of_contents`,
 // `pagination_prev`; VitePress's `outline`), so pages written for them carry over.
 constexpr std::array<std::string_view, 31> kDocsFrontMatterKeys{
@@ -453,6 +463,65 @@ std::vector<DocsSiteEntry> parseSiteEntries(const Node& sequence) {
   return entries;
 }
 
+// The output path of an address a page had before: `guide/old.html` as it is,
+// a source file as what it was built to, a directory as its index page, and a
+// bare name as a page. `directory` is where a path without a leading `/`
+// starts. Nothing for what cannot have been a page of a site.
+std::optional<std::string> formerOutput(std::string_view from, std::string_view directory) {
+  if (from.empty() || from.size() > kMaximumDocsUrlBytes || !isValidUtf8(from) || !printable(from) ||
+      from.find_first_of("\\:*?\"<>|#%") != std::string_view::npos) {
+    return std::nullopt;
+  }
+  const bool index = from.back() == '/';
+  auto path = normalizePath(from.front() == '/' ? std::string(from.substr(1)) : joinPath(directory, from));
+  if (!path || docsPathIsHidden(*path) || path->starts_with(kDocsReservedPrefix)) return std::nullopt;
+  if (index || path->empty()) return joinPath(*path, "index.html");
+  const auto base = basenameOf(*path);
+  if (hasMarkdownExtension(base)) {
+    const auto stem = lowerAscii(stemOf(base));
+    return joinPath(directoryOf(*path), stem == "readme" || stem == "index" ? std::string("index.html") : std::string(stemOf(base)) + ".html");
+  }
+  const auto lowered = lowerAscii(*path);
+  return lowered.ends_with(".html") || lowered.ends_with(".htm") ? *path : *path + ".html";
+}
+
+// `redirects: [{from, to}]`.
+std::vector<DocsRedirectEntry> parseRedirects(const Node& list) {
+  requireKind(list, Node::Kind::Sequence, "redirects to be a list");
+  if (list.items.size() > kMaximumDocsRedirects) tooLarge("redirects has more than 4096 entries");
+  std::vector<DocsRedirectEntry> entries;
+  for (const Node& item : list.items) {
+    requireKind(item, Node::Kind::Mapping, "each redirect to be a mapping with 'from' and 'to'");
+    rejectUnknownKeys(item, {"from", "to"});
+    const Node* from = findEntry(item, "from");
+    const Node* to = findEntry(item, "to");
+    if (from == nullptr || to == nullptr) malformed("a redirect needs both 'from' and 'to'", item.line);
+    DocsRedirectEntry entry;
+    entry.line = item.line;
+    const auto former = scalarOf(*from, "a redirect's from");
+    const auto output = formerOutput(former, "");
+    if (!output || *output == "index.html") {
+      malformed("a redirect cannot start from '" + former + "'; it must be the path of a former page, such as guide/old.html", from->line);
+    }
+    entry.from = *output;
+    entry.to = scalarOf(*to, "a redirect's to");
+    const auto lowered = lowerAscii(entry.to.substr(0, 8));
+    if (lowered.starts_with("http://") || lowered.starts_with("https://")) {
+      if (!isValidLinkUrl(entry.to)) malformed("a redirect leads to '" + entry.to + "', which is no URL", to->line);
+    } else {
+      if (const auto hash = entry.to.find('#'); hash != std::string::npos) {
+        entry.fragment = entry.to.substr(hash + 1);
+        entry.to.resize(hash);
+      }
+      if (!isSafeRelativePath(entry.to) || !hasMarkdownExtension(entry.to)) {
+        malformed("a redirect leads to '" + entry.to + "'; it must be a page's path in the repository, or an http(s) URL", to->line);
+      }
+    }
+    entries.push_back(std::move(entry));
+  }
+  return entries;
+}
+
 DocsSelectorConfig parseSelector(const Node& selector) {
   requireKind(selector, Node::Kind::Mapping, "site.selector to be a mapping");
   rejectUnknownKeys(selector, {"icon_size", "links"});
@@ -640,7 +709,7 @@ struct DirNode {
 };
 
 void flattenInto(const DocsNavItem& item, std::vector<DocsNavItem>& out) {
-  if (item.page) out.push_back(DocsNavItem{item.title, item.page, {}});
+  if (item.page) out.push_back(DocsNavItem{item.title, item.page, {}, {}});
   for (const auto& child : item.children) flattenInto(child, out);
 }
 
@@ -658,7 +727,7 @@ DocsNavItem convertNode(const DirNode& node, const std::vector<DocsPage>& pages,
   std::vector<Child> children;
   for (const auto index : node.pages) {
     children.push_back({keyFor(pages[index], std::string(basenameOf(pages[index].source))),
-                        DocsNavItem{navTitle(pages[index]), index, {}}});
+                        DocsNavItem{navTitle(pages[index]), index, {}, {}}});
   }
   for (const auto& child : node.children) {
     OrderKey key{false, 0, child.name};
@@ -687,6 +756,7 @@ void resolveNav(const std::vector<DocsNavEntry>& entries, std::vector<DocsNavIte
   for (const auto& entry : entries) {
     DocsNavItem item;
     item.title = entry.title;
+    item.url = entry.url;
     // A page left out of the site was already reported as such.
     if (!entry.page.empty() && skipped.count(entry.page) == 0) {
       const auto found = by_source.find(entry.page);
@@ -701,7 +771,7 @@ void resolveNav(const std::vector<DocsNavEntry>& entries, std::vector<DocsNavIte
     }
     if (item.title.empty()) item.title = docsTitleFromFilename(entry.page);
     resolveNav(entry.pages, item.children, by_source, pages, skipped, mentioned, warn);
-    if (!item.page && item.children.empty()) continue;  // nothing of it is left
+    if (!item.page && item.url.empty() && item.children.empty()) continue;  // nothing of it is left
     out.push_back(std::move(item));
   }
 }
@@ -729,14 +799,14 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
   if (sites != nullptr) {
     // A portal: the page-tree keys describe one site, so they live in that
     // site's own config instead.
-    for (const auto* key : {"source", "nav", "search", "exclude", "front_matter", "toc", "markdown", "i18n"}) {
+    for (const auto* key : {"source", "nav", "search", "exclude", "front_matter", "toc", "markdown", "i18n", "redirects"}) {
       if (const Node* misplaced = findEntry(root, key)) {
         malformed(std::string("'") + key + "' belongs to a site's own config when 'sites' is given", misplaced->line);
       }
     }
   }
   rejectUnknownKeys(root, {"version", "site", "source", "home", "exclude", "nav", "search", "llms", "front_matter", "sites", "i18n",
-                           "ui", "toc", "markdown", "publish"});
+                           "ui", "toc", "markdown", "publish", "redirects"});
   const Node* version = findEntry(root, "version");
   if (version == nullptr) malformed("the config is missing 'version'", root.line);
   const auto& version_text = scalarOf(*version, "version to be a number");
@@ -750,7 +820,8 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
   const Node* site = findEntry(root, "site");
   if (site == nullptr) malformed("the config is missing 'site'", root.line);
   requireKind(*site, Node::Kind::Mapping, "site to be a mapping");
-  rejectUnknownKeys(*site, {"title", "brand", "logo", "favicon", "description", "footer", "links", "selector", "stylesheet", "url", "lang"});
+  rejectUnknownKeys(*site, {"title", "brand", "logo", "favicon", "description", "footer", "links", "selector", "stylesheet", "url", "lang",
+                            "image", "edit_url", "last_changed"});
   if (const Node* lang = findEntry(*site, "lang")) config.lang = languageOf(*lang, "site.lang");
   if (const Node* url = findEntry(*site, "url")) {
     config.url = scalarOf(*url, "site.url");
@@ -768,6 +839,23 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
   if (const Node* logo = findEntry(*site, "logo")) config.logo = pathOf(*logo, "site.logo");
   if (const Node* favicon = findEntry(*site, "favicon")) config.favicon = pathOf(*favicon, "site.favicon");
   if (const Node* stylesheet = findEntry(*site, "stylesheet")) config.stylesheet = pathOf(*stylesheet, "site.stylesheet");
+  if (const Node* image = findEntry(*site, "image")) config.image = pathOf(*image, "site.image");
+  if (sites != nullptr) {
+    for (const auto* key : {"edit_url", "last_changed"}) {
+      if (const Node* misplaced = findEntry(*site, key)) {
+        malformed(std::string("site.") + key + " belongs to a site's own config when 'sites' is given", misplaced->line);
+      }
+    }
+  }
+  if (const Node* edit = findEntry(*site, "edit_url")) {
+    config.edit_url = scalarOf(*edit, "site.edit_url");
+    const auto lowered = lowerAscii(config.edit_url.substr(0, 8));
+    if (!isValidLinkUrl(config.edit_url) || (!lowered.starts_with("http://") && !lowered.starts_with("https://")) ||
+        config.edit_url.find("{path}") == std::string::npos) {
+      malformed("site.edit_url must be an http(s) URL with {path} where the page's path in the repository goes", edit->line);
+    }
+  }
+  if (const Node* changed = findEntry(*site, "last_changed")) config.last_changed = booleanOf(*changed, "site.last_changed");
   for (const auto* key : {"description", "footer"}) {
     if (const Node* text = findEntry(*site, key)) {
       const auto value = scalarOf(*text, key);
@@ -819,6 +907,7 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
     std::size_t count = 0;
     parseNavEntries(*nav, config.nav, 1, count);
   }
+  if (const Node* redirects = findEntry(root, "redirects")) config.redirects = parseRedirects(*redirects);
   if (const Node* search = findEntry(root, "search")) {
     const auto value = scalarOf(*search, "search to be true or false");
     if (value != "true" && value != "false") malformed("search must be true or false", search->line);
@@ -1014,6 +1103,11 @@ class FrontMatterReader {
     }
   }
 
+  bool foreign(const std::string& key) const {
+    const auto& keys = config_.foreign_front_matter_keys;
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+  }
+
   static bool isSafeLinkTarget(std::string_view target) {
     return !target.empty() && target.size() <= kMaximumDocsUrlBytes && printable(target) &&
            target.find_first_of(" \"<>\\") == std::string_view::npos;
@@ -1116,10 +1210,24 @@ class FrontMatterReader {
         if (isValidDocsLanguageTag(*lang)) page_.lang = *lang;
         else problem("lang '" + *lang + "' is not a language tag such as en, de or pt-BR; ignored");
       }
+    } else if (key == "redirect_from" && !foreign(key)) {
+      std::vector<const YamlNode*> items;
+      if (value.kind == YamlNode::Kind::Sequence) {
+        for (const auto& item : value.items) items.push_back(&item);
+      } else {
+        items.push_back(&value);
+      }
+      if (items.size() > kMaximumDocsPageRedirects) {
+        problem("redirect_from has more than 32 entries; the rest are ignored");
+        items.resize(kMaximumDocsPageRedirects);
+      }
+      for (const YamlNode* item : items) {
+        if (item->kind == YamlNode::Kind::Scalar && !item->scalar.empty()) page_.redirect_from.push_back(item->scalar);
+        else problem("a redirect_from entry is not a path; ignored");
+      }
     } else if (key == "hero" || key == "features") {
       // Read by parseHome when the page's layout is `home`.
-    } else if (std::find(config_.foreign_front_matter_keys.begin(), config_.foreign_front_matter_keys.end(), key) !=
-               config_.foreign_front_matter_keys.end()) {
+    } else if (foreign(key)) {
       // Another tool's key: accepted silently, and carried when it fits a meta tag.
       if (value.kind == YamlNode::Kind::Scalar && isValidDocsText(value.scalar)) page_.foreign_front_matter.emplace_back(key, value.scalar);
     } else {
@@ -1294,6 +1402,10 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
       }
     }
     page.counterpart = page.home ? std::string() : treeRelative(file, model.source);
+    if (page.counterpart == "404.md") {
+      page.not_found = page.unlisted = page.nav_exclude = true;
+      page.search = page.pager = false;
+    }
     if (original != nullptr) {
       page.alias = page.home ? original->pages[original->home].source : joinPath(original->source, page.counterpart);
     }
@@ -1320,7 +1432,7 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
     std::set<std::string> translated;
     for (const auto& page : model.pages) translated.insert(page.counterpart);
     for (const auto& page : original->pages) {
-      if (translated.count(page.counterpart) != 0) continue;
+      if (translated.count(page.counterpart) != 0 || page.not_found) continue;
       DocsPage stand_in = page;
       stand_in.fallback = true;
       // (The default language's home page may lie outside its tree.)
@@ -1356,6 +1468,49 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
       else link->page = found->second;
     }
   }
+
+  // The addresses pages had before. One that a page has now is that page's: a
+  // translation may still be where the default language's page was.
+  std::map<std::string, DocsRedirect> redirects;
+  for (std::size_t index = 0; index < model.pages.size(); ++index) {
+    const auto& page = model.pages[index];
+    for (const auto& former : page.redirect_from) {
+      const auto output = formerOutput(former, directoryOf(page.counterpart));
+      const auto ignore = [&](const std::string& reason) {
+        if (!page.fallback) warn(page.source + ": redirect_from '" + former + "' " + reason + "; ignored");
+      };
+      if (!output) {
+        ignore("is not the path of a former page");
+      } else if (const auto taken = by_output.find(*output); taken != by_output.end()) {
+        if (taken->second != index) ignore("is where '" + model.pages[taken->second].source + "' is written");
+      } else if (const auto [other, inserted] = redirects.try_emplace(*output, DocsRedirect{*output, index, {}, {}, page.source, 0});
+                 !inserted && other->second.page != index) {
+        ignore("already leads to '" + model.pages[*other->second.page].source + "'");
+      }
+    }
+  }
+  for (const auto& entry : config.redirects) {
+    const auto where = "redirects: '" + entry.from + "' ";
+    DocsRedirect redirect{entry.from, std::nullopt, {}, entry.fragment, "ckdocs.yml", entry.line};
+    if (!hasMarkdownExtension(entry.to) || entry.to.find("://") != std::string::npos) {
+      redirect.url = entry.to;
+    } else if (const auto found = by_source.find(entry.to); found != by_source.end()) {
+      redirect.page = found->second;
+    } else {
+      if (original != nullptr) continue;  // not translated, and no fallback
+      const auto left_out = model.skipped.find(entry.to);
+      siteError(where + "leads to '" + entry.to + "', which " +
+                (left_out == model.skipped.end() ? "is not a page of the site" : "was left out of the site: it " + left_out->second));
+    }
+    if (const auto taken = by_output.find(entry.from); taken != by_output.end()) {
+      if (original != nullptr) continue;
+      siteError(where + "is where '" + model.pages[taken->second].source + "' is written");
+    }
+    if (!redirects.emplace(entry.from, std::move(redirect)).second && original == nullptr) {
+      siteError(where + "is named twice, in redirects or by a page's redirect_from");
+    }
+  }
+  for (auto& [output, redirect] : redirects) model.redirects.push_back(std::move(redirect));
 
   // Tags, each with its pages in title order.
   for (std::size_t index = 0; index < model.pages.size(); ++index) {
@@ -1404,7 +1559,7 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
           else entry.page = translation;  // reported below as missing
         }
         self(self, entry.pages);
-        if (!prune_untranslated || !entry.page.empty() || !entry.pages.empty()) {
+        if (!prune_untranslated || !entry.page.empty() || !entry.pages.empty() || !entry.url.empty()) {
           kept.push_back(std::move(entry));
         }
       }
@@ -1418,7 +1573,7 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
     for (std::size_t index = 0; index < model.pages.size(); ++index) nav_sources.emplace(model.pages[index].source, index);
     resolveNav(nav, model.nav, nav_sources, model.pages, model.skipped, listed, warn);
   } else {
-    model.nav.push_back(DocsNavItem{model.ui.home, model.home, {}});
+    model.nav.push_back(DocsNavItem{model.ui.home, model.home, {}, {}});
     listed[model.home] = true;
     DirNode tree;
     for (std::size_t index = 0; index < model.pages.size(); ++index) {
@@ -1449,6 +1604,34 @@ DocsSiteModel loadTree(const fs::path& root, const DocsConfig& config, const std
     model.unlisted.push_back(index);
   }
   return model;
+}
+
+// Gives every page of the site, in all its languages, the day its source last
+// changed (site.last_changed). A date a clone cannot know is left out, never
+// guessed, and a note says so: it is the clone that lacks something, not the
+// documentation.
+void addLastChanged(DocsSiteModel& model) {
+  const auto note = [&](const std::string& text) { model.notes.push_back("site.last_changed: " + text); };
+  const auto& origin = model.files->origin();
+  if (!origin) return note("there is no Git history here, so no page shows when it last changed");
+  std::vector<DocsPage*> pages;
+  std::set<std::string> sources;
+  const auto collect = [&](DocsSiteModel& site) {
+    for (auto& page : site.pages) {
+      pages.push_back(&page);
+      sources.insert(page.source);
+    }
+  };
+  collect(model);
+  for (auto& translation : model.translations) collect(translation);
+  const auto history = docsLastChanged(*origin, sources);
+  if (!history.error.empty()) return note(history.error);
+  for (auto* page : pages) {
+    if (const auto found = history.dates.find(page->source); found != history.dates.end()) page->last_changed = found->second;
+  }
+  if (history.unknown.empty()) return;
+  note(std::to_string(history.unknown.size()) + " of " + std::to_string(sources.size()) +
+       " pages show no date, because this clone holds only a part of the history; fetch all of it (in CI: fetch-depth: 0)");
 }
 
 }  // namespace
@@ -1505,6 +1688,7 @@ DocsSiteModel loadDocsSite(const fs::path& root, const DocsConfig& config, std::
       for (auto& warning : translation_warnings) warnings->push_back(locale.lang + ": " + warning);
     }
   }
+  if (config.last_changed) addLastChanged(model);
   return model;
 }
 
@@ -1568,8 +1752,12 @@ std::size_t bodyFirstLine(std::string_view content) {
 }
 
 // The URL from a page in `from_dir` (site-relative directory, "" at the
-// root) to the site-relative file `target`, percent-encoded per component.
+// root) to the site-relative file `target`, percent-encoded per component. A
+// page that is read under any address has no directory; its `from_dir` is the
+// path the root is served under, with a slash at both ends, and its URLs begin
+// at the server's root.
 std::string relativeUrl(std::string_view from_dir, std::string_view target) {
+  if (from_dir.starts_with('/')) return std::string(from_dir) + encodePathSegment(std::string(target));
   const auto from = splitPath(from_dir);
   const auto to = splitPath(target);
   std::size_t common = 0;
@@ -1628,6 +1816,9 @@ struct SiteContext {
   const DocsSiteModel* languages = nullptr;
   std::string languages_prefix;
   std::map<std::string, std::string> tag_outputs;  // each tag's page, site-relative
+  std::string url;           // where the whole output is published, or ""
+  std::string served_under;  // the path of that, or ""
+  std::string image_output;  // the copied site.image, output-root-relative, or ""
 };
 
 // The portal's site selector: a native <details> dropdown, so it needs no
@@ -1663,7 +1854,7 @@ std::string navSummary(std::string_view title, bool has_page) {
 std::vector<DocsNavItem> menuChildren(const DocsNavItem& item, const DocsSiteModel& model) {
   auto children = item.children;
   if (item.page) {
-    children.insert(children.begin(), DocsNavItem{model.ui.overview, item.page, {}});
+    children.insert(children.begin(), DocsNavItem{model.ui.overview, item.page, {}, {}});
   } else if (!children.empty()) {
     auto& first = children.front();
     if (first.page && first.children.empty() && first.title == item.title) {
@@ -1674,12 +1865,19 @@ std::vector<DocsNavItem> menuChildren(const DocsNavItem& item, const DocsSiteMod
   return children;
 }
 
+// A nav entry that leads out of the site.
+std::string externalLink(const DocsNavItem& item, std::string_view css_class) {
+  return "<a" + (css_class.empty() ? std::string() : " class=\"" + std::string(css_class) + "\"") + " href=\"" + escapeHtml(item.url) +
+         "\" rel=\"noopener\">" + escapeHtml(item.title) + "</a>";
+}
+
 void renderSidebarItems(std::string& out, const std::vector<DocsNavItem>& items, const DocsSiteModel& model,
                         std::size_t current, std::string_view from_dir) {
   out += "<ul>";
   for (const auto& item : items) {
     out += "<li>";
     const auto link = [&](std::string_view title, std::optional<std::size_t> page) {
+      if (!page && !item.url.empty()) return externalLink(item, "");
       if (!page) return escapeHtml(title);
       const bool active = *page == current;
       return "<a href=\"" + escapeHtml(relativeUrl(from_dir, model.pages[*page].output)) + "\"" +
@@ -1818,6 +2016,16 @@ struct Build {
   std::set<std::string> markdown_pages;
   // What comes before the name of a file in a finding: a portal site's "<id>: ".
   std::string label;
+  // Where the output is published (site.url), and the path its root is then
+  // served under; empty when that is not known.
+  std::string url;
+  std::string served_under;
+
+  void publishedAt(const std::string& site_url) {
+    url = site_url;
+    served_under = options.served_under;
+    if (served_under.empty() && !url.empty()) served_under = url.substr(url.find('/', url.find("://") + 3));
+  }
 
   // The places a document of the site offers to links: its ids.
   void addAnchors(const std::string& path, const std::string& source, std::set<std::string> ids) {
@@ -1833,8 +2041,9 @@ struct Build {
   void useAnchorAt(const std::string& source, std::size_t line, const std::string& from, const std::string& url,
                    const std::string& fragment) {
     if (url.empty()) return useAnchor(source, line, from, fragment);
-    const auto decoded = decodePathSegment(url.substr(0, url.find('?')));
-    if (const auto path = decoded ? normalizePath(joinPath(directoryOf(from), *decoded)) : std::nullopt) {
+    const bool rooted = url.starts_with('/');  // of a page without a directory of its own
+    const auto decoded = decodePathSegment(url.substr(rooted ? served_under.size() : 0, url.find('?')));
+    if (const auto path = decoded ? normalizePath(rooted ? *decoded : joinPath(directoryOf(from), *decoded)) : std::nullopt) {
       useAnchor(source, line, *path, fragment);
     }
   }
@@ -1860,12 +2069,18 @@ struct Build {
 
   void warn(const std::string& message) { report.warnings.push_back(label + message); }
 
+  void addNotes(const DocsSiteModel& model) {
+    for (const auto& note : model.notes) report.notes.push_back(label + note);
+  }
+
   void continueOrStop() const {
     if (options.should_continue && !options.should_continue()) siteError("the build was stopped");
   }
 
   void addMarkdownPages(const DocsSiteModel& model, const std::string& prefix) {
-    for (const auto& page : model.pages) markdown_pages.insert(prefix + page.output);
+    for (const auto& page : model.pages) {
+      if (!page.not_found) markdown_pages.insert(prefix + page.output);
+    }
     markdown_pages.insert(prefix + std::string(kDocsSiteIndexPage));
     if (!model.tags.empty()) markdown_pages.insert(prefix + "tags/index.html");
     for (const auto& [tag, output_path] : tagOutputs(model)) markdown_pages.insert(prefix + output_path);
@@ -1917,9 +2132,9 @@ class Diagrams {
 
   Diagrams(Build& build, std::string prefix) : build_(build), prefix_(std::move(prefix)) {}
 
-  // The figure showing `source` on the page at `path`; nothing when it cannot
+  // The figure showing `source` on a page in `from_dir`; nothing when it cannot
   // be drawn (`problem` is told why), and the source stays a code block.
-  std::optional<std::string> figure(std::string_view source, const std::string& path, const DocsUiText& ui,
+  std::optional<std::string> figure(std::string_view source, const std::string& from_dir, const DocsUiText& ui,
                                     const std::function<void(const std::string&)>& problem) {
     const Rendered* rendered = find(source);
     if (rendered == nullptr) {
@@ -1932,8 +2147,8 @@ class Diagrams {
     }
     for (const auto& warning : rendered->warnings) problem(warning);
     ++build_.report.diagrams_rendered;
-    const std::string light = escapeHtml(relativeUrl(directoryOf(path), rendered->light_path));
-    const std::string dark = escapeHtml(relativeUrl(directoryOf(path), rendered->dark_path));
+    const std::string light = escapeHtml(relativeUrl(from_dir, rendered->light_path));
+    const std::string dark = escapeHtml(relativeUrl(from_dir, rendered->dark_path));
     const std::string open = escapeHtml(ui.diagram_open);
     return "<figure class=\"mermaid\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"" + dark +
            "\"><img src=\"" + light + "\" alt=\"" + escapeHtml(rendered->alternative_text) +
@@ -2024,6 +2239,7 @@ class Document {
     bool line_numbers = false;
     std::string source;     // root-relative
     std::string path;       // of its page, output-root-relative
+    std::string from_dir;   // where that page's URLs start (relativeUrl)
     bool anchors = true;    // whether its links' fragments are checked
   };
 
@@ -2066,7 +2282,7 @@ class Document {
         problem("exceeds the limit of " + std::to_string(Diagrams::kPerPage) + " diagrams per page");
         return std::nullopt;
       }
-      auto figure = diagrams_.figure(source, place_.path, place_.ui, problem);
+      auto figure = diagrams_.figure(source, place_.from_dir, place_.ui, problem);
       drew_ = drew_ || figure.has_value();
       return figure;
     };
@@ -2178,6 +2394,7 @@ struct ShellInput {
   std::string article;      // rendered body HTML
   const std::vector<MarkdownHeading>* outline = nullptr;
   std::optional<std::size_t> page;  // the model page, when this is one
+  bool not_found = false;           // shown for any address without a page
 };
 
 // The page carrying `counterpart` in `site`, or its home when it has none.
@@ -2273,15 +2490,57 @@ const std::string& searchScript() {
   return script;
 }
 
+// What a published page says about itself to search engines and to whoever
+// previews a link to it: its one address, and the title, summary and picture
+// to show. All of it needs absolute URLs, so there is none without `base`
+// (site.url).
+std::string renderPreview(const std::string& base, const std::string& path, const std::string& title, const std::string& description,
+                          const std::string& site, const std::string& image, bool home) {
+  if (base.empty()) return {};
+  const auto property = [](std::string_view name, const std::string& content) {
+    return "<meta property=\"og:" + std::string(name) + "\" content=\"" + escapeHtml(content) + "\">";
+  };
+  const std::string address = base + encodePathSegment(path);
+  std::string out = "<link rel=\"canonical\" href=\"" + escapeHtml(address) + "\">" + property("type", home ? "website" : "article") +
+                    property("title", title) + property("url", address) + property("site_name", site);
+  if (!description.empty()) out += property("description", description);
+  if (!image.empty()) out += property("image", base + encodePathSegment(image));
+  // The other services read the same properties; this one asks how large.
+  return out + "<meta name=\"twitter:card\" content=\"" + (image.empty() ? "summary" : "summary_large_image") + "\">";
+}
+
+// Below a page's text: the way to its source (site.edit_url) and when that
+// last changed (site.last_changed).
+std::string renderSourceLine(const DocsSiteModel& model, const DocsPage& page) {
+  std::string out;
+  if (!model.config.edit_url.empty()) {
+    const auto& origin = model.files->origin();
+    const std::string path = encodePathSegment((origin ? origin->prefix : std::string()) + page.source);
+    std::string url = model.config.edit_url;
+    for (auto at = url.find("{path}"); at != std::string::npos; at = url.find("{path}", at + path.size())) url.replace(at, 6, path);
+    out += "<a class=\"edit-page\" href=\"" + escapeHtml(url) + "\" rel=\"noopener\">" + escapeHtml(model.ui.edit_page) + "</a>";
+  }
+  if (!page.last_changed.empty()) {
+    out += "<span class=\"last-changed\">" +
+           fillDocsUiText(escapeHtml(model.ui.last_changed),
+                          {{"date", "<time datetime=\"" + page.last_changed + "\">" + page.last_changed + "</time>"}}) +
+           "</span>";
+  }
+  return out.empty() ? out : "<p class=\"page-source\">" + out + "</p>";
+}
+
 std::string renderShell(const SiteContext& context, const ShellInput& in) {
   const DocsSiteModel& model = *context.model;
   const DocsUiText& ui = model.ui;
   const DocsPage* page = in.page ? &model.pages[*in.page] : nullptr;
-  const std::string from_dir(directoryOf(in.output));
+  // The page for addresses without one starts at the server's root, wherever
+  // it is read.
+  const bool rooted = in.not_found && !context.served_under.empty();
+  const std::string from_dir = rooted ? context.served_under + context.prefix : std::string(directoryOf(in.output));
   const auto url = [&](std::string_view target) { return escapeHtml(relativeUrl(from_dir, target)); };
   // A portal-relative target (the portal's welcome page, logo, stylesheet,
   // another site), from this page's place in the whole output.
-  const std::string portal_dir = context.prefix + from_dir;
+  const std::string portal_dir = rooted ? context.served_under : context.prefix + from_dir;
   const auto portalUrl = [&](std::string_view target) { return escapeHtml(relativeUrl(portal_dir, target)); };
   const PortalShell* portal = context.portal;
   std::vector<const DocsNavItem*> trail;
@@ -2309,11 +2568,20 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     }
     for (const auto& [key, value] : page->foreign_front_matter) meta(std::string(kDocsForeignMetaPrefix) + key, value);
     if (page->unlisted) meta("robots", "noindex");
-    if (context.languages != nullptr) out += renderAlternates(context, page->counterpart, portal_dir);
+    if (!in.not_found && context.languages != nullptr) out += renderAlternates(context, page->counterpart, portal_dir);
+  }
+  if (in.not_found && page == nullptr) out += "<meta name=\"robots\" content=\"noindex\">";
+  if (!in.not_found) {
+    // A page shown in place of its translation is the original's text again.
+    std::string path = context.prefix + in.output;
+    if (page != nullptr && page->fallback && context.languages != nullptr) {
+      path = context.languages_prefix + counterpartIn(*context.languages, page->counterpart).output;
+    }
+    out += renderPreview(context.url, path, in.title, in.description, model.title, context.image_output, page != nullptr && page->home);
   }
   out += "<meta name=\"generator\" content=\"ckdocs " + escapeHtml(context.version) + "\">";
-  if (portal != nullptr ? portal->portal->config.llms : model.config.llms)
-    out += llmsDiscovery(portal_dir, in.output);
+  const bool llms = !in.not_found && (portal != nullptr ? portal->portal->config.llms : model.config.llms);
+  if (llms) out += llmsDiscovery(portal_dir, in.output);
   if (!context.favicon_output.empty()) {
     out += "<link rel=\"icon\" href=\"" + url(context.favicon_output) + "\">";
   } else if (portal != nullptr && !portal->favicon_output.empty()) {
@@ -2359,9 +2627,11 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   out += "<nav class=\"tabs\" aria-label=\"" + escapeHtml(ui.sections) + "\">";
   for (const auto& item : model.nav) {
     const auto first = firstPageOf(item);
-    if (!first) continue;
+    if (!first && item.url.empty() && item.children.empty()) continue;
     out += "<div class=\"tab-group\">";
-    if (!item.children.empty()) {
+    if (!item.url.empty()) {
+      out += externalLink(item, "tab-link");
+    } else if (!item.children.empty()) {
       const std::string active = tab == &item ? " is-active" : "";
       if (item.page) {
         out += "<a class=\"tab-link" + active + "\" href=\"" + url(model.pages[*item.page].output) + "\"" +
@@ -2481,6 +2751,7 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
     }
     out += "</ul></nav>";
   }
+  if (page != nullptr && !landing && !in.not_found) out += renderSourceLine(model, *page);
   if (page != nullptr && doc && page->pager) {
     const auto& order = model.reading_order;
     const auto position = std::find(order.begin(), order.end(), *in.page);
@@ -2518,7 +2789,7 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   if (!footer.empty()) out += "<span>" + escapeHtml(footer) + "</span>";
   out += "<span>" + escapeHtml(fillDocsUiText(ui.built_with, {{"generator", "ckdocs " + context.version}})) + "</span>";
   out += "<a href=\"" + url(std::string(kDocsSiteIndexPage)) + "\">" + escapeHtml(ui.site_index) + "</a>";
-  if (portal != nullptr ? portal->portal->config.llms : model.config.llms) {
+  if (llms) {
     out += "<a href=\"" + url(in.output + ".md") + "\" title=\"" + escapeHtml(ui.markdown_version) + "\">Markdown</a>";
     // The site index also leads to the covering llms.txt: the one at the
     // output's root, for a portal's sites and for translations alike.
@@ -2728,6 +2999,36 @@ PageLinks pageLinks(const DocsSiteModel& model, const std::string& prefix, const
 // Whether an output path lies in one of ckdocs' own directories.
 bool reservedOutput(std::string_view path) { return path.starts_with(kDocsReservedPrefix); }
 
+// A small page standing at an address a page had before: an immediate refresh
+// to the new place, its canonical link, and a visible link for anything that
+// does not follow the refresh. A refresh drops the place in the page the old
+// address named, so a script goes there first, with it.
+void writeRedirect(Build& build, const std::string& path, const std::string& target, const std::string& fragment,
+                   const std::string& title, bool page, const std::string& canonical, bool llms, const DocsSiteModel& site) {
+  const std::string place = fragment.empty() ? std::string() : "#" + encodePathSegment(fragment);
+  const auto href = escapeHtml(target + place);
+  const auto address = page && !build.url.empty() ? escapeHtml(build.url + encodePathSegment(canonical)) : escapeHtml(target);
+  build.output.write(path, "<!doctype html><html lang=\"" + escapeHtml(site.lang) + "\"" + (docsLanguageIsRightToLeft(site.lang) ? " dir=\"rtl\"" : "") +
+         "><head><meta charset=\"utf-8\"><title>" + escapeHtml(title) +
+         "</title><meta http-equiv=\"refresh\" content=\"0; url=" + href + "\"><link rel=\"canonical\" href=\"" + address +
+         "\"><meta name=\"robots\" content=\"noindex\">" + (llms ? llmsDiscovery(directoryOf(path), path) : "") +
+         "<script>(function(){var to=document.querySelector('meta[http-equiv]').content.slice(7);"
+         "if(location.hash&&to.indexOf('#')<0)location.replace(to+location.hash)})()</script></head><body><p>" +
+         escapeHtml(site.ui.moved) + " <a href=\"" + href + "\">" + escapeHtml(title) + "</a>.</p></body></html>\n");
+  if (llms) {
+    build.output.write(path + ".md", "# " + docsMarkdownText(title) + "\n\n" + docsMarkdownText(site.ui.moved) + " [" + docsMarkdownText(title) +
+                       "](<" + target + (page ? ".md" : "") + place + ">).\n");
+  }
+  ++build.report.redirects_written;
+}
+
+// The text of the generated page for addresses without one.
+std::string renderNotFound(const DocsUiText& ui, const std::string& home, const std::string& site_index) {
+  return "<h1>" + escapeHtml(ui.not_found) + "</h1><p>" + escapeHtml(ui.not_found_text) + "</p><ul><li><a href=\"" + escapeHtml(home) +
+         "\">" + escapeHtml(ui.home) + "</a></li>" +
+         (site_index.empty() ? std::string() : "<li><a href=\"" + escapeHtml(site_index) + "\">" + escapeHtml(ui.site_index) + "</a></li>") + "</ul>";
+}
+
 // The opening sentence a listing shows for a page without a description.
 constexpr std::size_t kLeadBytes = 200;
 
@@ -2756,6 +3057,8 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   if (languages == nullptr && !model.translations.empty()) languages = &model;
   context.languages = languages;
   context.languages_prefix = languages == &model ? prefix : languages_prefix;
+  context.url = build.url;
+  context.served_under = build.served_under;
 
   // Site-relative outputs and their sources: pages, assets, the logo and
   // stylesheet.
@@ -2765,7 +3068,9 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   const bool llms_enabled = portal != nullptr ? portal->portal->config.llms : model.config.llms;
   std::set<std::string> markdown_outputs;
   if (llms_enabled) {
-    for (const auto& page : model.pages) markdown_outputs.insert(page.output + ".md");
+    for (const auto& page : model.pages) {
+      if (!page.not_found) markdown_outputs.insert(page.output + ".md");
+    }
     markdown_outputs.insert(std::string(kDocsSiteIndexPage) + ".md");
   }
   if (const auto collision = page_by_output.find(std::string(kDocsSiteIndexPage)); collision != page_by_output.end()) {
@@ -2829,6 +3134,8 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   if (!model.config.logo.empty()) context.logo_output = addAsset(model.config.logo, "site.logo");
   if (!model.config.favicon.empty()) context.favicon_output = addAsset(model.config.favicon, "site.favicon");
   if (!model.config.stylesheet.empty()) context.stylesheet_output = addAsset(model.config.stylesheet, "site.stylesheet");
+  if (!model.config.image.empty()) context.image_output = prefix + addAsset(model.config.image, "site.image");
+  else if (portal != nullptr) context.image_output = portal->portal->config.image;
   if (portal == nullptr && !model.config.selector.links.empty()) {
     context.selector_link_icons.reserve(model.config.selector.links.size());
     for (const auto& link : model.config.selector.links) {
@@ -2847,11 +3154,15 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     if (const auto problem = placeAsset(file, output); !problem.empty()) siteError("publish: '" + file + "' " + problem);
   }
 
+  // Where the URLs of the page `page` start.
+  const auto startOf = [&](const DocsPage& page) {
+    return page.not_found && !build.served_under.empty() ? build.served_under : prefix + std::string(directoryOf(page.output));
+  };
   // Where a link of the page `page` leads.
   const auto resolve = [&](const DocsPage& page, std::string_view target, bool image) -> Resolved {
     const auto& by_source = page.fallback ? page_links.stand_in : page_links.own;
     const std::string page_dir(directoryOf(page.source));
-    const std::string out_dir = prefix + std::string(directoryOf(page.output));
+    const std::string out_dir = startOf(page);
     const auto broken = [](std::string reason) { return Resolved{{}, std::move(reason)}; };
     const auto to = [&](std::string_view path) { return Resolved{relativeUrl(out_dir, path), {}}; };
     const auto asset = [&](const std::string& root_relative) {
@@ -2924,7 +3235,7 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     // translations it links to here may name their headings differently.
     Document document(build, diagrams,
                       {model.root, *model.files, model.config.publish, model.ui, model.config.line_numbers, page.source,
-                       prefix + page.output, !page.fallback},
+                       prefix + page.output, startOf(page), !page.fallback},
                       [&](std::string_view target, bool image) { return resolve(page, target, image); });
     std::string article = document.render(&outline);
     // The page's title stands above its text: the text's own, or else the one
@@ -2962,10 +3273,14 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     input.article = banner + withByline(withTitle(std::move(article)), page);
     input.outline = &outline;
     input.page = index;
+    input.not_found = page.not_found;
+    if (page.not_found && build.served_under.empty()) {
+      build.warn(page.source + ": without site.url its links work only for a missing address at the top level of the site");
+    }
     auto anchors = docsArticleAnchors(input.article);
     anchors.insert("main-content");
     build.addAnchors(prefix + page.output, page.source, std::move(anchors));
-    if (llms_enabled) {
+    if (llms_enabled && !page.not_found) {
       const auto plain = document.renderPlain();
       build.writeMarkdown(prefix + page.output, page.source,
                           plain ? banner + withByline(withTitle(*plain), page) : input.article);
@@ -3005,23 +3320,27 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
       body += "<ul>";
       for (const auto& item : items) {
         body += "<li>";
-        body += item.page ? pageEntry(*item.page) : escapeHtml(item.title);
+        body += item.page ? pageEntry(*item.page) : !item.url.empty() ? externalLink(item, "") : escapeHtml(item.title);
         if (!item.children.empty()) renderItems(item.children);
         body += "</li>";
       }
       body += "</ul>";
     };
     for (const auto& tab : model.nav) {
+      if (!tab.url.empty()) {
+        body += "<h2>" + externalLink(tab, "") + "</h2>";
+        continue;
+      }
       body += "<h2>" + escapeHtml(tab.title) + "</h2>";
       if (tab.page && tab.children.empty()) body += "<ul><li>" + pageEntry(*tab.page) + "</li></ul>";
       else if (tab.page) body += "<ul><li>" + pageEntry(*tab.page) + "</li></ul>", renderItems(tab.children);
       else renderItems(tab.children);
     }
-    if (!model.unlisted.empty()) {
-      body += "<h2>" + escapeHtml(model.ui.other_pages) + "</h2><ul>";
-      for (const auto index : model.unlisted) body += "<li>" + pageEntry(index) + "</li>";
-      body += "</ul>";
+    std::string others;
+    for (const auto index : model.unlisted) {
+      if (!model.pages[index].not_found) others += "<li>" + pageEntry(index) + "</li>";
     }
+    if (!others.empty()) body += "<h2>" + escapeHtml(model.ui.other_pages) + "</h2><ul>" + others + "</ul>";
     ShellInput input;
     input.title = model.ui.site_index;
     input.output = std::string(kDocsSiteIndexPage);
@@ -3067,6 +3386,19 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     ++result.pages_written;
   }
 
+  // The page for addresses without one, unless the site has its own. In a
+  // portal it is the portal's.
+  if (prefix.empty() && !build.served_under.empty() && !tree.written(std::string(kDocsNotFoundPage)) &&
+      assets.count(std::string(kDocsNotFoundPage)) == 0) {
+    ShellInput input;
+    input.title = model.ui.not_found;
+    input.output = std::string(kDocsNotFoundPage);
+    input.article = renderNotFound(model.ui, relativeUrl(build.served_under, model.pages[model.home].output),
+                                   relativeUrl(build.served_under, kDocsSiteIndexPage));
+    input.not_found = true;
+    writeFile(input.output, renderShell(context, input));
+  }
+
   // Assets.
   for (const auto& [output, source] : assets) {
     build.continueOrStop();
@@ -3074,6 +3406,22 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
     if (!asset) siteError("cannot read '" + source + "'");
     writeFile(output, *asset);
     ++result.assets_copied;
+  }
+
+  // The addresses pages had before.
+  for (const auto& redirect : model.redirects) {
+    if (tree.written(prefix + redirect.output)) {
+      siteError(redirect.named_by + ": the redirect from '" + redirect.output + "' would overwrite another output of the site");
+    }
+    const DocsPage* page = redirect.page ? &model.pages[*redirect.page] : nullptr;
+    const std::string target = page == nullptr ? redirect.url : relativeUrl(directoryOf(redirect.output), page->output);
+    // A translation's headings have other names; without the one named, its
+    // reader arrives at the top of the page.
+    if (page != nullptr && !redirect.fragment.empty() && (languages == nullptr || languages == &model)) {
+      build.useAnchor(redirect.named_by, redirect.line, prefix + page->output, redirect.fragment);
+    }
+    writeRedirect(build, prefix + redirect.output, target, redirect.fragment, page == nullptr ? redirect.url : page->title,
+                  page != nullptr, page == nullptr ? redirect.url : prefix + page->output, llms_enabled, model);
   }
 
   // The translations, each below its language's directory.
@@ -3097,6 +3445,10 @@ struct ListingSection {
   std::vector<ListingPage> pages;
 };
 
+// The day a page last changed, for the sitemap: as Git knows it, or else the
+// date the page gives itself.
+const std::string& changedOn(const DocsPage& page) { return page.last_changed.empty() ? page.date : page.last_changed; }
+
 // Pages without a description fall back to their opening text, `leads`.
 std::vector<ListingSection> siteListing(const DocsSiteModel& model, const std::string& prefix,
                                         const std::string& title_prefix, bool with_unlisted,
@@ -3106,7 +3458,7 @@ std::vector<ListingSection> siteListing(const DocsSiteModel& model, const std::s
     const DocsPage& page = model.pages[index];
     std::string summary = page.description.empty() && page.home ? model.config.description : page.description;
     if (summary.empty() && index < leads.size()) summary = leads[index];
-    return ListingPage{page.title, prefix + page.output, summary, page.date};
+    return ListingPage{page.title, prefix + page.output, summary, changedOn(page)};
   };
   for (const auto& tab : model.nav) {
     std::vector<std::size_t> order;
@@ -3133,7 +3485,7 @@ std::vector<ListingPage> translatedListing(const DocsSiteModel& model, const std
   for (const auto& translation : model.translations) {
     const auto entry = [&](std::size_t index) {
       const DocsPage& page = translation.pages[index];
-      if (!page.fallback && !page.unlisted) pages.push_back({page.title, prefix + translation.lang + "/" + page.output, page.description, page.date});
+      if (!page.fallback && !page.unlisted) pages.push_back({page.title, prefix + translation.lang + "/" + page.output, page.description, changedOn(page)});
     };
     for (const auto index : translation.reading_order) entry(index);
     for (const auto index : translation.unlisted) entry(index);
@@ -3239,6 +3591,8 @@ void buildDocsSite(const DocsSiteModel& model, const fs::path& out_path, const D
   DocsOutput tree(out_path, options.clean);
   std::vector<std::string> leads;
   Build build(tree, options, result);
+  build.publishedAt(model.config.url);
+  build.addNotes(model);
   build.addMarkdownPages(model, "");
   renderSite(model, build, "", nullptr, &leads);
   writeListings(tree, model.title, model.config.description, model.config.url, siteListing(model, "", "", true, leads),
@@ -3266,7 +3620,11 @@ std::string trimmedOutput(std::string text) {
 // The committed tree of `entry.ref` -- or of `origin/<ref>`, the form a
 // CI clone that fetched the branch holds -- extracted with `git archive`
 // into a fresh directory below the portal's private scratch directory.
-fs::path extractRef(const fs::path& root, const DocsTree& files, const DocsSiteEntry& entry, std::shared_ptr<const fs::path>& scratch,
+struct RefTree {
+  fs::path directory;
+  std::optional<DocsTree::Origin> origin;  // unknown for a --ref-tree directory
+};
+RefTree extractRef(const fs::path& root, const DocsTree& files, const DocsSiteEntry& entry, std::shared_ptr<const fs::path>& scratch,
                     std::size_t number) {
   const auto unavailable = [&]() {
     siteError("site '" + entry.id + "': ref '" + entry.ref +
@@ -3322,67 +3680,56 @@ fs::path extractRef(const fs::path& root, const DocsTree& files, const DocsSiteE
   }
   std::error_code error;
   fs::remove(archive, error);
-  return tree;
+  // `git archive` packs the directory it runs in: the tree starts where
+  // `root` lies in the repository.
+  return {tree, DocsTree::Origin{root, commit, files.origin()->prefix, files.origin()->shallow}};
 }
 
-// A small page standing at a site's old, root-level URL: an immediate
-// refresh to the page's new place, its canonical link, and a visible link
-// for anything that does not follow the refresh.
-std::string renderRedirectPage(const std::string& target, const std::string& title, const std::string& output, bool llms,
-                               const DocsSiteModel& site) {
-  const auto href = escapeHtml(target);
-  return "<!doctype html><html lang=\"" + escapeHtml(site.lang) + "\"" + (docsLanguageIsRightToLeft(site.lang) ? " dir=\"rtl\"" : "") +
-         "><head><meta charset=\"utf-8\"><title>" + escapeHtml(title) +
-         "</title><meta http-equiv=\"refresh\" content=\"0; url=" + href + "\"><link rel=\"canonical\" href=\"" + href +
-         "\"><meta name=\"robots\" content=\"noindex\">" + (llms ? llmsDiscovery(directoryOf(output), output) : "") +
-         "</head><body><p>" + escapeHtml(site.ui.moved) + " <a href=\"" + href + "\">" + escapeHtml(title) +
-         "</a>.</p></body></html>\n";
-}
-
-// The welcome page: the portal's own shell (brand, a selector with no
-// current site, the portal's links; no tabs, sidebar or search), its title,
-// description and intro, then a card per site.
-std::string renderWelcomePage(const DocsPortalModel& portal, const PortalShell& shell, const std::string& version,
-                              const std::string& intro) {
+// A page of the portal itself -- the welcome page, and the one for addresses
+// without a page: the portal's own shell (brand, a selector with no current
+// site, the portal's links; no tabs, sidebar or search) around `article`.
+struct PortalPage {
+  std::string title;
+  std::string description;
+  std::string article;
+  std::string from_dir;  // see relativeUrl
+  bool not_found = false;
+};
+std::string renderPortalPage(const DocsPortalModel& portal, const PortalShell& shell, const std::string& version, const PortalPage& page) {
   const DocsConfig& config = portal.config;
   const DocsUiText& ui = shell.ui;
+  const auto url = [&](std::string_view target) { return escapeHtml(relativeUrl(page.from_dir, target)); };
+  const bool llms = config.llms && !page.not_found;
   const std::string lang = config.lang.empty() ? std::string("en") : config.lang;
   std::string out = "<!doctype html><html lang=\"" + escapeHtml(lang) + "\"" + (docsLanguageIsRightToLeft(lang) ? " dir=\"rtl\"" : "") +
                     "><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
-  out += "<title>" + escapeHtml(config.title) + "</title>";
-  if (!config.description.empty()) out += "<meta name=\"description\" content=\"" + escapeHtml(config.description) + "\">";
+  out += "<title>" + escapeHtml(page.title == config.title ? page.title : page.title + " · " + config.title) + "</title>";
+  if (!page.description.empty()) out += "<meta name=\"description\" content=\"" + escapeHtml(page.description) + "\">";
+  if (page.not_found) out += "<meta name=\"robots\" content=\"noindex\">";
+  else out += renderPreview(config.url, "index.html", page.title, page.description, config.title, config.image, true);
   out += "<meta name=\"generator\" content=\"ckdocs " + escapeHtml(version) + "\">";
-  if (config.llms) out += llmsDiscovery("", "index.html");
-  if (!shell.favicon_output.empty()) out += "<link rel=\"icon\" href=\"" + escapeHtml(relativeUrl("", shell.favicon_output)) + "\">";
+  if (llms) out += llmsDiscovery("", "index.html");
+  if (!shell.favicon_output.empty()) out += "<link rel=\"icon\" href=\"" + url(shell.favicon_output) + "\">";
   out += "<style>";
   out += kDocsStyles;
   out += kMarkdownStyles;
   out += "</style>";
-  if (!shell.stylesheet_output.empty()) out += "<link rel=\"stylesheet\" href=\"" + escapeHtml(relativeUrl("", shell.stylesheet_output)) + "\">";
-  const bool has_code = intro.find("<pre") != std::string::npos;
+  if (!shell.stylesheet_output.empty()) out += "<link rel=\"stylesheet\" href=\"" + url(shell.stylesheet_output) + "\">";
+  const bool has_code = page.article.find("<pre") != std::string::npos;
   out += "</head><body data-copy-label=\"" + escapeHtml(ui.copy_code) + "\" data-copied-label=\"" + escapeHtml(ui.copied) +
          "\" data-diagram-expand=\"" + escapeHtml(ui.diagram_expand) + "\" data-diagram-close=\"" + escapeHtml(ui.diagram_close) + "\">"
          "<a class=\"skip-link\" href=\"#main-content\">" + escapeHtml(ui.skip_to_content) + "</a>";
-  out += "<header class=\"site\"><a class=\"brand\" href=\"index.html\">";
-  if (!shell.logo_output.empty()) out += "<img src=\"" + escapeHtml(relativeUrl("", shell.logo_output)) + "\" alt=\"\">";
+  out += "<header class=\"site\"><a class=\"brand\" href=\"" + url("index.html") + "\">";
+  if (!shell.logo_output.empty()) out += "<img src=\"" + url(shell.logo_output) + "\" alt=\"\">";
   out += escapeHtml(config.brand.empty() ? config.title : config.brand) + "</a>";
-  out += renderSiteSelector(portal, std::nullopt, "", ui);
+  out += renderSiteSelector(portal, std::nullopt, page.from_dir, ui);
   out += renderHeaderLinks(config.links, ui);
   out += renderThemePicker(ui);
-  out += "</header><div class=\"page portal\"><main id=\"main-content\"><article><h1>" + escapeHtml(config.title) + "</h1>";
-  if (!config.description.empty()) out += "<p class=\"portal-description\">" + escapeHtml(config.description) + "</p>";
-  out += intro;
-  out += "<ul class=\"site-cards\">";
-  for (const auto& site : portal.sites) {
-    out += "<li><a href=\"" + escapeHtml(relativeUrl("", site.entry.id + "/" + site.model.pages[site.model.home].output)) + "\">" +
-           escapeHtml(site.entry.title) + "</a>";
-    if (!site.entry.description.empty()) out += "<p>" + escapeHtml(site.entry.description) + "</p>";
-    out += "</li>";
-  }
-  out += "</ul></article></main></div><footer class=\"site\">";
+  out += "</header><div class=\"page portal\"><main id=\"main-content\"><article>" + page.article +
+         "</article></main></div><footer class=\"site\">";
   if (!config.footer.empty()) out += "<span>" + escapeHtml(config.footer) + "</span>";
   out += "<span>" + escapeHtml(fillDocsUiText(ui.built_with, {{"generator", "ckdocs " + version}})) + "</span>";
-  if (config.llms) out += "<a href=\"index.html.md\" title=\"" + escapeHtml(ui.markdown_version) + "\">Markdown</a>";
+  if (llms) out += "<a href=\"index.html.md\" title=\"" + escapeHtml(ui.markdown_version) + "\">Markdown</a>";
   out += "</footer><script>";
   out += pageScript({kDocsUiScript, has_code ? kDocsCodeScript : std::string_view()});
   return out + "</script></body></html>";
@@ -3406,27 +3753,28 @@ DocsPortalModel loadDocsPortal(const fs::path& root, const DocsConfig& config, c
     }
   }
 
-  std::map<std::string, fs::path> trees;  // ref -> the site root holding its tree
+  std::map<std::string, RefTree> trees;  // by ref
   std::map<fs::path, std::shared_ptr<const DocsTree>> files{{root, portal.files}};
   for (const DocsSiteEntry& entry : config.sites) {
-    fs::path site_root = root;
+    RefTree tree{root, std::nullopt};
     if (!entry.ref.empty()) {
       if (const auto known = trees.find(entry.ref); known != trees.end()) {
-        site_root = known->second;
+        tree = known->second;
       } else if (const auto given = options.ref_trees.find(entry.ref); given != options.ref_trees.end()) {
-        site_root = fs::absolute(given->second, error);
-        if (error || !fs::is_directory(site_root, error)) {
+        tree.directory = fs::absolute(given->second, error);
+        if (error || !fs::is_directory(tree.directory, error)) {
           siteError("site '" + entry.id + "': --ref-tree " + entry.ref + "=" + given->second.string() + " is not a directory");
         }
       } else {
-        site_root = extractRef(root, *portal.files, entry, portal.extracted, trees.size());
+        tree = extractRef(root, *portal.files, entry, portal.extracted, trees.size());
       }
-      trees.emplace(entry.ref, site_root);
+      trees.emplace(entry.ref, tree);
     }
+    const fs::path& site_root = tree.directory;
     // The tree of a ref is complete as it is; a repository it may lie in (a
     // scratch directory of the work tree) says nothing about it.
     auto& site_files = files[site_root];
-    if (!site_files) site_files = DocsTree::open(site_root, true);
+    if (!site_files) site_files = DocsTree::open(site_root, true, tree.origin);
 
     // The site's own config, relative to its root.
     const std::string config_path = entry.config.empty() ? std::string("ckdocs.yml") : entry.config;
@@ -3510,6 +3858,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
   if (!portal.config.logo.empty()) shell.logo_output = addPortalAsset(portal.config.logo, "site.logo");
   if (!portal.config.favicon.empty()) shell.favicon_output = addPortalAsset(portal.config.favicon, "site.favicon");
   if (!portal.config.stylesheet.empty()) shell.stylesheet_output = addPortalAsset(portal.config.stylesheet, "site.stylesheet");
+  if (!portal.config.image.empty()) addPortalAsset(portal.config.image, "site.image");
   for (const auto& site : portal.sites) {
     if (!site.entry.icon.empty()) addPortalAsset(site.entry.icon, "site icon");
   }
@@ -3522,6 +3871,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
 
   // Every site below its id, its findings prefixed with it.
   Build build(tree, options, result);
+  build.publishedAt(portal.config.url);
   build.markdown_pages.insert("index.html");
   for (const auto& site : portal.sites) build.addMarkdownPages(site.model, site.entry.id + "/");
   std::vector<std::vector<std::string>> site_leads(portal.sites.size());
@@ -3529,6 +3879,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
     const auto& site = portal.sites[index];
     shell.current = index;
     build.label = site.entry.id + ": ";
+    build.addNotes(site.model);
     try {
       renderSite(site.model, build, site.entry.id + "/", &shell, &site_leads[index]);
     } catch (const std::exception& failure) {
@@ -3575,7 +3926,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
       return Resolved{relativeUrl("", addPortalAsset(*normalized, "file")), {}};
     };
     Document document(build, diagrams,
-                      {portal.root, *portal.files, portal.config.publish, shell.ui, false, source, "index.html", true}, resolve);
+                      {portal.root, *portal.files, portal.config.publish, shell.ui, false, source, "index.html", "", true}, resolve);
     intro = document.render(nullptr);
     if (portal.config.llms) plain_intro = document.renderPlain();
     document.finish();
@@ -3596,8 +3947,32 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
     clean += "</ul>";
     build.writeMarkdown("index.html", portal.config.home.empty() ? "index.html" : portal.config.home, clean);
   }
-  tree.write("index.html", renderWelcomePage(portal, shell, version, intro));
+  // The portal's title, description and intro, then a card per site.
+  PortalPage welcome;
+  welcome.title = portal.config.title;
+  welcome.description = portal.config.description;
+  welcome.article = "<h1>" + escapeHtml(portal.config.title) + "</h1>";
+  if (!portal.config.description.empty()) {
+    welcome.article += "<p class=\"portal-description\">" + escapeHtml(portal.config.description) + "</p>";
+  }
+  welcome.article += intro + "<ul class=\"site-cards\">";
+  for (const auto& site : portal.sites) {
+    welcome.article += "<li><a href=\"" + escapeHtml(relativeUrl("", site.entry.id + "/" + site.model.pages[site.model.home].output)) + "\">" +
+                       escapeHtml(site.entry.title) + "</a>";
+    if (!site.entry.description.empty()) welcome.article += "<p>" + escapeHtml(site.entry.description) + "</p>";
+    welcome.article += "</li>";
+  }
+  welcome.article += "</ul>";
+  tree.write("index.html", renderPortalPage(portal, shell, version, welcome));
   ++result.pages_written;
+  if (!build.served_under.empty() && portal_assets.count(std::string(kDocsNotFoundPage)) == 0) {
+    PortalPage missing;
+    missing.title = shell.ui.not_found;
+    missing.article = renderNotFound(shell.ui, relativeUrl(build.served_under, "index.html"), "");
+    missing.from_dir = build.served_under;
+    missing.not_found = true;
+    tree.write(std::string(kDocsNotFoundPage), renderPortalPage(portal, shell, version, missing));
+  }
   for (const auto& asset : portal_assets) {
     if (tree.written(asset)) siteError("'" + asset + "' would overwrite another output of the portal");
     build.read(portal.root / pathFromUtf8(asset));
@@ -3607,26 +3982,37 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
     ++result.assets_copied;
   }
 
-  // Old root-level URLs of the site that used to be the whole build.
+  // Old root-level URLs of the site that used to be the whole build: of its
+  // pages in every language, and of those that had moved within it before.
   for (const auto& site : portal.sites) {
     if (!site.entry.redirect_from_root) continue;
-    for (const auto& page : site.model.pages) {
-      if (page.output == "index.html") continue;  // the portal's welcome page stands there now
+    const auto redirect = [&](const DocsSiteModel& model, const std::string& output, const std::string& target,
+                              const std::string& fragment, const std::string& title, bool page) {
       const auto fail = [&](const std::string& reason) {
-        siteError("site '" + site.entry.id + "': redirect_from_root would write '" + page.output + "', " + reason +
+        siteError("site '" + site.entry.id + "': redirect_from_root would write '" + output + "', " + reason +
                   "; rename the page or drop redirect_from_root");
       };
-      if (const auto* owner = siteOwning(page.output)) fail("inside site '" + owner->entry.id + "'s directory");
-      if (tree.written(page.output)) fail("which another output of the portal already uses");
-      const auto target = relativeUrl(directoryOf(page.output), site.entry.id + "/" + page.output);
-      tree.write(page.output, renderRedirectPage(target, page.title, page.output, portal.config.llms, site.model));
-      if (portal.config.llms) {
-        if (tree.written(page.output + ".md")) fail("which another Markdown output of the portal already uses");
-        tree.write(page.output + ".md", "# " + docsMarkdownText(page.title) + "\n\n" + docsMarkdownText(site.model.ui.moved) + " [" +
-                   docsMarkdownText(page.title) + "](<" + target + ".md>).\n");
+      if (const auto* owner = siteOwning(output)) fail("inside site '" + owner->entry.id + "'s directory");
+      if (tree.written(output)) fail("which another output of the portal already uses");
+      if (portal.config.llms && tree.written(output + ".md")) fail("which another Markdown output of the portal already uses");
+      writeRedirect(build, output, page ? relativeUrl(directoryOf(output), target) : target, fragment, title, page, target,
+                    portal.config.llms, model);
+    };
+    const auto redirectAll = [&](const DocsSiteModel& model, const std::string& prefix) {
+      const std::string place = site.entry.id + "/" + prefix;
+      for (const auto& page : model.pages) {
+        // The portal's welcome page, and its page for what is missing, stand
+        // there now.
+        if (page.not_found || (prefix.empty() && page.output == "index.html")) continue;
+        redirect(model, prefix + page.output, place + page.output, "", page.title, true);
       }
-      ++result.redirects_written;
-    }
+      for (const auto& moved : model.redirects) {
+        if (moved.page) redirect(model, prefix + moved.output, place + model.pages[*moved.page].output, moved.fragment, model.pages[*moved.page].title, true);
+        else redirect(model, prefix + moved.output, moved.url, "", moved.url, false);
+      }
+    };
+    redirectAll(site.model, "");
+    for (const auto& translation : site.model.translations) redirectAll(translation, translation.lang + "/");
   }
   std::vector<ListingSection> sections;
   sections.push_back({"Overview", {{portal.config.title, "index.html", portal.config.description, ""}}});
@@ -3645,7 +4031,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
       if (page.unlisted) continue;
       const auto& leads = site_leads[site_index];
       const std::string summary = !page.description.empty() ? page.description : index < leads.size() ? leads[index] : "";
-      optional.pages.push_back({site.entry.title + ": " + page.title, site.entry.id + "/" + page.output, summary, page.date});
+      optional.pages.push_back({site.entry.title + ": " + page.title, site.entry.id + "/" + page.output, summary, changedOn(page)});
     }
   }
   if (!optional.pages.empty()) sections.push_back(std::move(optional));

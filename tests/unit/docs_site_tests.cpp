@@ -343,7 +343,7 @@ void testDiscovery() {
   require(std::count_if(warnings.begin(), warnings.end(), [](const std::string& warning) { return contains(warning, "not named by nav"); }) == 3,
           "unmentioned pages are warned about, except the excluded one");
   ckgit::DocsConfig missing;
-  missing.nav.push_back(ckgit::DocsNavEntry{"", "docs/none.md", {}});
+  missing.nav.push_back(ckgit::DocsNavEntry{"", "docs/none.md", {}, {}});
   require(contains(loadError(scratch.root, missing), "nav names 'docs/none.md', which is not a page"), "a nav path must be a page");
 
   // Excludes match root- and source-relative paths; home can be chosen.

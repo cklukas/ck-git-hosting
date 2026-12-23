@@ -37,6 +37,7 @@ over unchanged.
 | `lang` | language tag | This page's language when it differs from the site's (`<html lang>`). |
 | **Address and listing** | | |
 | `slug` | path | The page's address instead of its file's: `/install` (from the site root) or `setup/first` (from the page's own directory) is written as `install.html` or `setup/first.html`; a trailing `/` writes `index.html` inside that directory. Links to the page's file still reach it. |
+| `redirect_from` | path, or list of ≤ 32 | Addresses the page had before; a reader who opens one is taken here. See [Moved pages](pages.md#moved-pages). |
 | `tags` | list of strings, ≤ 32 | Tag links under the page, and a page per tag; see [Tags](#tags). |
 | `draft` | `true`/`false` | Leaves the page out of the site; links to it are reported. `--drafts` builds drafts too, for previewing. |
 | `search` | `true`/`false` | `false` keeps the page out of the search index. |

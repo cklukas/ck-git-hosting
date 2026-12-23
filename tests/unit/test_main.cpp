@@ -1232,6 +1232,7 @@ void testDocsMarkdown();
 void testDocsOutput();
 void testDocsSearch();
 void testDocsLinks();
+void testDocsPages();
 void testV1Compatibility();
 void testDeletion();
 void testDashboard();
@@ -1272,7 +1273,7 @@ int main(int argc, char** argv) {
     return failures == 0 ? 0 : 1;
   }
   if (argc > 1 && std::string(argv[1]) == "--docs-only") {
-    try { testDocsI18n(); testDocsSite(); testDocsFeatures(); testDocsFiles(); testDocsMarkdown(); testDocsOutput(); testDocsSearch(); testDocsLinks(); }
+    try { testDocsI18n(); testDocsSite(); testDocsFeatures(); testDocsFiles(); testDocsMarkdown(); testDocsOutput(); testDocsSearch(); testDocsLinks(); testDocsPages(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1292,6 +1293,7 @@ int main(int argc, char** argv) {
     testDocsOutput();
     testDocsSearch();
     testDocsLinks();
+    testDocsPages();
     testDeletion();
     testDashboard();
     testBulkPublishDiscovery();

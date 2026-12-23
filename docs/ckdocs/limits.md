@@ -21,6 +21,7 @@ read at all is covered under [Security](security.md).
 | Sites in a portal | 8 | A configuration error. |
 | Translations | 16 | A configuration error. |
 | Header links | 8 | A configuration error. |
+| `redirects` | 4,096; `redirect_from` of one page: 32 | A configuration error; further `redirect_from` entries are ignored with a warning. |
 | `exclude` patterns, `publish` patterns | 64 each | A configuration error. |
 | Whole output | 8 GiB, 100,000 files, 1 GiB per file | The build stops (the bounds of ck-git Pages). |
 
