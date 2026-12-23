@@ -1555,6 +1555,15 @@ std::optional<std::size_t> parseStrictStepIndex(std::string_view value) {
   return parsed;
 }
 
+// Names what was typed, and what was probably meant.
+int unknownWord(const std::string& word, const std::string& prefix, const std::vector<std::string>& choices) {
+  std::cerr << "ckgit-admin: unknown command '" << prefix.substr(std::string("ckgit-admin ").size()) << word << "'";
+  const auto suggestion = ckgit::closestMatch(word, choices);
+  if (!suggestion.empty()) std::cerr << "; did you mean '" << prefix << suggestion << "'?";
+  std::cerr << "\nRun 'ckgit-admin --help' for every command.\n";
+  return kUsage;
+}
+
 int ciCommand(int argc, char* argv[]) {
   if (argc < 3) { usage(std::cerr); return kUsage; }
   const std::string action = argv[2];
@@ -1562,8 +1571,8 @@ int ciCommand(int argc, char* argv[]) {
   if (action == "prune") return ciPruneCommand(argc, argv);
   if (action != "enable" && action != "disable" && action != "status" && action != "runs" &&
       action != "log" && action != "cancel" && action != "trigger" && action != "rerun") {
-    std::cerr << "ckgit-admin: ci action must be enable, disable, status, runs, log, cancel, trigger, rerun, prune, or dependencies\n";
-    return kUsage;
+    return unknownWord(action, "ckgit-admin ci ", {"enable", "disable", "status", "runs", "log", "cancel", "trigger", "rerun",
+                                                  "prune", "dependencies"});
   }
   std::optional<std::filesystem::path> config;
   std::filesystem::path state_root;
@@ -1809,6 +1818,11 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 2 && std::string(argv[1]) == "runner") {
       return runnerCommand(argc, argv);
+    }
+    if (argc >= 2) {
+      return unknownWord(argv[1], "ckgit-admin ",
+                         {"create", "default-branch", "remove-project", "authorized-key", "backup", "verify-backup",
+                          "restore-backup", "trash", "restore-project", "doctor", "keys", "ci", "runner"});
     }
     usage(std::cerr);
     return kUsage;
