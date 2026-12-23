@@ -98,10 +98,13 @@ archive. Existing trash is preserved; this command does not permanently erase
 the retained repository.
 
 Provide `--control-socket PATH` to notify a running daemon immediately. The
-periodic sweep also drops deleted projects and removes orphan metadata for
-repositories deleted by hand, but only while it is certain that it looks at the
-right directory (see [When the repositories are not where they
-were](03-backup-and-recovery.md#when-the-repositories-are-not-where-they-were)). Creation, registered-checkout writes, removal,
+periodic sweep also stops listing projects whose repositories are gone. It
+finishes a removal that was interrupted, but a repository that was deleted by
+hand does not count as removed: its metadata stays, and the backup and the
+doctor name it (see [A repository has
+disappeared](03-backup-and-recovery.md#a-repository-has-disappeared)). Then
+`remove-project NAME` confirms the removal, although there is nothing left to
+move into `.trash`. Creation, registered-checkout writes, removal,
 event writes, and orphan cleanup share a repository lifecycle lock. Late push
 events for a project removed administratively are discarded. There is no HTTP
 delete route or automatic trash purge.
