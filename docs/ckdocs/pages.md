@@ -123,4 +123,7 @@ an entry in `ckdocs.yml` holds for every language.
 
 An old address that a page of the site has now, or that is named twice, stops
 the build if `ckdocs.yml` names it; in a page's front matter it is ignored with
-a warning. A `#heading` that does not exist is reported like that of any link.
+a warning. One that differs from a page's address in upper and lower case only
+(`Setup.html` after the file became `setup.md`) can be written on Linux. On
+macOS and Windows both names are the same file, so the page stays there and the
+build's output has a note. A `#heading` that does not exist is reported like that of any link.

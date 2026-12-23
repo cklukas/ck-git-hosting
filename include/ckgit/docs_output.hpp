@@ -39,10 +39,16 @@ class DocsOutput {
   DocsOutput(const DocsOutput&) = delete;
   DocsOutput& operator=(const DocsOutput&) = delete;
 
-  // Writes one file at its output-relative path. The size and entry limits of
-  // a Pages site apply to everything written so far.
+  // Writes one file at its output-relative path, where the site must not have
+  // one yet. The size and entry limits of a Pages site apply to everything
+  // written so far.
   void write(const std::string& path, std::string_view content);
-  bool written(const std::string& path) const { return files_.count(path) != 0; }
+  // The name of what the site has at `path` already, if anything: `path`, or a
+  // name that is spelled differently and still the same file, because the disk
+  // ignores the case of letters or how an accent is composed (as on macOS and
+  // Windows); a directory's name ends in `/`.
+  std::optional<std::string> present(const std::string& path) const;
+  bool written(const std::string& path) const { return present(path).has_value(); }
   const std::set<std::string>& files() const { return files_; }
   std::size_t bytes() const { return bytes_; }
 

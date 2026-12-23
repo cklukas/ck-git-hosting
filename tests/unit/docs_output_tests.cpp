@@ -195,9 +195,34 @@ void testOlderVersions() {
   require(!fs::exists(left), "an abandoned one is removed");
 }
 
+// No file of a site takes the place of another one, whatever the disk makes of
+// their names.
+void testOneFileForEachName() {
+  Scratch scratch;
+  const auto out = scratch.root / "site";
+  require(contains(errorOf([&] { put(out, {{"a/b.html", "1"}, {"a/b.html", "2"}}); }), "two files of the site would be written to 'a/b.html'"),
+          "the same name twice");
+  require(contains(errorOf([&] { put(out, {{"a/b.html", "1"}, {"a", "2"}}); }), "'a/' and 'a'"), "a file where a directory is");
+  for (const auto& [one, other] : std::vector<std::pair<std::string, std::string>>{{"Guide/Setup.html", "guide/setup.html"},
+                                                                                   {"\xc3\x84.html", "\xc3\xa4.html"},       // Ä and ä
+                                                                                   {"\xc3\xa4.html", "a\xcc\x88.html"}}) {  // ä and a with dots
+    fs::create_directories(scratch.root / "disk");
+    write(scratch.root / "disk" / fs::path(one), "");
+    const bool one_file = fs::exists(scratch.root / "disk" / fs::path(other));
+    const auto error = errorOf([&] { put(out, {{one, "1"}, {other, "2"}}); });
+    if (one_file) require(contains(error, "both '" + one + "' and '" + other + "', which are one file on this disk"), "two names of one file: " + error);
+    else require(error.empty() && slurp(out / one) == "1" && slurp(out / other) == "2", "two files: " + error);
+    ckgit::DocsOutput output(scratch.root / "asked", true);
+    require(!output.written(one), "nothing is there yet");
+    output.write(one, "1");
+    require(output.present(one) == one && output.present(other) == (one_file ? std::optional<std::string>(one) : std::nullopt), "what is there");
+  }
+}
+
 }  // namespace
 
 void testDocsOutput() {
+  testOneFileForEachName();
   testReplacesOnlyItsFiles();
   testForeignFilesInTheWay();
   testWhatIsNoOutput();

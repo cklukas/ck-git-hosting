@@ -2931,7 +2931,7 @@ std::string tagSlug(std::string_view tag) {
 
 std::map<std::string, std::string> tagOutputs(const DocsSiteModel& model) {
   std::map<std::string, std::string> outputs;
-  std::set<std::string> slugs;
+  std::set<std::string> slugs{"index"};  // the page that lists the tags
   for (const auto& [tag, pages] : model.tags) {
     const std::string base = tagSlug(tag);
     std::string slug = base;
@@ -3036,6 +3036,19 @@ PageLinks pageLinks(const DocsSiteModel& model, const std::string& prefix, const
     for (const auto& translation : languages->translations) addOthers(translation, languages_prefix + translation.lang + "/");
   }
   return links;
+}
+
+// Whether the site has another file where a redirect should stand, which is
+// that file only on this disk: `Setup.html` beside the page `setup.html` where
+// the case of letters is ignored. A page that was renamed in nothing but case
+// has such an old address. The file stays, since a redirect in its place would
+// lead to itself, and the address leads to it anyway.
+bool standsUnderOtherName(Build& build, const std::string& path, const std::string& named_by) {
+  const auto other = build.output.present(path);
+  if (!other || *other == path || other->ends_with('/')) return false;
+  build.report.notes.push_back(build.label + named_by + ": no redirect is written at '" + path + "', which is the same file as '" +
+                               *other + "' on this disk");
+  return true;
 }
 
 // Whether an output path lies in one of ckdocs' own directories.
@@ -3452,7 +3465,8 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
 
   // The addresses pages had before.
   for (const auto& redirect : model.redirects) {
-    if (tree.written(prefix + redirect.output)) {
+    if (standsUnderOtherName(build, prefix + redirect.output, redirect.named_by)) continue;
+    if (tree.written(prefix + redirect.output) || (llms_enabled && tree.written(prefix + redirect.output + ".md"))) {
       siteError(redirect.named_by + ": the redirect from '" + redirect.output + "' would overwrite another output of the site");
     }
     const DocsPage* page = redirect.page ? &model.pages[*redirect.page] : nullptr;
@@ -4035,6 +4049,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
                   "; rename the page or drop redirect_from_root");
       };
       if (const auto* owner = siteOwning(output)) fail("inside site '" + owner->entry.id + "'s directory");
+      if (standsUnderOtherName(build, output, "site '" + site.entry.id + "': redirect_from_root")) return;
       if (tree.written(output)) fail("which another output of the portal already uses");
       if (portal.config.llms && tree.written(output + ".md")) fail("which another Markdown output of the portal already uses");
       writeRedirect(build, output, page ? relativeUrl(directoryOf(output), target) : target, fragment, title, page, target,
