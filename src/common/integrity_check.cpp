@@ -46,6 +46,11 @@ IntegritySummary checkRepositories(const IntegrityCheck& check) {
     }
     names = {*check.project};
   }
+  try {
+    removeRestoreLeftovers(root, check.state_root);
+  } catch (const std::exception& error) {
+    log(std::string("what an interrupted restore left behind could not be removed: ") + error.what());
+  }
   // A clock that is ahead would forget what was deleted yesterday.
   const bool clock_is_right = (check.clock_synchronised ? check.clock_synchronised() : systemClockSynchronised()).value_or(true);
   if (!clock_is_right) log("the clock is not synchronised, so no deleted branch or tag is forgotten for its age");
