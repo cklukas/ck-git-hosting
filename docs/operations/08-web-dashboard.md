@@ -71,6 +71,32 @@ Each step links to its captured log.
 
 ![Successful CI run with build and test steps and a downloadable artifact](../images/web-ci.png)
 
+## Start a run, or run it again
+
+**Start a run…** on a project's CI page builds the current commit of a branch or
+tag, exactly as a push of it would. Choose it from the list, look at the jobs
+and at what a successful run would publish (a release, the project's site, or
+nothing), and press **Start the run**. When the workflow has no job for this
+branch, the page says so and there is nothing to press.
+
+The page of a finished run offers:
+
+- **Run all jobs again**, a new run of the same commit;
+- **Run failed jobs again**, when some jobs succeeded: it repeats those that
+  failed, were cancelled, or were skipped because of them, and keeps the results
+  and artifacts of the others. The page names both groups;
+- **Run again** beside each job, and **Run this job again** on the job's page.
+
+You land on the new run; it and the old one link to each other. If the same work
+is already waiting or running, you see that run instead. What a repeated run may
+publish is explained in
+[Trigger, rerun, and prune runs](04-ci-cd.md#trigger-rerun-and-prune-runs).
+
+These buttons, like **Cancel run**, are shown when you open the dashboard with
+`ckgit web` or on the server itself. Through a public name they are off, because
+the dashboard has no login; see
+[Actions through a reverse proxy](../reference/dashboard.md#actions-through-a-reverse-proxy).
+
 The dashboard binds to loopback by default. To view your own projects through
 an SSH tunnel, see [Open the dashboard](01-installation.md#open-the-dashboard).
 For every route, cap, and caching rule, see

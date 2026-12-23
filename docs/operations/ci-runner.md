@@ -24,6 +24,11 @@ step; that is why its unit carries `RestrictNamespaces=user mnt net pid` and, un
 the daemon, sets no system-call allow-list (a build runs arbitrary tools whose
 syscall surface is open-ended).
 
+The service also answers what is asked for in the dashboard: it takes the
+requests the daemon leaves in `<state_root>/ci/requests` and queues the runs
+(see [CI actions](../reference/dashboard.md#ci-actions)). While it is stopped,
+they wait.
+
 ## Configure the runner
 
 The runner reads the same `/etc/ck-git-hosting/server.ini` as the daemon. The

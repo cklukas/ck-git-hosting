@@ -113,10 +113,10 @@ around it, and only what is worth trying again is a `503`.
 Every page works without JavaScript and shares one layout with inline CSS;
 active single-job CI run pages additionally attach a small nonce-scoped inline
 script for live SSE log tailing (falling back to meta-refresh when scripting is
-disabled). Browsing routes accept only `GET` and `HEAD`; the sole HTTP write is
-the loopback-only `POST /project/<id>/ci/<run>/cancel` action (guarded by a
-per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation; see
-[Host names and actions](#host-names-and-actions)). There is no
+disabled). Browsing routes accept only `GET` and `HEAD`; the only HTTP writes
+are the `POST` routes that start, repeat, and cancel [CI runs](#ci-actions)
+(guarded by a per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation;
+see [Host names and actions](#host-names-and-actions)). There is no
 SQLite database; standard bare Git repositories remain the source of truth,
 with disposable per-project index snapshots cached under
 `<state_root>/projects/<name>/index.ini` for fast daemon restarts.
@@ -188,7 +188,7 @@ of this is true, otherwise the answer is `403` and nothing changes:
 - it came through a loopback name. Requests through a name in `http_hosts`, or
   through a proxy that adds `Forwarded`, `Via`, `X-Real-IP`, or an
   `X-Forwarded-…` header, can read but not act, and their pages show a note in
-  place of the button;
+  place of the button, unless `http_public_actions=true` is set (see below);
 - `Sec-Fetch-Site`, when the browser sends it, is `same-origin`;
 - `Origin`, when sent, is exactly the address of the request. `null` counts
   only together with `Sec-Fetch-Site: same-origin`;
@@ -198,6 +198,58 @@ of this is true, otherwise the answer is `403` and nothing changes:
 Pages are sent with `Referrer-Policy: same-origin`: other sites learn nothing
 about the addresses you visit, and browsers still name the origin of the
 dashboard's own forms.
+
+### Actions through a reverse proxy
+
+The dashboard has no login of its own. On the loopback address that is enough:
+who reaches it has an account on the server or a paired device, and could start
+the same CI run with a push. Behind a reverse proxy, everybody who can open the
+page could also start builds, so the buttons are off there.
+
+`http_public_actions=true` in `server.ini` turns them on for the names in
+`http_hosts`. Set it only when the proxy asks everybody for a login (basic
+authentication, client certificates, or single sign-on) before it passes a
+request on, and let the proxy pass `POST` requests, which the examples in
+`deploy/` refuse. The proxy must forward the public `Host`: if it sends the
+loopback address instead and adds no forwarding header, the dashboard cannot
+tell its requests from local ones. All other checks above stay in force.
+
+## CI actions
+
+| Request | Effect |
+| --- | --- |
+| `GET /project/<id>/ci/new?ref=<full ref>` | the choice of a branch or tag, and what its workflow would build and publish now |
+| `POST /project/<id>/ci/start` (`ref`, `key`) | asks for a run of that ref's current commit |
+| `POST /project/<id>/ci/<run>/rerun` (`scope`, `job`, `key`) | asks for a repetition: `scope` is `all`, `failed`, or `job` |
+| `POST /project/<id>/ci/<run>/cancel` | requests the end of a run |
+| `GET /ci/requests/<key>` | what became of a start or a repetition |
+
+A successful `POST` is answered with `303`. `GET` and `HEAD` never start,
+repeat, or cancel anything.
+
+The dashboard never queues a run itself. It stores a request of less than 8 KiB
+as `<state_root>/ci/requests/<key>.ini`, and the CI service
+(`ck-ci-runner.service`), which owns the queue, checks it against the repository
+and the queue as they are at that moment, writes its answer into the file, and
+queues the run. This takes a fraction of a second, also while the service
+executes a job; the reader is then sent on to the run. Otherwise the page says
+that it waits, or why nothing was started: the project, branch, commit, or run
+is gone, CI is off, or the workflow is invalid or has no job for this ref.
+
+- **Once.** Every form carries a key of its own. Pressing the button twice,
+  reloading, or going back leads to the first answer. A form is valid for 24
+  hours, and answers are kept for three days.
+- **Restarts.** A request is kept when either service restarts. The CI service
+  chooses the id of the run, and stores it, before it queues the run, so that
+  after an interruption it finishes the request instead of repeating it. A
+  request that found no CI service for 24 hours is refused.
+- **Limits.** At most 8 requests of a project wait for the CI service, and at
+  most 5 of its runs that were started here wait for a runner. When the same
+  commit of the same ref is already waiting or running with all of the jobs
+  asked for, no second run is started and the reader sees that one.
+- **Records.** The run says that it was started from the dashboard, and when,
+  and links the run it repeats; that run links back. The project's recent events
+  show `CI run started` or `CI run repeated`.
 
 ## Monitoring
 

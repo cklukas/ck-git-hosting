@@ -49,8 +49,9 @@ the server report. Registration requires a daemon started with
 mode `0700`. It stores a strict, atomic metadata record separately from Git
 repositories. Registration requires an existing, non-symlink hosted repository.
 `--http-port` serves the dashboard on `127.0.0.1` only; browsing routes accept
-only bounded, bodyless HTTP/1.1 `GET` and `HEAD` requests, with a single
-CSRF-protected loopback-only `POST` route for cancelling an active CI run. The
+only bounded, bodyless HTTP/1.1 `GET` and `HEAD` requests, and CSRF-protected
+`POST` routes start, repeat, and cancel CI runs, on the loopback address only
+unless `http_public_actions` is set. The
 checks, and the names the dashboard answers to, are described in
 [Host names and actions](../reference/dashboard.md#host-names-and-actions).
 
@@ -60,7 +61,8 @@ before pushing refs; if registration fails, it skips the push. `--dry-run` does
 not alter registration metadata or Git refs.
 
 The same private state root keeps event logs for server project creation,
-checkout registrations, pushes, CI cancellations, and default-branch changes. The active log rotates before exceeding
+checkout registrations, pushes, CI cancellations, CI runs started or repeated
+from the dashboard, and default-branch changes. The active log rotates before exceeding
 64 KiB; repeated rotations in one month receive distinct archive names.
 Project pages read the newest two logs and show those
 events without writing a path or remote URL into the event log. Set
