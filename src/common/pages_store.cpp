@@ -38,6 +38,32 @@ std::optional<std::string> readCurrent(const fs::path& base) {
   return id;
 }
 
+void syncPath(const fs::path& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) fail("could not open a site file to store it safely");
+  const int result = ::fsync(fd);
+  ::close(fd);
+  if (result != 0) fail("could not store the site safely");
+}
+
+// Brings a copied tree to the disk before anything refers to it: after a power
+// failure the live site must not turn out to be made of empty files.
+void syncTree(const fs::path& tree) {
+#ifdef __linux__
+  // One flush of the file system instead of one for each of maybe thousands of files.
+  const int fd = ::open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) fail("could not open the site to store it safely");
+  const int result = ::syncfs(fd);
+  ::close(fd);
+  if (result != 0) fail("could not store the site safely");
+#else
+  std::error_code error;
+  for (const auto& entry : fs::recursive_directory_iterator(tree, error)) syncPath(entry.path());
+  if (error) fail("could not read the copied site");
+  syncPath(tree);
+#endif
+}
+
 }  // namespace
 
 void publishPagesSite(const fs::path& pages_root, std::string_view project, std::string_view run_id,
@@ -52,6 +78,9 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
   fs::create_directories(versions, error);
   if (error) fail("could not create the pages directory");
   const fs::path dest = versions / std::string(run_id);
+  // Published already, and only the record of it was lost in a crash. The live
+  // site must not be taken down to put the same one up again.
+  if (readCurrent(base) == std::string(run_id) && fs::is_directory(dest, error)) return;
   fs::remove_all(dest, error);
   fs::create_directories(dest, error);
   if (error) fail("could not create the site version directory");
@@ -77,15 +106,15 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
       fs::remove_all(dest, error);
       fail("the site has too many files");
     }
-    const fs::path relative = fs::relative(entry.path(), source, error);
-    if (error || relative.empty()) continue;
+    const fs::path relative = entry.path().lexically_relative(source);
+    if (relative.empty()) fail("could not read the site source");
     const fs::path target = dest / relative;
     const auto status = entry.symlink_status();
     if (fs::is_directory(status)) {
       fs::create_directories(target, error);
     } else if (fs::is_regular_file(status)) {
       const auto size = entry.file_size(error);
-      if (error) continue;
+      if (error) fail("could not read a site file");
       total_bytes += static_cast<std::size_t>(size);
       if (total_bytes > kMaximumPagesSiteBytes) {
         fs::remove_all(dest, error);
@@ -120,6 +149,19 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
       fail("could not stage the current pointer");
     }
     out << std::string(run_id) << "\n";
+    out.close();
+    if (!out) {
+      fs::remove(staging, error);
+      fail("could not write the current pointer");
+    }
+  }
+  try {
+    syncPath(staging);
+    syncTree(dest);
+    syncPath(versions);
+  } catch (...) {
+    fs::remove(staging, error);
+    throw;
   }
   fs::rename(staging, base / "current", error);
   if (error) {
@@ -127,6 +169,7 @@ void publishPagesSite(const fs::path& pages_root, std::string_view project, std:
     fail("could not update the current pointer");
   }
   partial.keep = true;
+  syncPath(base);
 
   // Prune old versions (newest run ids sort last), never removing current.
   if (keep_versions > 0) {

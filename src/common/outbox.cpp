@@ -625,9 +625,11 @@ namespace {
 
 void runJob(const OutboxJob& job, const StopSignal& stop) {
   DirectoryWatch watch;
-  bool watched = false;
-  for (const auto& directory : job.watch) watched = watch.add(directory) || watched;
+  // A directory that does not exist yet, on a server where no CI job ever ran
+  // for instance, is watched as soon as it is there.
+  std::vector<std::filesystem::path> unwatched = job.watch;
   while (!stop.requested()) {
+    std::erase_if(unwatched, [&](const auto& directory) { return watch.add(directory); });
     milliseconds wait = kIdleWait;
     try {
       wait = job.run(stop);

@@ -50,18 +50,29 @@ tool's to manage (`CCACHE_MAXSIZE` above).
 
 ## Build artifacts and retention
 
-A job's `artifacts:` block collects build outputs when the job succeeds. The
+A job's `artifacts:` block collects build outputs when the job succeeds, or, with
+`when: on_failure` or `when: always`, what a failed job left, such as its test
+logs ([Artifacts of a failed job](06-ci-yml-reference.md#artifacts-of-a-failed-job)). The
 runner packs the declared paths into a single `<name>.tar` bundle stored beside
 the run, checksums it, and shows it on the CI run page with a download link. A
 bundle over `ci_artifact_max_bytes` is dropped and the run notes why; the build
 still counts as successful.
 
-In a version-2 workflow running on the primary host, a downstream job can pass
+In a version-2 workflow a downstream job can pass
 upstream job names in `needs_artifacts:` (every entry must also appear in
 `needs:` and declare `artifacts:`). Before the job's steps execute, the runner
 extracts each upstream tarball safely (regular files only, bounded by the
 artifact cap) into `$CKGIT_NEEDS_DIR/<job>` and exports `CKGIT_NEED_<JOB>`
-(uppercased, non-alphanumerics mapped to `_`).
+(uppercased, non-alphanumerics mapped to `_`). A remote runner fetches the
+bundles from the server first, in parts, and checks size and SHA-256; it can
+obtain only the artifacts its own job declares. Linux and native macOS runners
+of this version can do so. Windows runners and macOS runners that build in a
+virtual machine cannot yet, and neither can runners older than the server: they
+are not given such a job, and the run says that it waits for a runner that can.
+
+The bytes of a bundle exist once on the server. The run as a whole, the job that
+built it and, for a tag build, the release share one file, which counts once
+against the budgets below and disappears with its last user.
 
 Artifacts are **ephemeral** and bounded three ways so a busy project cannot fill
 the disk:
@@ -76,9 +87,11 @@ the disk:
   `ci_retain_runs`, default 200) run directories per project are kept; older
   ones (and their artifacts and logs) are pruned.
 
-With `ci_artifact_keep_latest` (default on), each project's newest run's
-artifacts are never removed by the timer or the budget, so the current build is
-always downloadable. The runner enforces all of this in a sweep every
+With `ci_artifact_keep_latest` (default on), the artifacts of each project's
+newest successful run are never removed by the timer or the budget, so the
+latest good build is always downloadable. What a newer failed run keeps
+(`when: on_failure`) does not take that place; only in a project without a
+successful run the newest run is protected instead. The runner enforces all of this in a sweep every
 `ci_cleanup_interval_seconds`.
 
 Operators can also prune historical runs or strip ephemeral artifacts on demand

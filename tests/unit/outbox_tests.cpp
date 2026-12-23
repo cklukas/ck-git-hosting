@@ -472,6 +472,41 @@ void testServiceThreads() {
           "interrupted work waits for the next start");
 }
 
+// A job looks again early when something changes in its directory, also when
+// that directory did not exist at the start.
+void testJobWatchesDirectory() {
+  Fixture fixture;
+  const auto directory = fixture.root / "later";
+  std::atomic<int> runs{0};
+  ckgit::OutboxJob job;
+  job.name = "watcher";
+  job.watch = {directory};
+  job.settle = std::chrono::milliseconds(10);
+  job.run = [&](const ckgit::StopSignal&) {
+    if (++runs == 1) {
+      fs::create_directory(directory);
+      return std::chrono::milliseconds(1);
+    }
+    return std::chrono::milliseconds(600000);
+  };
+  ckgit::OutboxParts parts;
+  parts.jobs.push_back(std::move(job));
+  ckgit::StopSignal stop;
+  std::thread service([&] { ckgit::runOutbox(fixture.root, std::move(parts), stop, false); });
+  const auto reaches = [&](int wanted) {
+    for (int count = 0; count < 1000 && runs < wanted; ++count) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return runs >= wanted;
+  };
+  const bool looked = reaches(2);
+  // The wait of the second run may begin a moment after it is counted.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  std::ofstream(directory / "change") << "x";
+  const bool woken = reaches(3);
+  stop.request();
+  service.join();
+  require(looked && woken, "a change in a directory that appeared later ends the wait");
+}
+
 void testSecretFiles() {
   Fixture fixture;
   require(!ckgit::readSecretFile(fixture.root, "notify.ini"), "a missing secret is not an error");
@@ -522,5 +557,6 @@ void testOutbox() {
   testCrashes();
   testWorkThatEndsTheService();
   testServiceThreads();
+  testJobWatchesDirectory();
   testSecretFiles();
 }

@@ -44,6 +44,7 @@ constexpr std::array kOperations{
     OperationGrammar{"forget-checkout", 1, {kProject}},
     OperationGrammar{"releases", 1, {kProject}},
     OperationGrammar{"ci-status", 1, {kProject}},
+    OperationGrammar{"ci-status-info", 1, {kProject}},
     OperationGrammar{"default-branch", 1, {kProject}},
     OperationGrammar{"create", 2, {kProject, ArgumentKind::kBranch}},
     OperationGrammar{"set-default-branch", 2, {kProject, ArgumentKind::kBranch}},
@@ -55,6 +56,7 @@ constexpr std::array kOperations{
     OperationGrammar{"ci-execution", 2, {kProject, kRunId}},
     OperationGrammar{"ci-jobs", 2, {kProject, kRunId}},
     OperationGrammar{"ci-jobs2", 2, {kProject, kRunId}},
+    OperationGrammar{"ci-run-info", 2, {kProject, kRunId}},
     OperationGrammar{"ci-log", 4, {kProject, kRunId, ArgumentKind::kStepIndex, ArgumentKind::kByteOffset}},
 };
 

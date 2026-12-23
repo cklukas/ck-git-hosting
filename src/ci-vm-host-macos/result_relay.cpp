@@ -67,12 +67,10 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
     CiArtifact artifact;
     std::filesystem::path file;
     std::string note;
+    bool release = false;
   };
   std::vector<PendingOutput> pending;
-  std::vector<std::string> step_names;
-  for (const auto& job : assignment.workflow.jobs)
-    for (const auto& step : job.steps) step_names.push_back(step.name.empty() ? job.name : step.name);
-  const auto total_steps = step_names.size();
+  CiStepOrder order(assignment.workflow);
   bool started = false, active_step = false, pages = false, cancel_sent = false;
   // Cancellation must be acknowledged to the guest so it can stop its step
   // and send a terminal cancelled report. A lost lease instead immediately
@@ -107,11 +105,8 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
           if (a.name != b.name || a.release != b.release || a.retention_days != b.retention_days || a.note != b.note)
             throw std::invalid_argument("VM output report changed");
         }
-        if (report.status == CiRunStatus::Success && (!started || record.steps.size() != total_steps))
-          throw std::invalid_argument("incomplete VM success report");
-        if (report.status == CiRunStatus::Success)
-          for (const auto& step : record.steps)
-            if (step.exit_code != 0 || step.timed_out) throw std::invalid_argument("failed VM step reported as success");
+        if (report.status == CiRunStatus::Success && (!started || !order.succeeded()))
+          throw std::invalid_argument("VM reported success of failed or incomplete jobs");
         record.started_epoch_seconds = report.started_epoch_seconds;
         record.status = report.status;
         record.detail = report.detail;
@@ -135,9 +130,9 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
             break;
           }
           if (!output.pages) {
-            const auto stored = sink.putArtifact(output.artifact, output.file, output.note, assignment.is_release);
-            if (output.note.empty() && !stored.note.empty()) {
-              if (record.status == CiRunStatus::Success) record.status = CiRunStatus::Error;
+            const auto stored = sink.putArtifact(output.artifact, output.file, output.note, output.release);
+            if (output.note.empty() && !stored.note.empty() && record.status == CiRunStatus::Success) {
+              record.status = CiRunStatus::Error;
               record.detail = ("artifact upload failed: " + stored.note).substr(0, kMaximumCiDetailBytes);
             }
           } else {
@@ -176,8 +171,7 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
         if (!record.started_epoch_seconds) throw std::invalid_argument("invalid VM start time");
         started = true; sink.runStarted(record); ack();
       } else if (part[0] == "step-start" && part.size() == 2 && started && !active_step &&
-                 number<std::size_t>(part[1]) == record.steps.size() && record.steps.size() < total_steps &&
-                 (record.steps.empty() || (record.steps.back().exit_code == 0 && !record.steps.back().timed_out))) {
+                 number<std::size_t>(part[1]) == record.steps.size() && order.step() != nullptr) {
         active_step = true; sink.stepStarted(record, record.steps.size()); ack();
       } else if (part[0] == "log" && part.size() == 2 && active_step &&
                  number<std::size_t>(part[1]) == record.steps.size()) {
@@ -189,7 +183,9 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
                  number<std::size_t>(part[1]) == record.steps.size() && (part[3] == "0" || part[3] == "1") &&
                  (part[4] == "0" || part[4] == "1")) {
         CiStepResult step{unhex(part[5], kMaximumCiDetailBytes), number<int>(part[2]), part[3] == "1", part[4] == "1"};
-        if (step.name != step_names[record.steps.size()]) throw std::invalid_argument("unexpected VM step name");
+        if (step.name != (order.step()->name.empty() ? order.job()->name : order.step()->name))
+          throw std::invalid_argument("unexpected VM step name");
+        order.ended(step.exit_code != 0 || step.timed_out);
         record.steps.push_back(std::move(step)); active_step = false;
         sink.stepFinished(record, record.steps.size() - 1); ack();
       } else if ((part[0] == "heartbeat" || part[0] == "poll") && part.size() == 1 && started) {
@@ -202,10 +198,14 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
         const auto size = number<std::uint64_t>(part[2]);
         const auto note = unhex(part[3], kMaximumCiDetailBytes);
         const auto& artifact = limits.beginArtifact(job, size);
-        std::size_t required = 0;
-        for (std::size_t i = 0; i <= job; ++i) required += assignment.workflow.jobs[i].steps.size();
-        if (record.steps.empty() || record.steps.size() < required || record.steps.back().exit_code != 0 || record.steps.back().timed_out)
-          throw std::invalid_argument("VM artifact before successful job steps");
+        // A job that used up its timeout_minutes ends, as failed, with steps left.
+        const auto outcome = order.outcome(job);
+        const bool out_of_time = !outcome && order.job() == &assignment.workflow.jobs[job] &&
+                                 order.job()->timeout_minutes != 0 && !record.steps.empty();
+        if (!outcome && !out_of_time) throw std::invalid_argument("VM artifact before the end of its job");
+        const bool failed = outcome.value_or(true);
+        if (!ciConditionHolds(artifact.condition, failed)) throw std::invalid_argument("VM artifact against its condition");
+        const bool release = assignment.is_release && !failed;
         if (!note.empty() && size != 0) throw std::invalid_argument("VM artifact note with data");
         std::filesystem::path file;
         if (note.empty()) {
@@ -227,12 +227,11 @@ CiRunRecord relayCiVmResults(CiVmChannel& channel, const CiPreparedJob& assignme
           if (!stream) throw std::runtime_error("cannot close VM output file");
         }
         limits.endArtifact();
-        pending.push_back({false, artifact, std::move(file), note});
-        outputs.push_back({artifact.name, assignment.is_release, artifact.retention_days, note}); ack();
+        pending.push_back({false, artifact, std::move(file), note, release});
+        outputs.push_back({artifact.name, release, artifact.retention_days, note}); ack();
       } else if (part[0] == "pages" && part.size() == 2 && started && !active_step && !pages &&
                  assignment.is_default_branch && !assignment.is_release && assignment.workflow.pages_path &&
-                 record.steps.size() == total_steps && total_steps > 0 && record.steps.back().exit_code == 0 &&
-                 !record.steps.back().timed_out) {
+                 order.succeeded()) {
         const auto size = number<std::uint64_t>(part[1]);
         constexpr std::uint64_t max_archive = static_cast<std::uint64_t>(kMaximumPagesSiteBytes) + (1ull << 30);
         if (size > max_archive) throw std::invalid_argument("VM Pages archive too large");

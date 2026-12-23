@@ -21,19 +21,24 @@ A step is exactly one of two execution forms:
 - **`run:` as a scalar, or `script:`** (almost always a `|` block for
   anything beyond one line) is executed in a shell inside the sandbox — by
   default `sh -ec '<text>'` on POSIX runners and PowerShell on Windows. In
-  `version: 2` workflows, a step may set `shell:` explicitly (for example
-  `sh`, `bash`, `powershell`, `pwsh`, or `cmd` where supported by the runner's
-  platform). The shell is deliberate here — the sandbox is the isolation
-  boundary, not the absence of a shell — and this is the only place `$VAR`
-  expansion, pipelines, or multiple commands are available.
+  `version: 2` workflows, a step may set `shell:` explicitly to `sh`,
+  `powershell`, or `pwsh`, where the runner's platform has it. The shell is
+  deliberate here — the sandbox is the isolation boundary, not the absence of a
+  shell — and this is the only place `$VAR` expansion, pipelines, or multiple
+  commands are available.
 
 A step's stdin is always `/dev/null`; it never waits on input. Its stdout
 and stderr are combined into one interleaved stream, captured up to
 `ci_max_log_bytes` (default 1 MiB / 1048576 bytes) — output past the cap is
 discarded, not buffered, and the run record notes that the log was
 truncated. Each step has its own wall-clock budget, `ci_timeout_seconds`
-(default 1800 seconds / 30 minutes); on expiry the step's whole process
-group is killed.
+(default 1800 seconds / 30 minutes), which `timeout_minutes` on the step or its
+job can [shorten](../operations/06-ci-yml-reference.md#time-limits); on expiry
+every process of the step is ended.
+
+A step is over when its main process ends. Background processes it left are
+ended after a grace period of at most 2 seconds and mentioned in the log; see
+[what ends with a step](../operations/ci-runner.md#what-ends-with-a-step).
 
 Exit-code and status mapping, checked in this order per step:
 
@@ -41,7 +46,8 @@ Exit-code and status mapping, checked in this order per step:
    `cancelled`.
 2. The step could not even be started (e.g. the interpreter is missing) →
    status `error`.
-3. The step exceeded its timeout → status `timeout`.
+3. The step exceeded its timeout → status `timeout`; the run's details name the
+   limit that struck.
 4. The step exited non-zero → status `failure`, with the exact exit code
    recorded (a signal-terminated step is recorded as `128 + signal number`,
    matching the ordinary shell convention).
@@ -101,7 +107,7 @@ with `_` otherwise. A sister named `ck-vision.core` is exported as
 `CKGIT_SISTER_CK_VISION_CORE`; a cache named `ccache` is exported as
 `CKGIT_CACHE_CCACHE`; a `needs_artifacts:` entry `build-linux` is extracted
 under `$CKGIT_NEEDS_DIR/build-linux` and exported as
-`CKGIT_NEED_BUILD_LINUX` (on the primary runner in version-2 workflows). A
+`CKGIT_NEED_BUILD_LINUX` (version-2 workflows). A
 `cache[].env` entry binds that same path under its own literal name too,
 unmangled — `env: [CCACHE_DIR]` additionally exports `CCACHE_DIR` pointing at
 the same directory as `CKGIT_CACHE_CCACHE`.
@@ -109,7 +115,7 @@ the same directory as `CKGIT_CACHE_CCACHE`.
 ## Filesystem
 
 On Linux, with unprivileged user namespaces available, each step runs
-inside its own user, mount, and (unless `ci_allow_network=true`) network
+inside its own user, mount, IPC, and (unless `ci_allow_network=true`) network
 namespace, on a throwaway checkout under `/mnt`:
 
 | Path | Contents |
@@ -117,21 +123,24 @@ namespace, on a throwaway checkout under `/mnt`:
 | `/mnt/src` | the checkout, a shallow Git clone of the commit under build (see [Checkout and history](../operations/06-ci-yml-reference.md#checkout-and-history)) — also the step's working directory |
 | `/mnt/home` | `HOME`; always created, sandboxed or not |
 | `/mnt/tmp` | `TMPDIR`; always created, sandboxed or not |
+| `/tmp`, `/var/tmp` | empty at the start of the run, shared by its steps, removed with it; on the disk of `ci_build_root`, not in memory |
+| `/run`, `/dev/shm` | empty at the start of each step, in memory; `/run` keeps only what the host's `/etc/resolv.conf` points to |
 | `/mnt/<sister-name>` | each declared sister's source, a shallow Git clone of its resolved commit, sibling of `src` — reachable from inside the checkout as `../<sister-name>` |
 | `/mnt/.cache/<cache-name>` | each declared cache, whether persisted across runs (`ci_cache_root` configured) or ephemeral (this run only) |
-| `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (primary runner, version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
+| `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
 
 **What gets masked.** The step's mount namespace also covers every one of
-the following, when configured, with an empty, private, mode-0700 tmpfs
-capped at 64 KiB (65536 bytes) — the step cannot see into them at all, not
-even to confirm they exist: the private state root (other projects' CI
-records, run spool, and release metadata), the CI build root (other runs'
-scratch trees), the cache root (other projects' persistent caches — this
-project's own is exempted, since it is bound in before the mask is applied),
-the Pages storage root, and the directory containing every hosted project's
-bare repository. On a remote runner, the runner's own SSH key directory is
-masked the same way. A path that does not exist is silently skipped rather
-than failing the step.
+the following, when configured, with an empty, read-only tmpfs: the private
+state root (other projects' CI records, run spool, and release metadata), the CI
+build root (other runs' scratch trees), the cache root (other projects'
+persistent caches; this project's own appear only under `/mnt/.cache`), the
+Pages storage root, the directory containing every hosted project's bare
+repository, and the daemon's control socket. On a remote runner, the runner's
+own SSH key directory and shared SSH connections are masked the same way. A
+symbolic link among these paths is followed and its target covered; a path that
+does not exist is skipped. A step cannot remove a cover, although it runs as
+root in its own namespace: see
+[the sandbox](../operations/ci-runner.md#the-sandbox-and-its-requirements).
 
 **Networking.** Unless `ci_allow_network=true`, the step gets its own
 network namespace with only loopback (`127.0.0.1`/`::1`) brought up — no
@@ -156,8 +165,9 @@ or Virtualization.framework VMs ([macOS VM runners](../operations/runner-macos-d
 On a Linux host where unprivileged user namespaces are unavailable (and
 `ci_allow_degraded=true` is explicitly enabled), steps run in degraded mode
 directly against the real scratch tree at its physical path instead of
-`/mnt/...`, with full host network access and no masking. The dashboard and the
-daemon log make this visibility gap explicit rather than silently pretending
+`/mnt/...`, with full host network access, the host's `/tmp`, and no masking.
+Without that setting the runner refuses to run steps there. The dashboard and
+the daemon log make this visibility gap explicit rather than silently pretending
 the isolation happened; see
 [Troubleshooting](../operations/06-ci-yml-reference.md#troubleshooting).
 

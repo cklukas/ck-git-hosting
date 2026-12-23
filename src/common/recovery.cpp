@@ -406,9 +406,12 @@ void validateState(const fs::path& state, const std::vector<std::string>& names,
   const auto ci = state / "ci";
   if (entryExists(ci)) for (const auto& entry : fs::directory_iterator(ci)) {
     const auto name = entry.path().filename().string();
+    // Which minutes `on.schedule` has been evaluated for: the one plain file.
+    if (name == "schedule.ini" && fs::is_regular_file(entry.symlink_status())) continue;
     if (!fs::is_directory(entry.symlink_status()) ||
         (name != "spool" && name != "working" && name != "runs" && name != "projects" && name != "leases" &&
-         name != "runners" && name != "groups" && name != "dependencies" && name != "permits")) {
+         name != "runners" && name != "groups" && name != "dependencies" && name != "permits" &&
+         name != "finished")) {
       throw std::runtime_error("unsupported CI metadata entry: " + name);
     }
   }

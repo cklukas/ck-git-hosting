@@ -44,7 +44,8 @@ struct CiRunnerOptions {
   bool allow_network = false;            // Linux: keep a network namespace? default: deny
   bool keep_scratch = false;             // leave the checkout in place for debugging
 
-  // A job's declared artifacts are packed after its steps succeed. Retention
+  // A job's declared artifacts are packed after its steps succeed (or as their
+  // `when:` says). Retention
   // defaults to artifact_retention_days when the workflow does not set one, and
   // any value is clamped to artifact_max_retention_days. A bundle over
   // artifact_max_bytes is dropped and recorded with a note.
@@ -65,6 +66,14 @@ struct CiRunnerOptions {
   // is owned by the runner account, the one place besides the scratch a step
   // can write, and is exported as CKGIT_CACHE_<NAME> plus any bound variables.
   std::filesystem::path cache_root;
+
+  // Refuse to run a step without the Linux sandbox: the run ends as an error
+  // that names what is missing. The serving daemon sets it unless
+  // ci_allow_degraded accepts such runs.
+  bool require_sandbox = false;
+  // More host paths a step must never see, besides the state root, Pages, the
+  // repositories and the build and cache roots (the daemon's control socket).
+  std::vector<std::filesystem::path> hidden_paths;
 
   // Extra environment exported to every step, as KEY=VALUE. Used to expose the
   // sibling checkouts (e.g. CWORKS_CKVISION_DIR) a suite build needs. Values
@@ -104,30 +113,25 @@ struct CiRunnerOptions {
 };
 
 // Isolation the runner applied to a run. On Linux the runner confines each step
-// in unprivileged user, network and mount namespaces (so a step has no network
-// unless allow_network is set, and cannot see the host mount table); rlimits and
-// the wall-clock timeout apply on every platform. Where namespaces are
-// unavailable (macOS development hosts, or a kernel without unprivileged user
-// namespaces) the runner still applies rlimits and the timeout, and reports that
-// the network was not isolated. When an isolated network namespace is created,
-// the runner also brings its loopback interface up so 127.0.0.1/::1 stays
-// reachable (a step's own local server or test fixture) while the LAN remains
-// denied; loopback_available reports whether that succeeded, and is true
-// unconditionally when no isolated namespace was created (loopback then simply
-// is the host's). When the mount namespace is available, the runner also
-// covers the service tree — the state root, the CI build root, the cache
-// root, Pages, and the bare-repository root — with a private tmpfs at each
-// real path, so a step can see and write only its own checkout and its own
-// declared cache; filesystem_masked reports whether that mounting actually
-// took effect (a kernel or LSM could silently refuse it), and like
-// loopback_available is meaningless (left false) when no mount namespace was
-// created at all.
+// in unprivileged user, network and mount namespaces (see ci_step.hpp): a step
+// has no network unless allow_network is set, and sees neither the service tree
+// nor the host's /tmp, /run and terminals. The runner builds the whole sandbox
+// once per run to find out whether it works, so it is applied completely or not
+// at all: namespaces_available and filesystem_masked are true together, and
+// `failure` otherwise says what this host refuses. Where it is unavailable
+// (macOS development hosts, or a kernel without unprivileged user namespaces)
+// the runner still applies rlimits and the timeout. An isolated network
+// namespace has its loopback brought up, so 127.0.0.1/::1 stays reachable (a
+// step's own local server or test fixture) while the LAN is denied;
+// loopback_available reports whether that succeeded, and is true when no
+// isolated namespace was created (loopback then simply is the host's).
 struct CiSandboxReport {
   bool probed = false;  // false when the run ended before anything executed (skipped, cancelled)
   bool namespaces_available = false;
   bool network_isolated = false;
   bool loopback_available = false;
   bool filesystem_masked = false;
+  std::string failure;
 };
 
 // --- preparing a job (always on the main host) ------------------------------
@@ -168,6 +172,12 @@ struct CiPreparation {
 // as siblings of it (<repository's parent>/<name>.git).
 CiPreparation prepareCiJob(const std::filesystem::path& repository, const CiJobRequest& job,
                             bool allow_workflow_parent = false);
+// What publishing a finished run needs of the same: its workflow, and whether
+// it is a release or the default branch's. What has already run is not asked
+// again whether it may, and needs no sisters, so nothing that changed since --
+// a trigger, a deleted sister branch -- can keep its results from being
+// published.
+CiPreparation prepareCiPublication(const std::filesystem::path& repository, const CiJobRequest& job);
 
 // --- executing a job (on any runner) ----------------------------------------
 
@@ -208,6 +218,16 @@ class CiSourceProvider {
     if (should_continue && !should_continue()) throw std::runtime_error("checkout cancelled");
     checkout(request, destination);
     if (should_continue && !should_continue()) throw std::runtime_error("checkout cancelled");
+  }
+  // The bundle of the artifact that job `needed` of this workflow produced,
+  // verified against its recorded size and checksum: a file of the store, or a
+  // copy written to `staging`. A source that cannot do this is never given such
+  // a job by a current server.
+  virtual std::filesystem::path neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                               const std::filesystem::path& staging,
+                                               const std::function<bool()>& should_continue) {
+    (void)prepared; (void)staging; (void)should_continue;
+    throw std::runtime_error("this runner cannot fetch the artifact of job '" + needed + "'");
   }
 };
 
@@ -262,6 +282,7 @@ class CiResultSink {
 
 // The runner-side knobs of an execution.
 struct CiExecutionOptions {
+  bool require_sandbox = false;  // see CiRunnerOptions
   std::optional<std::filesystem::path> macos_native_socket;
   std::string runner;  // the executing runner's name, recorded on the run
   std::filesystem::path build_root;
@@ -273,12 +294,9 @@ struct CiExecutionOptions {
   std::filesystem::path cache_root;
   std::vector<std::string> extra_env;
   // Absolute paths of the service tree a step must never see (masked with an
-  // empty tmpfs inside its mount namespace); the build root's other runs and
-  // the cache root's other projects are always added.
+  // empty tmpfs inside its mount namespace); the build root and the cache root
+  // are always added.
   std::vector<std::filesystem::path> hidden_paths;
-  // Optional state root used on the primary runner to materialize cross-job
-  // `needs_artifacts` from completed sibling jobs before steps execute.
-  std::filesystem::path state_root;
 };
 
 // Executes a prepared job: checkout, sisters, caches, steps in the sandbox,
@@ -290,17 +308,22 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 // --- the primary's direct path ----------------------------------------------
 
 // Reads source straight from the server's bare repositories: `repository` for
-// the project itself, its siblings for sisters.
+// the project itself, its siblings for sisters. The artifacts of other jobs
+// come from `state_root`.
 class LocalCiSource : public CiSourceProvider {
  public:
-  LocalCiSource(std::filesystem::path repository, std::string project_name);
+  LocalCiSource(std::filesystem::path repository, std::string project_name, std::filesystem::path state_root = {});
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) override;
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination,
                 const std::function<bool()>& should_continue) override;
+  std::filesystem::path neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                       const std::filesystem::path& staging,
+                                       const std::function<bool()>& should_continue) override;
 
  private:
   std::filesystem::path repository_;
   std::string project_name_;
+  std::filesystem::path state_root_;
 };
 
 // Writes progress and results straight into the server's state root, Pages
@@ -338,6 +361,12 @@ class LocalCiSink : public CiResultSink {
   std::optional<std::filesystem::path> site_;
 };
 
+// One job of a version 2 workflow as a queue entry of `parent`: its labels,
+// whether it is optional, and the digest of its committed dependency lock. The
+// caller adds what the job needs.
+CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, const CiJobRequest& parent,
+                                    const CiJob& job, std::string id);
+
 // Scheduling policy from the existing workflow at the pushed commit. Missing
 // or invalid workflows use no labels and auto_cancel=true; execution still
 // records the usual skipped/error result.
@@ -369,21 +398,16 @@ std::string rerunCiWorkflow(const std::filesystem::path& state_root,
                             std::string_view job_name = {},
                             std::string_view client_id = "admin-rerun");
 
-// Evaluates `on.schedule` cron expressions for all CI-enabled repositories
-// under `repo_root` at UTC timestamp `now_epoch_seconds` and enqueues matching
-// default-branch runs with client_id="schedule". Returns (project, job_id) pairs.
-std::vector<std::pair<std::string, std::string>> enqueueScheduledCiWorkflows(
-    const std::filesystem::path& state_root,
-    const std::filesystem::path& repo_root,
-    std::uint64_t now_epoch_seconds);
+// What a repository's default branch schedules at its tip (see ci_schedule.hpp).
+struct CiRepositorySchedules {
+  std::string ref;        // refs/heads/<default branch>
+  std::string commit_id;
+  std::vector<std::string> schedules;  // empty when there is nothing to schedule
+};
 
-// Computes how many seconds an idle `ck-ci-runnerd serve` loop should wait
-// before waking for the next UTC minute boundary to evaluate `on.schedule` cron
-// expressions. Returns 0 if the UTC minute already advanced past
-// `last_schedule_minute`, otherwise `60 - (now_epoch_seconds % 60)` (1..60).
-std::uint64_t secondsUntilNextCiScheduleMinute(std::uint64_t now_epoch_seconds,
-                                               std::uint64_t last_schedule_minute);
-
+// Throws when the repository could not be read in time. A repository without
+// commits, or with an invalid workflow, schedules nothing.
+CiRepositorySchedules readCiSchedules(const std::filesystem::path& repository);
 
 // Runs the workflow found at .ckgit/ci.yml in `commit` and records the result
 // under the state root (a run.ini plus steps/<n>.log): prepareCiJob, then
@@ -407,8 +431,9 @@ CiRunRecord recordCiOutcome(const std::filesystem::path& state_root, const CiJob
 bool ciSandboxCompiledIn();
 
 // Whether this host can confine a step in unprivileged user, mount and network
-// namespaces right now. A remote runner refuses jobs without it unless its
-// configuration explicitly allows running degraded.
-bool ciSandboxAvailable();
+// namespaces right now; otherwise `failure` receives what it refused. A runner
+// refuses jobs without it unless its configuration explicitly allows running
+// degraded.
+bool ciSandboxAvailable(std::string* failure = nullptr);
 
 }  // namespace ckgit

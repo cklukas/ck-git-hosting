@@ -70,7 +70,8 @@ jobs:
   patterns (such as `release/*`), while `tags` accepts exact names or a single
   trailing `*` wildcard (such as `v*` or `*`). `workflow_dispatch`
   allows manual triggers via `ckgit-admin ci trigger`; `schedule` accepts
-  5-field UTC cron expressions evaluated on the default branch. Omit `on:`
+  5-field UTC [cron expressions](06-ci-yml-reference.md#cron-expressions)
+  evaluated on the default branch. Omit `on:`
   entirely to build the default branch, allow manual dispatch, and cut a release
   on any tag. A non-triggering ref is recorded `skipped`, as is a commit with no
   `.ckgit/ci.yml`. The default branch is whatever the hosted repository's `HEAD`
@@ -87,12 +88,15 @@ jobs:
   that shell must be available in the job's toolchain. Any step may set `when:`
   (or `if:`) to `on_success` (default), `on_failure`, or `always` for cleanup or
   diagnostic steps.
+- `timeout_minutes:` on a job or a step sets a shorter
+  [time limit](06-ci-yml-reference.md#time-limits) than the server's.
 - `artifacts:` (optional, per job) packs the named `paths` into one bundle after
-  the job's steps succeed. `paths` are relative to the checkout and may not be
+  the job's steps succeed, or, with `when: on_failure` or `when: always`, also
+  [when they failed](06-ci-yml-reference.md#artifacts-of-a-failed-job). `paths` are relative to the checkout and may not be
   absolute or contain `..`; `name` defaults to the job name and may not be
   `release`, which names the release record a tag build writes beside each
   asset's own sidecar; `retention_days` overrides the server default and is
-  clamped to its maximum. In version-2 workflows running on the primary host, a
+  clamped to its maximum. In version-2 workflows a
   dependent job can list upstream jobs in `needs_artifacts:` (a subset of
   `needs:`) to extract their artifact bundles automatically into
   `$CKGIT_NEEDS_DIR/<job>` (exported as `CKGIT_NEED_<JOB>`).
@@ -115,9 +119,10 @@ workflow well under 64 KiB, 64 jobs, and 128 steps per job.
 
 Check a workflow before pushing it: `ckgit ci lint` parses `.ckgit/ci.yml`
 from the working tree (or a file, or a commit with `--rev REV`) with the
-runner's own parser, and prints a summary of its triggers and jobs or the
-first error with its line. It works offline, so it cannot know the server's
-default branch, whether sister projects exist, or the server's limits.
+runner's own parser, and prints a summary of its triggers (with the next times
+of each schedule) and jobs, or the first error with its line. It works offline,
+so it cannot know the server's default branch, whether sister projects exist, or
+the server's limits.
 
 ## Next steps
 
@@ -149,10 +154,14 @@ ckgit ci artifacts RUN --project ck-git-hosting --job windows-installers
 ckgit ci download RUN windows-installers --project ck-git-hosting --job windows-installers --into downloads
 ```
 
+Without `--job`, `ci log` shows the job that is running, or else the one that
+failed, and says which; when there are several it lists them and how to choose.
+With `--follow` it goes on from job to job until the run is over.
+
 The download directory must already exist. A finished child's artifact can be
 inspected and downloaded while other jobs still run; release publication still
 waits for the whole workflow. An unknown job fails explicitly. Omitting `--job`
-keeps the existing workflow-level command behavior. Named-job selection needs
+on `show`, `artifacts` and `download` means the workflow as a whole. Named-job selection needs
 both the updated client and server; ordinary inspection still works against
 older servers.
 
@@ -167,14 +176,36 @@ ephemeral artifacts on demand:
 sudo -u ckgit ckgit-admin ci trigger myproject --config /etc/ck-git-hosting/server.ini
 sudo -u ckgit ckgit-admin ci trigger myproject --ref release/v1 --config /etc/ck-git-hosting/server.ini
 
-# Rerun a completed workflow or a single job of a version-2 run
+# Rerun a completed workflow, only its failed jobs, or a single job
 sudo -u ckgit ckgit-admin ci rerun myproject RUN_ID --config /etc/ck-git-hosting/server.ini
+sudo -u ckgit ckgit-admin ci rerun myproject RUN_ID --failed --config /etc/ck-git-hosting/server.ini
 sudo -u ckgit ckgit-admin ci rerun myproject RUN_ID --job linux --config /etc/ck-git-hosting/server.ini
 
 # Preview and execute run / artifact pruning (preserves active and release-backed runs)
 sudo -u ckgit ckgit-admin ci prune --all --keep-runs 50 --dry-run --config /etc/ck-git-hosting/server.ini
 sudo -u ckgit ckgit-admin ci prune myproject --keep-days 14 --artifacts-only --yes --config /etc/ck-git-hosting/server.ini
 ```
+
+A rerun is a run of its own, of the same commit and ref; the run page, `ci show`
+and `ci show --json` link the two. The original is never changed.
+
+- **The whole run** builds every job again, with the sister projects' present
+  commits, and publishes like the original.
+- **`--failed`** runs the jobs that failed, were cancelled or were skipped, and
+  every job that needs one of them. The results and artifacts of the jobs that
+  succeeded are taken over. Together they are the complete workflow, so a
+  release or a Pages site is published when all of it succeeds. A job that had
+  succeeded is built again only when its outcome cannot be taken over: its
+  artifact is needed and has expired, or it builds the Pages site.
+- **`--job NAME`** runs that job alone; what it takes with `needs_artifacts:`
+  comes from the original run. It publishes a release or a site only when the
+  results of all other required jobs can be taken over and none of them was
+  built from the repeated job's earlier artifact. Otherwise it stores its own
+  artifacts and publishes nothing, and the command says so: an incomplete set
+  is never published as a complete one.
+
+In no case does an older run's site replace a newer one, or a failed rerun
+remove a release. See [Artifacts, releases, and Pages](06-ci-yml-reference.md#artifacts-releases-and-pages).
 
 For automatic background retention settings (`ci_retain_runs` / `ci_runs_keep`
 and `ci_artifact_retain_days` / `ci_artifact_retention_days`), see

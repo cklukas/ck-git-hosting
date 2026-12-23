@@ -1,11 +1,13 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "ci_lab.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/notify.hpp"
 #include "ckgit/notify_send.hpp"
 #include "ckgit/private_store.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -829,6 +831,193 @@ void testCiObservation() {
   expect(look(), "", "a project that is gone");
 }
 
+// Why CI does not get on, from the same source as `ckgit ci` and the dashboard.
+void testCiHealth() {
+  constexpr std::uint64_t queued = 1790000000;  // when the lab queues its runs
+  constexpr char windows[] =
+      "version: 2\non: { branches: [main] }\njobs:\n"
+      "  - name: win\n    runs_on: [windows, x64]\n    steps:\n      - run: [make]\n";
+  cilab::Lab lab;
+  ckgit::NotifySettings settings;
+  const auto look = [&](std::uint64_t now) {
+    NotifyObservation observation;
+    ckgit::observeNotifyCi(lab.state, lab.repositories, settings, {}, now, observation);
+    std::string text;
+    for (const auto& one : observation.problems) {
+      text += one.kind + ": " + one.title + (one.detail.empty() ? "" : " (" + one.detail + ")") + ";";
+      require(!one.immediate || one.kind == "ci-failed", "what may pass by itself has to last");
+    }
+    return text;
+  };
+  const auto runner = [&](bool enabled, std::uint64_t seen) {
+    ckgit::CiRunnerRecord record;
+    record.name = "winbox";
+    record.labels = {"windows", "x64"};
+    record.enabled = enabled;
+    record.last_seen_epoch_seconds = seen;
+    ckgit::writeCiRunnerRecord(lab.state, record);
+  };
+
+  lab.push(lab.commit(windows));
+  expect(look(queued + 3599), "", "a run may wait for a while");
+  expect(look(queued + 3600), "ci-waiting: A CI run of demo has waited for more than 60 minutes "
+                              "(Job win: no runner has the labels it asks for);", "then it is told, and why");
+  lab.push(lab.commit(windows));
+  const auto one = look(queued + 7200);
+  require(one.find("ci-waiting") == one.rfind("ci-waiting"), "several waiting runs of a project are one problem: " + one);
+  settings.waiting_minutes = 0;
+  expect(look(queued + 7200), "", "it can be switched off");
+  settings.waiting_minutes = 60;
+
+  runner(true, queued - 1000);
+  const auto away = look(queued + 7200);
+  require(away.starts_with("runner-offline: The CI runner winbox is not available, and ") &&
+              !contains(away, "runners that could do it"),
+          "the runner that is away is the problem, not each run behind it: " + away);
+  settings.ignored = {"runner-offline"};
+  require(contains(look(queued + 7200), "(Job win: "), "without that kind the waiting run is told");
+  settings.ignored = {};
+  runner(true, static_cast<std::uint64_t>(std::time(nullptr)));
+  require(!contains(look(queued + 7200), "runner-offline"), "it is back");
+
+  // It takes the job and is never heard of again.
+  auto claim = lab.claim("winbox", {"windows", "x64"});
+  require(claim.has_value(), "the runner takes the job");
+  require(!contains(look(queued + 60), "ci-stuck"), "a job that runs is no problem");
+  lab.setField(lab.ci("leases") / (claim->job.job_id + ".ini"), "expires_epoch", std::to_string(queued));
+  require(contains(look(queued + 60), "ci-stuck: A CI run of demo is stuck (Job win: The CI runner winbox no longer reports);"),
+          "a silent runner is told: " + look(queued + 60));
+  settings.muted = {"demo"};
+  require(!contains(look(queued + 7200), "demo"), "a muted project is silent about all of this");
+  settings.muted = {};
+
+  cilab::writePrivate(lab.ci("spool") / (ckgit::generateCiId() + ".ini"), "not a job\n");
+  static_cast<void>(lab.claim());
+  require(contains(look(queued + 60), "damaged-ci-records: Damaged CI records were set aside;"), "damage is told");
+  // The doctor finds the same, and each of it reaches the owner once.
+  ckgit::ServerDoctorOptions options;
+  options.repo_root = lab.repositories;
+  options.state_root = lab.state;
+  const auto report = ckgit::runServerDoctor(options);
+  std::string findings;
+  for (const auto& check : report.checks) {
+    if (check.id.starts_with("ci.") && check.severity != ckgit::DoctorSeverity::Ok) findings += check.id + ";";
+  }
+  expect(findings, "ci.leases;ci.waiting;ci.records;", "the doctor's view of the CI");
+  for (const auto& problem : ckgit::notifyProblemsOfDoctor(report, settings)) {
+    require(!problem.kind.starts_with("ci"), "the doctor's view is not told a second time");
+  }
+
+  // The jobs passed, and their results cannot be put where they belong.
+  cilab::Lab other;
+  other.push(other.commit(cilab::kTwoJobs));
+  other.finish(*other.claim(), ckgit::CiRunStatus::Success, "one", false);
+  other.finish(*other.claim(), ckgit::CiRunStatus::Success, "two", false);
+  fs::rename(other.repository(), other.repositories / "moved");
+  ckgit::recoverCiWorkflowResults(other.policy("unused"), other.repositories);
+  fs::rename(other.repositories / "moved", other.repository());
+  NotifyObservation observation;
+  ckgit::observeNotifyCi(other.state, other.repositories, settings, {}, queued, observation);
+  require(observation.problems.size() == 1 && observation.problems[0].kind == "ci-publish" &&
+              observation.problems[0].title == "The results of a CI run of demo could not be published",
+          "a failed publication is told");
+}
+
+// Behind a run with a problem that is told, the later runs of its branch are no
+// news; behind a run that simply takes long they are.
+void testCiRunsBehindOthers() {
+  const auto workflow = [](const std::string& job, const std::string& labels) {
+    return "version: 2\non: { branches: [main, topic] }\njobs:\n  - name: " + job + "\n" + labels +
+           "    steps:\n      - run: [make]\n";
+  };
+  cilab::Lab lab;
+  ckgit::CiRunnerRecord record;
+  record.name = "winbox";
+  record.labels = {"windows"};
+  record.enabled = true;
+  record.last_seen_epoch_seconds = 1780000000;
+  ckgit::writeCiRunnerRecord(lab.state, record);
+  const auto look = [&] {
+    NotifyObservation observation;
+    ckgit::observeNotifyCi(lab.state, lab.repositories, {}, {}, 1790007200, observation);
+    std::vector<std::string> found;
+    for (const auto& one : observation.problems) found.push_back(one.kind + ": " + one.detail);
+    return found;
+  };
+  const auto windows = workflow("win", "    runs_on: [windows]\n");
+  lab.push(lab.commit(windows));
+  lab.push(lab.commit(windows));
+  auto found = look();
+  require(found.size() == 1 && found[0].starts_with("runner-offline: "),
+          "the second run waits for the first, and that one for the runner");
+  const auto linux = workflow("lin", "");
+  lab.push(lab.commit(linux, "demo", "topic"), "refs/heads/topic");
+  require(lab.claim().has_value(), "the run on the other branch is taken");
+  lab.push(lab.commit(linux, "demo", "topic"), "refs/heads/topic");
+  found = look();
+  std::sort(found.begin(), found.end());
+  require(found.size() == 2 && found[0] == "ci-waiting: Reason: an earlier run of the same branch is not over",
+          "a run behind one that takes long is told: " + (found.empty() ? std::string("nothing") : found[0]));
+}
+
+// A failed workflow names its job and step; a repeated old run says nothing new
+// about the branch.
+void testCiFailureOfWorkflow() {
+  cilab::Lab lab;
+  ckgit::NotifySettings settings;
+  settings.log_lines = 2;
+  const auto look = [&] {
+    NotifyObservation observation;
+    ckgit::observeNotifyCi(lab.state, lab.repositories, settings, {}, 1790000100, observation);
+    return observation.problems;
+  };
+  const auto fail = [&](const ckgit::CiClaim& claim) {
+    auto record = lab.runningRecord(claim);
+    record.steps = {{"compile", 0, false, false}, {"tests", 7, false, false}};
+    record.status = ckgit::CiRunStatus::Failure;
+    record.detail = "in /home/secret";
+    record.finished_epoch_seconds = record.started_epoch_seconds + 5;
+    const auto steps = lab.runDirectory(record.run_id) / "steps";
+    fs::create_directory(steps);
+    fs::permissions(steps, fs::perms::owner_all);
+    cilab::writePrivate(steps / "1.log", "one\n\x1b[31mtwo\x1b[0m\nthree\n");
+    ckgit::writeCiRunRecord(lab.state, record);
+    ckgit::finalizeCiParentForChild(lab.policy(), claim.job);
+    ckgit::releaseCiClaim(lab.state, claim.job.job_id, claim.lease.token);
+  };
+  const auto commit = lab.commit(cilab::kTwoJobs);
+  const auto first = lab.push(commit);
+  for (int count = 0; count < 2; ++count) {
+    const auto claim = lab.claim();
+    require(claim.has_value(), "a job is claimed");
+    if (claim->job.workflow_job == "mac") fail(*claim); else lab.finish(*claim);
+  }
+  auto problems = look();
+  require(problems.size() == 1 && problems[0].job == "mac" && problems[0].step == "tests" &&
+              problems[0].detail == "Job mac, step tests" && problems[0].page == "/project/demo/ci/" + first,
+          "the failed job and its step are named");
+  require(problems[0].log == "two\nthree", "log lines only because they were asked for: " + problems[0].log);
+  settings.log_lines = 0;
+  require(look()[0].log.empty(), "and not without that");
+
+  const auto second = lab.push(commit);
+  for (int count = 0; count < 2; ++count) fail(*lab.claim());
+  problems = look();
+  require(problems.size() == 1 && problems[0].page == "/project/demo/ci/" + second &&
+              contains(problems[0].detail, "Jobs ") && contains(problems[0].detail, ": step tests)"),
+          "two failed jobs: " + problems[0].detail);
+  lab.push(commit);
+  lab.finishAll();
+  require(look().empty(), "the newest run passed");
+  // Somebody repeats the first run, and it fails again.
+  auto repeated = lab.run(second);
+  repeated.run_id = ckgit::generateCiId();
+  repeated.rerun_of = first;
+  repeated.steps = {{"tests", 7, false, false}};
+  ckgit::writeCiRunRecord(lab.state, repeated);
+  require(look().empty(), "an old commit that fails again does not make the branch fail");
+}
+
 void testDoctorProblems() {
   ckgit::ServerDoctorReport report;
   const auto add = [&](const std::string& id, ckgit::DoctorSeverity severity, const std::string& project = {}) {
@@ -939,8 +1128,11 @@ void testMonitor() {
   static_cast<void>(monitor.look());
   now += 120;
   static_cast<void>(monitor.look());
-  const auto events = waitingEvents(fixture.state, "a");
-  require(events.size() == 2 && events[0].change == NotifyChange::kExisting && events[1].change == NotifyChange::kExisting,
+  std::multiset<std::string> anew;
+  for (const auto& one : waitingEvents(fixture.state, "a")) {
+    if (one.change != NotifyChange::kOver) anew.insert(std::string(ckgit::notifyChangeName(one.change)) + " " + one.problem.kind);
+  }
+  require(anew == std::multiset<std::string>({"existing ci-failed", "existing disk"}),
           "the problems that exist are told anew, once each");
 }
 
@@ -1070,6 +1262,9 @@ void testNotify() {
   testSecretsStayOutOfArguments();
   testProgramDelivery();
   testCiObservation();
+  testCiHealth();
+  testCiRunsBehindOthers();
+  testCiFailureOfWorkflow();
   testDoctorProblems();
   testMonitor();
   testMonitorCrashes();

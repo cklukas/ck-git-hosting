@@ -266,16 +266,87 @@ std::optional<ckgit::CiJobsReport> fetchCiJobs(const ckgit::ClientConfig& config
   } catch (const UnsupportedOperationError&) { return std::nullopt; }
 }
 
+// Why runs wait, how their publication stands, and what they repeat
+// (`ci-run-info`, `ci-status-info`); empty from a server older than these.
+ckgit::CiInfoReport fetchCiInfo(const ckgit::ClientConfig& config, std::string_view operation,
+                                const std::vector<std::string>& arguments) {
+  try {
+    return ckgit::parseCiInfoControlResponse(ciControlReply(config, operation, arguments));
+  } catch (const UnsupportedOperationError&) {
+    return {};
+  }
+}
+
+// Why this job (or this run of a single job) has not started.
+std::string ciWaitText(const ckgit::CiRunInfo* info, const std::string& run_id) {
+  if (info != nullptr) {
+    for (const auto& wait : info->waits)
+      if (wait.run_id == run_id) return terminalText(ckgit::describeCiWait(wait.reasons));
+  }
+  return "waiting for a runner";
+}
+
+// One line for a whole run that does not go on: the first of its jobs that
+// waits for something else than another job of the run. Empty when one of them
+// is running, or the server does not say.
+std::string ciRunWaitText(const ckgit::CiRunRecord& run, const ckgit::CiRunInfo* info) {
+  if (info == nullptr || run.status != ckgit::CiRunStatus::Pending) return {};
+  for (const auto& wait : info->waits) {
+    if (wait.reasons.front().kind == ckgit::CiWaitKind::kNeededJob) continue;
+    return (wait.job.empty() ? std::string() : wait.job + ": ") + terminalText(ckgit::describeCiWait(wait.reasons));
+  }
+  return {};
+}
+
+std::string ciPublicationText(const ckgit::CiPublicationState& publication) {
+  if (publication.attempts == 0) return "the results are being published";
+  return "attempt " + std::to_string(publication.attempts) + " of " +
+         std::to_string(ckgit::kMaximumCiPublicationAttempts) + " to publish the results failed: " +
+         terminalText(publication.error) + "; the next one follows at " +
+         ckgit::formatUtcTimestamp(publication.next_epoch_seconds);
+}
+
 // Where a workflow job is, for `ci show`: its runner, or why it has none.
-std::string ciJobPlacementText(const ckgit::CiWorkflowJobSummary& job) {
+std::string ciJobPlacementText(const ckgit::CiWorkflowJobSummary& job, const ckgit::CiRunInfo* info) {
+  if (job.status == ckgit::CiRunStatus::Pending) return ciWaitText(info, job.run_id);
   if (!job.placement.runner.empty()) return job.placement.runner;
-  if (ckgit::ciRunStatusIsActive(job.status)) return "waiting for matching labels";
   return "not started";
 }
 
 // --- text and JSON renderings ------------------------------------------------
 
-std::string ciRunJson(const ckgit::CiRunRecord& run, std::size_t completed_steps, std::uint64_t now) {
+std::string ciWaitsJson(const std::vector<ckgit::CiJobWait>& waits) {
+  std::string json = "[";
+  for (std::size_t i = 0; i < waits.size(); ++i) {
+    const auto& wait = waits[i];
+    json += std::string(i == 0 ? "" : ",") + "{\"run_id\":\"" + wait.run_id + "\",\"job\":" +
+            (wait.job.empty() ? std::string("null") : "\"" + wait.job + "\"") + ",\"queued_epoch\":" +
+            std::to_string(wait.queued_epoch_seconds) + ",\"reasons\":[";
+    for (std::size_t j = 0; j < wait.reasons.size(); ++j) {
+      const auto& reason = wait.reasons[j];
+      json += std::string(j == 0 ? "" : ",") + "{\"kind\":\"" + std::string(ckgit::ciWaitKindName(reason.kind)) +
+              "\",\"text\":\"" + jsonText(reason.text) + "\",\"run_id\":" +
+              (reason.run_id.empty() ? std::string("null") : "\"" + reason.run_id + "\"") + ",\"job\":" +
+              (reason.job.empty() ? std::string("null") : "\"" + reason.job + "\"") + ",\"labels\":[";
+      for (std::size_t k = 0; k < reason.labels.size(); ++k)
+        json += std::string(k == 0 ? "" : ",") + "\"" + reason.labels[k] + "\"";
+      json += "],\"runners\":[";
+      for (std::size_t k = 0; k < reason.runners.size(); ++k) {
+        const auto& runner = reason.runners[k];
+        json += std::string(k == 0 ? "" : ",") + "{\"name\":\"" + runner.name + "\",\"state\":\"" + runner.state +
+                "\",\"since_epoch\":" + std::to_string(runner.since_epoch_seconds) + ",\"busy_with\":" +
+                (runner.busy_with.empty() ? std::string("null") : "\"" + runner.busy_with + "\"") + "}";
+      }
+      json += "]}";
+    }
+    json += "]}";
+  }
+  return json + "]";
+}
+
+// `info` is null when the server does not report it; its members are then null.
+std::string ciRunJson(const ckgit::CiRunRecord& run, std::size_t completed_steps, std::uint64_t now,
+                      const ckgit::CiRunInfo* info) {
   const auto display = ckgit::ciRunDisplayAt(run, now);
   return "{\"run_id\":\"" + run.run_id + "\",\"status\":\"" + std::string(ckgit::ciRunStatusName(run.status)) +
          "\",\"display_status\":\"" + std::string(display.name) + "\",\"active\":" +
@@ -284,7 +355,11 @@ std::string ciRunJson(const ckgit::CiRunRecord& run, std::size_t completed_steps
          ",\"finished_epoch\":" + std::to_string(run.finished_epoch_seconds) +
          ",\"heartbeat_epoch\":" + std::to_string(run.heartbeat_epoch_seconds) +
          ",\"duration_seconds\":" + std::to_string(display.seconds) +
-         ",\"completed_steps\":" + std::to_string(completed_steps) + "}";
+         ",\"completed_steps\":" + std::to_string(completed_steps) +
+         ",\"queued_epoch\":" + (info ? std::to_string(run.queued_epoch_seconds) : "null") +
+         ",\"waited_seconds\":" + (info ? std::to_string(display.waited_seconds) : "null") +
+         ",\"rerun_of\":" + (info && !run.rerun_of.empty() ? "\"" + run.rerun_of + "\"" : "null") +
+         ",\"waiting\":" + (info ? ciWaitsJson(info->waits) : "null") + "}";
 }
 
 // One run as a status or list line: icon and display status, ref, commit,
@@ -315,6 +390,11 @@ std::pair<const ckgit::CiRunSummary*, const ckgit::CiRunSummary*> ciLatestAndAct
 
 int ciStatusCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   ckgit::CiStatusReport report;
+  std::map<std::string, ckgit::CiInfoReport> infos;
+  const auto infoOf = [&](const std::string& name, const ckgit::CiRunRecord& run) -> const ckgit::CiRunInfo* {
+    const auto found = infos.find(name);
+    return found == infos.end() ? nullptr : ckgit::findCiRunInfo(found->second, run.run_id);
+  };
   std::string project;
   if (options.enabled_only && !options.all) {
     std::cerr << "ckgit: --enabled selects among every hosted project; combine it with --all\n";
@@ -328,6 +408,16 @@ int ciStatusCommand(const ckgit::ClientConfig& config, const CiOptions& options)
   try {
     report = options.all ? ckgit::parseCiStatusControlResponse(ciControlReply(config, "ci-overview", {}))
                          : fetchCiStatus(config, project);
+    // Across all projects only those with a run that is not over are asked.
+    for (auto& status : report.projects) {
+      const bool active = std::any_of(status.runs.begin(), status.runs.end(), [](const ckgit::CiRunSummary& summary) {
+        return ckgit::ciRunStatusIsActive(summary.run.status);
+      });
+      if (options.all && !active) continue;
+      auto info = fetchCiInfo(config, "ci-status-info", {status.project_name});
+      for (auto& summary : status.runs) ckgit::applyCiRunInfo(info, summary.run);
+      infos.emplace(status.project_name, std::move(info));
+    }
   } catch (const ControlReplyError& error) {
     return reportControlReplyError(error, project, {});
   }
@@ -342,8 +432,10 @@ int ciStatusCommand(const ckgit::ClientConfig& config, const CiOptions& options)
       const auto [latest, active] = ciLatestAndActive(status, now);
       std::cout << (index == 0 ? "" : ",") << "\n    {\"name\":\"" << status.project_name
                 << "\",\"ci_enabled\":" << (status.ci_enabled ? "true" : "false") << ",\"latest\":"
-                << (latest ? ciRunJson(latest->run, latest->completed_steps, now) : "null") << ",\"active\":"
-                << (active ? ciRunJson(active->run, active->completed_steps, now) : "null") << "}";
+                << (latest ? ciRunJson(latest->run, latest->completed_steps, now, infoOf(status.project_name, latest->run))
+                            : "null") << ",\"active\":"
+                << (active ? ciRunJson(active->run, active->completed_steps, now, infoOf(status.project_name, active->run))
+                            : "null") << "}";
     }
     std::cout << "\n  ]}\n";
     return 0;
@@ -364,10 +456,15 @@ int ciStatusCommand(const ckgit::ClientConfig& config, const CiOptions& options)
       std::cout << "  no runs recorded\n";
       continue;
     }
-    std::cout << "  latest  " << ciRunLine(latest->run, now) << "\n";
-    if (active != nullptr && active != latest) {
-      std::cout << "  active  " << ciRunLine(active->run, now) << "\n";
-    }
+    const auto print = [&](const char* label, const ckgit::CiRunRecord& run) {
+      std::cout << label << ciRunLine(run, now) << "\n";
+      const auto* info = infoOf(status.project_name, run);
+      if (const auto waiting = ciRunWaitText(run, info); !waiting.empty()) std::cout << "          " << waiting << "\n";
+      if (info != nullptr && info->publication)
+        std::cout << "          " << ciPublicationText(*info->publication) << "\n";
+    };
+    print("  latest  ", latest->run);
+    if (active != nullptr && active != latest) print("  active  ", active->run);
   }
   if (!quiet.empty()) {
     std::cout << "CI disabled, no runs (" << quiet.size() << "):";
@@ -394,8 +491,11 @@ int ciListCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   const auto project = resolveCiProject(config, options);
   if (!project.has_value()) return kUsage;
   ckgit::CiStatusReport report;
+  ckgit::CiInfoReport info;
   try {
     report = fetchCiStatus(config, *project);
+    info = fetchCiInfo(config, "ci-status-info", {*project});
+    for (auto& summary : report.projects.front().runs) ckgit::applyCiRunInfo(info, summary.run);
   } catch (const ControlReplyError& error) {
     return reportControlReplyError(error, *project, {});
   }
@@ -407,7 +507,8 @@ int ciListCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
               << (report.projects.front().ci_enabled ? "true" : "false") << ",\"server_epoch\":" << now
               << ",\"runs\":[";
     for (std::size_t index = 0; index < runs.size(); ++index) {
-      std::cout << (index == 0 ? "" : ",") << "\n    " << ciRunJson(runs[index].run, runs[index].completed_steps, now);
+      std::cout << (index == 0 ? "" : ",") << "\n    " << ciRunJson(runs[index].run, runs[index].completed_steps, now,
+                                                                       ckgit::findCiRunInfo(info, runs[index].run.run_id));
     }
     std::cout << "\n  ]}\n";
     return 0;
@@ -459,8 +560,11 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   ckgit::CiRunReport report;
   std::optional<ckgit::CiRunPlacement> placement;
   std::optional<ckgit::CiJobsReport> jobs;
+  ckgit::CiInfoReport infos;
   try {
     report = fetchCiRun(config, *project, run_id);
+    infos = fetchCiInfo(config, "ci-run-info", {*project, run_id});
+    ckgit::applyCiRunInfo(infos, report.run);
     placement = fetchCiPlacement(config, *project, run_id);
     jobs = fetchCiJobs(config, *project, run_id);
     try {
@@ -471,13 +575,14 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   }
   if (placement.has_value()) report.run.detail = ckgit::strippedCiPlacementDetail(report.run.detail, *placement);
   const auto& run = report.run;
+  const auto* info = ckgit::findCiRunInfo(infos, run_id);
   const std::uint64_t now = report.server_epoch_seconds;
   const auto display = ckgit::ciRunDisplayAt(run, now);
   const bool workflow = jobs && !jobs->jobs.empty();
   const bool running_step = display.name == "running" && !workflow;
   if (options.json) {
     std::cout << "{\"schema_version\":1,\"project\":\"" << *project << "\",\"server_epoch\":" << now
-              << ",\"run\":" << ciRunJson(run, run.steps.size(), now) << ",\"detail\":\"" << jsonText(run.detail)
+              << ",\"run\":" << ciRunJson(run, run.steps.size(), now, info) << ",\"detail\":\"" << jsonText(run.detail)
               << "\",\"runner\":"
               << (placement.has_value() && !placement->runner.empty() ? "\"" + placement->runner + "\"" : "null")
               << ",\"attempt\":" << (placement.has_value() ? std::to_string(placement->attempt) : "null")
@@ -512,6 +617,17 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
         std::cout << (j ? "," : "") << "\"" << job.runs_on[j] << "\"";
       std::cout << "]}";
     }
+    std::cout << "],\"publication\":";
+    if (info != nullptr && info->publication) {
+      std::cout << "{\"attempts\":" << info->publication->attempts << ",\"next_epoch\":"
+                << info->publication->next_epoch_seconds << ",\"error\":\"" << jsonText(info->publication->error) << "\"}";
+    } else {
+      std::cout << "null";
+    }
+    std::cout << ",\"linked_runs\":[";
+    for (std::size_t i = 0; info != nullptr && i < info->linked.size(); ++i)
+      std::cout << (i ? "," : "") << "{\"run_id\":\"" << info->linked[i].run_id << "\",\"status\":\""
+                << ckgit::ciRunStatusName(info->linked[i].status) << "\"}";
     std::cout << "]}\n";
     return 0;
   }
@@ -520,6 +636,10 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
             << "  status:    " << display.icon << " " << display.name << "\n"
             << "  ref:       " << terminalText(run.ref) << "\n"
             << "  commit:    " << run.commit_id << "\n";
+  if (run.queued_epoch_seconds != 0 && run.started_epoch_seconds == 0) {
+    std::cout << "  queued:    " << ckgit::formatUtcTimestamp(run.queued_epoch_seconds) << " ("
+              << ckgit::relativeTimeAt(run.queued_epoch_seconds, now) << ")\n";
+  }
   if (run.started_epoch_seconds != 0) {
     std::cout << "  started:   " << ckgit::formatUtcTimestamp(run.started_epoch_seconds) << " ("
               << ckgit::relativeTimeAt(run.started_epoch_seconds, now) << ")\n";
@@ -528,6 +648,19 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
     std::cout << "  finished:  " << ckgit::formatUtcTimestamp(run.finished_epoch_seconds) << "\n";
   }
   if (!timing.empty()) std::cout << "  " << (display.active ? "elapsed:   " : "duration:  ") << timing << "\n";
+  if (const auto waited = ckgit::ciRunWaitTiming(display); !waited.empty())
+    std::cout << "  waited:    " << waited << "\n";
+  if (!workflow && run.status == ckgit::CiRunStatus::Pending)
+    std::cout << "  waiting:   " << ciWaitText(info, run_id) << "\n";
+  if (info != nullptr && info->publication) std::cout << "  results:   " << ciPublicationText(*info->publication) << "\n";
+  if (!run.rerun_of.empty()) std::cout << "  repeats:   run " << run.rerun_of << "\n";
+  if (info != nullptr) {
+    for (const auto& other : info->linked) {
+      if (other.run_id != run.rerun_of)
+        std::cout << "  " << (run.rerun_of.empty() ? "repeated by " : "see also    ") << "run " << other.run_id << " ("
+                  << ckgit::ciRunStatusName(other.status) << ")\n";
+    }
+  }
   if (placement.has_value() && !workflow) {
     std::cout << "  runner:    "
               << (placement->runner.empty() ? std::string("not yet claimed")
@@ -552,7 +685,7 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
     for (const auto& job : jobs->jobs)
       std::cout << "  " << job.name << (job.optional ? " [optional]" : "") << "  "
                 << ckgit::ciRunStatusName(job.status) << "  [" << ckgit::formatCiLabelList(job.runs_on) << "]  "
-                << ciJobPlacementText(job) << "  attempt " << job.placement.attempt << "  " << job.run_id << "\n";
+                << ciJobPlacementText(job, info) << "  attempt " << job.placement.attempt << "  " << job.run_id << "\n";
     if (!run.artifacts.empty()) { std::cout << "Artifacts:\n"; printCiArtifacts(run.artifacts); }
     return 0;
   }
@@ -566,7 +699,7 @@ int ciShowCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
     std::cout << "  " << padded(std::to_string(run.steps.size()), 4)
               << ckgit::ciRunStatusIcon(ckgit::CiRunStatus::Running) << " running\n";
   } else if (run.steps.empty()) {
-    std::cout << "  none" << (display.name == "pending" ? " yet; the run is queued" : "") << "\n";
+    std::cout << "  none" << (display.name == "pending" ? " yet" : "") << "\n";
   }
   if (!run.artifacts.empty()) {
     std::cout << "Artifacts:\n";
@@ -646,15 +779,21 @@ ckgit::CiLogChunk fetchCiLogChunk(const ckgit::ClientConfig& config, const std::
       ciControlReply(config, "ci-log", {project, run_id, std::to_string(step), std::to_string(offset)}), offset);
 }
 
-int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
-  const auto project = resolveCiProject(config, options);
-  if (!project.has_value()) return kUsage;
-  const std::string& run_id = options.positional.at(0);
+bool ciStatusFailed(ckgit::CiRunStatus status) {
+  return status == ckgit::CiRunStatus::Failure || status == ckgit::CiRunStatus::Timeout ||
+         status == ckgit::CiRunStatus::Error;
+}
+
+// Prints the log of a run of a single job, or of one job of a workflow.
+int printCiLog(const ckgit::ClientConfig& config, const CiOptions& options, const std::string& project_name,
+               const std::string& run_id) {
+  const std::string* const project = &project_name;
   const bool explicit_step = options.positional.size() > 1;
   try {
     auto report = fetchCiRun(config, *project, run_id);
-    // The default is the running step, which follows the completed ones, or a
-    // finished run's last step.
+    // The default is the running step, which follows the completed ones; of a
+    // finished run the step that failed (steps for cleaning up may follow it),
+    // otherwise the last one.
     const bool recorded_active = ckgit::ciRunStatusIsActive(report.run.status);
     if (!explicit_step && !recorded_active && report.run.steps.empty()) {
       std::cerr << "ckgit: run " << run_id << " ran no steps (" << ckgit::ciRunStatusName(report.run.status)
@@ -662,7 +801,18 @@ int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
       return 1;
     }
     std::size_t step = report.run.steps.size() - (recorded_active ? 0 : 1);
+    for (std::size_t index = report.run.steps.size(); !recorded_active && index-- > 0;) {
+      if (report.run.steps[index].exit_code == 0 && !report.run.steps[index].timed_out) continue;
+      step = index;
+      break;
+    }
     if (explicit_step) step = static_cast<std::size_t>(schemaNumber(options.positional[1]));
+    const auto heading = [&] {
+      std::cerr << "--- step " << step
+                << (step < report.run.steps.size() ? " (" + ciStepLabel(report.run.steps[step], step) + ")" : "")
+                << " ---\n";
+    };
+    if (!explicit_step && (recorded_active || report.run.steps.size() > 1)) heading();
     std::uint64_t offset = 0;
     bool ended = false;
     while (true) {
@@ -698,9 +848,7 @@ int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
         if (step + 1 >= report.run.steps.size() && !(live && step + 1 == report.run.steps.size())) break;
         ++step;
         offset = 0;
-        std::cerr << "--- step " << step
-                  << (step < report.run.steps.size() ? " (" + ciStepLabel(report.run.steps[step], step) + ")" : "")
-                  << " ---\n";
+        heading();
         continue;
       }
       if (chunk.bytes.size() == ckgit::kMaximumControlLogChunkBytes) continue;  // more is already written
@@ -727,6 +875,105 @@ int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   }
 }
 
+// The jobs of a workflow and how to choose one, for a command that needs one.
+void printCiJobChoice(const std::vector<ckgit::CiWorkflowJobSummary>& jobs, const std::string& run_id,
+                      const CiOptions& options, const std::string& project) {
+  std::cerr << "ckgit: run " << run_id << " has several jobs; choose one with --job NAME:\n";
+  for (const auto& job : jobs)
+    std::cerr << "  " << ckgit::ciRunStatusIcon(job.status) << " " << padded(job.name, 24) << " "
+              << ckgit::ciRunStatusName(job.status) << (job.optional ? " (optional)" : "") << "\n";
+  std::cerr << "for example: ckgit ci log " << run_id << " --job " << jobs.front().name
+            << (options.project.has_value() ? " --project " + project : "") << (options.follow ? " --follow" : "") << "\n";
+}
+
+int ciLogCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
+  const auto project = resolveCiProject(config, options);
+  if (!project.has_value()) return kUsage;
+  const std::string& run_id = options.positional.at(0);
+  const bool explicit_step = options.positional.size() > 1;
+  try {
+    auto jobs = options.job ? std::nullopt : fetchCiJobs(config, *project, run_id);
+    if (!jobs || jobs->jobs.empty()) return printCiLog(config, options, *project, run_id);
+    // A workflow has no steps of its own. The job that matters is the one that
+    // is running, or else the one that failed.
+    const auto with = [&](auto wanted) {
+      std::vector<ckgit::CiWorkflowJobSummary> found;
+      std::copy_if(jobs->jobs.begin(), jobs->jobs.end(), std::back_inserter(found), wanted);
+      return found;
+    };
+    const auto announce = [&](const ckgit::CiWorkflowJobSummary& job) {
+      std::cerr << "--- job " << job.name << " (" << ckgit::ciRunStatusName(job.status) << ") ---\n";
+    };
+    if (options.follow && !explicit_step) {
+      // Follow one job after the other until the workflow is over. Of several
+      // that run at the same time, the first is followed and the rest named.
+      std::set<std::string> shown;
+      std::string waiting;
+      while (true) {
+        const auto running = with([&](const auto& job) {
+          return job.status == ckgit::CiRunStatus::Running && !shown.count(job.name);
+        });
+        if (!running.empty()) {
+          announce(running.front());
+          for (std::size_t i = 1; i < running.size(); ++i)
+            std::cerr << "ckgit: job " << running[i].name << " is running, too; follow it with --job " << running[i].name
+                      << "\n";
+          shown.insert(running.front().name);
+          printCiLog(config, options, *project, running.front().run_id);
+          waiting.clear();
+        } else {
+          const auto report = fetchCiRun(config, *project, run_id);
+          if (!ckgit::ciRunStatusIsActive(report.run.status)) break;
+          const auto infos = fetchCiInfo(config, "ci-run-info", {*project, run_id});
+          auto text = ciRunWaitText(report.run, ckgit::findCiRunInfo(infos, run_id));
+          if (text.empty()) text = "waiting for the next job";
+          if (text != waiting) std::cerr << "ckgit: " << text << "\n";
+          waiting = std::move(text);
+          std::this_thread::sleep_for(kCiLogFollowInterval);
+        }
+        jobs = fetchCiJobs(config, *project, run_id);
+        if (!jobs) throw std::runtime_error("the server no longer reports the jobs of run " + run_id);
+      }
+      // What failed while another job was followed.
+      for (const auto& job : with([&](const auto& item) { return ciStatusFailed(item.status) && !shown.count(item.name); })) {
+        announce(job);
+        printCiLog(config, options, *project, job.run_id);
+        shown.insert(job.name);
+      }
+      if (shown.empty()) {
+        printCiJobChoice(jobs->jobs, run_id, options, *project);
+        return 1;
+      }
+      return 0;
+    }
+    auto relevant = with([](const auto& job) { return job.status == ckgit::CiRunStatus::Running; });
+    if (relevant.empty())
+      relevant = with([](const auto& job) { return ciStatusFailed(job.status) && !job.optional; });
+    if (relevant.empty()) relevant = with([](const auto& job) { return ciStatusFailed(job.status); });
+    if (jobs->jobs.size() == 1) relevant = jobs->jobs;
+    if (relevant.size() != 1) {
+      printCiJobChoice(relevant.empty() ? jobs->jobs : relevant, run_id, options, *project);
+      return 1;
+    }
+    announce(relevant.front());
+    return printCiLog(config, options, *project, relevant.front().run_id);
+  } catch (const ControlReplyError& error) {
+    return reportControlReplyError(error, *project, run_id);
+  }
+}
+
+// The run `ci watch` means when it is given none: the newest active one,
+// otherwise the newest. Nothing when the project has no runs.
+std::optional<std::string> defaultCiRun(const ckgit::ClientConfig& config, const std::string& project) {
+  const auto status = fetchCiStatus(config, project);
+  const auto [latest, active] = ciLatestAndActive(status.projects.front(), status.server_epoch_seconds);
+  if (latest == nullptr) {
+    std::cerr << "ckgit: " << project << " has no CI runs to watch\n";
+    return std::nullopt;
+  }
+  return (active != nullptr ? active : latest)->run.run_id;
+}
+
 int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) {
   const auto project = resolveCiProject(config, options);
   if (!project.has_value()) return kUsage;
@@ -735,16 +982,13 @@ int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) 
     if (!options.positional.empty()) {
       run_id = options.positional.front();
     } else {
-      const auto status = fetchCiStatus(config, *project);
-      const auto& runs = status.projects.front().runs;
-      if (runs.empty()) {
-        std::cerr << "ckgit: " << *project << " has no CI runs to watch\n";
-        return 1;
-      }
-      const auto [latest, active] = ciLatestAndActive(status.projects.front(), status.server_epoch_seconds);
-      run_id = (active != nullptr ? active : latest)->run.run_id;
+      const auto selected = defaultCiRun(config, *project);
+      if (!selected) return 1;
+      run_id = *selected;
     }
     auto report = fetchCiRun(config, *project, run_id);
+    auto infos = fetchCiInfo(config, "ci-run-info", {*project, run_id});
+    ckgit::applyCiRunInfo(infos, report.run);
     std::cout << "Watching run " << run_id << " of " << *project << " (" << terminalText(ciRefLabel(report.run.ref))
               << " " << report.run.commit_id.substr(0, 12) << ")\n" << std::flush;
     auto jobs = fetchCiJobs(config, *project, run_id);
@@ -767,6 +1011,8 @@ int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) 
           current_jobs += "  job " + job.name + (job.optional ? " [optional]" : "") + ": " +
                           std::string(ckgit::ciRunStatusName(job.status));
           if (!job.placement.runner.empty()) current_jobs += " on " + job.placement.runner;
+          else if (job.status == ckgit::CiRunStatus::Pending && !infos.runs.empty())
+            current_jobs += ", " + ciWaitText(ckgit::findCiRunInfo(infos, run_id), job.run_id);
           current_jobs += " (attempt " + std::to_string(job.placement.attempt) + ")\n";
         }
         if (current_jobs != last_jobs) {
@@ -776,13 +1022,15 @@ int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) 
       }
       if (!display.active) {
         const std::string timing = ckgit::ciRunTiming(display);
+        const std::string waited = ckgit::ciRunWaitTiming(display);
         std::cout << display.icon << " Run " << run_id << " " << display.name
                   << (timing.empty() ? "" : " after " + timing)
+                  << (waited.empty() ? "" : " (and " + waited + " of waiting)")
                   << (run.detail.empty() ? "" : ": " + terminalText(run.detail)) << "\n";
         return run.status == ckgit::CiRunStatus::Success && display.name == "success" ? 0 : kRunUnsuccessful;
       }
       const std::string state = workflow ? "waiting for workflow jobs"
-          : display.name == "pending" ? "queued, waiting for a runner"
+          : display.name == "pending" ? "queued, " + ciWaitText(ckgit::findCiRunInfo(infos, run_id), run_id)
           : jobs ? "running step " + std::to_string(run.steps.size()) : "running";
       if (state != last_state) {
         std::cout << "  " << display.icon << " " << state << "\n";
@@ -792,6 +1040,8 @@ int ciWatchCommand(const ckgit::ClientConfig& config, const CiOptions& options) 
       std::this_thread::sleep_for(options.interval);
       try {
         report = fetchCiRun(config, *project, run_id);
+        infos = fetchCiInfo(config, "ci-run-info", {*project, run_id});
+        ckgit::applyCiRunInfo(infos, report.run);
         if (workflow) jobs = fetchCiJobs(config, *project, run_id);
         failed_polls = 0;
       } catch (const ControlReplyError&) {
@@ -814,18 +1064,48 @@ int ciCancelCommand(const ckgit::ClientConfig& config, const CiOptions& options)
     const auto report = fetchCiRun(config, *project, run_id);
     const auto& run = report.run;
     const auto display = ckgit::ciRunDisplayAt(run, report.server_epoch_seconds);
-    if (!ckgit::ciRunStatusIsActive(run.status)) {
+    const auto infos = fetchCiInfo(config, "ci-run-info", {*project, run_id});
+    const auto* info = ckgit::findCiRunInfo(infos, run_id);
+    const bool unpublished = info != nullptr && info->publication.has_value();
+    if (!ckgit::ciRunStatusIsActive(run.status) && !unpublished) {
       std::cout << "Run " << run_id << " of " << *project << " already finished ("
                 << ckgit::ciRunStatusName(run.status) << "); nothing to cancel.\n";
       return 0;
     }
-    const bool queued = run.status == ckgit::CiRunStatus::Pending;
+    const auto jobs = fetchCiJobs(config, *project, run_id);
     std::cout << "Cancel run " << run_id << " of " << *project << " on " << config.server << ":\n"
-              << "  status: " << display.icon << " " << display.name
-              << (queued ? " (queued, not started)" : ", step " + std::to_string(run.steps.size()) + " running")
-              << "\n  ref:    " << terminalText(ciRefLabel(run.ref)) << "\n  commit: " << run.commit_id << "\n"
-              << (queued ? "  The runner records the run as cancelled instead of starting it.\n"
-                         : "  The runner stops the current step at its next check and records the run as cancelled.\n");
+              << "  status: " << display.icon << " " << display.name;
+    std::size_t running = 0, waiting = 0;
+    if (jobs && !jobs->jobs.empty()) {
+      std::cout << "\n";
+      for (const auto& job : jobs->jobs) {
+        running += job.status == ckgit::CiRunStatus::Running;
+        waiting += job.status == ckgit::CiRunStatus::Pending;
+        std::cout << "  job:    " << ckgit::ciRunStatusIcon(job.status) << " " << job.name << " "
+                  << ckgit::ciRunStatusName(job.status)
+                  << (job.status == ckgit::CiRunStatus::Running && !job.placement.runner.empty()
+                          ? " on " + job.placement.runner : std::string())
+                  << "\n";
+      }
+    } else if (run.status == ckgit::CiRunStatus::Pending) {
+      ++waiting;
+      std::cout << " (" << ciWaitText(info, run_id) << ")\n";
+    } else {
+      ++running;
+      std::cout << ", step " << run.steps.size() << " running\n";
+    }
+    std::cout << "  ref:    " << terminalText(ciRefLabel(run.ref)) << "\n  commit: " << run.commit_id << "\n";
+    if (unpublished) {
+      std::cout << "  Its jobs are over; " << ciPublicationText(*info->publication)
+                << ".\n  Cancelling gives up publishing them.\n";
+    }
+    const bool workflow = jobs && !jobs->jobs.empty();
+    if (running != 0)
+      std::cout << (workflow ? "  Running jobs stop" : "  The runner stops the current step")
+                << (workflow ? " at their runners' next check and are" : " at its next check and records the run as")
+                << (workflow ? " recorded as cancelled.\n" : " cancelled.\n");
+    if (waiting != 0)
+      std::cout << (workflow ? "  Jobs no runner has started end at once.\n" : "  No runner has started it; it ends at once.\n");
     if (options.dry_run) {
       std::cout << "Preview only; nothing was cancelled.\n";
       return 0;
@@ -945,6 +1225,19 @@ std::string joined(const std::vector<std::string>& values) {
   return text;
 }
 
+// "2026-12-24 03:15" of an epoch time, in UTC as schedules are.
+std::string scheduleTime(std::uint64_t epoch_seconds) {
+  const std::chrono::sys_seconds time{std::chrono::seconds(epoch_seconds)};
+  const auto day = std::chrono::floor<std::chrono::days>(time);
+  const std::chrono::year_month_day date(day);
+  const std::chrono::hh_mm_ss clock(time - day);
+  char text[64];
+  std::snprintf(text, sizeof(text), "%04d-%02u-%02u %02d:%02d", static_cast<int>(date.year()),
+                static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
+                static_cast<int>(clock.hours().count()), static_cast<int>(clock.minutes().count()));
+  return text;
+}
+
 int ciLintCommand(const CiOptions& options) {
   std::string content;
   std::string source;
@@ -974,6 +1267,13 @@ int ciLintCommand(const CiOptions& options) {
               : workflow.tags == std::vector<std::string>{"*"} ? "; every tag (a release)"
                                                               : "; tags " + joined(workflow.tags) + " (releases)";
   std::cout << "  triggers: " << terminalText(triggers) << "\n";
+  const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+  for (const auto& expression : workflow.schedules) {
+    std::vector<std::string> times;
+    for (const auto time : ckgit::CiCron::parse(expression)->next(now, 3)) times.push_back(scheduleTime(time));
+    std::cout << "  schedule: " << terminalText(expression) << " (next: "
+              << (times.empty() ? "never; no such date exists" : joined(times) + " UTC") << ")\n";
+  }
   if (!workflow.runs_on.empty()) {
     std::cout << "  runs on: a runner labelled " << ckgit::formatCiLabelList(workflow.runs_on) << "\n";
   }
@@ -981,10 +1281,14 @@ int ciLintCommand(const CiOptions& options) {
   for (const auto& job : workflow.jobs) {
     std::cout << "    " << terminalText(job.name) << (job.optional ? " [optional]" : "") << ": " << job.steps.size()
               << (job.steps.size() == 1 ? " step" : " steps");
+    if (job.timeout_minutes != 0) std::cout << ", at most " << job.timeout_minutes << " min";
     if (job.artifact.has_value()) {
       const unsigned days = job.artifact->retention_days;
       std::cout << "; artifact " << terminalText(job.artifact->name) << " ("
                 << terminalText(joined(job.artifact->paths)) << (days != 0 ? "; " + std::to_string(days) + " days" : "")
+                << (job.artifact->condition == ckgit::CiStepCondition::OnFailure ? "; when the job failed"
+                    : job.artifact->condition == ckgit::CiStepCondition::Always ? "; also when the job failed"
+                                                                                : "")
                 << ")";
     }
     std::cout << "\n";
@@ -1039,6 +1343,11 @@ int ciCommand(const std::vector<std::string>& arguments) {
     if (options.job) {
       const auto project = resolveCiProject(config, options);
       if (!project) return kUsage;
+      if (options.positional.empty()) {  // `ci watch --job NAME`
+        const auto run_id = defaultCiRun(config, *project);
+        if (!run_id) return 1;
+        options.positional.push_back(*run_id);
+      }
       const auto jobs = fetchCiJobs(config, *project, options.positional.at(0));
       if (!jobs) throw std::runtime_error("the server does not support workflow job selection; upgrade the server");
       const auto selected = std::find_if(jobs->jobs.begin(), jobs->jobs.end(),

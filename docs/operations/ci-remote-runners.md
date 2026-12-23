@@ -291,7 +291,7 @@ automatically.
 |---|---|---|
 | Run status and step results | live while running, final at the end | the run record |
 | Step logs | live, roughly every 250 ms — also for failed, cancelled and timed-out runs | the step logs, capped by the server's `ci_max_log_bytes` |
-| CI artifacts | after every step of the job passed | artifacts, with retention |
+| CI artifacts | after every step of the job passed, or as the artifact's `when:` says | artifacts, with retention |
 | Release assets | only when the whole tag build succeeded | the release |
 | Pages site | only for a successful default-branch build, never over a newer live site | a new site version |
 
@@ -376,6 +376,7 @@ In the server's `server.ini`:
 # ci_runner_labels=arm64,linux # the server's own runner's labels for runs_on: (besides its name, primary)
 # ci_lease_seconds=90         # a claim lapses without renewal after this long (10..3600)
 # ci_max_attempts=2           # attempts before a job whose runner keeps getting lost is an error (1..10)
+# ci_queue_timeout_seconds=0  # give up a job no runner could have taken for this long (60..2592000; 0 = never)
 # ci_rescan_seconds=300       # safety rescan behind the queue notifications (10..3600)
 ```
 
@@ -505,10 +506,11 @@ inspect their individual jobs for execution properties. Linux and macOS also rep
 channel closed before executing job code. A successful namespace preflight does
 not substitute for the child's own result. Linux reports `linux-namespaces`
 only after namespace creation succeeded, with `loopback-only`, `denied` or
-`unrestricted` network access as applied. This does not independently attest
-every filesystem masking mount. Existing degraded execution is explicitly
-reported as `none` with `unrestricted` networking; macOS development execution
-uses that mode too. No new isolation fallback is introduced.
+`unrestricted` network access as applied. The mounts that hide the runner's own
+files belong to that sandbox and are checked before each run; a runner that
+cannot establish all of them runs no steps without `ci_allow_degraded=true`.
+Degraded execution is explicitly reported as `none` with `unrestricted`
+networking; macOS development execution uses that mode too. No new isolation fallback is introduced.
 
 Memory/process limits of zero mean no such cap was configured. POSIX's separate
 core-dump and single-file-size limits are not represented by those fields. If

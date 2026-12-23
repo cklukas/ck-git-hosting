@@ -440,6 +440,25 @@ if "$CKGIT" ci lint "$test_root/broken.yml" 2>"$test_root/lint.err"; then fail "
 grep -q "unknown key 'stepz' (line 3)" "$test_root/lint.err" || { cat "$test_root/lint.err" >&2; fail "ci lint did not name the error"; }
 grep -q '^> 3 ' "$test_root/lint.err" || fail "ci lint did not show the failing line"
 
+cat > "$test_root/schedules.yml" <<'YML'
+version: 1
+on:
+  schedule: ['15 3 1 JAN *', '0 0 31 2 *']
+jobs:
+  - name: build
+    timeout_minutes: 20
+    steps:
+      - run: [true]
+    artifacts:
+      paths: [out]
+      when: on_failure
+YML
+lint_output=$("$CKGIT" ci lint "$test_root/schedules.yml") || fail "ci lint refused schedules"
+case "$lint_output" in
+  *'schedule: 15 3 1 JAN * (next: 2'*'-01-01 03:15, 2'*'-01-01 03:15, 2'*'-01-01 03:15 UTC)'*'schedule: 0 0 31 2 * (next: never'*'build: 1 step, at most 20 min; artifact build (out; when the job failed)'*) ;;
+  *) echo "$lint_output" >&2; fail "ci lint did not show the next scheduled times and limits" ;;
+esac
+
 # Deleting the tag drops its release and every asset.
 printf '%s %s refs/tags/v1.0.0\n' "$tag_id" "$(printf '0%.0s' $(seq 1 40))" | \
   env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=demo \
@@ -499,19 +518,20 @@ grep -q "Queued" "$test_root/queued-run.html" || fail "the queued run's own page
 grep -q "$queued_run/cancel" "$test_root/queued-run.html" || fail "the queued run's page has no cancel form"
 
 # Cancel it from a paired device while it is still sitting in the spool: the
-# client previews first and only a confirmed request drops the marker.
+# client previews first, and only a confirmed request ends it.
 preview=$(ci cancel "$queued_run" --project queued --dry-run) || fail "ckgit ci cancel --dry-run failed"
 case "$preview" in
   *"Cancel run $queued_run of queued"*pending*'Preview only; nothing was cancelled.'*) ;;
   *) echo "$preview" >&2; fail "ci cancel --dry-run did not preview the queued run" ;;
 esac
-[ ! -e "$state/ci/runs/queued/$queued_run/cancel" ] || fail "a cancel preview wrote the marker"
+grep -q "status=pending" "$queued_ini" || fail "a cancel preview changed the run"
 unconfirmed=$(ci cancel "$queued_run" --project queued </dev/null) || fail "an unconfirmed ci cancel failed"
 case "$unconfirmed" in *'Preview only'*) ;; *) fail "ci cancel without a terminal or --yes did not stop at the preview" ;; esac
-[ ! -e "$state/ci/runs/queued/$queued_run/cancel" ] || fail "an unconfirmed cancel wrote the marker"
+grep -q "status=pending" "$queued_ini" || fail "an unconfirmed cancel changed the run"
 confirmed=$(ci cancel "$queued_run" --project queued --yes) || fail "ckgit ci cancel --yes failed"
 case "$confirmed" in *'Requested cancellation'*) ;; *) echo "$confirmed" >&2; fail "ci cancel --yes did not request it" ;; esac
-[ -e "$state/ci/runs/queued/$queued_run/cancel" ] || fail "a confirmed cancel wrote no marker"
+# No runner has it, so there is nobody to wait for.
+grep -q "status=cancelled" "$queued_ini" || { cat "$queued_ini"; fail "a queued run did not end when it was cancelled"; }
 attempt=0
 while :; do
   curl --path-as-is --max-time 4 --silent -o "$test_root/queued-project.html" "$base/project/queued" || fail "curl queued project"
@@ -531,6 +551,87 @@ case "$queued_watch" in *cancelled*) ;; *) fail "ci watch did not report the can
 [ -z "$(ls -A "$state/ci/runs/queued/$queued_run/steps" 2>/dev/null || true)" ] || \
   fail "a step ran even though the job was cancelled before any runner claimed it"
 [ -z "$(ls -A "$state/ci/spool" 2>/dev/null || true)" ] || fail "the spool was not drained after the queued run was claimed"
+
+# --- A run with several jobs -------------------------------------------------
+# One passes, one fails, and one asks for a runner nobody registered.
+multi_work="$test_root/multi-work"
+git -c init.defaultBranch=main init -q "$multi_work"
+mkdir -p "$multi_work/.ckgit"
+cat > "$multi_work/.ckgit/ci.yml" <<'YML'
+version: 2
+jobs:
+  - name: good
+    runs_on: [primary]
+    steps:
+      - run: echo integ-good
+  - name: bad
+    runs_on: [primary]
+    steps:
+      - name: prepare
+        run: echo integ-prepare
+      - name: check
+        run: sh -c 'echo integ-the-reason; exit 3'
+  - name: render
+    runs_on: [gpu]
+    steps:
+      - run: echo integ-render
+YML
+git -C "$multi_work" add -A
+git -C "$multi_work" -c user.email=t@example.invalid -c user.name=Test commit -q -m multi
+multi_commit=$(git -C "$multi_work" rev-parse HEAD)
+git -C "$repos" -c init.defaultBranch=main init --bare -q multi.git
+git -C "$multi_work" push -q "$repos/multi.git" main
+"$CKGIT_ADMIN" ci enable multi --config "$test_root/server.ini" >/dev/null || fail "ci enable (multi) failed"
+printf '%s %s refs/heads/main\n' "$(printf '0%.0s' $(seq 1 40))" "$multi_commit" | \
+  env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=multi \
+      CKGIT_REPOSITORY_ROOT="$repos" CKGIT_CONTROL_SOCKET="$test_root/control.sock" \
+      "$CKGIT_POST_RECEIVE" || fail "post-receive (multi) failed"
+"$CK_CI_RUNNER" serve --config "$test_root/server.ini" --once >/dev/null 2>&1 || fail "serve (multi) failed"
+multi_run=$(sed -n 's/^parent_run_id=\(..*\)$/\1/p' "$state"/ci/runs/multi/*/run.ini | head -n1)
+[ -n "$multi_run" ] || fail "the workflow recorded no jobs"
+
+why='no registered runner has the labels gpu'
+for view in "show $multi_run" status; do
+  # shellcheck disable=SC2086
+  shown=$(ci $view --project multi) || fail "ckgit ci $view failed for a waiting run"
+  case "$shown" in *"$why"*) ;; *) echo "$shown" >&2; fail "ci $view does not say why the run waits" ;; esac
+  # shellcheck disable=SC2086
+  shown=$(ci $view --project multi --json) || fail "ckgit ci $view --json failed for a waiting run"
+  case "$shown" in
+    *'"waiting":[{'*'"kind":"no-runner"'*'"labels":["gpu"]'*) ;;
+    *) echo "$shown" >&2; fail "ci $view --json does not say why the run waits" ;;
+  esac
+done
+curl --path-as-is --max-time 4 --silent -o "$test_root/multi-run.html" "$base/project/multi/ci/$multi_run" ||
+  fail "curl waiting run page"
+grep -q "$why" "$test_root/multi-run.html" || fail "the run page does not say why the run waits"
+
+multi_log=$(ci log "$multi_run" --project multi 2>"$test_root/log.err") || fail "ci log of a run with one failed job failed"
+[ "$multi_log" = integ-the-reason ] || fail "ci log did not show the failed job: $multi_log"
+grep -q 'job bad (failure)' "$test_root/log.err" || { cat "$test_root/log.err" >&2; fail "ci log did not say which job it shows"; }
+[ "$("$CKGIT_ADMIN" ci log multi "$multi_run" --config "$test_root/server.ini" 2>/dev/null)" = integ-the-reason ] ||
+  fail "ckgit-admin ci log did not show the failed job"
+ci watch --project multi --job good --interval 1 >/dev/null || fail "ci watch --job without a run did not watch the newest"
+
+preview=$(ci cancel "$multi_run" --project multi --dry-run) || fail "ci cancel --dry-run of a workflow failed"
+case "$preview" in
+  *'good success'*'bad failure'*'render pending'*'end at once'*) ;;
+  *) echo "$preview" >&2; fail "ci cancel --dry-run did not describe the jobs" ;;
+esac
+ci cancel "$multi_run" --project multi --yes >/dev/null || fail "ci cancel of a waiting workflow failed"
+grep -q '^status=pending' "$state/ci/runs/multi/$multi_run/run.ini" && fail "the workflow did not end when it was cancelled"
+if ci log "$(printf '%s' "$multi_run")" --project multi --job nosuch >/dev/null 2>&1; then fail "ci log accepted an unknown job"; fi
+
+rerun=$("$CKGIT_ADMIN" ci rerun multi "$multi_run" --failed --config "$test_root/server.ini") || fail "ci rerun --failed failed"
+case "$rerun" in
+  *'Jobs to run: bad, render'*'Results taken over: good'*) ;;
+  *) echo "$rerun" >&2; fail "ci rerun --failed did not say what it does" ;;
+esac
+again=$(printf '%s\n' "$rerun" | sed -n 's/^Queued CI rerun \([^ ]*\) .*/\1/p')
+curl --path-as-is --max-time 4 --silent -o "$test_root/again.html" "$base/project/multi/ci/$again" || fail "curl rerun page"
+grep -q "/project/multi/ci/$multi_run" "$test_root/again.html" || fail "a repeated run does not link to the original"
+ci cancel "$again" --project multi --yes >/dev/null || fail "ci cancel of a queued re-run failed"
+[ -z "$(ls "$state"/ci/groups/*.unpublished 2>/dev/null || true)" ] || fail "a cancelled re-run still holds its branch"
 
 # --- Live cancellation -----------------------------------------------------
 # A long-running build is stopped on request: ckgit-admin drops the cancel
@@ -758,7 +859,7 @@ beta_record=$(grep -l '^workflow_job=beta$' "$state"/ci/runs/demo/*/run.ini)
 awk '{
   if ($0 == "schema_version=4") print "schema_version=5";
   else if ($0 ~ /^execution=/) next;
-  else if ($0 ~ /^step_count=/) { print "execution=1,windows,x64,lpac,denied,4294967296,64,60"; print; }
+  else if ($0 ~ /^detail_hex=/) { print; print "execution=1,windows,x64,lpac,denied,4294967296,64,60"; }
   else print;
 }' "$beta_record" > "$beta_record.new"
 chmod 600 "$beta_record.new"

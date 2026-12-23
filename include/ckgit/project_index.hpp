@@ -68,7 +68,7 @@ class ProjectIndex {
   // Requests cancellation of a run (drops its marker for the runner to honour).
   // Returns false when no such run exists. The only index entry point that
   // writes: it touches the private CI state, never Git or the ref cache.
-  bool requestCiCancel(std::string_view project_name, std::string_view run_id) const;
+  bool cancelCiRun(std::string_view project_name, std::string_view run_id) const;
   // Reads one CI artifact bundle on demand (bounded), for the download route.
   std::optional<std::string> readCiArtifact(std::string_view project_name, std::string_view run_id,
                                             std::string_view artifact_name) const;

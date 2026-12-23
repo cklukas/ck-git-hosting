@@ -8,6 +8,8 @@ look at the dashboard to find out:
 
 - a CI run failed, and later that CI works again;
 - a CI run is stuck or has waited for a long time, and why;
+- a CI runner is away while jobs wait for it, or the results of a run could not
+  be published;
 - everything `ckgit-admin doctor` calls a warning or an error: a backup that
   failed or is too old, a disk that is nearly full, a service that does not
   answer, a weak power supply, damaged records, and so on.
@@ -26,26 +28,27 @@ machine and never opens a connection to another one.
 A message contains only this:
 
 - what kind of problem it is, in a fixed sentence;
-- the names of the project, the branch or tag, the job and the step;
+- the names of the project, the branch or tag, the job and the step, or of the
+  CI runner that is away;
 - when it began and when it ended;
 - a link to the page of the CI run, if you set `dashboard_url`.
 
-It never contains log lines, commit messages, file names, mail addresses, or
-the text of an error, because those can hold anything. For such details use
-the link or run `ckgit-admin doctor` on the server.
+Log lines, commit messages, file names, mail addresses and the texts of errors
+stay on the server, because those can hold anything. For such details use the
+link or run `ckgit-admin doctor` on the server.
 
 > [!WARNING]
-> Setting `log_lines` adds the last lines of a failed step's log to the message.
-> A log can contain passwords, tokens and source code. Use it only when you
-> trust everybody who can read the messages, including the company that
-> delivers them.
+> The setting `log_lines` changes that: it adds the last lines of a failed
+> step's log to the message. A log can contain passwords, tokens and source
+> code. Use it only when you trust everybody who can read the messages,
+> including the company that delivers them.
 
 Who learns what depends on the target you choose:
 
 | Target | Who can read the message |
 |---|---|
 | a program of your own | whoever that program tells |
-| ntfy on your own server | you, and nobody else |
+| ntfy on your own server | whoever can reach that server and knows the topic name or has the token |
 | ntfy.sh | the operators of ntfy.sh, and **everybody who knows or guesses the topic name** |
 | Slack, Discord | that company and all members of the channel |
 | Mattermost | the operator of that server and all members of the channel |
@@ -144,7 +147,9 @@ argument=--loud
 
 It runs as the service account, without a shell, in a service that can write
 nowhere but to its own queue and a private `/tmp`. It has 30 seconds and reports
-success with exit status 0. What it prints is thrown away.
+success with exit status 0. What it prints is thrown away. Every user of the
+server can see the arguments of a running program, so a password does not
+belong into an `argument` but into a file that only `ckgit` can read.
 
 **Anything else on the web**: `type=json` sends the same JSON with `POST` to
 `url`; `token=...` becomes the header `Authorization: Bearer ...`.
@@ -186,7 +191,7 @@ mute_projects=playground,old-site
 | `dashboard_url` | none | the address of your dashboard; adds links to messages |
 | `ci_branches` | `default` | `default` reports failed runs of the default branch, of tags, and scheduled runs; `all` reports every branch |
 | `mute_projects` | none | projects whose CI is not reported, separated by commas; damage to their repositories still is |
-| `ignore` | none | kinds of problems that are not reported, separated by commas; `notify status --json` shows the kinds |
+| `ignore` | none | [kinds of problems](#kinds-of-problems) that are not reported, separated by commas |
 | `remind_hours` | `24` | hours between reminders, at least 24; `0` switches them off |
 | `waiting_minutes` | `60` | how long a CI run may wait or stand still before it is reported; `0` never reports it |
 | `check_minutes` | `10` | how often the server looks at itself |
@@ -202,6 +207,30 @@ doubles, so that you do not get a message for every turn.
 
 Cancelled and superseded runs are not failures. A branch that keeps failing is
 one problem, however many runs fail.
+
+### Kinds of problems
+
+These are the names for `ignore`, and `kind` in the [JSON message](#the-json-message):
+
+| Kind | Problem |
+|---|---|
+| `ci-failed` | the newest finished run of a branch, or of the tags of a project, failed |
+| `ci-stuck` | the runner of a job no longer reports, and no other one takes the job |
+| `ci-waiting` | a run has waited longer than `waiting_minutes` |
+| `ci-publish` | the results of a run could not be published |
+| `runner-offline` | a runner is offline or disabled, and jobs wait for it |
+| `runner-version` | a runner is older than the server |
+| `ci-state`, `damaged-ci-records` | the records of the CI cannot be read, or damaged ones were set aside |
+| `backup`, `backup-copy`, `backup-check` | the backup, its second copy, or the complete check of a backup failed or is too old |
+| `backup-disk`, `backup-disk-full` | the backup is on the same disk as the projects or its disk is missing; its disk is nearly full |
+| `disk` | a disk of the server is nearly full |
+| `power`, `clock` | low voltage or too much heat; a clock that is not synchronised |
+| `daemon`, `runner`, `pages`, `services` | a service of the server does not run or runs an old version |
+| `damaged-repository`, `integrity` | Git found damage in a repository; the repositories were not checked for a long time |
+| `default-branch`, `hooks`, `durability`, `repository-config` | a repository with an unusable default branch, a missing hook, or missing settings |
+| `repositories`, `missing-repositories`, `state`, `damaged-records`, `config` | the directories, records or settings of the server cannot be used |
+| `mirror` | a project could not be copied to its mirror |
+| `messages` | one of the targets cannot be reached |
 
 ## When messages do not arrive
 

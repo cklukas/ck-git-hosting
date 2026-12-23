@@ -98,11 +98,11 @@ sudo -u ckgit ckgit-admin doctor --config /etc/ck-git-hosting/server.ini
 ```
 
 `ckgit-admin doctor` audits `server.ini`, directory ownership and private modes
-(`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, active or
-expired CI leases, registered runners, and free disk headroom (pass `--json` for
-machine-readable output; exits `0` when healthy and `1` when warnings or errors
-are found). The server can run this check by itself and
-[tell you what it finds](messages.md).
+(`0700`/`0750`), bare repository `HEAD` refs and `post-receive` hooks, CI runs
+that are stuck, unpublished or have waited for more than an hour, registered
+runners, and free disk headroom (pass `--json` for machine-readable output;
+exits `0` when healthy and `1` when warnings or errors are found). The server
+can run this check by itself and [tell you what it finds](messages.md).
 
 The unit denies every address except localhost. If you front the dashboard or
 Pages with HTTPS on a LAN or VPN, start from the hardened reverse-proxy

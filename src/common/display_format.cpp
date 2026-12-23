@@ -46,6 +46,17 @@ CiRunDisplay ciRunDisplayAt(const CiRunRecord& run, std::uint64_t now) {
   display.name = ciRunStatusName(run.status);
   display.seconds = 0;
   display.active = false;
+  const auto span = [](std::uint64_t from, std::uint64_t to) { return from != 0 && to > from ? to - from : 0; };
+  const auto building = [&](std::uint64_t until) {
+    const auto total = span(run.started_epoch_seconds, until);
+    return total > run.idle_seconds ? total - run.idle_seconds : 0;
+  };
+  // Until it starts the wait goes on; a run that ended without starting waited
+  // to its end.
+  const auto started = run.started_epoch_seconds != 0 ? run.started_epoch_seconds
+                       : run.finished_epoch_seconds != 0 ? run.finished_epoch_seconds
+                                                         : now;
+  display.waited_seconds = span(run.queued_epoch_seconds, started) + run.idle_seconds;
   if (run.status == CiRunStatus::Running) {
     const std::uint64_t beat =
         run.heartbeat_epoch_seconds ? run.heartbeat_epoch_seconds : run.started_epoch_seconds;
@@ -53,11 +64,10 @@ CiRunDisplay ciRunDisplayAt(const CiRunRecord& run, std::uint64_t now) {
       // The runner stopped reporting: show it as interrupted, not a live clock.
       display.icon = "\xf0\x9f\x92\xa4";  // 💤
       display.name = "interrupted";
-      display.seconds = beat > run.started_epoch_seconds ? beat - run.started_epoch_seconds : 0;
+      display.seconds = building(beat);
     } else {
       display.name = "running";
-      display.seconds =
-          run.started_epoch_seconds && now >= run.started_epoch_seconds ? now - run.started_epoch_seconds : 0;
+      display.seconds = building(now);
       display.active = true;
     }
     return display;
@@ -66,9 +76,7 @@ CiRunDisplay ciRunDisplayAt(const CiRunRecord& run, std::uint64_t now) {
     display.active = true;  // queued: keep the view live until it starts
     return display;
   }
-  if (run.finished_epoch_seconds >= run.started_epoch_seconds && run.started_epoch_seconds != 0) {
-    display.seconds = run.finished_epoch_seconds - run.started_epoch_seconds;
-  }
+  display.seconds = building(run.finished_epoch_seconds);
   return display;
 }
 
@@ -80,6 +88,10 @@ std::string ciRunTiming(const CiRunDisplay& display) {
   if (display.name == "pending") return {};
   if (display.seconds == 0 && !display.active) return {};
   return formatDuration(display.seconds) + (display.seconds < 3600 ? " min" : "");
+}
+std::string ciRunWaitTiming(const CiRunDisplay& display) {
+  if (display.waited_seconds < 10) return {};
+  return formatDuration(display.waited_seconds) + (display.waited_seconds < 3600 ? " min" : "");
 }
 
 }

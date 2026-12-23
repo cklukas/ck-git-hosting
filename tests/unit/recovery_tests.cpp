@@ -253,6 +253,9 @@ int testRecovery() {
   // BKP-01: v2 CI groups and dependency reviews are valid durable CI state;
   // live daemon runtime status (even at mode 0755) is ephemeral and must be
   // excluded from backups rather than failing backup validation.
+  privateDirectory(source.state_root / "ci" / "finished");
+  writeFile(source.state_root / "ci" / "finished" / "00000000000000000001-abcdabcd.ini", "schema_version=1\n");
+  writeFile(source.state_root / "ci" / "schedule.ini", "schema_version=1\n");
   privateDirectory(source.state_root / "ci" / "groups");
   writeFile(source.state_root / "ci" / "groups" / "00000000000000000002-abcdabcd.ini", "schema_version=1\n");
   privateDirectory(source.state_root / "ci" / "dependencies");

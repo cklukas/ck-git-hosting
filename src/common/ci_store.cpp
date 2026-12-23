@@ -16,7 +16,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -31,6 +34,7 @@
 #include "ckgit/control_rpc.hpp"
 #include "ckgit/ci_dependency_store.hpp"
 #include "ckgit/ci_workflow.hpp"
+#include "ckgit/ci_wait.hpp"
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
@@ -59,6 +63,27 @@ class Descriptor {
 };
 
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error("ci store: " + message); }
+
+// A file that can never be read as what its place promises: not private, not a
+// regular file, too large, or malformed. An I/O error (a full disk, too many
+// open files) is not this: it says nothing about the file, passes, and must
+// never lead to setting a good file aside.
+class DamagedRecord : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] void damaged(const std::string& message) { throw DamagedRecord("ci store: " + message); }
+
+// Runs a parser over bytes already read: whatever it objects to is damage.
+template <typename Parse>
+auto parseStored(std::string_view content, Parse parse) -> decltype(parse(content)) {
+  try {
+    return parse(content);
+  } catch (const std::exception& error) {
+    throw DamagedRecord(error.what());
+  }
+}
 
 void verifyPrivate(int descriptor, bool directory) {
   struct stat status {};
@@ -146,14 +171,16 @@ std::string readCappedAt(int directory, const std::string& name, std::size_t cap
   const int raw = ::openat(directory, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (raw < 0) {
     if (errno == ENOENT) { *missing = true; return {}; }
+    // A symlink, or a mode that keeps its own owner out.
+    if (errno == ELOOP || errno == EACCES || errno == EPERM) damaged("a CI record cannot be opened safely");
     fail("could not open a CI record");
   }
   Descriptor file(raw);
   struct stat status {};
-  if (::fstat(file, &status) != 0 || !S_ISREG(status.st_mode) || status.st_uid != geteuid() ||
-      (status.st_mode & 0077) != 0 || status.st_size < 0 ||
-      static_cast<std::size_t>(status.st_size) > cap) {
-    fail("a CI record is unsafe or exceeds its size limit");
+  if (::fstat(file, &status) != 0) fail("could not inspect a CI record");
+  if (!S_ISREG(status.st_mode) || status.st_uid != geteuid() || (status.st_mode & 0077) != 0 ||
+      status.st_size < 0 || static_cast<std::size_t>(status.st_size) > cap) {
+    damaged("a CI record is unsafe or exceeds its size limit");
   }
   std::string content;
   content.resize(static_cast<std::size_t>(status.st_size));
@@ -187,6 +214,29 @@ std::vector<std::string> listNames(int descriptor) {
   ::closedir(directory);
   if (scan_error != 0) fail("could not list a CI directory");
   return names;
+}
+
+// A problem met again on every pass over the queue is worth one line, not one
+// per second.
+void reportOnce(const std::string& problem) {
+  static std::set<std::string> reported;
+  static std::mutex guard;
+  const std::lock_guard<std::mutex> lock(guard);
+  if (reported.size() < 1000 && reported.insert(problem).second) std::cerr << "ci store: " << problem << "\n";
+}
+
+// Moves a damaged file out of the way as `<name>.rejected`: kept for
+// inspection, never read again, and so reported exactly once.
+void setAside(int directory, const std::string& name, const std::string& where, const std::string& reason) {
+  const std::string rejected = name + ".rejected";
+  if (::renameat(directory, name.c_str(), directory, rejected.c_str()) != 0) {
+    if (errno == ENOENT) return;
+    fail("could not set aside a damaged CI file");
+  }
+  // Retention counts from now, not from when the file was last written.
+  static_cast<void>(::utimensat(directory, rejected.c_str(), nullptr, AT_SYMLINK_NOFOLLOW));
+  static_cast<void>(::fsync(directory));
+  std::cerr << "ci store: set aside damaged " << where << "/" << name << ": " << reason << "\n";
 }
 
 std::string fromHex(std::string_view token, std::size_t byte_cap) {
@@ -228,7 +278,23 @@ bool validDependencies(const CiJobRequest& job) {
   if (!validJobMembership(job.job_id, job.parent_run_id, job.workflow_job) ||
       (!job.dependency_lock_sha256.empty() && !isValidSha256Hex(job.dependency_lock_sha256)) ||
       job.needs.size() > kMaximumCiJobs || (job.parent_run_id.empty() && !job.needs.empty()) ||
-      (job.parent_run_id.empty() && job.optional)) return false;
+      (job.parent_run_id.empty() && job.optional) || job.sisters.size() > kMaximumCiSisters ||
+      job.artifact_sources.size() > kMaximumCiJobs ||
+      (job.parent_run_id.empty() ? !job.artifact_sources.empty() : !job.reused_results.empty()) ||
+      job.reused_results.size() > kMaximumCiJobs ||
+      (!job.rerun_of.empty() && (!isValidCiId(job.rerun_of) || job.rerun_of == job.job_id))) return false;
+  std::set<std::string> names;
+  for (const auto& sister : job.sisters) {
+    if (!isValidProjectName(sister.name) || !isValidObjectId(sister.commit) || !names.insert(sister.name).second)
+      return false;
+  }
+  for (const auto* list : {&job.artifact_sources, &job.reused_results}) {
+    names.clear();
+    for (const auto& source : *list) {
+      if (!isValidCiArtifactName(source.job) || !isValidCiId(source.run_id) || source.run_id == job.job_id ||
+          !names.insert(source.job).second) return false;
+    }
+  }
   std::set<std::string> seen;
   for (const auto& id : job.needs) {
     if (!isValidCiId(id) || id == job.job_id || id == job.parent_run_id || !seen.insert(id).second) return false;
@@ -256,6 +322,70 @@ std::vector<std::string> parseDependencies(std::string_view text) {
   return out;
 }
 
+// `name:value` pairs separated by commas. Project names, job names, commits
+// and run ids contain neither character.
+template <typename Item>
+std::vector<Item> parsePairs(std::string_view text, std::size_t maximum) {
+  std::vector<Item> out;
+  while (!text.empty()) {
+    const auto comma = text.find(',');
+    const auto item = text.substr(0, comma);
+    const auto colon = item.find(':');
+    if (colon == std::string_view::npos || out.size() >= maximum) fail("invalid list of pairs");
+    out.push_back(Item{std::string(item.substr(0, colon)), std::string(item.substr(colon + 1))});
+    if (comma == std::string_view::npos) break;
+    text.remove_prefix(comma + 1);
+    if (text.empty()) fail("empty pair");
+  }
+  if (out.empty()) fail("empty list of pairs");
+  return out;
+}
+
+// The lines a job record carries only when they say something, after its fixed
+// part and in this order, so that every other record keeps its exact bytes.
+std::string serializeJobExtras(const CiJobRequest& job) {
+  std::string out;
+  if (job.optional) out += "optional=true\n";
+  if (!job.sisters.empty()) {
+    out += "sisters=";
+    for (const auto& sister : job.sisters)
+      out += (&sister == &job.sisters.front() ? "" : ",") + sister.name + ":" + sister.commit;
+    out += "\n";
+  }
+  const auto pairs = [&out](const char* key, const std::vector<CiJobRun>& runs) {
+    if (runs.empty()) return;
+    out += key;
+    for (const auto& run : runs) out += (&run == &runs.front() ? "" : ",") + run.job + ":" + run.run_id;
+    out += "\n";
+  };
+  pairs("artifact_sources=", job.artifact_sources);
+  pairs("reused_results=", job.reused_results);
+  if (!job.rerun_of.empty()) out += "rerun_of=" + job.rerun_of + "\n";
+  return out;
+}
+
+// Reads those lines from `next` on; anything else there is malformed.
+void parseJobExtras(const std::vector<std::string_view>& lines, std::size_t next, CiJobRequest& job) {
+  const auto take = [&](std::string_view key) -> std::optional<std::string_view> {
+    if (next >= lines.size() || lines[next].rfind(key, 0) != 0) return std::nullopt;
+    return lines[next++].substr(key.size());
+  };
+  if (const auto flag = take("optional=")) {
+    if (*flag != "true") fail("invalid optional flag");
+    job.optional = true;
+  }
+  if (const auto list = take("sisters=")) job.sisters = parsePairs<CiQueuedSister>(*list, kMaximumCiSisters);
+  if (const auto list = take("artifact_sources="))
+    job.artifact_sources = parsePairs<CiJobRun>(*list, kMaximumCiJobs);
+  if (const auto list = take("reused_results="))
+    job.reused_results = parsePairs<CiJobRun>(*list, kMaximumCiJobs);
+  if (const auto id = take("rerun_of=")) {
+    if (id->empty()) fail("invalid original run");
+    job.rerun_of = std::string(*id);
+  }
+  if (next != lines.size()) fail("a CI job record has the wrong shape");
+}
+
 // Versions 2/3/4 add attempts, runner labels, and auto_cancel respectively.
 // Version 5 adds distributed parent membership and dependency IDs.
 // Earlier spool records remain readable; their cancellation policy defaults on.
@@ -274,28 +404,21 @@ std::string serializeJob(const CiJobRequest& job) {
          "workflow_job=" + job.workflow_job + "\n" +
          "needs=" + dependencyList(job.needs) + "\n" +
          (job.dependency_lock_sha256.empty() ? std::string() : "dependency_lock_sha256=" + job.dependency_lock_sha256 + "\n") +
-         (job.optional ? "optional=true\n" : "");
+         serializeJobExtras(job);
 }
 
 CiJobRequest parseJob(std::string_view content) {
-  std::vector<std::string_view> lines = frame(content);
-  // A v5/v6 child may end with `optional=true` (an optional workflow job);
-  // records without it, including every older one, are required jobs.
-  bool optional = false;
-  if (!lines.empty() && (lines[0] == "schema_version=5" || lines[0] == "schema_version=6") &&
-      lines.back() == "optional=true") {
-    optional = true;
-    lines.pop_back();
-  }
-  const bool v6 = !lines.empty() && lines[0] == "schema_version=6";
-  const bool v5 = v6 || (!lines.empty() && lines[0] == "schema_version=5");
-  const bool v4 = v5 || (!lines.empty() && lines[0] == "schema_version=4");
-  const bool v3 = v4 || (!lines.empty() && lines[0] == "schema_version=3");
-  const bool v2 = v3 || (!lines.empty() && lines[0] == "schema_version=2");
-  if (!((v6 && lines.size() == 14) || (!v6 && v5 && lines.size() == 13) || (!v5 && v4 && lines.size() == 10) || (!v4 && v3 && lines.size() == 9) || (!v3 && v2 && lines.size() == 8) ||
-        (lines.size() == 7 && lines[0] == "schema_version=1"))) {
-    fail("a CI job record has the wrong shape");
-  }
+  const std::vector<std::string_view> lines = frame(content);
+  if (lines.empty()) fail("a CI job record has the wrong shape");
+  const bool v6 = lines[0] == "schema_version=6";
+  const bool v5 = v6 || lines[0] == "schema_version=5";
+  const bool v4 = v5 || lines[0] == "schema_version=4";
+  const bool v3 = v4 || lines[0] == "schema_version=3";
+  const bool v2 = v3 || lines[0] == "schema_version=2";
+  if (!v2 && lines[0] != "schema_version=1") fail("a CI job record has the wrong shape");
+  const std::size_t fixed = v6 ? 14 : v5 ? 13 : v4 ? 10 : v3 ? 9 : v2 ? 8 : 7;
+  // Only version 5 and 6 records can carry more lines than their fixed part.
+  if (lines.size() < fixed || (!v5 && lines.size() != fixed)) fail("a CI job record has the wrong shape");
   CiJobRequest job;
   job.job_id = std::string(expectField(lines[1], "job_id="));
   job.project_name = std::string(expectField(lines[2], "project="));
@@ -327,7 +450,7 @@ CiJobRequest parseJob(std::string_view content) {
     job.dependency_lock_sha256 = std::string(expectField(lines[13], "dependency_lock_sha256="));
     if (!isValidSha256Hex(job.dependency_lock_sha256)) fail("invalid dependency lock identity");
   }
-  job.optional = optional;
+  if (v5) parseJobExtras(lines, fixed, job);
   if (!validDependencies(job) || !isValidCiId(job.job_id) || !isValidProjectName(job.project_name) ||
       !isValidClientId(job.client_id) || !isValidObjectId(job.commit_id)) {
     fail("a CI job record contains invalid data");
@@ -338,12 +461,14 @@ CiJobRequest parseJob(std::string_view content) {
 std::string serializeRun(const CiRunRecord& run) {
   // schema_version 2 added heartbeat_epoch after finished_epoch, and 3 adds
   // runner and attempt after it; version 4 adds distributed membership.
-  // Version 5 adds an optional execution report; report-free records stay v4.
-  // parseRun still reads every earlier layout
-  // written by earlier builds so an upgrade never discards a project's run
-  // history.
+  // Version 5 adds an optional execution report. Version 6 adds the queue time,
+  // the time spent waiting between jobs, and the run this one repeats, and
+  // carries each of these (and the report) only when it is known; a record
+  // that knows none of them stays v4 or v5. parseRun still reads every earlier
+  // layout, so an upgrade never discards a project's run history.
+  const bool v6 = run.queued_epoch_seconds != 0 || run.idle_seconds != 0 || !run.rerun_of.empty();
   std::string out =
-      (run.execution ? "schema_version=5\n" : "schema_version=4\n") +
+      (v6 ? "schema_version=6\n" : run.execution ? "schema_version=5\n" : "schema_version=4\n") +
       std::string("run_id=") + run.run_id + "\n"
       "project=" + run.project_name + "\n"
       "ref_hex=" + hexEncode(run.ref) + "\n"
@@ -358,6 +483,9 @@ std::string serializeRun(const CiRunRecord& run) {
       "workflow_job=" + run.workflow_job + "\n"
       "detail_hex=" + hexEncode(run.detail) + "\n" +
       (run.execution ? "execution=" + formatCiExecutionReport(*run.execution) + "\n" : "") +
+      (run.queued_epoch_seconds != 0 ? "queued_epoch=" + std::to_string(run.queued_epoch_seconds) + "\n" : "") +
+      (run.idle_seconds != 0 ? "idle_seconds=" + std::to_string(run.idle_seconds) + "\n" : "") +
+      (!run.rerun_of.empty() ? "rerun_of=" + run.rerun_of + "\n" : "") +
       "step_count=" + std::to_string(run.steps.size()) + "\n";
   for (const CiStepResult& step : run.steps) {
     out += "step=" + std::to_string(step.exit_code) + "," + (step.timed_out ? "1" : "0") + "," +
@@ -371,12 +499,13 @@ CiRunRecord parseRun(std::string_view content) {
   if (lines.empty()) fail("a CI run record has the wrong shape");
   // Version 1 has no heartbeat line and version 2 no runner and attempt lines,
   // so their headers are shorter and the later fields sit earlier.
+  const bool v6 = lines[0] == "schema_version=6";
   const bool v5 = lines[0] == "schema_version=5";
-  const bool v4 = v5 || lines[0] == "schema_version=4";
+  const bool v4 = v5 || v6 || lines[0] == "schema_version=4";
   const bool v3 = v4 || lines[0] == "schema_version=3";
   const bool v2 = v3 || lines[0] == "schema_version=2";
   if (!v2 && lines[0] != "schema_version=1") fail("a CI run record has the wrong shape");
-  const std::size_t header = v5 ? 16 : v4 ? 15 : v3 ? 13 : v2 ? 11 : 10;
+  std::size_t header = v5 ? 16 : v4 ? 15 : v3 ? 13 : v2 ? 11 : 10;
   if (lines.size() < header) fail("a CI run record has the wrong shape");
   CiRunRecord run;
   run.run_id = std::string(expectField(lines[1], "run_id="));
@@ -407,6 +536,21 @@ CiRunRecord parseRun(std::string_view content) {
   if (!validJobMembership(run.run_id, run.parent_run_id, run.workflow_job)) fail("invalid run membership");
   run.detail = fromHex(expectField(lines[next++], "detail_hex="), kMaximumCiDetailBytes);
   if (v5) run.execution = parseCiExecutionReport(expectField(lines[next++], "execution="));
+  if (v6) {
+    const auto take = [&](std::string_view key) -> std::optional<std::string_view> {
+      if (next >= lines.size() || lines[next].rfind(key, 0) != 0) return std::nullopt;
+      return lines[next++].substr(key.size());
+    };
+    if (const auto text = take("execution=")) run.execution = parseCiExecutionReport(*text);
+    if (const auto text = take("queued_epoch=")) run.queued_epoch_seconds = parseEpoch(*text);
+    if (const auto text = take("idle_seconds=")) run.idle_seconds = parseEpoch(*text);
+    if (const auto text = take("rerun_of=")) {
+      if (!isValidCiId(*text) || *text == run.run_id) fail("a CI run record names an invalid original run");
+      run.rerun_of = std::string(*text);
+    }
+    if (next >= lines.size()) fail("a CI run record has the wrong shape");
+    header = next + 1;
+  }
   const std::string_view count_text = expectField(lines[next], "step_count=");
   std::size_t count = 0;
   const auto [end, error] = std::from_chars(count_text.data(), count_text.data() + count_text.size(), count);
@@ -506,6 +650,9 @@ void supersedeCiJobs(const std::filesystem::path& root, int spool, int working, 
 void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spool, int working);
 int openRunDir(const std::filesystem::path& state_root, std::string_view project_name,
                std::string_view run_id, bool* missing);
+CiRunRecord queuedRecord(const CiJobRequest& job);
+bool outputsCommitted(int run_fd);
+void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spool, int working);
 
 }
 
@@ -530,14 +677,7 @@ void enqueueCiJob(const std::filesystem::path& state_root, const CiJobRequest& r
   // durably queued above and must run whether or not this preview record can
   // be written.
   try {
-    CiRunRecord pending;
-    pending.run_id = request.job_id;
-    pending.parent_run_id = request.parent_run_id;
-    pending.workflow_job = request.workflow_job;
-    pending.project_name = request.project_name;
-    pending.ref = request.ref;
-    pending.commit_id = request.commit_id;
-    pending.status = CiRunStatus::Pending;
+    CiRunRecord pending = queuedRecord(request);
     if (!request.runs_on.empty()) {
       pending.detail = "waiting for a runner labelled " + formatCiLabelList(request.runs_on);
     }
@@ -612,6 +752,7 @@ CiLease parseLease(std::string_view content) {
 // lock across all of them.
 struct QueueDirs {
   std::filesystem::path root;
+  int ci = -1;
   int spool = -1;
   int working = -1;
   int leases = -1;
@@ -622,9 +763,9 @@ std::optional<CiLease> readLeaseAt(int leases_fd, const std::string& job_id) {
     bool missing = false;
     const std::string content = readCappedAt(leases_fd, job_id + ".ini", 4096, &missing);
     if (missing) return std::nullopt;
-    return parseLease(content);
-  } catch (const std::exception&) {
-    return std::nullopt;  // an unreadable lease is treated like a missing one: lapsed
+    return parseStored(content, parseLease);
+  } catch (const DamagedRecord&) {
+    return std::nullopt;  // a damaged lease is treated like a missing one: lapsed
   }
 }
 
@@ -633,10 +774,59 @@ std::optional<CiJobRequest> readJobAt(int directory_fd, const std::string& name)
     bool missing = false;
     const std::string content = readCappedAt(directory_fd, name, kMaximumCiRunRecordBytes, &missing);
     if (missing) return std::nullopt;
-    return parseJob(content);
-  } catch (const std::exception&) {
+    return parseStored(content, parseJob);
+  } catch (const DamagedRecord&) {
     return std::nullopt;
   }
+}
+
+// The project whose run history holds run `id`: how a run is found when the
+// queue file that named its project cannot be read.
+std::optional<std::string> projectOfRun(int ci, const std::string& id) {
+  bool missing = false;
+  Descriptor runs(openDirAt(ci, "runs", &missing));
+  if (missing) return std::nullopt;
+  for (const auto& project : listNames(runs)) {
+    if (!isValidProjectName(project)) continue;
+    struct stat status {};
+    if (::fstatat(runs, (project + "/" + id).c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(status.st_mode))
+      return project;
+  }
+  return std::nullopt;
+}
+
+// Gives an unfinished run its final result because nothing is left that could:
+// no runner holds it and it is not queued. It ended when it was last heard of.
+void settleRun(const std::filesystem::path& root, CiRunRecord record, CiRunStatus status, const std::string& detail) {
+  record.status = status;
+  record.detail = detail.substr(0, kMaximumCiDetailBytes);
+  record.finished_epoch_seconds = std::max(record.heartbeat_epoch_seconds, record.started_epoch_seconds);
+  if (record.finished_epoch_seconds == 0) record.finished_epoch_seconds = currentEpoch();
+  writeCiRunRecord(root, record);
+}
+
+// Sets a damaged queue file aside. Its run would wait for ever, so it ends with
+// an error here; a job of a workflow whose journal still holds its definition
+// is queued again from there instead.
+void setAsideJob(const std::filesystem::path& root, int ci, int directory, const std::string& name,
+                 const std::string& where) {
+  std::string reason = "malformed";
+  try {
+    bool missing = false;
+    const std::string content = readCappedAt(directory, name, kMaximumCiRunRecordBytes, &missing);
+    if (missing) return;
+    static_cast<void>(parseStored(content, parseJob));
+  } catch (const DamagedRecord& error) {
+    reason = error.what();
+  }
+  setAside(directory, name, where, reason);
+  const std::string id = name.substr(0, name.size() - 4);
+  if (!isValidCiId(id)) return;
+  const auto project = projectOfRun(ci, id);
+  if (!project) return;
+  const auto run = loadCiRun(root, *project, id);
+  if (run && run->parent_run_id.empty() && ciRunStatusIsActive(run->status))
+    settleRun(root, *run, CiRunStatus::Error, "the queue record of this run was damaged; run it again");
 }
 
 // Caller holds the spool lock: a queued job cannot be claimed between its
@@ -653,6 +843,8 @@ void cancelQueuedJob(const std::filesystem::path& root, int spool, const CiJobRe
   record.ref = job.ref;
   record.commit_id = job.commit_id;
   record.attempt = job.attempt;
+  record.queued_epoch_seconds = job.queued_epoch_seconds;
+  record.rerun_of = job.rerun_of;
   record.status = terminal;
   record.finished_epoch_seconds = currentEpoch();
   record.heartbeat_epoch_seconds = record.finished_epoch_seconds;
@@ -662,22 +854,18 @@ void cancelQueuedJob(const std::filesystem::path& root, int spool, const CiJobRe
   if (::unlinkat(spool, (job.job_id + ".ini").c_str(), 0) != 0 && errno != ENOENT)
     fail("could not remove a superseded CI job");
   if (::fsync(spool) != 0) fail("could not commit CI cancellation");
+  clearCiCancel(root, job.project_name, job.job_id);  // it never outlives the run it targeted
 }
 
 // The primary runner has no registry record (the registry holds remote
 // runners only), so it leaves its own trace at ci/runners/primary.seen: when
 // it last asked for work or finished a job, and the labels it claims with.
 // The name is not a `.ini` record (the registry never lists it) and "primary"
-// can never be a remote runner's name. Only the optional-job decision in
-// reconcileWorkflowGroups reads it.
+// can never be a remote runner's name. The optional-job decision in
+// reconcileWorkflowGroups and the reason a run waits (ci_wait.hpp) read it.
 constexpr const char* kPrimaryRunnerSeenName = "primary.seen";
 
-struct PrimaryRunnerSeen {
-  std::uint64_t last_seen_epoch_seconds = 0;
-  std::vector<std::string> labels;
-};
-
-std::optional<PrimaryRunnerSeen> readPrimaryRunnerSeen(int ci) {
+std::optional<CiPrimaryRunner> readPrimaryRunnerSeen(int ci) {
   try {
     bool missing = false;
     Descriptor runners(openDirAt(ci, "runners", &missing));
@@ -686,7 +874,7 @@ std::optional<PrimaryRunnerSeen> readPrimaryRunnerSeen(int ci) {
     if (missing) return std::nullopt;
     const auto lines = frame(content);
     if (lines.size() != 3 || lines[0] != "schema_version=1") return std::nullopt;
-    PrimaryRunnerSeen seen;
+    CiPrimaryRunner seen;
     seen.last_seen_epoch_seconds = parseEpoch(expectField(lines[1], "last_seen_epoch="));
     auto labels = parseCiLabelList(expectField(lines[2], "labels="));
     if (!labels) return std::nullopt;
@@ -697,12 +885,25 @@ std::optional<PrimaryRunnerSeen> readPrimaryRunnerSeen(int ci) {
   }
 }
 
+// How exact a runner's last-seen time is kept. A runner asks for work every
+// few seconds; writing (and syncing) each of those times would only wear the
+// disk, and nothing distinguishes times this close.
+constexpr std::uint64_t kLastSeenPrecisionSeconds = 30;
+
+bool lastSeenIsCurrent(std::uint64_t seen, std::uint64_t now) {
+  return seen <= now && now - seen < kLastSeenPrecisionSeconds;
+}
+
 // Best effort: a lost trace only makes an optional job's wait shorter.
 // `labels` null keeps the labels last recorded.
 void notePrimaryRunnerSeen(int ci, const std::vector<std::string>* labels) {
   try {
-    PrimaryRunnerSeen seen = readPrimaryRunnerSeen(ci).value_or(PrimaryRunnerSeen{});
-    seen.last_seen_epoch_seconds = currentEpoch();
+    const auto known = readPrimaryRunnerSeen(ci);
+    const std::uint64_t now = currentEpoch();
+    if (known && lastSeenIsCurrent(known->last_seen_epoch_seconds, now) &&
+        (labels == nullptr || *labels == known->labels)) return;
+    CiPrimaryRunner seen = known.value_or(CiPrimaryRunner{});
+    seen.last_seen_epoch_seconds = now;
     if (labels != nullptr) seen.labels = *labels;
     Descriptor runners(ensureDirAt(ci, "runners"));
     atomicWriteAt(runners, kPrimaryRunnerSeenName,
@@ -814,69 +1015,48 @@ void resetRunForRequeue(const std::filesystem::path& state_root, const CiJobRequ
     std::filesystem::remove_all(run_dir / "artifacts", error);
     std::filesystem::remove_all(run_dir / "incoming", error);
     prepareCiRunDirectory(state_root, job.project_name, job.job_id);  // a fresh, empty steps/
-    CiRunRecord pending;
-    pending.run_id = job.job_id;
-    pending.parent_run_id = job.parent_run_id;
-    pending.workflow_job = job.workflow_job;
-    pending.project_name = job.project_name;
-    pending.ref = job.ref;
-    pending.commit_id = job.commit_id;
-    pending.status = CiRunStatus::Pending;
-    pending.attempt = job.attempt;
+    CiRunRecord pending = queuedRecord(job);
     pending.detail = detail.substr(0, kMaximumCiDetailBytes);
     writeCiRunRecord(state_root, pending);
   } catch (const std::exception&) {
   }
 }
 
+enum class RequeueOutcome { kRequeued, kFailed, kCancelled, kGone };
 // Puts a claimed job back into the spool (or, past the attempt limit, records
 // its run as an error). The caller holds the spool lock.
-enum class RequeueOutcome { kRequeued, kFailed, kCancelled, kGone };
 RequeueOutcome requeueLocked(const QueueDirs& dirs, const std::string& job_id, const std::string& runner,
                              bool enforce_limit, unsigned max_attempts) {
   const std::string name = job_id + ".ini";
   std::optional<CiJobRequest> job = readJobAt(dirs.working, name);
   if (!job.has_value()) {
-    ::renameat(dirs.working, name.c_str(), dirs.working, (name + ".rejected").c_str());
+    setAsideJob(dirs.root, dirs.ci, dirs.working, name, "ci/working");
     ::unlinkat(dirs.leases, name.c_str(), 0);
     return RequeueOutcome::kGone;
   }
-  if (!job->parent_run_id.empty()) {
-    const auto terminal = loadCiRun(dirs.root, job->project_name, job->job_id);
-    if (terminal && !ciRunStatusIsActive(terminal->status)) {
-      // The child committed before its runner disappeared. Recover parent
-      // publication, never execute these completed steps a second time.
-      for (const int directory : {dirs.spool, dirs.working, dirs.leases}) {
-        if (::unlinkat(directory, name.c_str(), 0) != 0 && errno != ENOENT)
-          fail("could not retire completed child's lease");
-        if (::fsync(directory) != 0) fail("could not persist completed child retirement");
-      }
-      return RequeueOutcome::kGone;
+  const auto known = loadCiRun(dirs.root, job->project_name, job->job_id);
+  if (known && !ciRunStatusIsActive(known->status)) {
+    // The run was recorded before its runner disappeared: never execute its
+    // completed steps a second time, only retire what it still holds.
+    for (const int directory : {dirs.spool, dirs.working, dirs.leases}) {
+      if (::unlinkat(directory, name.c_str(), 0) != 0 && errno != ENOENT)
+        fail("could not retire a completed job's lease");
+      if (::fsync(directory) != 0) fail("could not persist a completed job's retirement");
     }
+    return RequeueOutcome::kGone;
   }
   if (isCiCancelRequested(dirs.root, job->project_name, job->job_id)) {
     cancelQueuedJob(dirs.root, dirs.spool, *job, "cancelled before its runner returned");
     ::unlinkat(dirs.working, name.c_str(), 0);
     ::unlinkat(dirs.leases, name.c_str(), 0);
     ::fsync(dirs.working);
-    clearCiCancel(dirs.root, job->project_name, job->job_id);
     return RequeueOutcome::kCancelled;
   }
   const unsigned lost_attempt = job->attempt;
   const std::string who = runner.empty() ? std::string("its runner") : "runner " + runner;
   if (enforce_limit && lost_attempt >= max_attempts) {
     try {
-      CiRunRecord record;
-      if (std::optional<CiRunRecord> existing = loadCiRun(dirs.root, job->project_name, job->job_id)) {
-        record = *existing;
-      } else {
-        record.run_id = job->job_id;
-        record.parent_run_id = job->parent_run_id;
-        record.workflow_job = job->workflow_job;
-        record.project_name = job->project_name;
-        record.ref = job->ref;
-        record.commit_id = job->commit_id;
-      }
+      CiRunRecord record = known.value_or(queuedRecord(*job));
       record.status = CiRunStatus::Error;
       record.finished_epoch_seconds = currentEpoch();
       record.heartbeat_epoch_seconds = record.finished_epoch_seconds;
@@ -937,7 +1117,7 @@ std::optional<CiClaim> claimCiJob(const std::filesystem::path& state_root, const
   if (options.one_per_ref) {
     for (const std::string& name : listNames(working_fd)) {
       if (!endsWith(name, ".ini")) continue;
-      if (std::optional<CiJobRequest> running = readJobAt(working_fd, name)) {
+      if (const auto running = readJobAt(working_fd, name)) {
         busy[{running->project_name, running->ref}].insert(
             running->parent_run_id.empty() ? running->job_id : running->parent_run_id);
       }
@@ -958,95 +1138,77 @@ std::optional<CiClaim> claimCiJob(const std::filesystem::path& state_root, const
       pending_groups[{parent.project_name, parent.ref}].insert(parent.job_id);
   }
   const auto now = std::chrono::system_clock::now();
-  for (const std::string& name : names) {
-    // Eligibility is decided on the spool copy before the claim; a job that
-    // cannot be read here goes through the claim below, which sets it aside.
-    {
-      if (std::optional<CiJobRequest> queued = readJobAt(spool_fd, name)) {
-        if ((!queued->parent_run_id.empty() || !queued->dependency_lock_sha256.empty()) &&
-            isCiCancelRequested(root, queued->project_name, queued->job_id)) {
-          cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
-          continue;
-        }
-        // Dependency-gated jobs require protocol >= 3 AND a completely approved
-        // dependency review recorded for this exact commit before claiming.
-        if (!queued->dependency_lock_sha256.empty()) {
-          if (options.protocol_version < 3) continue;
-          try {
-            const auto review = getCiDependencyRequest(root, queued->project_name, queued->dependency_lock_sha256);
-            if (!review.has_value() ||
-                ciDependencyApprovalStatus(*review) != "approved" ||
-                std::find(review->commits.begin(), review->commits.end(), queued->commit_id) == review->commits.end()) {
-              continue;
-            }
-          } catch (const std::exception&) {
-            continue;
-          }
-        }
-        bool waiting = false;
-        bool failed_dependency = false;
-        for (const auto& dependency : queued->needs) {
-          const auto result = loadCiRun(root, queued->project_name, dependency);
-          if (!result) { waiting = true; continue; }
-          if (result->parent_run_id != queued->parent_run_id || result->commit_id != queued->commit_id ||
-              result->ref != queued->ref) { failed_dependency = true; break; }
-          if (ciRunStatusIsActive(result->status)) waiting = true;
-          else if (result->status != CiRunStatus::Success) failed_dependency = true;
-        }
-        if (failed_dependency) {
-          cancelQueuedJob(root, spool_fd, *queued, "skipped: a required job did not succeed", CiRunStatus::Skipped);
-          continue;
-        }
-        if (waiting) continue;
-        if (!ciIsolationLabelsMatch({}, queued->runs_on, options.isolation)) continue;
-        if (!ciRunnerMatches(options.runner, options.labels, queued->runs_on)) continue;  // another runner's job
-        if (!queued->parent_run_id.empty() && options.protocol_version < 2) continue;
-        if (options.one_per_ref) {
-          const auto active = busy.find({queued->project_name, queued->ref});
-          const auto& group = queued->parent_run_id.empty() ? queued->job_id : queued->parent_run_id;
-          if (active != busy.end() &&
-              (active->second.size() != 1 || active->second.count(group) == 0)) continue;
-          const auto pending = pending_groups.find({queued->project_name, queued->ref});
-          if (pending != pending_groups.end() && *pending->second.begin() < group) continue;
-        }
-        if (options.min_age.count() > 0) {
-          struct stat status {};
-          if (::fstatat(spool_fd, name.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
+  // Takes this job if the runner may have it now.
+  const auto take = [&](const std::string& name) -> std::optional<CiClaim> {
+    const std::optional<CiJobRequest> queued = readJobAt(spool_fd, name);
+    if (!queued.has_value()) {
+      // An unreadable, unsafe, or malformed job is set aside, never executed.
+      setAsideJob(root, ci_fd, spool_fd, name, "ci/spool");
+      return std::nullopt;
+    }
+    if (isCiCancelRequested(root, queued->project_name, queued->job_id)) {
+      cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
+      return std::nullopt;
+    }
+    // Dependency-gated jobs require protocol >= 3 AND a completely approved
+    // dependency review recorded for this exact commit before claiming.
+    if (!queued->dependency_lock_sha256.empty() &&
+        (options.protocol_version < 3 ||
+         !ciDependencyApprovedFor(root, queued->project_name, queued->dependency_lock_sha256, queued->commit_id)))
+      return std::nullopt;
+    bool waiting = false;
+    bool failed_dependency = false;
+    for (const auto& dependency : queued->needs) {
+      const auto result = loadCiRun(root, queued->project_name, dependency);
+      if (!result) { waiting = true; return std::nullopt; }
+      if (result->parent_run_id != queued->parent_run_id || result->commit_id != queued->commit_id ||
+          result->ref != queued->ref) { failed_dependency = true; break; }
+      if (ciRunStatusIsActive(result->status)) waiting = true;
+      else if (result->status != CiRunStatus::Success) failed_dependency = true;
+    }
+    if (failed_dependency) {
+      cancelQueuedJob(root, spool_fd, *queued, "skipped: a required job did not succeed", CiRunStatus::Skipped);
+      return std::nullopt;
+    }
+    if (waiting) return std::nullopt;
+    if (!ciIsolationLabelsMatch({}, queued->runs_on, options.isolation)) return std::nullopt;
+    if (!ciRunnerMatches(options.runner, options.labels, queued->runs_on)) return std::nullopt;  // another runner's job
+    if (!queued->parent_run_id.empty() && options.protocol_version < 2) return std::nullopt;
+    if (!queued->artifact_sources.empty() && !options.artifact_fetch && options.runner != kCiPrimaryRunnerName)
+      return std::nullopt;
+    if (options.one_per_ref) {
+      const auto active = busy.find({queued->project_name, queued->ref});
+      const auto& group = queued->parent_run_id.empty() ? queued->job_id : queued->parent_run_id;
+      if (active != busy.end() && (active->second.size() != 1 || active->second.count(group) == 0)) return std::nullopt;
+      const auto pending = pending_groups.find({queued->project_name, queued->ref});
+      if (pending != pending_groups.end() && *pending->second.begin() < group) return std::nullopt;
+    }
+    if (options.min_age.count() > 0) {
+      struct stat status {};
+      if (::fstatat(spool_fd, name.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
 #if defined(__APPLE__)
-            const auto modified = std::chrono::seconds(status.st_mtimespec.tv_sec) +
-                                  std::chrono::nanoseconds(status.st_mtimespec.tv_nsec);
+        const auto modified = std::chrono::seconds(status.st_mtimespec.tv_sec) +
+                              std::chrono::nanoseconds(status.st_mtimespec.tv_nsec);
 #else
-            const auto modified =
-                std::chrono::seconds(status.st_mtim.tv_sec) + std::chrono::nanoseconds(status.st_mtim.tv_nsec);
+        const auto modified =
+            std::chrono::seconds(status.st_mtim.tv_sec) + std::chrono::nanoseconds(status.st_mtim.tv_nsec);
 #endif
-            const std::chrono::system_clock::time_point queued_at(
-                std::chrono::duration_cast<std::chrono::system_clock::duration>(modified));
-            const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - queued_at);
-            if (age < options.min_age) {
-              const auto wait = options.min_age - age;
-              if (retry_in != nullptr && (!retry_in->has_value() || wait < **retry_in)) *retry_in = wait;
-              continue;
-            }
-          }
+        const std::chrono::system_clock::time_point queued_at(
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(modified));
+        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - queued_at);
+        if (age < options.min_age) {
+          const auto wait = options.min_age - age;
+          if (retry_in != nullptr && (!retry_in->has_value() || wait < **retry_in)) *retry_in = wait;
+          return std::nullopt;
         }
       }
     }
     if (::renameat(spool_fd, name.c_str(), working_fd, name.c_str()) != 0) {
-      if (errno == ENOENT) continue;  // claimed by another runner
+      if (errno == ENOENT) return std::nullopt;  // claimed by another runner
       fail("could not claim a CI job");
     }
     if (::fsync(working_fd) != 0) fail("could not commit a CI claim");
-    CiJobRequest job;
-    try {
-      bool gone = false;
-      const std::string content = readCappedAt(working_fd, name, kMaximumCiRunRecordBytes, &gone);
-      if (gone) continue;
-      job = parseJob(content);
-    } catch (const std::exception&) {
-      // An unreadable, unsafe, or malformed job is set aside, never executed.
-      ::renameat(working_fd, name.c_str(), working_fd, (name + ".rejected").c_str());
-      continue;
-    }
+    CiJobRequest job = *queued;
     CiLease lease;
     lease.runner = options.runner;
     lease.token = generateLeaseToken();
@@ -1054,6 +1216,14 @@ std::optional<CiClaim> claimCiJob(const std::filesystem::path& state_root, const
     atomicWriteAt(leases_fd, name, serializeLease(lease));
     if (!job.parent_run_id.empty()) reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
     return CiClaim{std::move(job), std::move(lease)};
+  };
+  for (const std::string& name : names) {
+    try {
+      if (auto claim = take(name)) return claim;
+    } catch (const std::exception& error) {
+      // One job that cannot be handled now must not keep the others waiting.
+      reportOnce("ci/spool/" + name + ": " + error.what());
+    }
   }
   return std::nullopt;
 }
@@ -1128,6 +1298,58 @@ bool withLiveCiClaim(const std::filesystem::path& state_root, std::string_view j
   return true;
 }
 
+namespace {
+
+// When a queued job was first seen waiting for a runner that is not there.
+constexpr char kWaitingSinceName[] = "waiting-since";
+
+// Ends the queued jobs that no runner could have taken for `limit` seconds. A
+// job that waits for anything else, or for a runner that is only busy, starts
+// counting anew when that is over.
+void expireQueuedJobs(const QueueDirs& dirs, std::uint64_t limit, std::uint64_t now, CiReapResult& result) {
+  auto queue = loadCiQueueSnapshot(dirs.root);
+  queue.now_epoch_seconds = now;
+  for (const auto& job : queue.queued) {
+    try {
+      const auto reasons = explainCiWait(dirs.root, queue, job);
+      bool missing = false;
+      Descriptor run_fd(openRunDir(dirs.root, job.project_name, job.job_id, &missing));
+      if (missing) continue;
+      std::uint64_t since = 0;
+      try {
+        const auto content = readCappedAt(run_fd, kWaitingSinceName, 64, &missing);
+        if (!missing) since = parseStored(content, [](std::string_view text) {
+          const auto lines = frame(text);
+          if (lines.size() != 1) fail("invalid time");
+          return parseEpoch(lines[0]);
+        });
+      } catch (const DamagedRecord&) {
+        since = 0;  // written anew below
+      }
+      if (!ciWaitsForAbsentRunner(reasons)) {
+        if (!missing && ::unlinkat(run_fd, kWaitingSinceName, 0) != 0 && errno != ENOENT)
+          fail("could not reset a queue time-out");
+        continue;
+      }
+      if (since == 0 || since > now) {
+        atomicWriteAt(run_fd, kWaitingSinceName, std::to_string(now) + "\n");
+        continue;
+      }
+      if (now - since < limit) continue;
+      cancelQueuedJob(dirs.root, dirs.spool, job,
+                      "gave up after waiting " + std::to_string((now - since) / 60) + " minutes for a runner: " +
+                          describeCiWait(reasons),
+                      CiRunStatus::Error);
+      result.timed_out.push_back(job.job_id);
+    } catch (const std::exception& error) {
+      reportOnce("ci/spool/" + job.job_id + ".ini: " + error.what());
+    }
+  }
+  if (!result.timed_out.empty()) reconcileWorkflowGroups(dirs.root, dirs.ci, dirs.spool, dirs.working);
+}
+
+}  // namespace
+
 CiReapResult reapCiLeases(const std::filesystem::path& state_root, const CiReapOptions& options) {
   CiReapResult result;
   const std::filesystem::path root = validatedMetadataRoot(state_root);
@@ -1140,30 +1362,38 @@ CiReapResult reapCiLeases(const std::filesystem::path& state_root, const CiReapO
   Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
   Descriptor leases_fd(ensureDirAt(ci_fd, "leases"));
   lockExclusive(spool_fd);
-  const QueueDirs dirs{root, spool_fd, working_fd, leases_fd};
+  const QueueDirs dirs{root, ci_fd, spool_fd, working_fd, leases_fd};
   const std::uint64_t now = options.now_epoch_seconds != 0 ? options.now_epoch_seconds : currentEpoch();
   for (const std::string& name : listNames(working_fd)) {
     if (!endsWith(name, ".ini")) continue;
     const std::string job_id = name.substr(0, name.size() - 4);
     if (!isValidCiId(job_id)) continue;
-    const std::optional<CiLease> lease = readLeaseAt(leases_fd, job_id);
-    const bool lapsed = !lease.has_value() || lease->expires_epoch_seconds <= now ||
-                        (!options.restarted_runner.empty() && lease->runner == options.restarted_runner);
-    if (!lapsed) {
-      if (!result.next_expiry_epoch_seconds.has_value() ||
-          lease->expires_epoch_seconds < *result.next_expiry_epoch_seconds) {
-        result.next_expiry_epoch_seconds = lease->expires_epoch_seconds;
+    try {
+      const std::optional<CiLease> lease = readLeaseAt(leases_fd, job_id);
+      if (!lease && ::faccessat(leases_fd, name.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0)
+        setAside(leases_fd, name, "ci/leases", "malformed");
+      const bool lapsed = !lease.has_value() || lease->expires_epoch_seconds <= now ||
+                          (!options.restarted_runner.empty() && lease->runner == options.restarted_runner);
+      if (!lapsed) {
+        if (!result.next_expiry_epoch_seconds.has_value() ||
+            lease->expires_epoch_seconds < *result.next_expiry_epoch_seconds) {
+          result.next_expiry_epoch_seconds = lease->expires_epoch_seconds;
+        }
+        continue;
       }
-      continue;
-    }
-    switch (requeueLocked(dirs, job_id, lease.has_value() ? lease->runner : std::string(), true,
-                          options.max_attempts == 0 ? 1 : options.max_attempts)) {
-      case RequeueOutcome::kRequeued: result.requeued.push_back(job_id); break;
-      case RequeueOutcome::kFailed: result.failed.push_back(job_id); break;
-      case RequeueOutcome::kCancelled: result.cancelled.push_back(job_id); break;
-      case RequeueOutcome::kGone: break;
+      switch (requeueLocked(dirs, job_id, lease.has_value() ? lease->runner : std::string(), true,
+                            options.max_attempts == 0 ? 1 : options.max_attempts)) {
+        case RequeueOutcome::kRequeued: result.requeued.push_back(job_id); break;
+        case RequeueOutcome::kFailed: result.failed.push_back(job_id); break;
+        case RequeueOutcome::kCancelled: result.cancelled.push_back(job_id); break;
+        case RequeueOutcome::kGone: break;
+      }
+    } catch (const std::exception& error) {
+      // One job that cannot be handled now must not keep the others waiting.
+      reportOnce("ci/working/" + name + ": " + error.what());
     }
   }
+  if (options.queue_timeout_seconds != 0) expireQueuedJobs(dirs, options.queue_timeout_seconds, now, result);
   return result;
 }
 
@@ -1183,7 +1413,7 @@ bool abandonCiJob(const std::filesystem::path& state_root, std::string_view job_
   const std::string id(job_id);
   const std::optional<CiLease> lease = readLeaseAt(leases_fd, id);
   if (!lease.has_value() || lease->token != token) return false;
-  const QueueDirs dirs{root, spool_fd, working_fd, leases_fd};
+  const QueueDirs dirs{root, ci_fd, spool_fd, working_fd, leases_fd};
   return requeueLocked(dirs, id, std::string(runner), false, 0) == RequeueOutcome::kRequeued;
 }
 
@@ -1262,21 +1492,171 @@ std::filesystem::path prepareCiIncomingDirectory(const std::filesystem::path& st
   return root / "ci" / "runs" / std::string(project_name) / std::string(run_id) / "incoming";
 }
 
-void writeCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record) {
+namespace {
+
+enum class RecordWriter { kRun, kPublication };
+
+// Written before the final record, so that no crash can lose it.
+void noteFinished(int ci, const std::string& project, const std::string& run_id) {
+  Descriptor finished(ensureDirAt(ci, "finished"));
+  atomicWriteAt(finished, run_id + ".ini", "schema_version=1\nproject=" + project + "\n");
+}
+
+CiRecordWrite storeRunRecord(const std::filesystem::path& state_root, CiRunRecord record, bool create,
+                             RecordWriter writer) {
   if (!validJobMembership(record.run_id, record.parent_run_id, record.workflow_job) || !isValidCiId(record.run_id) || !isValidProjectName(record.project_name) ||
       !isValidObjectId(record.commit_id)) {
     fail("refusing to write an invalid CI run record");
   }
   if (record.detail.size() > kMaximumCiDetailBytes) fail("a CI run detail exceeds its size limit");
-  const std::string content = serializeRun(record);
-  if (content.size() > kMaximumCiRunRecordBytes) fail("a CI run record exceeds its size limit");
+  if (serializeRun(record).size() > kMaximumCiRunRecordBytes) fail("a CI run record exceeds its size limit");
   const std::filesystem::path root = validatedMetadataRoot(state_root);
   Descriptor root_fd(openDir(root));
-  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
-  Descriptor runs_fd(ensureDirAt(ci_fd, "runs"));
-  Descriptor project_fd(ensureDirAt(runs_fd, record.project_name));
-  Descriptor run_fd(ensureDirAt(project_fd, record.run_id));
+  bool missing = false;
+  const auto directory = [&](int parent, const std::string& name) {
+    return create ? ensureDirAt(parent, name) : openDirAt(parent, name, &missing);
+  };
+  Descriptor ci_fd(directory(root_fd, "ci"));
+  if (missing) return CiRecordWrite::kGone;
+  Descriptor runs_fd(directory(ci_fd, "runs"));
+  if (missing) return CiRecordWrite::kGone;
+  Descriptor project_fd(directory(runs_fd, record.project_name));
+  if (missing) return CiRecordWrite::kGone;
+  // Reading the old record, judging the change and writing the new one are one
+  // step for every process. This lock is taken last and nothing is locked
+  // under it: a caller may hold the queue lock or the run's publication lock.
+  lockExclusive(project_fd);
+  Descriptor run_fd(directory(project_fd, record.run_id));
+  if (missing) return CiRecordWrite::kGone;
+  bool absent = false;
+  std::string stored;
+  std::optional<CiRunRecord> known;
+  try {
+    stored = readCappedAt(run_fd, "run.ini", kMaximumCiRunRecordBytes, &absent);
+    if (!absent) known = parseStored(stored, parseRun);
+  } catch (const DamagedRecord& error) {
+    setAside(run_fd, "run.ini", "ci/runs/" + record.project_name + "/" + record.run_id, error.what());
+    stored.clear();
+  }
+  if (!known && absent && !create) return CiRecordWrite::kGone;
+  if (known) {
+    if (known->attempt > record.attempt) return CiRecordWrite::kNewerAttempt;
+    // Facts from when the run was queued stay with it; a runner's own record
+    // of its work does not repeat them.
+    if (record.queued_epoch_seconds == 0) record.queued_epoch_seconds = known->queued_epoch_seconds;
+    if (record.rerun_of.empty()) record.rerun_of = known->rerun_of;
+  }
+  const std::string content = serializeRun(record);
+  if (known && content == stored) return CiRecordWrite::kStored;
+  if (known && !ciRunStatusIsActive(known->status) && writer != RecordWriter::kPublication)
+    return CiRecordWrite::kFinal;
+  // A workflow's own result is not final before its outputs are published.
+  if (writer == RecordWriter::kRun && record.parent_run_id.empty() && !ciRunStatusIsActive(record.status) &&
+      ::faccessat(run_fd, "workflow.ini", F_OK, AT_SYMLINK_NOFOLLOW) != 0)
+    noteFinished(ci_fd, record.project_name, record.run_id);
   atomicWriteAt(run_fd, "run.ini", content);
+  return CiRecordWrite::kStored;
+}
+
+}  // namespace
+
+CiRecordWrite writeCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record) {
+  return storeRunRecord(state_root, record, true, RecordWriter::kRun);
+}
+
+CiRecordWrite updateCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record) {
+  return storeRunRecord(state_root, record, false, RecordWriter::kRun);
+}
+
+CiRecordWrite publishCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record) {
+  return storeRunRecord(state_root, record, true, RecordWriter::kPublication);
+}
+
+std::vector<CiRunRecord> listCiFinishedRuns(const std::filesystem::path& state_root) {
+  std::vector<CiRunRecord> runs;
+  const auto root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  bool missing = false;
+  Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+  if (missing) return runs;
+  Descriptor finished(openDirAt(ci_fd, "finished", &missing));
+  if (missing) return runs;
+  auto names = listNames(finished);
+  std::sort(names.begin(), names.end());
+  for (const auto& name : names) {
+    if (!endsWith(name, ".ini")) continue;
+    const std::string id = name.substr(0, name.size() - 4);
+    if (!isValidCiId(id)) continue;
+    try {
+      const auto content = readCappedAt(finished, name, 256, &missing);
+      if (missing) continue;
+      const auto lines = frame(content);
+      if (lines.size() != 2 || lines[0] != "schema_version=1") continue;
+      const std::string project(expectField(lines[1], "project="));
+      if (!isValidProjectName(project)) continue;
+      auto run = loadCiRun(root, project, id);
+      // Noted, but not written yet (or, after a crash, never): the run goes on
+      // and is noted again when it really ends.
+      if (!run || ciRunStatusIsActive(run->status)) continue;
+      Descriptor run_fd(openRunDir(root, project, id, &missing));
+      if (missing) continue;
+      if (::faccessat(run_fd, "workflow.ini", F_OK, AT_SYMLINK_NOFOLLOW) == 0 && !outputsCommitted(run_fd)) continue;
+      runs.push_back(std::move(*run));
+    } catch (const std::exception& error) {
+      reportOnce("ci/finished/" + name + ": " + error.what());
+    }
+  }
+  return runs;
+}
+
+void acknowledgeCiFinishedRun(const std::filesystem::path& state_root, std::string_view run_id) {
+  if (!isValidCiId(run_id)) return;
+  Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+  bool missing = false;
+  Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+  if (missing) return;
+  Descriptor finished(openDirAt(ci_fd, "finished", &missing));
+  if (missing) return;
+  if (::unlinkat(finished, (std::string(run_id) + ".ini").c_str(), 0) != 0 && errno != ENOENT)
+    fail("could not acknowledge a finished run");
+}
+
+void completeCiPublication(const std::filesystem::path& state_root, const CiRunRecord& record) {
+  const auto root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+  noteFinished(ci_fd, record.project_name, record.run_id);
+  publishCiRunRecord(root, record);
+  bool missing = false;
+  Descriptor run_fd(openRunDir(root, record.project_name, record.run_id, &missing));
+  if (missing) fail("the run of a finished workflow is gone");
+  atomicWriteAt(run_fd, "outputs-committed", record.commit_id + "\n");
+  for (const char* name : {"outputs-pending", "publication.ini", "cancel"}) ::unlinkat(run_fd, name, 0);
+  Descriptor groups(openDirAt(ci_fd, "groups", &missing));
+  if (missing) return;
+  // Reconciliation drops the marker of a published workflow when this fails.
+  ::unlinkat(groups, (record.run_id + ".unpublished").c_str(), 0);
+}
+
+bool abandonCiPublication(const std::filesystem::path& state_root, std::string_view project_name,
+                          std::string_view run_id, CiRunStatus status, const std::string& reason) {
+  if (!isValidProjectName(project_name) || !isValidCiId(run_id)) fail("invalid run to give up publishing");
+  bool missing = false;
+  Descriptor run_fd(openRunDir(state_root, project_name, run_id, &missing));
+  if (missing) return false;
+  lockExclusive(run_fd);
+  if (outputsCommitted(run_fd)) return false;
+  auto record = loadCiRun(state_root, project_name, run_id);
+  if (!record || !record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) return false;
+  if (record->status == CiRunStatus::Success) {
+    record->status = status;
+    record->detail = reason;
+  } else if (status != CiRunStatus::Cancelled) {
+    record->detail += "; " + reason;
+  }
+  if (record->detail.size() > kMaximumCiDetailBytes) record->detail.resize(kMaximumCiDetailBytes);
+  completeCiPublication(state_root, *record);
+  return true;
 }
 
 std::filesystem::path prepareCiArtifactDirectory(const std::filesystem::path& state_root,
@@ -1376,19 +1756,19 @@ std::vector<CiRunRecord> loadCiRuns(const std::filesystem::path& state_root,
   std::sort(ids.begin(), ids.end(), std::greater<>());
   for (const std::string& id : ids) {
     if (runs.size() >= maximum) break;
-    bool run_missing = false;
-    Descriptor run_fd(openDirAt(project_fd, id, &run_missing));
-    if (run_missing) continue;
-    bool record_missing = false;
-    const std::string content = readCappedAt(run_fd, "run.ini", kMaximumCiRunRecordBytes, &record_missing);
-    if (record_missing) continue;
     try {
+      bool run_missing = false;
+      Descriptor run_fd(openDirAt(project_fd, id, &run_missing));
+      if (run_missing) continue;
+      bool record_missing = false;
+      const std::string content = readCappedAt(run_fd, "run.ini", kMaximumCiRunRecordBytes, &record_missing);
+      if (record_missing) continue;
       CiRunRecord run = parseRun(content);
       if (workflows_only && !run.parent_run_id.empty()) continue;
       run.artifacts = loadArtifactsFor(run_fd);
       runs.push_back(std::move(run));
     } catch (const std::exception&) {
-      // A malformed run record is skipped rather than failing the dashboard.
+      // A run that cannot be read is skipped rather than failing the dashboard.
     }
   }
   return runs;
@@ -1651,7 +2031,34 @@ bool requestCiCancel(const std::filesystem::path& state_root, std::string_view p
   bool committed_missing = false;
   (void)readCappedAt(run_fd, "outputs-committed", 128, &committed_missing);
   if (!committed_missing) return true;
+  // The marker says all it can say once it exists. A superseded workflow is
+  // asked to stop on every pass over the queue until it has.
+  struct stat status {};
+  if (::fstatat(run_fd, kCancelMarkerName, &status, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(status.st_mode)) return true;
   atomicWriteAt(run_fd, kCancelMarkerName, "cancel\n");
+  return true;
+}
+
+bool cancelCiRun(const std::filesystem::path& state_root, std::string_view project_name, std::string_view run_id) {
+  if (!requestCiCancel(state_root, project_name, run_id)) return false;
+  const std::filesystem::path root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+  Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
+  Descriptor working_fd(ensureDirAt(ci_fd, "working"));
+  lockExclusive(spool_fd);
+  // A job still in the queue ends here; one a runner holds ends when that
+  // runner sees the request, or when its lease lapses.
+  if (const auto queued = readJobAt(spool_fd, std::string(run_id) + ".ini");
+      queued && queued->project_name == project_name && !readJobAt(working_fd, std::string(run_id) + ".ini"))
+    cancelQueuedJob(root, spool_fd, *queued, "cancelled before it started");
+  reconcileWorkflowGroups(root, ci_fd, spool_fd, working_fd);
+  // A workflow that is over but not published has nothing left that would see
+  // the request; what remains is not to publish it.
+  for (const auto& parent : listCiUnpublishedWorkflows(root)) {
+    if (parent.job_id == run_id && parent.project_name == project_name)
+      abandonCiPublication(root, project_name, run_id, CiRunStatus::Cancelled, "cancelled before publishing results");
+  }
   return true;
 }
 
@@ -1694,7 +2101,9 @@ void clearCiCancel(const std::filesystem::path& state_root, std::string_view pro
 }
 
 namespace {
-constexpr std::size_t kMaximumWorkflowGroupBytes = 1024 * 1024;
+// The largest graph the parser allows (64 jobs that all need each other's
+// artifacts, 16 sisters each) stays well below this.
+constexpr std::size_t kMaximumWorkflowGroupBytes = 4 * 1024 * 1024;
 struct WorkflowGroup {
   CiJobRequest parent;
   std::vector<CiJobRequest> children;
@@ -1712,6 +2121,9 @@ void validateWorkflowGroup(const WorkflowGroup& group) {
     if (child.parent_run_id != parent.job_id || child.project_name != parent.project_name ||
         child.commit_id != parent.commit_id || child.ref != parent.ref || child.client_id != parent.client_id ||
         child.auto_cancel != parent.auto_cancel || child.attempt != 1 ||
+        child.sisters != parent.sisters || child.rerun_of != parent.rerun_of ||
+        std::any_of(parent.reused_results.begin(), parent.reused_results.end(),
+                    [&](const CiJobRun& reused) { return reused.job == child.workflow_job; }) ||
         !ids.insert(child.job_id).second || !names.insert(child.workflow_job).second)
       fail("inconsistent distributed workflow child");
   }
@@ -1756,162 +2168,468 @@ CiRunRecord queuedRecord(const CiJobRequest& job) {
   record.parent_run_id = job.parent_run_id;
   record.workflow_job = job.workflow_job;
   record.attempt = job.attempt;
+  record.queued_epoch_seconds = job.queued_epoch_seconds;
+  record.rerun_of = job.rerun_of;
   record.status = CiRunStatus::Pending;
   return record;
 }
 
+// Where files are set aside, besides the run directories themselves.
+constexpr const char* kSetAsideDirectories[] = {"spool", "working", "leases", "groups", "runners"};
+
+constexpr std::string_view kJournalSuffix = ".ini";
+constexpr std::string_view kUnpublishedSuffix = ".unpublished";
+
+// The directories reconciliation works on. The caller holds the spool lock.
+struct GroupDirs {
+  std::filesystem::path root;
+  int ci = -1;
+  int spool = -1;
+  int working = -1;
+  int groups = -1;
+};
+
+// A run's record, or nothing when it is missing or damaged. A damaged one is
+// set aside, so that whoever writes the run next starts afresh.
+std::optional<CiRunRecord> readRunOrSetAside(const std::filesystem::path& root, const std::string& project,
+                                             const std::string& id, bool* was_damaged) {
+  *was_damaged = false;
+  bool missing = false;
+  Descriptor run_fd(openRunDir(root, project, id, &missing));
+  if (missing) return std::nullopt;
+  const auto read = [&]() -> std::optional<CiRunRecord> {
+    const std::string content = readCappedAt(run_fd, "run.ini", kMaximumCiRunRecordBytes, &missing);
+    if (missing) return std::nullopt;
+    return parseStored(content, parseRun);
+  };
+  try {
+    return read();
+  } catch (const DamagedRecord&) {
+  }
+  // Look again under the record lock: a writer may have replaced it meanwhile.
+  Descriptor project_fd(openDirAt(run_fd, "..", &missing));
+  if (missing) return std::nullopt;
+  lockExclusive(project_fd);
+  try {
+    return read();
+  } catch (const DamagedRecord& error) {
+    setAside(run_fd, "run.ini", "ci/runs/" + project + "/" + id, error.what());
+    *was_damaged = true;
+    return std::nullopt;
+  }
+}
+
+// The workflow definition a run directory keeps for its whole life: the same
+// bytes as the journal, and so its second copy.
+std::optional<WorkflowGroup> readRunWorkflow(const std::filesystem::path& root, const std::string& project,
+                                             const std::string& id, std::string* bytes = nullptr) {
+  bool missing = false;
+  Descriptor run_fd(openRunDir(root, project, id, &missing));
+  if (missing) return std::nullopt;
+  try {
+    std::string content = readCappedAt(run_fd, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
+    if (missing) return std::nullopt;
+    auto group = parseStored(content, parseWorkflowGroup);
+    if (group.parent.job_id != id || group.parent.project_name != project) return std::nullopt;
+    if (bytes != nullptr) *bytes = std::move(content);
+    return group;
+  } catch (const DamagedRecord&) {
+    return std::nullopt;
+  }
+}
+
+bool outputsCommitted(int run_fd) {
+  bool missing = false;
+  static_cast<void>(readCappedAt(run_fd, "outputs-committed", 128, &missing));
+  return !missing;
+}
+
+// Ends a workflow whose definition is lost for good: neither its journal nor
+// its run directory still has a readable copy. Queued jobs end, jobs that run
+// are asked to stop, and the run says what happened. It publishes nothing.
+void failDamagedWorkflow(const GroupDirs& dirs, const std::string& id) {
+  std::optional<std::string> project = projectOfRun(dirs.ci, id);
+  bool active = false;
+  for (const int directory : {dirs.spool, dirs.working}) {
+    for (const auto& name : listNames(directory)) {
+      if (!endsWith(name, kJournalSuffix)) continue;
+      const auto job = readJobAt(directory, name);
+      if (!job || job->parent_run_id != id) continue;
+      if (!project) project = job->project_name;
+      if (directory == dirs.spool)
+        cancelQueuedJob(dirs.root, dirs.spool, *job, "not started: the record of its workflow was damaged",
+                        CiRunStatus::Error);
+      else active = true;
+    }
+  }
+  if (!project) return;
+  if (active) requestCiCancel(dirs.root, *project, id);
+  bool was_damaged = false;
+  auto parent = readRunOrSetAside(dirs.root, *project, id, &was_damaged);
+  if (!parent) return;
+  const std::string reason = "the record of this workflow was damaged and nothing was published; run it again";
+  if (ciRunStatusIsActive(parent->status)) {
+    parent->finished_epoch_seconds = currentEpoch();
+    parent->status = CiRunStatus::Error;
+    parent->detail = reason;
+    completeCiPublication(dirs.root, *parent);
+  } else {
+    abandonCiPublication(dirs.root, *project, id, CiRunStatus::Error, reason);
+  }
+}
+
+// Reads groups/<file>, falling back to the copy in the run directory when it is
+// damaged. nullopt: there is nothing (more) to do for this file.
+std::optional<WorkflowGroup> loadJournal(const GroupDirs& dirs, const std::string& file, std::string* bytes) {
+  const std::string id = file.substr(0, file.size() - kJournalSuffix.size());
+  std::string reason;
+  try {
+    bool missing = false;
+    *bytes = readCappedAt(dirs.groups, file, kMaximumWorkflowGroupBytes, &missing);
+    if (missing) return std::nullopt;
+    auto group = parseStored(*bytes, parseWorkflowGroup);
+    if (group.parent.job_id == id) return group;
+    reason = "it describes another run";
+  } catch (const DamagedRecord& error) {
+    reason = error.what();
+  }
+  setAside(dirs.groups, file, "ci/groups", reason);
+  if (!isValidCiId(id)) return std::nullopt;
+  if (const auto project = projectOfRun(dirs.ci, id)) {
+    if (auto group = readRunWorkflow(dirs.root, *project, id, bytes)) {
+      atomicWriteAt(dirs.groups, file, *bytes);
+      return group;
+    }
+  }
+  failDamagedWorkflow(dirs, id);
+  return std::nullopt;
+}
+
+// Whether some required job accounts for a workflow's result, in this run or
+// taken over from an earlier one. If none does, the optional ones do.
+bool anyRequired(const WorkflowGroup& group) {
+  return !group.parent.reused_results.empty() ||
+         std::any_of(group.children.begin(), group.children.end(), [](const CiJobRequest& job) { return !job.optional; });
+}
+
+// Whether a job decides its workflow's result.
+bool childCounts(const WorkflowGroup& group, const CiJobRequest& child) {
+  return !child.optional || !anyRequired(group);
+}
+
+// A finished job of a finished workflow whose own final record is gone (a late
+// progress report of an earlier version overwrote it, or the file is damaged).
+// The workflow's status was computed from the final records of all its jobs, so
+// it still says what this one's was, unless another job accounts for it.
+CiRunStatus impliedChildStatus(const std::filesystem::path& root, const WorkflowGroup& group,
+                               const CiJobRequest& child, CiRunStatus workflow) {
+  if (workflow == CiRunStatus::Cancelled) return CiRunStatus::Cancelled;
+  if (!childCounts(group, child)) return CiRunStatus::Error;
+  if (workflow == CiRunStatus::Success) return CiRunStatus::Success;
+  for (const auto& other : group.children) {
+    if (other.job_id == child.job_id || !childCounts(group, other)) continue;
+    const auto record = loadCiRun(root, other.project_name, other.job_id);
+    if (record && record->status == workflow) return CiRunStatus::Error;
+  }
+  return workflow;
+}
+
+// Settles the jobs of a finished workflow that still look unfinished although
+// nothing runs or queues them. Without this the workflow would wait for them
+// for ever, and with it every later run of its branch.
+void settleFinishedChildren(const GroupDirs& dirs, const WorkflowGroup& group, const CiRunRecord& parent) {
+  for (const auto& child : group.children) {
+    bool was_damaged = false;
+    auto record = readRunOrSetAside(dirs.root, child.project_name, child.job_id, &was_damaged);
+    if (record && !ciRunStatusIsActive(record->status)) continue;
+    if (!record && !was_damaged) continue;  // removed; publication reports it
+    const std::string name = child.job_id + ".ini";
+    if (readJobAt(dirs.working, name) || readJobAt(dirs.spool, name)) continue;  // still held: it will report
+    if (!record) {
+      record = queuedRecord(child);
+      record->started_epoch_seconds = parent.started_epoch_seconds;
+      record->heartbeat_epoch_seconds = parent.finished_epoch_seconds;
+    }
+    const auto status = impliedChildStatus(dirs.root, group, child, parent.status);
+    settleRun(dirs.root, *record, status,
+              status == CiRunStatus::Error ? "this job ended, but its result was lost"
+                                           : "this job ended; its result is taken from the workflow's");
+  }
+}
+
+// How many seconds of a run's span no job was running. `until` is the end of a
+// finished run; for one in progress the current gap is not counted before the
+// next job starts, because it may still turn out to be the end.
+std::uint64_t idleSeconds(std::vector<std::pair<std::uint64_t, std::uint64_t>> busy, std::uint64_t until) {
+  std::sort(busy.begin(), busy.end());
+  std::uint64_t idle = 0;
+  std::uint64_t covered = 0;
+  for (const auto& [start, end] : busy) {
+    if (covered != 0 && start > covered) idle += start - covered;
+    covered = std::max(covered, end);
+  }
+  if (covered != 0 && until > covered) idle += until - covered;
+  return idle;
+}
+
+void reconcileActiveGroup(const GroupDirs& dirs, const std::string& file) {
+  std::string bytes;
+  const auto loaded = loadJournal(dirs, file, &bytes);
+  if (!loaded) return;
+  const WorkflowGroup& group = *loaded;
+  const auto& parent = group.parent;
+  const auto& root = dirs.root;
+  prepareCiRunDirectory(root, parent.project_name, parent.job_id);
+  bool missing = false;
+  Descriptor parent_dir(openRunDir(root, parent.project_name, parent.job_id, &missing));
+  {
+    // The journal is the commit point; the run directory's copy of the same
+    // immutable bytes is written after it and restored from it.
+    std::string reason;
+    try {
+      const auto existing = readCappedAt(parent_dir, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
+      if (!missing && existing != bytes) reason = "it differs from the workflow's journal";
+    } catch (const DamagedRecord& error) {
+      reason = error.what();
+    }
+    if (!reason.empty())
+      setAside(parent_dir, "workflow.ini", "ci/runs/" + parent.project_name + "/" + parent.job_id, reason);
+    if (missing || !reason.empty()) atomicWriteAt(parent_dir, "workflow.ini", bytes);
+  }
+  bool was_damaged = false;
+  if (!readRunOrSetAside(root, parent.project_name, parent.job_id, &was_damaged))
+    writeCiRunRecord(root, queuedRecord(parent));
+  CiRunRecord summary = queuedRecord(parent);
+  std::size_t done = 0;
+  bool running = false;
+  CiRunStatus terminal = CiRunStatus::Success;
+  // Per child: its current status, and whether it is still unstarted
+  // (queued, held by no runner). Optional children never set `terminal`.
+  struct ChildState {
+    const CiJobRequest* request;
+    CiRunStatus status;
+    bool unstarted;
+  };
+  std::vector<ChildState> states;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> busy;
+  const bool any_required = anyRequired(group);
+  const auto counts = [&](const CiJobRequest& child) { return !child.optional || !any_required; };
+  const auto priority = [](CiRunStatus status) {
+    switch (status) {
+      case CiRunStatus::Error: return 6;
+      case CiRunStatus::Timeout: return 5;
+      case CiRunStatus::Failure: return 4;
+      case CiRunStatus::Cancelled: return 3;
+      case CiRunStatus::Skipped: return 2;
+      default: return 0;
+    }
+  };
+  for (const auto& child : group.children) {
+    const std::string name = child.job_id + ".ini";
+    auto record = readRunOrSetAside(root, child.project_name, child.job_id, &was_damaged);
+    if (record && (record->parent_run_id != parent.job_id || record->workflow_job != child.workflow_job ||
+                   record->commit_id != child.commit_id || record->ref != child.ref)) {
+      Descriptor child_dir(openRunDir(root, child.project_name, child.job_id, &missing));
+      if (!missing)
+        setAside(child_dir, "run.ini", "ci/runs/" + child.project_name + "/" + child.job_id,
+                 "it describes another run");
+      record.reset();
+      was_damaged = true;
+    }
+    const auto held = readJobAt(dirs.working, name);
+    const bool queued = readJobAt(dirs.spool, name).has_value();
+    if (!record) {
+      record = queuedRecord(child);
+      if (held) {
+        // Its runner goes on reporting into this record.
+        record->attempt = held->attempt;
+        record->status = CiRunStatus::Running;
+        record->started_epoch_seconds = record->heartbeat_epoch_seconds = currentEpoch();
+      }
+      writeCiRunRecord(root, *record);
+      if (was_damaged && !held && !queued) {
+        // It is neither waiting nor running, so it had ended: running it again
+        // could repeat what it did, and how it ended is not known any more.
+        settleRun(root, *record, CiRunStatus::Error, "the record of this job was damaged; run it again");
+      }
+      record = loadCiRun(root, child.project_name, child.job_id);
+    }
+    if (record && ciRunStatusIsActive(record->status) && !held) {
+      if (isCiCancelRequested(root, child.project_name, child.job_id)) {
+        auto queued_child = child;
+        queued_child.attempt = record->attempt;
+        cancelQueuedJob(root, dirs.spool, queued_child, "workflow cancelled before job started");
+        record = loadCiRun(root, child.project_name, child.job_id);
+      } else if (!queued && record->status == CiRunStatus::Running) {
+        // Its runner let go of the job and left no result: a job goes back to
+        // the queue by way of its queue file, never without one.
+        settleRun(root, *record, CiRunStatus::Error, "its runner gave no result for this job; run it again");
+        record = loadCiRun(root, child.project_name, child.job_id);
+      } else if (!queued) {
+        auto recovered = child;
+        recovered.attempt = record->attempt;
+        atomicWriteAt(dirs.spool, name, serializeJob(recovered));
+      }
+    }
+    if (!record) fail("distributed child record disappeared");
+    if (!ciRunStatusIsActive(record->status)) {
+      if (!held && queued && ::unlinkat(dirs.spool, name.c_str(), 0) != 0 && errno != ENOENT)
+        fail("could not retire terminal child queue entry");
+      ++done;
+      if (counts(child) && priority(record->status) > priority(terminal)) terminal = record->status;
+    }
+    running = running || held.has_value() || record->status == CiRunStatus::Running;
+    states.push_back({&child, record->status,
+                      ciRunStatusIsActive(record->status) && !held && record->status != CiRunStatus::Running});
+    if (record->started_epoch_seconds) {
+      if (!summary.started_epoch_seconds || record->started_epoch_seconds < summary.started_epoch_seconds)
+        summary.started_epoch_seconds = record->started_epoch_seconds;
+      busy.emplace_back(record->started_epoch_seconds,
+                        ciRunStatusIsActive(record->status) ? std::numeric_limits<std::uint64_t>::max()
+                                                            : record->finished_epoch_seconds);
+    }
+    summary.heartbeat_epoch_seconds = std::max(summary.heartbeat_epoch_seconds, record->heartbeat_epoch_seconds);
+    summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, record->finished_epoch_seconds);
+  }
+  supersedeCiJobsBatch(root, dirs.spool, dirs.working, group.children);
+  // Once every required job is finished, an optional job no runner has
+  // started is skipped unless a runner that could take it is live: a busy
+  // or briefly idle matching runner still gets to build it, an absent one
+  // never holds the run open. A started optional job is waited for.
+  const bool required_done = std::none_of(states.begin(), states.end(), [&](const ChildState& state) {
+    return counts(*state.request) && ciRunStatusIsActive(state.status);
+  });
+  std::vector<std::string> waiting_for;
+  if (required_done && any_required) {
+    std::map<std::vector<std::string>, bool> live;  // runs_on -> a matching runner is live
+    for (auto& state : states) {
+      if (!state.request->optional || !state.unstarted) continue;
+      // A requeued or recovered job may sit in a supersede or cancel path
+      // that already ended it; only a still-queued child is skipped here.
+      const auto current = loadCiRun(root, state.request->project_name, state.request->job_id);
+      if (!current || !ciRunStatusIsActive(current->status)) continue;
+      auto found = live.find(state.request->runs_on);
+      if (found == live.end())
+        found = live.emplace(state.request->runs_on, matchingCiRunnerLive(root, dirs.ci, state.request->runs_on)).first;
+      if (found->second) {
+        waiting_for.push_back(state.request->workflow_job);
+        continue;
+      }
+      cancelQueuedJob(root, dirs.spool, *state.request,
+                      "optional job not started: no runner took it before the required jobs finished",
+                      CiRunStatus::Skipped);
+      state.status = CiRunStatus::Skipped;
+      state.unstarted = false;
+      ++done;
+      summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, currentEpoch());
+    }
+  }
+  summary.status = done == group.children.size() ? terminal : (running ? CiRunStatus::Running : CiRunStatus::Pending);
+  if (ciRunStatusIsActive(summary.status)) summary.finished_epoch_seconds = 0;
+  else if (!summary.finished_epoch_seconds) summary.finished_epoch_seconds = currentEpoch();
+  summary.idle_seconds = idleSeconds(std::move(busy), summary.finished_epoch_seconds);
+  summary.detail = std::to_string(done) + "/" + std::to_string(group.children.size()) + " jobs completed";
+  if (const auto reused = parent.reused_results.size(); reused != 0)
+    summary.detail += ", " + std::to_string(reused) + " taken over from an earlier run";
+  {
+    // Say which optional jobs did not succeed (or are still awaited), so a
+    // green run with a failed optional job never reads as a clean one.
+    std::string notes;
+    std::size_t noted = 0;
+    for (const auto& state : states) {
+      if (!state.request->optional || !any_required || ciRunStatusIsActive(state.status) ||
+          state.status == CiRunStatus::Success)
+        continue;
+      const char* word = state.status == CiRunStatus::Failure   ? "failed"
+                         : state.status == CiRunStatus::Timeout ? "timed out"
+                         : state.status == CiRunStatus::Error   ? "errored"
+                         : state.status == CiRunStatus::Skipped ? "skipped"
+                                                                : "cancelled";
+      notes += ", optional " + state.request->workflow_job + " " + word;
+      ++noted;
+    }
+    for (const auto& name : waiting_for) {
+      notes += ", waiting for optional " + name + " (a matching runner is online)";
+      ++noted;
+    }
+    if (summary.detail.size() + notes.size() > 200)
+      notes = ", " + std::to_string(noted) + " optional jobs not succeeded or still awaited";
+    summary.detail += notes;
+  }
+  writeCiRunRecord(root, summary);
+  if (!ciRunStatusIsActive(summary.status)) {
+    if (!outputsCommitted(parent_dir))
+      atomicWriteAt(dirs.groups, parent.job_id + std::string(kUnpublishedSuffix), serializeJob(parent));
+    if (::unlinkat(dirs.groups, file.c_str(), 0) != 0 && errno != ENOENT) fail("could not retire workflow journal");
+    if (::fsync(dirs.groups) != 0) fail("could not commit workflow completion");
+  }
+}
+
+// A finished workflow whose outputs are still to be published: makes sure that
+// publication can go ahead (every job has a final record) or never will.
+void reconcileUnpublishedGroup(const GroupDirs& dirs, const std::string& file) {
+  const std::string id = file.substr(0, file.size() - kUnpublishedSuffix.size());
+  const auto drop = [&] {
+    if (::unlinkat(dirs.groups, file.c_str(), 0) != 0 && errno != ENOENT)
+      fail("could not retire a workflow's publication marker");
+    if (::fsync(dirs.groups) != 0) fail("could not commit a workflow's publication marker");
+  };
+  bool missing = false;
+  std::optional<std::string> project;
+  std::string reason;
+  try {
+    const auto content = readCappedAt(dirs.groups, file, kMaximumCiRunRecordBytes, &missing);
+    if (missing) return;
+    const auto marker = parseStored(content, parseJob);
+    if (marker.job_id == id) project = marker.project_name;
+    else reason = "it names another run";
+  } catch (const DamagedRecord& error) {
+    reason = error.what();
+  }
+  if (!reason.empty()) {
+    setAside(dirs.groups, file, "ci/groups", reason);
+    if (!isValidCiId(id)) return;
+    project = projectOfRun(dirs.ci, id);
+    if (!project) return;
+  }
+  Descriptor run_fd(openRunDir(dirs.root, *project, id, &missing));
+  if (missing || outputsCommitted(run_fd)) { drop(); return; }
+  std::string bytes;
+  const auto group = readRunWorkflow(dirs.root, *project, id, &bytes);
+  if (!group) {
+    failDamagedWorkflow(dirs, id);
+    drop();
+    return;
+  }
+  bool was_damaged = false;
+  const auto parent = readRunOrSetAside(dirs.root, *project, id, &was_damaged);
+  if (!parent || ciRunStatusIsActive(parent->status) || parent->commit_id != group->parent.commit_id ||
+      parent->ref != group->parent.ref || !parent->parent_run_id.empty()) {
+    if (!parent && !was_damaged) { drop(); return; }
+    // The summary is derived from the jobs; derive it again.
+    atomicWriteAt(dirs.groups, id + std::string(kJournalSuffix), bytes);
+    drop();
+    return;
+  }
+  if (!reason.empty()) atomicWriteAt(dirs.groups, file, serializeJob(group->parent));
+  settleFinishedChildren(dirs, *group, *parent);
+}
+
+// Brings every workflow's records in line with its jobs. One workflow that
+// cannot be handled never keeps the others from being.
 void reconcileWorkflowGroups(const std::filesystem::path& root, int ci, int spool, int working) {
   bool missing = false;
   Descriptor groups(openDirAt(ci, "groups", &missing));
   if (missing) return;
+  const GroupDirs dirs{root, ci, spool, working, groups};
   auto files = listNames(groups);
   std::sort(files.begin(), files.end());
   for (const auto& file : files) {
-    if (!endsWith(file, ".ini")) continue;
-    const auto bytes = readCappedAt(groups, file, kMaximumWorkflowGroupBytes, &missing);
-    if (missing) continue;
-    const auto group = parseWorkflowGroup(bytes);
-    const auto& parent = group.parent;
-    if (file != parent.job_id + ".ini") fail("distributed journal ID mismatch");
-    prepareCiRunDirectory(root, parent.project_name, parent.job_id);
-    Descriptor parent_dir(openRunDir(root, parent.project_name, parent.job_id, &missing));
-    const auto existing = readCappedAt(parent_dir, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
-    if (!missing && existing != bytes) fail("distributed workflow changed after publication");
-    if (missing) atomicWriteAt(parent_dir, "workflow.ini", bytes);
-    if (!loadCiRun(root, parent.project_name, parent.job_id)) writeCiRunRecord(root, queuedRecord(parent));
-    CiRunRecord summary = queuedRecord(parent);
-    std::size_t done = 0;
-    bool running = false;
-    CiRunStatus terminal = CiRunStatus::Success;
-    // Per child: its current status, and whether it is still unstarted
-    // (queued, held by no runner). Optional children never set `terminal`.
-    struct ChildState {
-      const CiJobRequest* request;
-      CiRunStatus status;
-      bool unstarted;
-    };
-    std::vector<ChildState> states;
-    // A group whose children are all optional (never produced by the parser,
-    // which requires one required job) treats them all as required.
-    const bool any_required = std::any_of(group.children.begin(), group.children.end(),
-                                           [](const CiJobRequest& child) { return !child.optional; });
-    const auto counts = [&](const CiJobRequest& child) { return !child.optional || !any_required; };
-    const auto priority = [](CiRunStatus status) {
-      switch (status) {
-        case CiRunStatus::Error: return 6;
-        case CiRunStatus::Timeout: return 5;
-        case CiRunStatus::Failure: return 4;
-        case CiRunStatus::Cancelled: return 3;
-        case CiRunStatus::Skipped: return 2;
-        default: return 0;
-      }
-    };
-    for (const auto& child : group.children) {
-      auto record = loadCiRun(root, child.project_name, child.job_id);
-      if (record && (record->parent_run_id != parent.job_id || record->workflow_job != child.workflow_job ||
-                     record->commit_id != child.commit_id || record->ref != child.ref))
-        fail("distributed child record identity mismatch");
-      if (!record) {
-        record = queuedRecord(child);
-        writeCiRunRecord(root, *record);
-      }
-      const auto held = readJobAt(working, child.job_id + ".ini");
-      if (ciRunStatusIsActive(record->status)) {
-        if (!held && !readJobAt(spool, child.job_id + ".ini")) {
-          auto recovered = child;
-          recovered.attempt = record->attempt;
-          atomicWriteAt(spool, child.job_id + ".ini", serializeJob(recovered));
-        }
-        if (!held && isCiCancelRequested(root, child.project_name, child.job_id)) {
-          cancelQueuedJob(root, spool, child, "workflow cancelled before job started");
-          record = loadCiRun(root, child.project_name, child.job_id);
-        }
-      }
-      if (!record) fail("distributed child record disappeared");
-      if (!ciRunStatusIsActive(record->status)) {
-        if (!held && ::unlinkat(spool, (child.job_id + ".ini").c_str(), 0) != 0 && errno != ENOENT)
-          fail("could not retire terminal child queue entry");
-        ++done;
-        if (counts(child) && priority(record->status) > priority(terminal)) terminal = record->status;
-      }
-      running = running || held.has_value() || record->status == CiRunStatus::Running;
-      states.push_back({&child, record->status,
-                        ciRunStatusIsActive(record->status) && !held && record->status != CiRunStatus::Running});
-      if (record->started_epoch_seconds &&
-          (!summary.started_epoch_seconds || record->started_epoch_seconds < summary.started_epoch_seconds))
-        summary.started_epoch_seconds = record->started_epoch_seconds;
-      summary.heartbeat_epoch_seconds = std::max(summary.heartbeat_epoch_seconds, record->heartbeat_epoch_seconds);
-      summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, record->finished_epoch_seconds);
-    }
-    supersedeCiJobsBatch(root, spool, working, group.children);
-    // Once every required job is finished, an optional job no runner has
-    // started is skipped unless a runner that could take it is live: a busy
-    // or briefly idle matching runner still gets to build it, an absent one
-    // never holds the run open. A started optional job is waited for.
-    const bool required_done = std::none_of(states.begin(), states.end(), [&](const ChildState& state) {
-      return counts(*state.request) && ciRunStatusIsActive(state.status);
-    });
-    std::vector<std::string> waiting_for;
-    if (required_done && any_required) {
-      std::map<std::vector<std::string>, bool> live;  // runs_on -> a matching runner is live
-      for (auto& state : states) {
-        if (!state.request->optional || !state.unstarted) continue;
-        // A requeued or recovered job may sit in a supersede or cancel path
-        // that already ended it; only a still-queued child is skipped here.
-        const auto current = loadCiRun(root, state.request->project_name, state.request->job_id);
-        if (!current || !ciRunStatusIsActive(current->status)) continue;
-        auto found = live.find(state.request->runs_on);
-        if (found == live.end())
-          found = live.emplace(state.request->runs_on, matchingCiRunnerLive(root, ci, state.request->runs_on)).first;
-        if (found->second) {
-          waiting_for.push_back(state.request->workflow_job);
-          continue;
-        }
-        cancelQueuedJob(root, spool, *state.request,
-                        "optional job not started: no runner took it before the required jobs finished",
-                        CiRunStatus::Skipped);
-        state.status = CiRunStatus::Skipped;
-        state.unstarted = false;
-        ++done;
-        summary.finished_epoch_seconds = std::max(summary.finished_epoch_seconds, currentEpoch());
-      }
-    }
-    summary.status = done == group.children.size() ? terminal : (running ? CiRunStatus::Running : CiRunStatus::Pending);
-    if (ciRunStatusIsActive(summary.status)) summary.finished_epoch_seconds = 0;
-    else if (!summary.finished_epoch_seconds) summary.finished_epoch_seconds = currentEpoch();
-    summary.detail = std::to_string(done) + "/" + std::to_string(group.children.size()) + " jobs completed";
-    {
-      // Say which optional jobs did not succeed (or are still awaited), so a
-      // green run with a failed optional job never reads as a clean one.
-      std::string notes;
-      std::size_t noted = 0;
-      for (const auto& state : states) {
-        if (!state.request->optional || !any_required || ciRunStatusIsActive(state.status) ||
-            state.status == CiRunStatus::Success)
-          continue;
-        const char* word = state.status == CiRunStatus::Failure   ? "failed"
-                           : state.status == CiRunStatus::Timeout ? "timed out"
-                           : state.status == CiRunStatus::Error   ? "errored"
-                           : state.status == CiRunStatus::Skipped ? "skipped"
-                                                                  : "cancelled";
-        notes += ", optional " + state.request->workflow_job + " " + word;
-        ++noted;
-      }
-      for (const auto& name : waiting_for) {
-        notes += ", waiting for optional " + name + " (a matching runner is online)";
-        ++noted;
-      }
-      if (summary.detail.size() + notes.size() > 200)
-        notes = ", " + std::to_string(noted) + " optional jobs not succeeded or still awaited";
-      summary.detail += notes;
-    }
-    writeCiRunRecord(root, summary);
-    if (!ciRunStatusIsActive(summary.status)) {
-      bool committed_missing = false;
-      (void)readCappedAt(parent_dir, "outputs-committed", 128, &committed_missing);
-      if (committed_missing) atomicWriteAt(groups, parent.job_id + ".unpublished", serializeJob(parent));
-      if (::unlinkat(groups, file.c_str(), 0) != 0 && errno != ENOENT) fail("could not retire workflow journal");
-      if (::fsync(groups) != 0) fail("could not commit workflow completion");
+    try {
+      if (endsWith(file, kJournalSuffix)) reconcileActiveGroup(dirs, file);
+      else if (endsWith(file, kUnpublishedSuffix)) reconcileUnpublishedGroup(dirs, file);
+    } catch (const std::exception& error) {
+      reportOnce("ci/groups/" + file + ": " + error.what());
     }
   }
 }
@@ -1953,6 +2671,14 @@ void enqueueCiWorkflowJobs(const std::filesystem::path& state_root, const CiJobR
   reconcileWorkflowGroups(root, ci, spool, working);
 }
 
+std::optional<CiJobRequest> loadCiWorkflowParent(const std::filesystem::path& state_root,
+                                                 std::string_view project, std::string_view parent_run_id) {
+  if (!isValidProjectName(project) || !isValidCiId(parent_run_id)) return std::nullopt;
+  auto group = readRunWorkflow(state_root, std::string(project), std::string(parent_run_id));
+  if (!group) return std::nullopt;
+  return std::move(group->parent);
+}
+
 std::vector<CiJobRequest> loadCiWorkflowJobs(const std::filesystem::path& state_root,
                                           std::string_view project, std::string_view parent_run_id) {
   if (!isValidProjectName(project) || !isValidCiId(parent_run_id)) return {};
@@ -1971,11 +2697,15 @@ CiJobsReport loadCiJobsReport(const std::filesystem::path& state_root,
     std::string_view project, std::string_view parent_run_id) {
   CiJobsReport report{std::string(parent_run_id), {}};
   for (const auto& job : loadCiWorkflowJobs(state_root, project, parent_run_id)) {
-    const auto child = loadCiRun(state_root, project, job.job_id);
-    if (!child || child->parent_run_id != parent_run_id || child->workflow_job != job.workflow_job)
-      throw std::runtime_error("workflow child record is unavailable");
-    report.jobs.push_back({job.workflow_job, job.job_id, child->status,
-                          {child->runner, child->attempt}, job.runs_on, job.optional});
+    CiWorkflowJobSummary summary{job.workflow_job, job.job_id, CiRunStatus::Error, {}, job.runs_on, job.optional};
+    // A job whose record is damaged is shown as an error rather than hiding
+    // all the others.
+    if (const auto child = loadCiRun(state_root, project, job.job_id);
+        child && child->parent_run_id == parent_run_id && child->workflow_job == job.workflow_job) {
+      summary.status = child->status;
+      summary.placement = {child->runner, child->attempt};
+    }
+    report.jobs.push_back(std::move(summary));
   }
   return report;
 }
@@ -1990,6 +2720,13 @@ void refreshCiWorkflowGroups(const std::filesystem::path& state_root) {
   reconcileWorkflowGroups(root, ci, spool, working);
 }
 
+bool isCiRunUnpublished(const std::filesystem::path& state_root, std::string_view run_id) {
+  if (!isValidCiId(run_id)) return false;
+  struct stat status {};
+  const auto marker = state_root / "ci" / "groups" / (std::string(run_id) + std::string(kUnpublishedSuffix));
+  return ::lstat(marker.c_str(), &status) == 0 && S_ISREG(status.st_mode);
+}
+
 std::vector<CiJobRequest> listCiUnpublishedWorkflows(const std::filesystem::path& state_root) {
   std::vector<CiJobRequest> pending;
   const auto root = validatedMetadataRoot(state_root);
@@ -1999,40 +2736,25 @@ std::vector<CiJobRequest> listCiUnpublishedWorkflows(const std::filesystem::path
   if (missing) return pending;
   Descriptor groups(openDirAt(ci, "groups", &missing));
   if (missing) return pending;
-  constexpr std::string_view kSuffix = ".unpublished";
+  // Read-only: reconcileWorkflowGroups, under the queue lock, repairs or retires
+  // whatever is skipped here.
   for (const auto& file : listNames(groups)) {
-    if (!endsWith(file, kSuffix)) continue;
-    const std::string id = file.substr(0, file.size() - kSuffix.size());
+    if (!endsWith(file, kUnpublishedSuffix)) continue;
+    const std::string id = file.substr(0, file.size() - kUnpublishedSuffix.size());
     if (!isValidCiId(id)) continue;
-    const auto marker = readJobAt(groups, file);
-    if (!marker || marker->job_id != id) continue;
-    const std::string& project = marker->project_name;
-    const auto record = loadCiRun(root, project, id);
-    if (!record) {
-      ::unlinkat(groups, file.c_str(), 0);
-      continue;
+    try {
+      const auto marker = readJobAt(groups, file);
+      if (!marker || marker->job_id != id) continue;
+      const auto record = loadCiRun(root, marker->project_name, id);
+      if (!record || !record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) continue;
+      Descriptor run(openRunDir(root, marker->project_name, id, &missing));
+      if (missing || outputsCommitted(run)) continue;
+      auto group = readRunWorkflow(root, marker->project_name, id);
+      if (!group || group->parent.commit_id != record->commit_id || group->parent.ref != record->ref) continue;
+      pending.push_back(std::move(group->parent));
+    } catch (const std::exception& error) {
+      reportOnce("ci/groups/" + file + ": " + error.what());
     }
-    if (!record->parent_run_id.empty() || ciRunStatusIsActive(record->status)) continue;
-    Descriptor run(openRunDir(root, project, id, &missing));
-    if (missing) {
-      ::unlinkat(groups, file.c_str(), 0);
-      continue;
-    }
-    (void)readCappedAt(run, "outputs-committed", 128, &missing);
-    if (!missing) {
-      ::unlinkat(groups, file.c_str(), 0);
-      continue;
-    }
-    const auto bytes = readCappedAt(run, "workflow.ini", kMaximumWorkflowGroupBytes, &missing);
-    if (missing) {
-      ::unlinkat(groups, file.c_str(), 0);
-      continue;
-    }
-    auto group = parseWorkflowGroup(bytes);
-    if (group.parent.job_id != id || group.parent.project_name != project ||
-        group.parent.commit_id != record->commit_id || group.parent.ref != record->ref)
-      fail("unpublished workflow identity mismatch");
-    pending.push_back(std::move(group.parent));
   }
   return pending;
 }
@@ -2066,16 +2788,25 @@ CiRunnerRecord parseRunnerRecord(std::string_view name, std::string_view content
   return record;
 }
 
-std::optional<CiRunnerRecord> readRunnerRecordAt(int runners_fd, std::string_view name) {
+// A damaged record reads as a disabled runner: whether the owner had disabled
+// it, and which labels it may serve, is no longer known, and an absent record
+// would let it register itself anew as an enabled one.
+std::optional<CiRunnerRecord> readRunnerRecordAt(int runners_fd, std::string_view name, bool* was_damaged = nullptr) {
+  bool absent = false;
   try {
-    bool absent = false;
     const std::string content = readCappedAt(runners_fd, std::string(name) + ".ini", 4096, &absent);
     if (absent) return std::nullopt;
-    return parseRunnerRecord(name, content);
-  } catch (const std::exception&) {
-    return std::nullopt;
+    return parseStored(content, [&](std::string_view bytes) { return parseRunnerRecord(name, bytes); });
+  } catch (const DamagedRecord&) {
+    if (was_damaged != nullptr) *was_damaged = true;
+    CiRunnerRecord record;
+    record.name = std::string(name);
+    record.enabled = false;
+    return record;
   }
 }
+
+const char kArtifactFetchSuffix[] = ".artifact-fetch";
 
 }  // namespace
 
@@ -2101,7 +2832,13 @@ bool updateCiRunnerRecord(const std::filesystem::path& state_root, std::string_v
   Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
   Descriptor runners_fd(ensureDirAt(ci_fd, "runners"));
   lockExclusive(runners_fd);
-  std::optional<CiRunnerRecord> record = readRunnerRecordAt(runners_fd, name);
+  bool was_damaged = false;
+  std::optional<CiRunnerRecord> record = readRunnerRecordAt(runners_fd, name, &was_damaged);
+  if (was_damaged) {
+    setAside(runners_fd, std::string(name) + ".ini", "ci/runners",
+             "malformed; the runner is disabled until it is enabled again");
+    atomicWriteAt(runners_fd, std::string(name) + ".ini", serializeRunnerRecord(*record));
+  }
   if (!mutate(record) || !record.has_value()) return false;
   if (record->name != name || record->version.size() > 128) {
     fail("refusing to write an invalid runner record");
@@ -2165,6 +2902,7 @@ bool removeCiRunnerRecord(const std::filesystem::path& state_root, std::string_v
     if (errno == ENOENT) return false;
     fail("could not remove a runner record");
   }
+  ::unlinkat(runners_fd, (std::string(name) + kArtifactFetchSuffix).c_str(), 0);
   if (::fsync(runners_fd) != 0) fail("could not commit runner removal");
   return true;
 }
@@ -2173,14 +2911,113 @@ void noteCiRunnerSeen(const std::filesystem::path& state_root, std::string_view 
   try {
     updateCiRunnerRecord(state_root, name, [&](std::optional<CiRunnerRecord>& existing) {
       CiRunnerRecord record = existing.value_or(CiRunnerRecord{});
+      const std::uint64_t now = currentEpoch();
+      const std::string reported(version.substr(0, 128));
+      if (existing && lastSeenIsCurrent(record.last_seen_epoch_seconds, now) &&
+          (reported.empty() || reported == record.version)) return false;
       record.name = std::string(name);
-      record.last_seen_epoch_seconds = currentEpoch();
-      if (!version.empty()) record.version = std::string(version.substr(0, 128));
+      record.last_seen_epoch_seconds = now;
+      if (!reported.empty()) record.version = reported;
       existing = std::move(record);
       return true;
     });
   } catch (const std::exception&) {
   }
+}
+
+void noteCiRunnerArtifactFetch(const std::filesystem::path& state_root, std::string_view name, bool supported) {
+  if (!isValidClientId(name) || name == kCiPrimaryRunnerName) return;
+  try {
+    Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+    Descriptor ci_fd(ensureDirAt(root_fd, "ci"));
+    Descriptor runners_fd(ensureDirAt(ci_fd, "runners"));
+    const std::string file = std::string(name) + kArtifactFetchSuffix;
+    const bool noted = ::faccessat(runners_fd, file.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+    if (noted == supported) return;
+    if (supported) atomicWriteAt(runners_fd, file, "true\n");
+    else ::unlinkat(runners_fd, file.c_str(), 0);
+  } catch (const std::exception&) {
+  }
+}
+
+bool ciRunnerFetchesArtifacts(const std::filesystem::path& state_root, std::string_view name) {
+  if (name == kCiPrimaryRunnerName) return true;
+  if (!isValidClientId(name)) return false;
+  try {
+    Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+    bool missing = false;
+    Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+    if (missing) return false;
+    Descriptor runners_fd(openDirAt(ci_fd, "runners", &missing));
+    if (missing) return false;
+    return ::faccessat(runners_fd, (std::string(name) + kArtifactFetchSuffix).c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+std::optional<CiPrimaryRunner> loadCiPrimaryRunner(const std::filesystem::path& state_root) {
+  try {
+    Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+    bool missing = false;
+    Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+    if (missing) return std::nullopt;
+    return readPrimaryRunnerSeen(ci_fd);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+std::vector<CiJobRequest> listCiQueuedJobs(const std::filesystem::path& state_root) {
+  std::vector<CiJobRequest> jobs;
+  try {
+    Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+    bool missing = false;
+    Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+    if (missing) return jobs;
+    Descriptor spool_fd(openDirAt(ci_fd, "spool", &missing));
+    if (missing) return jobs;
+    for (const auto& file : listNames(spool_fd)) {
+      if (!endsWith(file, ".ini")) continue;
+      try {
+        if (auto job = readJobAt(spool_fd, file)) jobs.push_back(std::move(*job));
+      } catch (const std::exception&) {
+        // One entry that cannot be read now does not hide the others.
+      }
+    }
+  } catch (const std::exception&) {
+  }
+  std::sort(jobs.begin(), jobs.end(),
+            [](const CiJobRequest& a, const CiJobRequest& b) { return a.job_id < b.job_id; });
+  return jobs;
+}
+
+std::size_t countCiSetAsideFiles(const std::filesystem::path& state_root) {
+  std::size_t count = 0;
+  Descriptor root_fd(openDir(validatedMetadataRoot(state_root)));
+  bool missing = false;
+  Descriptor ci_fd(openDirAt(root_fd, "ci", &missing));
+  if (missing) return 0;
+  const auto countIn = [&](int directory) {
+    for (const auto& name : listNames(directory)) count += endsWith(name, ".rejected");
+  };
+  for (const char* name : kSetAsideDirectories) {
+    Descriptor directory(openDirAt(ci_fd, name, &missing));
+    if (!missing) countIn(directory);
+  }
+  Descriptor runs(openDirAt(ci_fd, "runs", &missing));
+  if (missing) return count;
+  for (const auto& project : listNames(runs)) {
+    if (!isValidProjectName(project)) continue;
+    Descriptor project_fd(openDirAt(runs, project, &missing));
+    if (missing) continue;
+    for (const auto& id : listNames(project_fd)) {
+      if (!isValidCiId(id)) continue;
+      Descriptor run_fd(openDirAt(project_fd, id, &missing));
+      if (!missing) countIn(run_fd);
+    }
+  }
+  return count;
 }
 
 std::vector<CiClaim> listCiClaims(const std::filesystem::path& state_root) {
@@ -2240,6 +3077,80 @@ bool isProjectCiEnabled(const std::filesystem::path& state_root, std::string_vie
   }
 }
 
+namespace {
+
+// A run whose record says it is not over although nothing is left that could
+// end it: not queued, held by no runner, and part of no workflow that is still
+// being worked on. Left behind by an interrupted removal of its queue file or
+// by an earlier version; it would be shown as running, and be kept, for ever.
+void settleOrphanRun(const std::filesystem::path& root, int ci, const std::string& project, const std::string& id,
+                     bool queued, std::uint64_t now) {
+  try {
+    const auto record = loadCiRun(root, project, id);
+    if (!record || queued) return;
+    bool missing = false;
+    const auto exists = [](int directory, const std::string& name) {
+      return ::faccessat(directory, name.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+    };
+    Descriptor run_fd(openRunDir(root, project, id, &missing));
+    if (missing) return;
+    if (exists(run_fd, "workflow.ini")) {
+      // A workflow without its journal, or over without its publication
+      // marker: put back what reconciliation works from.
+      if (outputsCommitted(run_fd) && !ciRunStatusIsActive(record->status)) return;
+      Descriptor groups(ensureDirAt(ci, "groups"));
+      if (exists(groups, id + ".ini") || exists(groups, id + ".unpublished")) return;
+      std::string bytes;
+      if (readRunWorkflow(root, project, id, &bytes)) atomicWriteAt(groups, id + ".ini", bytes);
+      return;
+    }
+    if (!ciRunStatusIsActive(record->status)) return;
+    if (!record->parent_run_id.empty()) {
+      Descriptor groups(ensureDirAt(ci, "groups"));
+      if (exists(groups, record->parent_run_id + ".ini") || exists(groups, record->parent_run_id + ".unpublished"))
+        return;  // reconciliation settles it
+      // Its workflow lost its journal and gets it back in this same sweep,
+      // whichever of the two is looked at first.
+      Descriptor parent_fd(openRunDir(root, project, record->parent_run_id, &missing));
+      if (!missing && exists(parent_fd, "workflow.ini")) {
+        const auto parent = loadCiRun(root, project, record->parent_run_id);
+        if (!outputsCommitted(parent_fd) || (parent && ciRunStatusIsActive(parent->status))) return;
+      }
+    } else if (record->status == CiRunStatus::Running) {
+      // `ck-ci-runnerd run` executes a job without queueing it, and a runner
+      // that publishes a large result reports nothing for as long as its lease
+      // allows.
+      const auto heard = std::max(record->heartbeat_epoch_seconds, record->started_epoch_seconds);
+      if (now == 0 || heard + kCiCommitLeaseSeconds > now) return;
+    }
+    settleRun(root, *record, CiRunStatus::Error,
+              record->status == CiRunStatus::Running ? "its runner gave no result for this job; run it again"
+                                                     : "this job is no longer in the queue; run it again");
+  } catch (const std::exception& error) {
+    reportOnce("ci/runs/" + project + "/" + id + ": " + error.what());
+  }
+}
+
+}  // namespace
+
+namespace {
+
+// The runs whose results a workflow in progress stands on, besides its own
+// jobs: a re-run of some jobs takes over what the others built earlier.
+std::vector<std::string> runsNeededBy(const std::filesystem::path& root, const std::string& project,
+                                      const std::string& group) {
+  std::vector<std::string> needed;
+  const auto workflow = readRunWorkflow(root, project, group);
+  if (!workflow) return needed;
+  for (const auto& reused : workflow->parent.reused_results) needed.push_back(reused.run_id);
+  for (const auto& child : workflow->children) {
+    for (const auto& source : child.artifact_sources) needed.push_back(source.run_id);
+  }
+  return needed;
+}
+
+}  // namespace
+
 std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
                              const CiArtifactSweepOptions& options) {
   std::size_t removed = 0;
@@ -2254,23 +3165,29 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   Descriptor spool_fd(ensureDirAt(ci_fd, "spool"));
   lockExclusive(spool_fd);  // do not prune a graph while its children are materialized
 
-  // Prune stale .rejected queue files in spool/ and working/.
-  if (options.now_epoch_seconds != 0 && options.rejected_max_age_seconds != 0) {
-    const auto pruneRejected = [&](int dir_fd) {
-      for (const auto& name : listNames(dir_fd)) {
-        if (!endsWith(name, ".rejected")) continue;
-        struct stat st {};
-        if (::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-        const auto mtime = st.st_mtime > 0 ? static_cast<std::uint64_t>(st.st_mtime) : 0;
-        if (mtime + options.rejected_max_age_seconds <= options.now_epoch_seconds) {
-          ::unlinkat(dir_fd, name.c_str(), 0);
-        }
-      }
-    };
-    pruneRejected(spool_fd);
-    bool working_missing = false;
-    Descriptor working_fd(openDirAt(ci_fd, "working", &working_missing));
-    if (!working_missing) pruneRejected(working_fd);
+  bool working_missing = false;
+  Descriptor working_fd(openDirAt(ci_fd, "working", &working_missing));
+  // Files set aside, and final states nobody asked for, are kept for a while.
+  const auto pruneOld = [&](int dir_fd, std::string_view suffix) {
+    if (options.now_epoch_seconds == 0 || options.rejected_max_age_seconds == 0) return;
+    for (const auto& name : listNames(dir_fd)) {
+      if (!endsWith(name, suffix)) continue;
+      struct stat st {};
+      if (::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+      const auto mtime = st.st_mtime > 0 ? static_cast<std::uint64_t>(st.st_mtime) : 0;
+      if (mtime + options.rejected_max_age_seconds > options.now_epoch_seconds) continue;
+      ::unlinkat(dir_fd, name.c_str(), S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0);
+    }
+  };
+  for (const char* name : kSetAsideDirectories) {
+    bool absent = false;
+    Descriptor directory(openDirAt(ci_fd, name, &absent));
+    if (!absent) pruneOld(directory, ".rejected");
+  }
+  {
+    bool absent = false;
+    Descriptor finished(openDirAt(ci_fd, "finished", &absent));
+    if (!absent) pruneOld(finished, ".ini");
   }
 
   // Optional CI cache pruning (TTL and/or total byte budget).
@@ -2351,6 +3268,12 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   std::error_code ec;
   if (!std::filesystem::is_directory(runs_root, ec)) return 0;
 
+  const auto queueHolds = [&](const std::string& id) {
+    const std::string name = id + ".ini";
+    return ::faccessat(spool_fd, name.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0 ||
+           (!working_missing && ::faccessat(working_fd, name.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+  };
+
   struct Entry {
     std::filesystem::path dir;  // the run's artifacts directory
     std::string project;
@@ -2359,11 +3282,16 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     std::uint64_t bytes = 0;
     std::uint64_t created = 0;
     std::uint64_t expires = 0;
-    bool kept = false;      // protected by keep-latest
+    std::pair<dev_t, ino_t> file{};  // the bundle's bytes: shared by its hard links
+    std::uint64_t links = 0;         // how many names the bytes have in all
+    bool kept = false;      // protected: the newest run's, or still needed by a run in progress
     bool evicted = false;   // already removed this sweep
   };
   std::vector<Entry> entries;
-  std::map<std::string, std::string> newest_run;  // project -> newest run id holding artifacts
+  // project -> whether it succeeded, and the id, of the run whose artifacts
+  // `keep_latest` protects. The newest success goes before any newer failure:
+  // the logs that a failed run keeps must not cost the last good build.
+  std::map<std::string, std::pair<bool, std::string>> newest_run;
 
   for (const auto& project_entry : std::filesystem::directory_iterator(runs_root, ec)) {
     if (!project_entry.is_directory(ec)) continue;
@@ -2393,16 +3321,28 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     std::map<std::string, std::string> group_of;
     std::set<std::string> active_groups;
     std::set<std::string> release_groups;
+    std::set<std::string> good_groups;
     for (const auto& id : ids) {
+      settleOrphanRun(root, ci_fd, project, id, queueHolds(id), options.now_epoch_seconds);
+      if (bool absent = false; true) {
+        Descriptor run_fd(openRunDir(root, project, id, &absent));
+        if (!absent) pruneOld(run_fd, ".rejected");
+      }
       const auto record = loadCiRun(root, project, id);
       const std::string group = record && !record->parent_run_id.empty() ? record->parent_run_id : id;
       groups[group].push_back(id);
       group_of[id] = group;
+      if (record && group == id && record->status == CiRunStatus::Success) good_groups.insert(group);
       if (record && release_tag_commits.count({record->ref, record->commit_id})) release_groups.insert(group);
       if (!record || ciRunStatusIsActive(record->status)) active_groups.insert(group);
       const auto parent_dir = project_entry.path() / group;
       if (std::filesystem::exists(parent_dir / "workflow.ini") &&
           !std::filesystem::exists(parent_dir / "outputs-committed")) active_groups.insert(group);
+    }
+    for (const auto& group : std::set<std::string>(active_groups)) {
+      for (const auto& id : runsNeededBy(root, project, group)) {
+        if (const auto owner = group_of.find(id); owner != group_of.end()) active_groups.insert(owner->second);
+      }
     }
     if (options.runs_keep > 0) {
       std::set<std::string> removed_ids;
@@ -2495,10 +3435,26 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
           // Durable artifacts (a release asset, expires 0) are not this sweep's
           // concern; only ephemeral CI artifacts expire or are evicted.
           if (record.expires_epoch_seconds == 0) continue;
-          entries.push_back(Entry{art_dir, project, group_of.at(id), record.name, record.bytes,
-                                  record.created_epoch_seconds, record.expires_epoch_seconds, false, false});
-          const auto existing = newest_run.find(project);
-          if (existing == newest_run.end() || group_of.at(id) > existing->second) newest_run[project] = group_of.at(id);
+          Entry entry;
+          entry.dir = art_dir;
+          entry.project = project;
+          entry.run_id = group_of.at(id);
+          entry.name = record.name;
+          entry.bytes = record.bytes;
+          entry.created = record.created_epoch_seconds;
+          entry.expires = record.expires_epoch_seconds;
+          struct stat st {};
+          if (::lstat((art_dir / (base + ".tar")).c_str(), &st) == 0) {
+            entry.file = {st.st_dev, st.st_ino};
+            entry.links = static_cast<std::uint64_t>(st.st_nlink);
+          }
+          // Jobs of a run in progress may still fetch it, and its publication
+          // collects it.
+          entry.kept = active_groups.count(entry.run_id) != 0;
+          const std::pair candidate(good_groups.count(entry.run_id) != 0, entry.run_id);
+          const auto protected_run = newest_run.try_emplace(project, candidate).first;
+          protected_run->second = std::max(protected_run->second, candidate);
+          entries.push_back(std::move(entry));
         } catch (const std::exception&) {
         }
       }
@@ -2515,7 +3471,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   if (options.keep_latest) {
     for (Entry& entry : entries) {
       const auto newest = newest_run.find(entry.project);
-      if (newest != newest_run.end() && entry.run_id == newest->second) entry.kept = true;
+      if (newest != newest_run.end() && entry.run_id == newest->second.second) entry.kept = true;
     }
   }
 
@@ -2534,11 +3490,34 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     if (expired && !entry.kept) deleteEntry(entry);
   }
 
-  // Budget eviction, oldest first, protected artifacts never evicted.
+  // Budget eviction, oldest first, protected artifacts never evicted. Sorted
+  // before anything points at an entry.
   std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
     if (a.created != b.created) return a.created < b.created;
     return a.run_id < b.run_id;
   });
+
+  // The names of one bundle (a job's artifact and its workflow's are the same
+  // file) count once and go together. Bytes that a release also holds are not
+  // part of the budget: removing them here would free nothing.
+  std::map<std::pair<dev_t, ino_t>, std::vector<Entry*>> names_of;
+  for (Entry& entry : entries) {
+    if (!entry.evicted && entry.links > 1) names_of[entry.file].push_back(&entry);
+  }
+  for (auto& [file, names] : names_of) {
+    const bool held_elsewhere = names.front()->links > names.size();
+    const bool kept = std::any_of(names.begin(), names.end(), [](const Entry* entry) { return entry->kept; });
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (i != 0 || held_elsewhere) names[i]->bytes = 0;
+      names[i]->kept = names[i]->kept || kept || held_elsewhere;
+    }
+  }
+  const auto evict = [&](Entry& entry) {
+    const auto names = names_of.find(entry.file);
+    if (entry.links <= 1 || names == names_of.end()) return deleteEntry(entry);
+    for (Entry* other : names->second) deleteEntry(*other);
+  };
+
   const auto liveTotal = [&entries](const std::string* project) {
     std::uint64_t total = 0;
     for (const Entry& entry : entries) {
@@ -2551,7 +3530,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
   if (options.max_total_bytes != 0) {
     for (Entry& entry : entries) {
       if (liveTotal(nullptr) <= options.max_total_bytes) break;
-      if (!entry.evicted && !entry.kept) deleteEntry(entry);
+      if (!entry.evicted && !entry.kept) evict(entry);
     }
   }
   if (options.max_project_bytes != 0) {
@@ -2560,7 +3539,7 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     for (const std::string& project : projects) {
       for (Entry& entry : entries) {
         if (liveTotal(&project) <= options.max_project_bytes) break;
-        if (!entry.evicted && !entry.kept && entry.project == project) deleteEntry(entry);
+        if (!entry.evicted && !entry.kept && entry.project == project) evict(entry);
       }
     }
   }
@@ -2708,12 +3687,105 @@ std::optional<std::string> readCiReleaseAsset(const std::filesystem::path& state
   }
 }
 
-void removeCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
-                     std::string_view tag) {
+namespace {
+
+// Two directories trade places in one step where the system can do that.
+bool exchangeAt(int first_dir, const std::string& first, int second_dir, const std::string& second) {
+#if defined(__APPLE__)
+  return ::renameatx_np(first_dir, first.c_str(), second_dir, second.c_str(), RENAME_SWAP) == 0;
+#elif defined(SYS_renameat2)
+  constexpr unsigned kExchange = 2;  // RENAME_EXCHANGE, absent from older headers
+  return ::syscall(SYS_renameat2, first_dir, first.c_str(), second_dir, second.c_str(), kExchange) == 0;
+#else
+  static_cast<void>(first_dir), static_cast<void>(first), static_cast<void>(second_dir), static_cast<void>(second);
+  return false;
+#endif
+}
+
+void syncFileAt(int directory, const std::string& name) {
+  Descriptor file(::openat(directory, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  if (file < 0 || ::fsync(file) != 0) fail("could not make a release asset durable");
+}
+
+}  // namespace
+
+bool publishCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
+                      const CiReleaseRecord& release, const std::filesystem::path& bundles,
+                      const std::function<bool()>& still_wanted) {
+  if (!isValidProjectName(project_name) || !isValidReleaseTag(release.tag) || !isValidObjectId(release.commit_id) ||
+      release.notes.size() > kMaximumReleaseNotesBytes)
+    fail("refusing to publish an invalid release");
+  Descriptor staged(openDir(bundles));
+  for (const auto& asset : release.assets) {
+    if (!isValidCiArtifactName(asset.name) || asset.name == "release") fail("refusing to publish an invalid asset");
+    if (asset.note.empty()) syncFileAt(staged, asset.name + ".tar");
+    atomicWriteAt(staged, asset.name + ".ini", serializeArtifact(asset));
+  }
+  atomicWriteAt(staged, "release.ini", serializeRelease(release));  // syncs the directory, too
+  const std::filesystem::path root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  Descriptor releases_fd(ensureDirAt(root_fd, "releases"));
+  Descriptor project_fd(ensureDirAt(releases_fd, std::string(project_name)));
+  lockExclusive(project_fd);
+  if (still_wanted && !still_wanted()) return false;
+  Descriptor parent(openDir(bundles.parent_path()));
+  const std::string name = bundles.filename().string();
+  if (::faccessat(project_fd, release.tag.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+    // The previous release takes the staging directory's place and goes with it.
+    if (!exchangeAt(parent, name, project_fd, release.tag)) {
+      const std::string previous = name + ".previous";
+      std::error_code error;
+      std::filesystem::remove_all(bundles.parent_path() / previous, error);
+      if (::renameat(project_fd, release.tag.c_str(), parent, previous.c_str()) != 0)
+        fail("could not replace the previous release");
+      if (::renameat(parent, name.c_str(), project_fd, release.tag.c_str()) != 0) {
+        ::renameat(parent, previous.c_str(), project_fd, release.tag.c_str());
+        fail("could not put the release in place");
+      }
+      std::filesystem::remove_all(bundles.parent_path() / previous, error);
+    }
+  } else if (::renameat(parent, name.c_str(), project_fd, release.tag.c_str()) != 0) {
+    fail("could not put the release in place");
+  }
+  if (::fsync(project_fd) != 0) fail("could not make the release durable");
+  std::error_code error;
+  std::filesystem::remove_all(bundles, error);
+  return true;
+}
+
+bool removeCiReleaseIf(const std::filesystem::path& state_root, std::string_view project_name, std::string_view tag,
+                       const std::function<bool(const CiReleaseRecord&)>& condition) {
   if (!isValidProjectName(project_name) || !isValidReleaseTag(tag)) fail("invalid release for removal");
   const std::filesystem::path root = validatedMetadataRoot(state_root);
+  Descriptor root_fd(openDir(root));
+  bool missing = false;
+  Descriptor releases_fd(openDirAt(root_fd, "releases", &missing));
+  if (missing) return false;
+  Descriptor project_fd(openDirAt(releases_fd, std::string(project_name), &missing));
+  if (missing) return false;
+  lockExclusive(project_fd);
+  if (condition) {
+    Descriptor tag_fd(openDirAt(project_fd, std::string(tag), &missing));
+    if (missing) return false;
+    CiReleaseRecord release;
+    try {
+      const auto content = readCappedAt(tag_fd, "release.ini", kMaximumReleaseRecordBytes, &missing);
+      if (missing) return false;
+      release = parseStored(content, parseRelease);
+    } catch (const DamagedRecord&) {
+      return false;  // it is not shown, and what it was is not known
+    }
+    if (!condition(release)) return false;
+  }
   std::error_code error;
-  std::filesystem::remove_all(root / "releases" / std::string(project_name) / std::string(tag), error);
+  const auto removed =
+      std::filesystem::remove_all(root / "releases" / std::string(project_name) / std::string(tag), error);
+  return !error && removed != 0;
+}
+
+void removeCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
+                     std::string_view tag) {
+  removeCiReleaseIf(state_root, project_name, tag, {});
 }
 
 void removeProjectCi(const std::filesystem::path& state_root, std::string_view project_name) {
@@ -2738,11 +3810,19 @@ void removeProjectCi(const std::filesystem::path& state_root, std::string_view p
         continue;
       }
       if (!endsWith(file, ".ini")) continue;
-      const auto bytes = readCappedAt(groups, file, kMaximumWorkflowGroupBytes, &missing);
-      if (missing) continue;
-      const auto group = parseWorkflowGroup(bytes);
-      if (group.parent.project_name != project_name) continue;
-      for (const auto& child : group.children) {
+      const std::string id = file.substr(0, file.size() - 4);
+      std::optional<WorkflowGroup> group;
+      try {
+        const auto bytes = readCappedAt(groups, file, kMaximumWorkflowGroupBytes, &missing);
+        if (missing) continue;
+        group = parseStored(bytes, parseWorkflowGroup);
+      } catch (const DamagedRecord&) {
+        // The project's own copy says what was queued; without one the files
+        // below name the project themselves.
+        group = readRunWorkflow(root, std::string(project_name), id);
+      }
+      if (!group || group->parent.project_name != project_name) continue;
+      for (const auto& child : group->children) {
         // Revocation makes a running child stop at its next heartbeat and
         // prevents it from publishing after the project has been deleted.
         for (const int directory : {static_cast<int>(working), static_cast<int>(leases)}) {
@@ -2835,18 +3915,28 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
     std::sort(target_projects.begin(), target_projects.end());
   }
 
-  const auto treeSize = [](const std::filesystem::path& dir) -> std::uint64_t {
+  // Bytes count when their last name goes: one bundle can be a job's artifact,
+  // its workflow's and a release's at once.
+  struct Names {
+    std::uint64_t all = 0;   // when first met, before anything was removed
+    std::uint64_t gone = 0;
+  };
+  std::map<std::pair<dev_t, ino_t>, Names> bundles;
+  const auto freedBy = [&bundles](const std::filesystem::path& file) -> std::uint64_t {
+    struct stat st {};
+    if (::lstat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    auto& names = bundles[{st.st_dev, st.st_ino}];
+    if (names.all == 0) names.all = static_cast<std::uint64_t>(st.st_nlink);
+    return ++names.gone == names.all ? static_cast<std::uint64_t>(st.st_size) : 0;
+  };
+  const auto treeSize = [&freedBy](const std::filesystem::path& dir) -> std::uint64_t {
     std::uint64_t total = 0;
     std::error_code walk_ec;
     for (std::filesystem::recursive_directory_iterator it(
              dir, std::filesystem::directory_options::skip_permission_denied, walk_ec),
          end;
          it != end && !walk_ec; it.increment(walk_ec)) {
-      std::error_code file_ec;
-      if (!it->is_symlink(file_ec) && it->is_regular_file(file_ec)) {
-        const auto sz = it->file_size(file_ec);
-        if (!file_ec) total += static_cast<std::uint64_t>(sz);
-      }
+      total += freedBy(it->path());
     }
     return total;
   };
@@ -2893,6 +3983,13 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
         active_groups.insert(group);
       }
     }
+    for (const auto& group : std::set<std::string>(active_groups)) {
+      for (const auto& needed : runsNeededBy(root, project, group)) {
+        for (const auto& [owner, members] : groups) {
+          if (std::find(members.begin(), members.end(), needed) != members.end()) active_groups.insert(owner);
+        }
+      }
+    }
 
     std::size_t terminal_rank = 0;
     for (const auto& [group, members] : groups) {
@@ -2931,8 +4028,7 @@ CiPruneResult pruneCiRuns(const std::filesystem::path& state_root,
             }
             const auto tar_path = art_dir / (base + ".tar");
             std::error_code sz_ec;
-            const std::uint64_t tar_sz =
-                std::filesystem::exists(tar_path, sz_ec) ? std::filesystem::file_size(tar_path, sz_ec) : 0;
+            const std::uint64_t tar_sz = freedBy(tar_path);
             const std::uint64_t ini_sz = std::filesystem::file_size(file.path(), sz_ec);
             if (!options.dry_run) {
               std::error_code rm_ec;

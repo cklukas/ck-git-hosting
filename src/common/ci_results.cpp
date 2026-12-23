@@ -10,8 +10,10 @@
 #include <chrono>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -21,6 +23,7 @@
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/pages_store.hpp"
 #include "ckgit/process.hpp"
+#include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
 
 namespace ckgit {
@@ -134,8 +137,18 @@ void writeFileAtomic(const std::filesystem::path& file, const std::string& conte
   if (persisted != 0) fail("could not persist upload record directory");
 }
 
+void syncPath(const std::filesystem::path& path, bool directory) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (directory ? O_DIRECTORY : 0));
+  if (fd < 0) fail("could not open a stored output");
+  const int persisted = ::fsync(fd);
+  ::close(fd);
+  if (persisted != 0) fail("could not make a stored output durable");
+}
+
 // Takes a complete, verified staged upload into `destination`. Returns an
-// empty string on success, else the note to record instead of the bytes.
+// empty string on success, else the note to record instead of the bytes. The
+// bytes, and then their name, are on the disk before the caller writes the
+// record that vouches for them.
 std::string takeStaged(const std::map<std::string, CiStagedUpload>& staged, const std::filesystem::path& incoming,
                        CiUploadKind kind, const std::string& name, const std::filesystem::path& destination,
                        std::uint64_t* bytes, std::string* sha256) {
@@ -146,10 +159,12 @@ std::string takeStaged(const std::map<std::string, CiStagedUpload>& staged, cons
   const std::filesystem::path part = incoming / (stem(kind, name) + ".part");
   const std::string actual = sha256HexOfFile(part);
   if (actual != upload.sha256) return "the upload failed its checksum";
+  syncPath(part, false);
   std::error_code error;
   std::filesystem::rename(part, destination, error);
   if (error) return "the upload could not be stored";
   ::chmod(destination.c_str(), 0600);
+  syncPath(destination.parent_path(), true);
   *bytes = upload.total;
   *sha256 = actual;
   return {};
@@ -160,6 +175,39 @@ std::string firstLine(const std::string& text) {
   std::string line = newline == std::string::npos ? text : text.substr(0, newline);
   if (line.size() > kMaximumCiDetailBytes) line.resize(kMaximumCiDetailBytes);
   return line;
+}
+
+// What a ref names now: the object itself and, for a tag object, its commit.
+// Empty when the ref does not exist.
+std::vector<std::string> refTargets(const std::filesystem::path& repository, const std::string& ref) {
+  std::vector<std::string> targets;
+  ProcessOptions options;
+  options.timeout = std::chrono::seconds(10);
+  options.output_limit = 4096;
+  for (const std::string& suffix : {std::string(), std::string("^{commit}")}) {
+    const ProcessResult found = runProcess({"git", "--no-optional-locks", "--git-dir", repository.string(), "rev-parse",
+                                            "--verify", "--quiet", "--end-of-options", ref + suffix}, options);
+    if (found.timed_out) fail("reading " + ref + " took too long");
+    if (found.exit_code != 0) continue;
+    std::string id = found.output.substr(0, found.output.find('\n'));
+    if (isValidObjectId(id)) targets.push_back(std::move(id));
+  }
+  return targets;
+}
+
+// Whether a tag still names the commit a run built. Only then may the run
+// decide what the tag's release is: the tag may have moved on, or be gone.
+bool tagStillAt(const CiCommitPolicy& policy, const std::string& tag, const std::string& commit) {
+  if (policy.repository.empty()) return true;  // nothing to compare with
+  const auto now = refTargets(policy.repository, "refs/tags/" + tag);
+  return std::find(now.begin(), now.end(), commit) != now.end();
+}
+
+// The run whose turn a run's site takes: a re-run publishes in place of the run
+// it repeats, so it never replaces the site of a run that came after that one.
+std::string siteRank(const std::filesystem::path& state_root, const std::string& project, const std::string& run_id) {
+  const auto run = loadCiRun(state_root, project, run_id);
+  return run && !run->rerun_of.empty() ? run->rerun_of : run_id;
 }
 
 // The message of an annotated tag object, for release notes. Empty for a
@@ -236,13 +284,19 @@ std::uint64_t appendCiStagedUpload(const std::filesystem::path& state_root, std:
 }
 
 void stageCiFile(const std::filesystem::path& state_root, std::string_view project, std::string_view run_id,
-                 CiUploadKind kind, std::string_view name, const std::filesystem::path& file) {
+                 CiUploadKind kind, std::string_view name, const std::filesystem::path& file, bool share) {
   if (!isValidUploadName(kind, name)) fail("invalid upload name");
   const std::filesystem::path incoming = prepareCiIncomingDirectory(state_root, project, run_id);
   const std::string base = stem(kind, name);
   const std::filesystem::path part = incoming / (base + ".part");
-  std::filesystem::copy_file(file, part, std::filesystem::copy_options::overwrite_existing);
-  ::chmod(part.c_str(), 0600);
+  // Never write into what an earlier attempt staged: it may be a second name of
+  // a stored bundle.
+  std::error_code error;
+  std::filesystem::remove(part, error);
+  if (!share || ::link(file.c_str(), part.c_str()) != 0) {
+    std::filesystem::copy_file(file, part, std::filesystem::copy_options::overwrite_existing);
+    ::chmod(part.c_str(), 0600);
+  }
   CiStagedUpload upload;
   upload.kind = kind;
   upload.name = std::string(name);
@@ -268,10 +322,45 @@ std::vector<CiStagedUpload> listCiStagedUploads(const std::filesystem::path& sta
   return uploads;
 }
 
+// The job itself failed, as opposed to being cancelled or never having run.
+static bool isFailedJob(CiRunStatus status) {
+  return status == CiRunStatus::Failure || status == CiRunStatus::Timeout;
+}
+
 void discardCiStagedUploads(const std::filesystem::path& state_root, std::string_view project,
                             std::string_view run_id) {
   std::error_code error;
   std::filesystem::remove_all(incomingPath(state_root, project, run_id), error);
+}
+
+std::vector<CiNeededArtifact> ciNeededArtifacts(const std::filesystem::path& state_root, const CiJobRequest& job,
+                                                const CiWorkflow& workflow) {
+  // Queued by a version that did not record the sources: they are among the
+  // jobs this one waited for.
+  std::map<std::string, std::string> sources;
+  for (const auto& source : job.artifact_sources) sources[source.job] = source.run_id;
+  if (sources.empty()) {
+    for (const auto& id : job.needs)
+      if (const auto needed = loadCiRun(state_root, job.project_name, id)) sources[needed->workflow_job] = id;
+  }
+  std::vector<CiNeededArtifact> artifacts;
+  std::set<std::string> listed;
+  for (const CiJob& declared : workflow.jobs) {
+    for (const std::string& needed : declared.needs_artifacts) {
+      if (!listed.insert(needed).second) continue;
+      const auto source = sources.find(needed);
+      const auto run = source == sources.end() ? std::nullopt : loadCiRun(state_root, job.project_name, source->second);
+      if (!run || run->workflow_job != needed) throw std::runtime_error("the run of job '" + needed + "' is not known");
+      const auto artifact = std::find_if(run->artifacts.begin(), run->artifacts.end(),
+                                         [](const CiArtifactRecord& item) { return item.note.empty(); });
+      if (artifact == run->artifacts.end()) {
+        const auto why = run->artifacts.empty() ? std::string("it stored none") : run->artifacts.front().note;
+        throw std::runtime_error("job '" + needed + "' has no artifact to take: " + why);
+      }
+      artifacts.push_back({needed, run->run_id, artifact->name, artifact->bytes, artifact->sha256});
+    }
+  }
+  return artifacts;
 }
 
 CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepared, CiRunRecord record,
@@ -280,6 +369,17 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
   const std::string& project = prepared.job.project_name;
   const std::string& run_id = prepared.job.job_id;
   const bool child = !prepared.job.parent_run_id.empty();
+  // A workflow is committed when all its jobs have been: its record has the
+  // result already, and this adds what publishing it led to.
+  const bool publication = prepared.workflow.version == 2 && !child;
+  if (!publication) {
+    // The first final result stands. Nothing of a later one is stored.
+    const auto known = loadCiRun(policy.state_root, project, run_id);
+    if (known && !ciRunStatusIsActive(known->status)) {
+      discardCiStagedUploads(policy.state_root, project, run_id);
+      return *known;
+    }
+  }
   if (child) {
     const auto parent_dir = prepareCiRunDirectory(policy.state_root, project, prepared.job.parent_run_id);
     if (std::filesystem::exists(parent_dir / "outputs-committed")) fail("workflow outputs are already finalized");
@@ -323,21 +423,29 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
   }
   // Honour a cancellation received after the last step, including remote
   // runners that report success before receiving their next heartbeat reply.
-  if (isCiCancelRequested(policy.state_root, project, run_id)) {
+  // A workflow that did not succeed keeps its result: it publishes nothing that
+  // a cancellation could still prevent.
+  if ((!publication || record.status == CiRunStatus::Success) &&
+      isCiCancelRequested(policy.state_root, project, run_id)) {
     record.status = CiRunStatus::Cancelled;
     record.detail = "cancelled before publishing results";
   }
   const bool success = record.status == CiRunStatus::Success;
   record.artifacts.clear();
 
-  // CI artifacts: each was the output of a job whose steps all passed, so it
-  // is kept whatever a later job did.
+  // CI artifacts: each was the output of a job that ended the way its artifact
+  // is kept for, so it is kept whatever a later job did. What a failed job left
+  // is never part of a release.
+  const bool failed = isFailedJob(record.status);
   for (const CiDeclaredOutput& output : outputs) {
-    if ((output.release && !child) || (child && !success) ||
+    if ((output.release && !child) || (child && !success && !failed) ||
         !isValidCiArtifactName(output.name) || output.name == "release") continue;
     if (child) {
       const auto& artifact = prepared.workflow.jobs.front().artifact;
-      if (!artifact || artifact->name != output.name || output.release != prepared.is_release)
+      // A failed job's output that the workflow does not keep, or that claims
+      // to be a release asset, is left out; its result still counts.
+      if (failed && (!artifact || !ciConditionHolds(artifact->condition, failed) || output.release)) continue;
+      if (!artifact || artifact->name != output.name || output.release != (prepared.is_release && !failed))
         fail("child reported an undeclared output");
     }
     try {
@@ -348,8 +456,9 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
       if (policy.artifact_max_retention_days != 0 && days > policy.artifact_max_retention_days) {
         days = policy.artifact_max_retention_days;
       }
-      stored.expires_epoch_seconds = output.release ? 0 :
-          stored.created_epoch_seconds + static_cast<std::uint64_t>(days) * 86400ull;
+      // A job's copy of a release asset expires like any artifact; the release
+      // holds the bytes in its own right.
+      stored.expires_epoch_seconds = stored.created_epoch_seconds + static_cast<std::uint64_t>(days) * 86400ull;
       stored.note = output.note;
       if (stored.note.empty()) {
         const std::filesystem::path dir = prepareCiArtifactDirectory(policy.state_root, project, run_id);
@@ -363,17 +472,26 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
     }
   }
 
-  // A tag build publishes a release on success, and publishes nothing
-  // (removing any earlier release under the tag) when it fails, so a release
-  // is always complete.
+  // A successful tag build publishes the tag's release, whole or not at all. One
+  // that did not succeed publishes nothing, and removes only a release that the
+  // tag has outgrown: one of another commit, when the tag now names this one.
   if (prepared.is_release && !child) {
+    const auto& tag = prepared.release_tag;
+    const auto& commit = prepared.job.commit_id;
     if (success) {
       try {
-        if (prepared.workflow.version == 2) {
-          removeCiRelease(policy.state_root, project, prepared.release_tag);
-          const auto release_dir = validatedMetadataRoot(policy.state_root) / "releases" / project / prepared.release_tag;
-          if (std::filesystem::exists(release_dir)) fail("could not replace prior distributed release");
-        }
+        const auto staging = prepareCiRunDirectory(policy.state_root, project, run_id) / "release-staging";
+        std::error_code error;
+        std::filesystem::remove_all(staging, error);
+        if (!std::filesystem::create_directory(staging, error)) fail("could not stage the release");
+        std::filesystem::permissions(staging, std::filesystem::perms::owner_all);
+        struct Cleanup {
+          const std::filesystem::path& path;
+          ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+        } cleanup{staging};
+        CiReleaseRecord release;
+        release.tag = tag;
+        release.commit_id = commit;
         for (const CiDeclaredOutput& output : outputs) {
           if (!output.release || !isValidCiArtifactName(output.name) || output.name == "release") continue;
           CiArtifactRecord stored;
@@ -382,27 +500,34 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
           stored.expires_epoch_seconds = 0;  // durable
           stored.note = output.note;
           if (stored.note.empty()) {
-            const std::filesystem::path dir = prepareCiReleaseDirectory(policy.state_root, project, prepared.release_tag);
             stored.note = takeStaged(staged, incoming, CiUploadKind::kAsset, output.name,
-                                     dir / (output.name + ".tar"), &stored.bytes, &stored.sha256);
+                                     staging / (output.name + ".tar"), &stored.bytes, &stored.sha256);
           }
-          if (prepared.workflow.version == 2 && !stored.note.empty()) fail("incomplete distributed release: " + stored.note);
-          writeCiReleaseArtifactRecord(policy.state_root, project, prepared.release_tag, stored);
-          record.artifacts.push_back(stored);
+          if (publication && !stored.note.empty()) fail("incomplete release: " + stored.note);
+          release.assets.push_back(stored);
         }
-        CiReleaseRecord release;
-        release.tag = prepared.release_tag;
-        release.commit_id = prepared.job.commit_id;
         release.created_epoch_seconds = nowEpoch();
-        release.notes = readTagNotes(policy.repository, prepared.job.commit_id);
-        writeCiReleaseRecord(policy.state_root, project, release);
-      } catch (const std::exception&) {
-        if (prepared.workflow.version == 2) throw;
+        release.notes = readTagNotes(policy.repository, commit);
+        if (publishCiRelease(policy.state_root, project, release, staging,
+                             [&] { return tagStillAt(policy, tag, commit); })) {
+          for (const auto& asset : release.assets) record.artifacts.push_back(asset);
+        } else {
+          record.detail = firstLine(record.detail + " (no release: the tag " + tag +
+                                    " no longer points at this commit)");
+        }
+      } catch (const std::exception& publish_error) {
+        if (publication) throw;  // tried again, a limited number of times
+        record.status = CiRunStatus::Error;
+        record.detail = firstLine(std::string("steps passed but the release could not be published: ") +
+                                  publish_error.what());
       }
     } else {
       try {
-        removeCiRelease(policy.state_root, project, prepared.release_tag);
+        removeCiReleaseIf(policy.state_root, project, tag, [&](const CiReleaseRecord& release) {
+          return release.commit_id != commit && !policy.repository.empty() && tagStillAt(policy, tag, commit);
+        });
       } catch (const std::exception&) {
+        // Tried again by the next build of the tag.
       }
     }
   }
@@ -434,10 +559,11 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
         site = tree;
       }
       if (site.has_value()) {
-        // A newer run's site is already live: a slow or requeued older run
-        // must never roll the site back. Run ids sort by queue time.
+        // A newer run's site is already live: a slow, requeued or repeated
+        // older run must never roll the site back. Run ids sort by queue time.
         const std::optional<std::string> current = currentPagesVersion(policy.pages_root, project);
-        if (current.has_value() && *current > run_id) {
+        if (current.has_value() && siteRank(policy.state_root, project, *current) >
+                                       siteRank(policy.state_root, project, run_id)) {
           record.detail = firstLine(record.detail + " (a newer Pages site is already live)");
         } else {
           publishPagesSite(policy.pages_root, project, run_id, *site, policy.pages_keep_versions);
@@ -455,7 +581,13 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
 
   if (!child || !success || prepared.is_release || !prepared.workflow.pages_path)
     discardCiStagedUploads(policy.state_root, project, run_id);
-  writeCiRunRecord(policy.state_root, record);
+  if (publication) {
+    completeCiPublication(policy.state_root, record);
+    return record;
+  }
+  if (writeCiRunRecord(policy.state_root, record) != CiRecordWrite::kStored) {
+    if (auto known = loadCiRun(policy.state_root, project, run_id)) return *known;
+  }
   // A cancel marker never outlives the run it targeted.
   try {
     clearCiCancel(policy.state_root, project, run_id);
@@ -464,11 +596,110 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
   return record;
 }
 
-std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& policy,
-                                                    const CiPreparedJob& parent) {
-  if (parent.workflow.version != 2 || !parent.job.parent_run_id.empty())
-    fail("only a distributed parent can finalize its graph");
+namespace {
+
+// A stored workflow whose parts contradict each other, or the commit's
+// definition. Trying again cannot help.
+class UnpublishableWorkflow : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] void contradiction(const std::string& message) {
+  throw UnpublishableWorkflow("ci results: " + message);
+}
+
+constexpr char kPublicationStateName[] = "publication.ini";
+
+std::uint64_t pauseBeforeAttempt(unsigned next_attempt) {
+  // Attempts 2 to 6; together they span about 18 minutes, during which later
+  // runs of the branch wait.
+  constexpr std::uint64_t kPauses[] = {10, 30, 120, 300, 600};
+  static_assert(std::size(kPauses) + 1 == kMaximumCiPublicationAttempts);
+  return kPauses[std::min<std::size_t>(next_attempt - 2, std::size(kPauses) - 1)];
+}
+
+// One attempt at publishing a finished workflow, when one is due. Returns the
+// stored record once the workflow is settled, published or not; nothing while
+// a job is still running or the next attempt is still to come. `problem` says
+// what went wrong in this attempt.
+std::optional<CiRunRecord> publishWorkflow(const CiCommitPolicy& policy, const CiJobRequest& parent,
+                                           std::string* problem) {
+  const auto& project = parent.project_name;
+  const auto& id = parent.job_id;
   refreshCiWorkflowGroups(policy.state_root);
+  const auto summary = loadCiRun(policy.state_root, project, id);
+  if (!summary || ciRunStatusIsActive(summary->status)) return std::nullopt;
+  const bool cancelled = isCiCancelRequested(policy.state_root, project, id);
+  const auto state = loadCiPublicationState(policy.state_root, project, id);
+  const std::uint64_t now = nowEpoch();
+  // A time further ahead than any pause was written under another clock.
+  if (state && !cancelled && state->next_epoch_seconds > now &&
+      state->next_epoch_seconds - now <= pauseBeforeAttempt(kMaximumCiPublicationAttempts))
+    return std::nullopt;
+  bool lasting = false;
+  try {
+    const auto prepared = prepareCiPublication(policy.repository, parent);
+    if (!prepared.prepared) fail(prepared.detail);
+    return finalizeCiWorkflowResults(policy, *prepared.prepared);
+  } catch (const UnpublishableWorkflow& error) {
+    lasting = true;
+    *problem = firstLine(error.what());
+  } catch (const std::exception& error) {
+    *problem = firstLine(error.what());
+  }
+  if (cancelled) {
+    abandonCiPublication(policy.state_root, project, id, CiRunStatus::Cancelled, "cancelled before publishing results");
+    return loadCiRun(policy.state_root, project, id);
+  }
+  const unsigned attempts = (state ? state->attempts : 0) + 1;
+  if (lasting || attempts >= kMaximumCiPublicationAttempts) {
+    abandonCiPublication(policy.state_root, project, id, CiRunStatus::Error,
+                         "the results could not be published: " + *problem);
+    *problem = "gave up publishing: " + *problem;
+    return loadCiRun(policy.state_root, project, id);
+  }
+  writeFileAtomic(prepareCiRunDirectory(policy.state_root, project, id) / kPublicationStateName,
+                  "schema_version=1\nattempts=" + std::to_string(attempts) +
+                      "\nnext_epoch=" + std::to_string(now + pauseBeforeAttempt(attempts + 1)) +
+                      "\nerror_hex=" + hexEncode(*problem) + "\n");
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<CiPublicationState> loadCiPublicationState(const std::filesystem::path& state_root,
+                                                         std::string_view project, std::string_view run_id) {
+  if (!isValidProjectName(project) || !isValidCiId(run_id)) return std::nullopt;
+  const auto file = validatedMetadataRoot(state_root) / "ci" / "runs" / std::string(project) / std::string(run_id) /
+                    kPublicationStateName;
+  std::error_code error;
+  const auto size = std::filesystem::file_size(file, error);
+  if (error || size > 4096 || std::filesystem::is_symlink(std::filesystem::symlink_status(file, error)))
+    return std::nullopt;
+  std::ifstream in(file, std::ios::binary);
+  std::string line;
+  std::vector<std::string> lines;
+  while (std::getline(in, line)) lines.push_back(line);
+  if (lines.size() != 4 || lines[0] != "schema_version=1" || lines[1].rfind("attempts=", 0) != 0 ||
+      lines[2].rfind("next_epoch=", 0) != 0 || lines[3].rfind("error_hex=", 0) != 0) return std::nullopt;
+  const auto attempts = parseNumber(std::string_view(lines[1]).substr(9));
+  const auto next = parseNumber(std::string_view(lines[2]).substr(11));
+  const auto text = hexDecode(std::string_view(lines[3]).substr(10), kMaximumCiDetailBytes);
+  if (!attempts || *attempts == 0 || *attempts > kMaximumCiPublicationAttempts || !next || !text) return std::nullopt;
+  CiPublicationState state;
+  state.attempts = static_cast<unsigned>(*attempts);
+  state.next_epoch_seconds = *next;
+  state.error = *text;
+  return state;
+}
+
+std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& policy,
+                                                    const CiPreparedJob& prepared) {
+  if (prepared.workflow.version != 2 || !prepared.job.parent_run_id.empty())
+    contradiction("only a distributed parent can finalize its graph");
+  refreshCiWorkflowGroups(policy.state_root);
+  CiPreparedJob parent = prepared;
   const auto& project = parent.job.project_name;
   const auto& id = parent.job.job_id;
   const auto directory = prepareCiRunDirectory(policy.state_root, project, id);
@@ -478,18 +709,23 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
   if (::flock(fd, LOCK_EX) != 0) fail("could not lock workflow publication");
   auto summary = loadCiRun(policy.state_root, project, id);
   if (!summary || summary->commit_id != parent.job.commit_id || summary->ref != parent.job.ref)
-    fail("workflow parent identity mismatch");
+    contradiction("workflow parent identity mismatch");
   if (std::filesystem::exists(directory / "outputs-committed")) return summary;
   const auto children = loadCiWorkflowJobs(policy.state_root, project, id);
-  if (children.size() != parent.workflow.jobs.size()) fail("workflow graph does not match its definition");
+  if (children.empty()) contradiction("the workflow has no jobs");
+  const auto declared = [&](const std::string& name) {
+    return std::any_of(parent.workflow.jobs.begin(), parent.workflow.jobs.end(),
+                       [&](const CiJob& job) { return job.name == name; });
+  };
   std::map<std::string, CiRunRecord> results;
   for (const auto& child : children) {
+    if (!declared(child.workflow_job)) contradiction("the workflow does not define job " + child.workflow_job);
     const auto result = loadCiRun(policy.state_root, project, child.job_id);
-    if (!result || result->commit_id != parent.job.commit_id || result->ref != parent.job.ref ||
-        result->parent_run_id != id || result->workflow_job != child.workflow_job)
-      fail("workflow child identity mismatch");
+    if (!result) fail("the record of job " + child.workflow_job + " cannot be read");
+    if (result->commit_id != parent.job.commit_id || result->ref != parent.job.ref || result->parent_run_id != id || result->workflow_job != child.workflow_job)
+      contradiction("workflow child identity mismatch");
     if (ciRunStatusIsActive(result->status)) return std::nullopt;
-    if (!results.emplace(child.workflow_job, *result).second) fail("duplicate workflow child");
+    if (!results.emplace(child.workflow_job, *result).second) contradiction("duplicate workflow child");
   }
   if (ciRunStatusIsActive(summary->status)) return std::nullopt;
   const auto inputFailure = [&](const std::string& detail) {
@@ -498,38 +734,71 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
       summary->detail = firstLine(detail);
     }
   };
+  // A re-run of some jobs stands on the earlier results of the others.
+  for (const auto& reused : loadCiWorkflowParent(policy.state_root, project, id).value_or(parent.job).reused_results) {
+    if (!declared(reused.job)) contradiction("the workflow does not define job " + reused.job);
+    const auto result = loadCiRun(policy.state_root, project, reused.run_id);
+    if (!result || result->commit_id != parent.job.commit_id || result->ref != parent.job.ref ||
+        result->workflow_job != reused.job || result->status != CiRunStatus::Success) {
+      inputFailure("the earlier result of job " + reused.job + " is gone; run the whole workflow again");
+      continue;
+    }
+    if (!results.emplace(reused.job, *result).second) contradiction("duplicate workflow job");
+  }
+  // Without a result for every required job this is a part of the workflow. A
+  // part keeps its artifacts, but is never published as the whole.
+  const bool whole = std::all_of(parent.workflow.jobs.begin(), parent.workflow.jobs.end(), [&](const CiJob& job) {
+    return job.optional || results.count(job.name) != 0;
+  });
+  if (!whole) {
+    const char* kept_back = parent.is_release ? "release"
+                            : parent.is_default_branch && parent.workflow.pages_path ? "Pages site" : nullptr;
+    if (kept_back != nullptr && summary->status == CiRunStatus::Success)
+      summary->detail = firstLine(summary->detail + "; no " + kept_back +
+                                  " is published: this run has only some of the workflow's jobs");
+    parent.is_release = false;
+    parent.release_tag.clear();
+    parent.workflow.pages_path.reset();
+  }
   std::vector<CiDeclaredOutput> outputs;
   for (const auto& job : parent.workflow.jobs) {
     const auto found = results.find(job.name);
-    if (found == results.end()) fail("workflow is missing a declared child");
+    if (found == results.end()) continue;
     const auto& child = found->second;
-    if (!job.artifact || child.status != CiRunStatus::Success) continue;
+    const bool failed = isFailedJob(child.status);
+    if (!job.artifact || (child.status != CiRunStatus::Success && !failed) ||
+        !ciConditionHolds(job.artifact->condition, failed)) continue;
     CiDeclaredOutput output;
     output.name = job.artifact->name;
-    output.release = parent.is_release;
+    output.release = parent.is_release && !failed;
     output.retention_days = job.artifact->retention_days;
     const auto artifact = std::find_if(child.artifacts.begin(), child.artifacts.end(),
                                      [&](const auto& item) { return item.name == output.name; });
+    // A job that failed may well have failed before there was anything to keep.
+    if (failed && artifact == child.artifacts.end()) continue;
     if (artifact == child.artifacts.end()) output.note = "child did not produce its declared artifact";
     else if (!artifact->note.empty()) output.note = artifact->note;
     else {
       try {
         if (artifact->bytes > policy.artifact_max_bytes) fail("child artifact exceeds the server cap");
         const auto source = directory.parent_path() / child.run_id / "artifacts" / (output.name + ".tar");
-        if (std::filesystem::file_size(source) != artifact->bytes || sha256HexOfFile(source) != artifact->sha256)
-          fail("child artifact no longer matches its recorded checksum");
+        if (std::filesystem::file_size(source) != artifact->bytes)
+          fail("child artifact no longer matches its recorded size");
+        // The same file under a second name: the bytes exist once however many
+        // records list them, and go when the last of these does.
         stageCiFile(policy.state_root, project, id,
-                    output.release ? CiUploadKind::kAsset : CiUploadKind::kArtifact, output.name, source);
+                    output.release ? CiUploadKind::kAsset : CiUploadKind::kArtifact, output.name, source, true);
         const auto staged = listCiStagedUploads(policy.state_root, project, id);
         const auto copy = std::find_if(staged.begin(), staged.end(), [&](const auto& item) { return item.name == output.name; });
         if (copy == staged.end() || copy->sha256 != artifact->sha256 || copy->held != artifact->bytes)
-          fail("collected artifact does not match the child result");
+          fail("child artifact no longer matches its recorded checksum");
       } catch (const std::exception& error) { output.note = firstLine(error.what()); }
     }
     // An optional job never blocks the release: its output joins it when it
     // can be collected intact and is left out (not listed) when it cannot.
-    if (job.optional && !output.note.empty()) continue;
-    if (parent.is_release && !output.note.empty()) inputFailure("incomplete release: " + output.note);
+    // Nor does an earlier artifact that has expired where nothing needs it.
+    if (!output.note.empty() && (job.optional || (!parent.is_release && child.parent_run_id != id))) continue;
+    if (output.release && !output.note.empty()) inputFailure("incomplete release: " + output.note);
     outputs.push_back(std::move(output));
   }
   if (!parent.is_release && parent.is_default_branch && parent.workflow.pages_path &&
@@ -542,50 +811,42 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
       if (site == staged.end() || site->held != site->total) fail("Pages producer did not supply a complete site");
       const auto source = incomingPath(policy.state_root, project, producer->second.run_id) / "pages-site.part";
       if (sha256HexOfFile(source) != site->sha256) fail("Pages output failed its checksum");
-      stageCiFile(policy.state_root, project, id, CiUploadKind::kPages, kCiPagesUploadName, source);
+      stageCiFile(policy.state_root, project, id, CiUploadKind::kPages, kCiPagesUploadName, source, true);
     } catch (const std::exception& error) { inputFailure(error.what()); }
   }
   auto stored = commitCiRun(policy, parent, *summary, outputs);
-  writeFileAtomic(directory / "outputs-committed", parent.job.commit_id + "\n");
-  std::error_code error;
-  std::filesystem::remove(directory / "outputs-pending", error);
-  std::filesystem::remove(policy.state_root / "ci" / "groups" / (id + ".unpublished"), error);
   for (const auto& child : children) discardCiStagedUploads(policy.state_root, project, child.job_id);
   return stored;
 }
 
 std::optional<CiRunRecord> finalizeCiParentForChild(const CiCommitPolicy& policy, const CiJobRequest& child) {
-  if (child.parent_run_id.empty()) return std::nullopt;
-  std::error_code error;
-  if (policy.repository.empty() || !std::filesystem::is_directory(policy.repository, error)) return std::nullopt;
-  auto parent = child;
-  parent.job_id = child.parent_run_id;
-  parent.parent_run_id.clear();
-  parent.workflow_job.clear();
-  parent.needs.clear();
-  parent.runs_on.clear();
-  parent.attempt = 1;
-  const auto prepared = prepareCiJob(policy.repository, parent, true);
-  if (!prepared.prepared) fail("cannot prepare workflow publication: " + prepared.detail);
-  return finalizeCiWorkflowResults(policy, *prepared.prepared);
+  if (child.parent_run_id.empty() || policy.repository.empty()) return std::nullopt;
+  const auto parent = loadCiWorkflowParent(policy.state_root, child.project_name, child.parent_run_id);
+  if (!parent) return std::nullopt;  // reconciliation restores or ends it
+  std::string problem;
+  auto stored = publishWorkflow(policy, *parent, &problem);
+  if (!problem.empty() && !stored) fail("workflow publication: " + problem);
+  return stored;
 }
 
 std::vector<std::string> recoverCiWorkflowResults(const CiCommitPolicy& defaults,
                                                 const std::filesystem::path& repository_root) {
   std::vector<std::string> errors;
   refreshCiWorkflowGroups(defaults.state_root);
+  // Without the repositories as a whole (their disk is not mounted, say)
+  // nothing can be said about any single one.
+  std::error_code error;
+  if (!std::filesystem::is_directory(repository_root, error)) return errors;
   for (const auto& parent : listCiUnpublishedWorkflows(defaults.state_root)) {
+    std::string problem;
     try {
       auto policy = defaults;
       policy.repository = repository_root / (parent.project_name + ".git");
-      std::error_code error;
-      if (!std::filesystem::is_directory(policy.repository, error)) continue;
-      const auto prepared = prepareCiJob(policy.repository, parent, true);
-      if (!prepared.prepared) fail(prepared.detail);
-      finalizeCiWorkflowResults(policy, *prepared.prepared);
-    } catch (const std::exception& error) {
-      errors.push_back(parent.project_name + "/" + parent.job_id + ": " + firstLine(error.what()));
+      publishWorkflow(policy, parent, &problem);
+    } catch (const std::exception& failure) {
+      problem = firstLine(failure.what());
     }
+    if (!problem.empty()) errors.push_back(parent.project_name + "/" + parent.job_id + ": " + problem);
   }
   return errors;
 }

@@ -43,6 +43,9 @@ struct ServerConfig {
   // an error (see reapCiLeases).
   std::optional<unsigned> ci_lease_seconds;
   std::optional<unsigned> ci_max_attempts;
+  // Ends a queued job when no runner that could take it was there for this
+  // long; absent or 0 lets it wait.
+  std::optional<unsigned> ci_queue_timeout_seconds;
   // How long the primary runner leaves a newly queued job for a free secondary
   // runner before it claims the job itself (default 1000 ms).
   std::optional<unsigned> ci_claim_delay_ms;
@@ -57,7 +60,8 @@ struct ServerConfig {
   // Artifact retention, enforced by the runner's periodic sweep. Days default
   // and cap bound how long an ephemeral CI artifact is kept; the byte budgets
   // trigger oldest-first eviction; runs_keep bounds how many run directories a
-  // project retains; keep_latest protects each project's newest run's artifacts.
+  // project retains; keep_latest protects the artifacts of each project's newest
+  // successful run (of its newest run while none has succeeded).
   std::optional<unsigned> ci_artifact_retention_days;
   std::optional<unsigned> ci_artifact_max_retention_days;
   std::optional<unsigned long long> ci_artifact_max_bytes;

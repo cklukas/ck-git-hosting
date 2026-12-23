@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "ckgit/backup_status.hpp"
+#include "ckgit/ci_health.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
@@ -101,6 +102,7 @@ constexpr std::uint64_t kDiskErrorShareBelow = 2 * kGiB;
 // Every repository gets its turn within this time; see integrity_check.hpp.
 constexpr std::uint64_t kIntegrityMaximumAge = 45 * kDay;
 constexpr std::uint64_t kBackupMaximumDuration = 2 * kDay;
+constexpr std::uint64_t kCiLongWait = 60 * 60;
 
 std::string joined(const std::vector<std::string>& items) {
   constexpr std::size_t kShown = 12;
@@ -209,7 +211,7 @@ class Doctor {
       guarded("metadata.consistency", [this] { checkMetadataConsistency(); });
       guarded("metadata.events", [this] { checkMetadataDamage(); });
       guarded("integrity", [this] { checkIntegrity(); });
-      guarded("ci.leases", [this] { checkCiLeases(); });
+      guarded("ci.work", [this] { checkCiWork(); });
       guarded("ci.runners", [this] { checkCiRunners(); });
       guarded("mirror", [this] { checkMirrors(); });
     }
@@ -549,19 +551,35 @@ class Doctor {
     }
   }
 
-  void checkCiLeases() {
-    const auto claims = listCiClaims(state_root_);
-    const auto expired = static_cast<std::size_t>(std::count_if(claims.begin(), claims.end(), [this](const CiClaim& claim) {
-      return claim.lease.expires_epoch_seconds != 0 && claim.lease.expires_epoch_seconds < now_;
-    }));
-    if (expired > 0) {
-      add("ci.leases", DoctorSeverity::Warn,
-          std::to_string(expired) + " expired CI lease(s) found in state/ci/leases/ (out of " + std::to_string(claims.size()) +
-              " active claim(s)).",
-          "Ensure ck-ci-runnerd is running so expired leases are reaped automatically.");
-    } else {
-      add("ci.leases", DoctorSeverity::Ok, "No expired CI leases (" + std::to_string(claims.size()) + " active claim(s)).");
+  // The findings of checkCiHealth, which `ckgit ci`, the dashboard and the
+  // messages use too, so that all of them say the same.
+  void checkCiWork() {
+    std::map<CiProblemKind, std::vector<std::string>> found;
+    for (const auto& problem : checkCiHealth(state_root_)) {
+      // A run that waits for its turn is no finding.
+      if (problem.kind == CiProblemKind::kWaiting &&
+          (problem.since_epoch_seconds == 0 || problem.since_epoch_seconds + kCiLongWait > now_)) {
+        continue;
+      }
+      found[problem.kind].push_back((problem.project.empty() ? "" : problem.project + " run " + problem.run_id + ": ") +
+                                    problem.text);
     }
+    const auto report = [&](CiProblemKind kind, const std::string& id, const std::string& what, const std::string& remediation) {
+      if (const auto problems = found.find(kind); problems != found.end()) {
+        add(id, DoctorSeverity::Warn, what + joined(problems->second) + ".", remediation);
+      }
+    };
+    report(CiProblemKind::kUnpublished, "ci.publication", "Results of finished CI runs are not published: ",
+           "The server tries again by itself. Remove the cause it names, for instance a full disk.");
+    report(CiProblemKind::kSilent, "ci.leases", "CI jobs are stuck: ",
+           "Ensure ck-ci-runnerd is running, which gives such a job to another runner.");
+    report(CiProblemKind::kWaiting, "ci.waiting", "CI runs have waited for more than an hour: ",
+           "Remove the reason, or cancel the run with `ckgit ci cancel`.");
+    report(CiProblemKind::kRunnerAway, "ci.runner_offline", "Jobs wait for a CI runner that is away: ",
+           "Start the runner, enable it with `ckgit-admin runner enable`, or cancel the runs.");
+    report(CiProblemKind::kSetAside, "ci.records", "CI records are damaged: ",
+           "Look at the *.rejected files below " + (state_root_ / "ci").string() + " and delete them.");
+    if (found.empty()) add("ci.work", DoctorSeverity::Ok, "No CI run is stuck, unpublished or waiting for long.");
   }
 
   void checkCiRunners() {

@@ -41,6 +41,7 @@ class CiRemoteTransport {
   unsigned protocolVersion() const { return protocol_version_; }
   bool supportsExecutionReport() const { return execution_report_; }
   bool supportsIsolationClaim() const { return isolation_claim_; }
+  bool supportsArtifactFetch() const { return artifact_fetch_; }
 
   struct Result {
     int exit_code = -1;
@@ -48,9 +49,11 @@ class CiRemoteTransport {
     std::string output;
     bool cancelled = false;
   };
-  // Runs `command`, writing `input` to its stdin, and collects its stdout.
+  // Runs `command`, writing `input` to its stdin, and collects its stdout: at
+  // most `output_limit` bytes of it, beyond which the operation has failed.
   Result run(const CiRunnerCommand& command, std::string_view input, std::chrono::seconds timeout,
-             const std::function<bool()>& should_continue = {}) const;
+             const std::function<bool()>& should_continue = {},
+             std::size_t output_limit = kMaximumCiClaimResponseBytes + 4096) const;
 
   // A long-lived operation (stream) with both pipes open.
   using Session = std::unique_ptr<ProcessStream>;
@@ -74,6 +77,7 @@ class CiRemoteTransport {
   unsigned protocol_version_ = 1;
   bool execution_report_ = false;
   bool isolation_claim_ = false;
+  bool artifact_fetch_ = false;
 };
 
 // `ck-ci-runnerd ssh-shim`: what GIT_SSH_COMMAND runs. Git calls it as
@@ -90,6 +94,10 @@ class RemoteCiSource : public CiSourceProvider {
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) override;
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination,
                 const std::function<bool()>& should_continue) override;
+  // Downloads the bundle in parts, resuming after a lost connection.
+  std::filesystem::path neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                       const std::filesystem::path& staging,
+                                       const std::function<bool()>& should_continue) override;
 
  private:
   const CiRemoteTransport& transport_;

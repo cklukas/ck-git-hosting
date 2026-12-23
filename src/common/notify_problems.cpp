@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 
+#include "ckgit/ci_health.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/hash.hpp"
 #include "ckgit/notify.hpp"
@@ -38,7 +39,7 @@ struct Finding {
   std::string_view kind;
   std::string_view title;
 };
-constexpr std::array<Finding, 35> kFindings = {{
+constexpr std::array<Finding, 30> kFindings = {{
     {"config", "config", "The server configuration cannot be used"},
     {"repo_root", "repositories", "The directory with the repositories cannot be used"},
     {"repos", "repositories", "The repositories cannot be inspected"},
@@ -55,7 +56,6 @@ constexpr std::array<Finding, 35> kFindings = {{
     {"metadata.", "damaged-records", "Records of the server are damaged"},
     {"integrity", "integrity", "The repositories were not checked for damage for a long time"},
     {"integrity!", "damaged-repository", "Git found damage in a repository"},
-    {"ci.leases", "ci-stuck", "A CI job is stuck: its runner no longer reports"},
     {"ci.runner_versions", "runner-version", "A CI runner is older than the server"},
     {"daemon", "daemon", "The main service of the server does not answer"},
     {"services", "services", "The state of the server's services cannot be read"},
@@ -70,10 +70,6 @@ constexpr std::array<Finding, 35> kFindings = {{
     {"messages", "messages", "Messages cannot be delivered to one of the targets"},
     {"mirror", "mirror", "A project could not be copied to its mirror"},
     {"mirror.", "mirror", "A project could not be copied to its mirror"},
-    {"authorized_keys", "keys", "The list of paired devices has a problem"},
-    {"authorized_keys.", "keys", "The list of paired devices has a problem"},
-    {"hook_directory", "hooks", "The receive hook of the server cannot be used"},
-    {"control_socket", "daemon", "The main service of the server does not answer"},
 }};
 
 const Finding* findingFor(const ServerDoctorCheck& check) {
@@ -115,10 +111,8 @@ bool branchIsGone(const std::filesystem::path& repository, const std::string& br
   }
 }
 
-// The end of a step's log as plain text: no colours, no control characters.
-std::string logEnd(const std::filesystem::path& state_root, const CiRunRecord& run, std::size_t step, unsigned lines) {
-  const auto tail = readCiRunLogTail(state_root, run.project_name, run.run_id, step, 16 * 1024);
-  if (!tail) return {};
+// The end of a log as plain text: no colours, no control characters.
+std::string logEnd(const std::string& bytes, unsigned lines) {
   std::vector<std::string> kept;
   std::string line;
   bool escape = false;
@@ -127,7 +121,7 @@ std::string logEnd(const std::filesystem::path& state_root, const CiRunRecord& r
     line.clear();
     escape = false;
   };
-  for (const char c : tail->bytes) {
+  for (const char c : bytes) {
     if (c == '\n') finish();
     else if (escape) escape = !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
     else if (c == '\x1b') escape = true;
@@ -155,40 +149,37 @@ bool failed(const CiRunRecord& run) {
   return run.status == CiRunStatus::Failure || run.status == CiRunStatus::Timeout || run.status == CiRunStatus::Error;
 }
 
-// Names the jobs and the step that made a run fail.
+// Names the jobs and the step that made a run fail. The record's own `detail`
+// is not used: it can hold a path or a part of a log.
 void describeFailure(const std::filesystem::path& state_root, const CiRunRecord& run, unsigned log_lines,
                      NotifyProblem& problem) {
-  std::vector<CiRunRecord> failures;
-  for (const CiJobRequest& job : loadCiWorkflowJobs(state_root, run.project_name, run.run_id)) {
-    if (job.optional) continue;
-    if (auto child = loadCiRun(state_root, run.project_name, job.job_id); child && failed(*child)) {
-      if (child->workflow_job.empty()) child->workflow_job = job.workflow_job;
-      failures.push_back(std::move(*child));
-    }
-  }
-  if (failures.empty()) failures.push_back(run);
+  const auto failures = loadCiFailures(state_root, run, std::max(1U, log_lines));
   std::vector<std::string> jobs;
-  for (const CiRunRecord& failure : failures) {
-    if (!failure.workflow_job.empty()) jobs.push_back(notifyLine(failure.workflow_job, kMaximumNameBytes));
+  for (const CiFailure& failure : failures) {
+    if (!failure.job.empty()) jobs.push_back(notifyLine(failure.job, kMaximumNameBytes));
   }
-  const CiRunRecord& first = failures.front();
   if (!jobs.empty()) {
     problem.job = jobs.front();
     problem.detail = (jobs.size() == 1 ? "Job " : "Jobs ") + listed(jobs);
   }
-  for (std::size_t index = 0; index < first.steps.size(); ++index) {
-    const CiStepResult& step = first.steps[index];
-    if (step.exit_code == 0 && !step.timed_out) continue;
-    problem.step = notifyLine(step.name.empty() ? "number " + std::to_string(index + 1) : step.name, kMaximumNameBytes);
-    problem.detail += (problem.detail.empty() ? "Step " : ", step ") + problem.step;
-    if (step.timed_out) problem.detail += ", ran out of time";
-    if (log_lines != 0) problem.log = logEnd(state_root, first, index, log_lines);
+  const auto step = std::find_if(failures.begin(), failures.end(),
+                                 [](const CiFailure& failure) { return failure.step.has_value(); });
+  if (step == failures.end()) {
+    problem.detail += (problem.detail.empty() ? "It" : ". It") +
+                      std::string(" could not be prepared, or its results could not be published; its page says why");
     return;
   }
-  if (first.status == CiRunStatus::Error) {
-    problem.detail += (problem.detail.empty() ? "It" : ". It") +
-                      std::string(" could not be prepared or its results could not be published; its page says why");
+  problem.step = notifyLine(step->step_name.empty() ? "number " + std::to_string(*step->step + 1) : step->step_name,
+                            kMaximumNameBytes);
+  std::string where = (problem.detail.empty() ? "Step " : "step ") + problem.step;
+  if (step->timed_out) where += ", ran out of time";
+  if (jobs.size() > 1) {
+    problem.job = notifyLine(step->job, kMaximumNameBytes);
+    problem.detail += " (" + problem.job + ": " + where + ")";
+  } else {
+    problem.detail += (problem.detail.empty() ? "" : ", ") + where;
   }
+  if (log_lines != 0) problem.log = logEnd(step->log_tail, log_lines);
 }
 
 NotifyProblem runProblem(const std::filesystem::path& state_root, const CiRunRecord& run, const std::string& key,
@@ -214,12 +205,112 @@ NotifyProblem runProblem(const std::filesystem::path& state_root, const CiRunRec
   return problem;
 }
 
+// Why a run waits, without the names of runners and labels: the page has them.
+std::string_view waitReason(CiWaitKind kind) {
+  switch (kind) {
+    case CiWaitKind::kNeededJob: return "a job it needs has not finished";
+    case CiWaitKind::kApproval: return "its list of dependencies has not been approved";
+    case CiWaitKind::kEarlierRun: return "an earlier run of the same branch is not over";
+    case CiWaitKind::kPublication: return "the results of an earlier run of the same branch are not published";
+    case CiWaitKind::kNoRunner: return "no runner has the labels it asks for";
+    case CiWaitKind::kNoArtifacts: return "no suitable runner can fetch the artifacts it needs; update the runners";
+    case CiWaitKind::kRunnersAway: return "the runners that could do it are offline or disabled";
+    case CiWaitKind::kRunnersBusy: return "the runners that could do it are busy";
+    case CiWaitKind::kStarting: return "a runner is about to take it";
+  }
+  return "its page says why";
+}
+
+void observeHealth(const std::filesystem::path& state_root, const NotifySettings& settings, std::uint64_t now,
+                   NotifyObservation& observation) {
+  const auto found = checkCiHealth(state_root);
+  std::set<std::string> added;
+  const auto add = [&](NotifyProblem problem) {
+    if (!settings.ignored.contains(problem.kind) && added.insert(problem.key).second) {
+      observation.problems.push_back(std::move(problem));
+    }
+  };
+  // A run that waits for a runner that is away is told as the absence of that
+  // runner, which names the cause and covers all the runs behind it.
+  const bool away = !settings.ignored.contains("runner-offline") &&
+                    std::any_of(found.begin(), found.end(), [](const CiProblem& one) { return one.kind == CiProblemKind::kRunnerAway; });
+  // The branches on which a run has such a problem of its own. The later runs of
+  // the branch wait for that one, which is no news.
+  const auto branchOf = [&](const CiProblem& one) {
+    const auto run = loadCiRun(state_root, one.project, one.run_id);
+    return std::pair(one.project, run ? run->ref : std::string());
+  };
+  std::set<std::pair<std::string, std::string>> blocked;
+  for (const CiProblem& one : found) {
+    if ((one.kind == CiProblemKind::kUnpublished && !settings.ignored.contains("ci-publish")) ||
+        (one.kind == CiProblemKind::kSilent && !settings.ignored.contains("ci-stuck")) ||
+        (one.kind == CiProblemKind::kWaiting && away && one.wait == CiWaitKind::kRunnersAway)) {
+      blocked.insert(branchOf(one));
+    }
+  }
+  for (const CiProblem& one : found) {
+    if (!one.project.empty() && settings.muted.contains(one.project)) continue;
+    NotifyProblem problem;
+    problem.project = one.project;
+    problem.job = notifyLine(one.job, kMaximumNameBytes);
+    problem.since = one.since_epoch_seconds;
+    if (!one.run_id.empty()) problem.page = "/project/" + one.project + "/ci/" + one.run_id;
+    const std::string runner = one.runner == kCiPrimaryRunnerName ? "The server's own CI runner"
+                                                                  : "The CI runner " + notifyLine(one.runner, kMaximumNameBytes);
+    switch (one.kind) {
+      case CiProblemKind::kUnpublished:
+        problem.kind = "ci-publish";
+        problem.title = "The results of a CI run of " + one.project + " could not be published";
+        problem.over_title = "The results of the CI run of " + one.project + " are published";
+        break;
+      case CiProblemKind::kSilent:
+        problem.kind = "ci-stuck";
+        problem.title = "A CI run of " + one.project + " is stuck";
+        problem.over_title = "The CI run of " + one.project + " goes on";
+        problem.detail = (problem.job.empty() ? "" : "Job " + problem.job + ": ") + runner + " no longer reports";
+        break;
+      case CiProblemKind::kWaiting:
+        if (settings.waiting_minutes == 0 || one.since_epoch_seconds == 0 ||
+            now < one.since_epoch_seconds + std::uint64_t{settings.waiting_minutes} * 60 ||
+            (away && one.wait == CiWaitKind::kRunnersAway) ||
+            ((one.wait == CiWaitKind::kEarlierRun || one.wait == CiWaitKind::kPublication) &&
+             blocked.contains(branchOf(one)))) {
+          continue;
+        }
+        problem.kind = "ci-waiting";
+        problem.error = false;
+        problem.title = "A CI run of " + one.project + " has waited for more than " +
+                        std::to_string(settings.waiting_minutes) + " minutes";
+        problem.over_title = "The CI run of " + one.project + " no longer waits";
+        problem.detail = (problem.job.empty() ? "Reason: " : "Job " + problem.job + ": ") +
+                         std::string(waitReason(one.wait.value_or(CiWaitKind::kStarting)));
+        break;
+      case CiProblemKind::kRunnerAway:
+        problem.kind = "runner-offline";
+        problem.title = runner + " is not available, and " + std::to_string(one.count) +
+                        (one.count == 1 ? " job waits for it" : " jobs wait for it");
+        problem.over_title = runner + " is available again, or nothing waits for it any more";
+        break;
+      case CiProblemKind::kSetAside:
+        problem.kind = "damaged-ci-records";
+        problem.error = false;
+        problem.title = "Damaged CI records were set aside";
+        break;
+    }
+    // Per project, not per run: ten runs that wait for one approval are one
+    // problem to the owner.
+    problem.key = "ci-health:" + problem.kind + ":" + (one.project.empty() ? one.runner : one.project);
+    add(std::move(problem));
+  }
+}
+
 }  // namespace
 
 std::vector<NotifyProblem> notifyProblemsOfDoctor(const ServerDoctorReport& report, const NotifySettings& settings) {
   std::map<std::string, NotifyProblem> problems;
   for (const ServerDoctorCheck& check : report.checks) {
-    if (check.severity == DoctorSeverity::Ok) continue;
+    // The state of the CI is told run by run, from the same source as these.
+    if (check.severity == DoctorSeverity::Ok || (check.id.starts_with("ci.") && check.id != "ci.runner_versions")) continue;
     const Finding* const finding = findingFor(check);
     NotifyProblem problem;
     problem.kind = finding != nullptr ? std::string(finding->kind) : notifyLine(check.id, 64);
@@ -240,7 +331,7 @@ std::vector<NotifyProblem> notifyProblemsOfDoctor(const ServerDoctorReport& repo
 void observeNotifyCi(const std::filesystem::path& state_root, const std::filesystem::path& repo_root,
                      const NotifySettings& settings, const NotifyState& known, std::uint64_t now,
                      NotifyObservation& observation) {
-  static_cast<void>(now);
+  observeHealth(state_root, settings, now, observation);
   const bool ignored = settings.ignored.contains("ci-failed");
   std::set<std::string> projects;
   for (const auto& entry : std::filesystem::directory_iterator(repo_root)) {
@@ -256,7 +347,14 @@ void observeNotifyCi(const std::filesystem::path& state_root, const std::filesys
   for (const std::string& project : projects) {
     const auto repository = repo_root / (project + ".git");
     const auto standard = defaultBranch(repository);
-    for (const CiRunRecord& run : loadCiRuns(state_root, project, kRunsRead, /*workflows_only=*/true)) {
+    auto runs = loadCiRuns(state_root, project, kRunsRead, /*workflows_only=*/true);
+    // A run that repeats an old one says something about that old commit, not
+    // about the branch as it is now, so it takes the place of the original.
+    std::stable_sort(runs.begin(), runs.end(), [](const CiRunRecord& a, const CiRunRecord& b) {
+      const auto place = [](const CiRunRecord& run) { return run.rerun_of.empty() ? run.run_id : run.rerun_of; };
+      return std::pair(place(a), a.run_id) > std::pair(place(b), b.run_id);
+    });
+    for (const CiRunRecord& run : runs) {
       // Only an end that says something about the code: not a run that was
       // cancelled, superseded, skipped, or is still under way.
       if (!failed(run) && run.status != CiRunStatus::Success) continue;
