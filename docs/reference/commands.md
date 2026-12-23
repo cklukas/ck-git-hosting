@@ -83,7 +83,7 @@ ck-git-shell --client-id ID --repo-root ROOT --control-socket PATH [--state-root
 ck-ci-runnerd serve --config /etc/ck-git-hosting/server.ini [--once]
 ck-ci-runnerd gateway --config SERVER-CONFIG --runner NAME --command 'ckgit-runner 1|2|3 ...'
 ck-git-runner serve --remote --config /etc/ck-git-hosting/runner.ini [--once]
-ck-git-runner check --config /etc/ck-git-hosting/runner.ini
+ck-ci-runnerd check --config RUNNER.INI  # macOS and Windows runners
 ck-git-runner register --server USER@HOST --name NAME [--config RUNNER-CONFIG] [--home DIR] [--account USER] [--force]
 ck-pagesd serve --config /etc/ck-git-hosting/server.ini
 ck-pagesd check --config /etc/ck-git-hosting/server.ini

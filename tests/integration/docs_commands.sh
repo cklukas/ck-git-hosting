@@ -42,6 +42,7 @@ program_file() {
 }
 
 checked=0
+elsewhere=0
 wrong=0
 complain() {  # complain WHERE COMMAND REASON
   wrong=$((wrong + 1))
@@ -57,10 +58,23 @@ command_help() {  # command_help ARGUMENT...: ckgit's own page for the command t
   "$CKGIT" help $words </dev/null || true
 }
 
+# What only the programs for macOS (and Windows) have, under the names they have
+# there; ck-git-runner is the runner's name in the Linux package.
+only_on_macos() {  # only_on_macos PROGRAM [ARGUMENT...]
+  case "$1 ${2:-} ${3:-}" in
+    'ck-ci-runnerd check '*|'ckgit-admin runner macos-'*) return 0 ;;
+  esac
+  return 1
+}
+
 check() {  # check WHERE PROGRAM [ARGUMENT...]
   where=$1
   program=$2
   shift 2
+  if [ "$(uname -s)" != Darwin ] && only_on_macos "$program" "$@"; then
+    elsewhere=$((elsewhere + 1))
+    return 0
+  fi
   shown="$program $*"
   executable=$(program_file "$program")
   for argument; do
@@ -112,4 +126,4 @@ done <"$test_root/commands"
 # The extraction itself must not silently stop finding anything.
 [ "$checked" -ge 150 ] || { echo "only $checked commands were found in the documentation" >&2; exit 1; }
 [ "$wrong" -eq 0 ] || { echo "$wrong of $checked documented commands are not understood" >&2; exit 1; }
-echo "docs commands integration test passed ($checked commands)"
+echo "docs commands integration test passed ($checked commands, $elsewhere more for macOS)"
