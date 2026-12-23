@@ -101,6 +101,7 @@ work checkout -q main
 commit=$(work rev-parse HEAD)
 
 start_server() {
+  : > "$test_root/server.log"  # the port of the server before must not be read again
   "$CKGIT_HOSTINGD" --config "$test_root/server.ini" > "$test_root/server.log" 2>&1 &
   server_pid=$!
   attempt=0
