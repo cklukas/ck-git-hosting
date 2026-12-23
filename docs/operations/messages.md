@@ -33,22 +33,22 @@ A message contains only this:
 - when it began and when it ended;
 - a link to the page of the CI run, if you set `dashboard_url`.
 
-It never contains log lines, commit messages, file names, mail addresses, or
-the text of an error, because those can hold anything. For such details use
-the link or run `ckgit-admin doctor` on the server.
+Log lines, commit messages, file names, mail addresses and the texts of errors
+stay on the server, because those can hold anything. For such details use the
+link or run `ckgit-admin doctor` on the server.
 
 > [!WARNING]
-> Setting `log_lines` adds the last lines of a failed step's log to the message.
-> A log can contain passwords, tokens and source code. Use it only when you
-> trust everybody who can read the messages, including the company that
-> delivers them.
+> The setting `log_lines` changes that: it adds the last lines of a failed
+> step's log to the message. A log can contain passwords, tokens and source
+> code. Use it only when you trust everybody who can read the messages,
+> including the company that delivers them.
 
 Who learns what depends on the target you choose:
 
 | Target | Who can read the message |
 |---|---|
 | a program of your own | whoever that program tells |
-| ntfy on your own server | you, and nobody else |
+| ntfy on your own server | whoever can reach that server and knows the topic name or has the token |
 | ntfy.sh | the operators of ntfy.sh, and **everybody who knows or guesses the topic name** |
 | Slack, Discord | that company and all members of the channel |
 | Mattermost | the operator of that server and all members of the channel |
