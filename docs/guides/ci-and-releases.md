@@ -21,8 +21,11 @@ otherwise. `ci artifacts` and `ci download` list and fetch a run's bundles
 exactly like `release list` and `release download`. `ci cancel RUN` previews
 the run and asks before it requests a stop (`--dry-run`, `--yes`), and
 `ci lint` checks `.ckgit/ci.yml` offline with the runner's own parser.
-Enabling or disabling CI, rerunning or triggering runs, and secrets stay
-administrator-only (`sudo -u ckgit ckgit-admin ci ...` on the server). See
+To start a run without a push, or to repeat one, open the dashboard with
+`ckgit web`: see
+[Start a run, or run it again](../operations/08-web-dashboard.md#start-a-run-or-run-it-again).
+Enabling or disabling CI and secrets stay administrator-only
+(`sudo -u ckgit ckgit-admin ci ...` on the server). See
 [Watch and cancel a run](watch-ci.md#watch-and-cancel-a-run).
 
 ## Download a release
