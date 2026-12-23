@@ -338,7 +338,8 @@ On the server, admit the runner's key (it is printed by `register`):
 
 ```text
 sudo -u ckgit ckgit-admin runner add linux-builder --public-key linux-builder.pub \
-  --config /etc/ck-git-hosting/server.ini | sudo tee -a /etc/ck-git-hosting/authorized_keys
+  --config /etc/ck-git-hosting/server.ini
+sudo ckgit-admin authorized-key --runner --client-id linux-builder --public-key linux-builder.pub --install
 ```
 
 Then start the runner:

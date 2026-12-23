@@ -233,12 +233,14 @@ hosting service account:
 ```sh
 sudo -u ckgit ckgit-admin runner add mac-vm-builder \
   --public-key /path/to/mac-vm-builder.pub --config /etc/ck-git-hosting/server.ini \
-  --labels macos-vm,arm64 | sudo tee -a /etc/ck-git-hosting/authorized_keys
+  --labels macos-vm,arm64
+sudo ckgit-admin authorized-key --runner --client-id mac-vm-builder --public-key /path/to/mac-vm-builder.pub \
+  --install
 sudo -u ckgit ckgit-admin runner list --config /etc/ck-git-hosting/server.ini
 ```
 
-The `add` command prints the restricted SSH authorized-key entry. Use your
-installation's configured authorized-keys path if it differs from this example.
+Name another authorized-keys file with `--authorized-keys FILE` if your
+installation uses one.
 After qualifying the installation, run the following as the Mac runner account.
 This command connects to the main host and **can claim jobs**:
 

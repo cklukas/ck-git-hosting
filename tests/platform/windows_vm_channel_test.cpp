@@ -35,7 +35,7 @@ int main(){try{
  {Pair p;CiVmChannel receiver(p.fd[1]);require(rejects([&]{receiver.receive(std::chrono::milliseconds(50));}) && receiver.failed(),"timeout did not poison channel");}
  {Pair p;CiVmChannel receiver(p.fd[1]);require(rejects([&]{receiver.receive(std::chrono::seconds(1),[]{return false;});}) && receiver.failed(),"cancellation did not poison channel");}
  {Pair p;CiVmChannel host(p.fd[0]),guest(p.fd[1]);job.sisters.push_back({"sister",std::string(40,'b'),{}});std::vector<fs::path> archives;
-  for(int i=0;i<2;++i){auto source=root/("original-"+std::to_string(i));fs::create_directory(source);std::ofstream(source/"file with space.txt",std::ios::binary)<<std::string(200000,'A'+i);auto tar=root/("prepared-"+std::to_string(i)+".tar");TarPackOptions options;options.max_bytes=kWindowsVmSourceBytes;packRegularTreeTar(source,{"."},tar,options);archives.push_back(tar);}
+  for(int i=0;i<2;++i){auto source=root/("original-"+std::to_string(i));fs::create_directory(source);std::ofstream(source/"file with space.txt",std::ios::binary)<<std::string(200000,static_cast<char>('A'+i));auto tar=root/("prepared-"+std::to_string(i)+".tar");TarPackOptions options;options.max_bytes=kWindowsVmSourceBytes;packRegularTreeTar(source,{"."},tar,options);archives.push_back(tar);}
   auto destination=root/"received";fs::create_directory(destination);std::vector<fs::path> extracted;std::exception_ptr error;
   std::jthread worker([&]{try{extracted=receiveWindowsVmSources(guest,job,destination);}catch(...){error=std::current_exception();shutdown(p.fd[1],SD_BOTH);}});
   sendWindowsVmSources(host,job,archives);worker.join();if(error)std::rethrow_exception(error);

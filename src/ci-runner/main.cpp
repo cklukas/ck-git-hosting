@@ -800,7 +800,9 @@ int registerRunner(const std::string& server, const std::string& name, const std
             << ".\n\nOn the main host, admit this runner's key (as root):\n\n"
             << "  printf '%s\\n' '" << key << "' > /tmp/" << name << ".pub\n"
             << "  sudo -u ckgit ckgit-admin runner add " << name << " --public-key /tmp/" << name
-            << ".pub --config /etc/ck-git-hosting/server.ini >> /etc/ck-git-hosting/authorized_keys\n\n"
+            << ".pub --config /etc/ck-git-hosting/server.ini\n"
+            << "  ckgit-admin authorized-key --runner --client-id " << name << " --public-key /tmp/" << name
+            << ".pub --install\n\n"
             << "Then start the runner here:\n\n  systemctl enable --now ck-git-runner.service\n";
   return 0;
 }

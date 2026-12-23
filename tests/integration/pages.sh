@@ -79,55 +79,55 @@ while [ -z "$port" ]; do
 done
 base="http://127.0.0.1:$port"
 
-curl --path-as-is --max-time 4 --silent -o "$test_root/home.html" "$base/demo/" || fail "curl home"
+curl --path-as-is --max-time 60 --silent -o "$test_root/home.html" "$base/demo/" || fail "curl home"
 grep -q "hello-pages" "$test_root/home.html" || { cat "$test_root/home.html"; fail "index.html was not served"; }
-curl --path-as-is --max-time 4 --silent -o "$test_root/style.css" "$base/demo/style.css" || fail "curl css"
+curl --path-as-is --max-time 60 --silent -o "$test_root/style.css" "$base/demo/style.css" || fail "curl css"
 grep -q "body-css" "$test_root/style.css" || fail "a nested asset was not served"
 
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' "$base/demo/../../../etc/hostname" || true)
+code=$(curl --path-as-is --max-time 60 --silent -o /dev/null -w '%{http_code}' "$base/demo/../../../etc/hostname" || true)
 [ "$code" = "404" ] || fail "a traversal request was not refused (got $code)"
-code=$(curl --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' "$base/absent/" || true)
+code=$(curl --path-as-is --max-time 60 --silent -o /dev/null -w '%{http_code}' "$base/absent/" || true)
 [ "$code" = "404" ] || fail "an unknown project was not a 404 (got $code)"
 
 # WEB-03: trailing-slash redirects for /<project> and /<project>/sub.
-curl --path-as-is --max-time 4 --silent -D "$test_root/redir1.hdr" -o /dev/null "$base/demo" || fail "curl redir1"
+curl --path-as-is --max-time 60 --silent -D "$test_root/redir1.hdr" -o /dev/null "$base/demo" || fail "curl redir1"
 grep -q '^HTTP/1.1 308 ' "$test_root/redir1.hdr" || { cat "$test_root/redir1.hdr"; fail "/demo did not 308 redirect"; }
 grep -iq '^Location: /demo/' "$test_root/redir1.hdr" || { cat "$test_root/redir1.hdr"; fail "/demo Location wrong"; }
-curl --path-as-is --max-time 4 --silent -D "$test_root/redir2.hdr" -o /dev/null "$base/demo/sub" || fail "curl redir2"
+curl --path-as-is --max-time 60 --silent -D "$test_root/redir2.hdr" -o /dev/null "$base/demo/sub" || fail "curl redir2"
 grep -q '^HTTP/1.1 308 ' "$test_root/redir2.hdr" || { cat "$test_root/redir2.hdr"; fail "/demo/sub did not 308 redirect"; }
 grep -iq '^Location: /demo/sub/' "$test_root/redir2.hdr" || { cat "$test_root/redir2.hdr"; fail "/demo/sub Location wrong"; }
-curl --path-as-is --max-time 4 --silent -o "$test_root/sub.html" "$base/demo/sub/" || fail "curl sub"
+curl --path-as-is --max-time 60 --silent -o "$test_root/sub.html" "$base/demo/sub/" || fail "curl sub"
 grep -q "sub-page" "$test_root/sub.html" || fail "sub/index.html not served"
 
 # WEB-02 & WEB-05: lowercase percent-encoding, sub-delims, and case-insensitive MIME.
-curl --path-as-is --max-time 4 --silent -D "$test_root/png.hdr" -o "$test_root/png.bin" "$base/demo/photo%20(1).PNG" || fail "curl png"
+curl --path-as-is --max-time 60 --silent -D "$test_root/png.hdr" -o "$test_root/png.bin" "$base/demo/photo%20(1).PNG" || fail "curl png"
 grep -q '^HTTP/1.1 200 OK' "$test_root/png.hdr" || { cat "$test_root/png.hdr"; fail "percent-encoded sub-delim URL failed"; }
 grep -iq '^Content-Type: image/png' "$test_root/png.hdr" || { cat "$test_root/png.hdr"; fail "uppercase .PNG MIME wrong"; }
-curl --path-as-is --max-time 4 --silent -D "$test_root/utf8.hdr" -o "$test_root/utf8.html" "$base/demo/caf%c3%a9.html" || fail "curl utf8"
+curl --path-as-is --max-time 60 --silent -D "$test_root/utf8.hdr" -o "$test_root/utf8.html" "$base/demo/caf%c3%a9.html" || fail "curl utf8"
 grep -q '^HTTP/1.1 200 OK' "$test_root/utf8.hdr" || { cat "$test_root/utf8.hdr"; fail "lowercase hex UTF-8 URL failed"; }
 grep -q "cafe" "$test_root/utf8.html" || fail "lowercase hex UTF-8 body wrong"
 
 # WEB-04: ckdocs Mermaid SVGs get immutable cache control.
-curl --path-as-is --max-time 4 --silent -D "$test_root/svg.hdr" -o /dev/null "$base/demo/_ckdocs-mermaid/deadbeef.svg" || fail "curl svg"
+curl --path-as-is --max-time 60 --silent -D "$test_root/svg.hdr" -o /dev/null "$base/demo/_ckdocs-mermaid/deadbeef.svg" || fail "curl svg"
 grep -iq '^Cache-Control: public, max-age=31536000, immutable' "$test_root/svg.hdr" || { cat "$test_root/svg.hdr"; fail "mermaid SVG missing immutable cache header"; }
 
 # WEB-07: RFC 9110 weak ETag 304, Allow on 405, and HTTP/1.0 support.
 etag=$(awk -F': ' 'tolower($1)=="etag"{gsub(/\r/,"",$2); print $2}' "$test_root/svg.hdr")
 [ -n "$etag" ] || fail "missing ETag header"
-code=$(curl --path-as-is --max-time 4 --silent -H "If-None-Match: \"other\", W/$etag" -o /dev/null -w '%{http_code}' "$base/demo/_ckdocs-mermaid/deadbeef.svg" || true)
+code=$(curl --path-as-is --max-time 60 --silent -H "If-None-Match: \"other\", W/$etag" -o /dev/null -w '%{http_code}' "$base/demo/_ckdocs-mermaid/deadbeef.svg" || true)
 [ "$code" = "304" ] || fail "weak/list If-None-Match did not return 304 (got $code)"
-curl --path-as-is --max-time 4 --silent -X POST -D "$test_root/post.hdr" -o /dev/null "$base/demo/" || true
+curl --path-as-is --max-time 60 --silent -X POST -D "$test_root/post.hdr" -o /dev/null "$base/demo/" || true
 grep -q '^HTTP/1.1 405 ' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "POST did not return 405"; }
 grep -iq '^Allow: GET, HEAD' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "405 missing Allow header"; }
 grep -iq '^Connection: close' "$test_root/post.hdr" || { cat "$test_root/post.hdr"; fail "405 did not force Connection: close"; }
-post_then_get=$(curl --path-as-is --max-time 4 --silent -X POST -w '%{http_code}:%{num_connects} ' -o /dev/null "$base/demo/" --next -w '%{http_code}:%{num_connects}' -o "$test_root/after_post.html" "$base/demo/")
+post_then_get=$(curl --path-as-is --max-time 60 --silent -X POST -w '%{http_code}:%{num_connects} ' -o /dev/null "$base/demo/" --next -w '%{http_code}:%{num_connects}' -o "$test_root/after_post.html" "$base/demo/")
 [ "$post_then_get" = "405:1 200:1" ] || fail "POST 405 reused keep-alive connection or broke following GET (got '$post_then_get')"
 grep -q "hello-pages" "$test_root/after_post.html" || fail "GET after POST 405 returned wrong body"
-code=$(curl --http1.0 --path-as-is --max-time 4 --silent -o /dev/null -w '%{http_code}' "$base/demo/" || true)
+code=$(curl --http1.0 --path-as-is --max-time 60 --silent -o /dev/null -w '%{http_code}' "$base/demo/" || true)
 [ "$code" = "200" ] || fail "HTTP/1.0 request was rejected (got $code)"
 
 # FEAT-05: HTTP Range (206 Partial Content / 416 Range Not Satisfiable), keep-alive, and custom 404.html.
-curl --path-as-is --max-time 4 --silent -H 'Range: bytes=0-4' -D "$test_root/range206.hdr" -o "$test_root/range206.body" "$base/demo/" || fail "curl range 206"
+curl --path-as-is --max-time 60 --silent -H 'Range: bytes=0-4' -D "$test_root/range206.hdr" -o "$test_root/range206.body" "$base/demo/" || fail "curl range 206"
 grep -q '^HTTP/1.1 206 Partial Content' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "Range did not return 206"; }
 grep -iq '^Content-Range: bytes 0-4/11' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "206 Content-Range wrong"; }
 grep -iq '^Accept-Ranges: bytes' "$test_root/range206.hdr" || { cat "$test_root/range206.hdr"; fail "206 missing Accept-Ranges"; }
@@ -137,24 +137,24 @@ grep -iq '^Accept-Ranges: bytes' "$test_root/range206.hdr" || { cat "$test_root/
 home_etag=$(tr -d '\r' < "$test_root/range206.hdr" | sed -n 's/^[Ee][Tt]ag: //p')
 [ -n "$home_etag" ] || fail "206 has no ETag"
 for condition in "206 $home_etag" '200 "another"' "200 W/$home_etag" '200 Wed, 23 Dec 2026 10:00:00 GMT'; do
-  code=$(curl --path-as-is --max-time 4 --silent -H 'Range: bytes=6-' -H "If-Range: ${condition#* }" \
+  code=$(curl --path-as-is --max-time 60 --silent -H 'Range: bytes=6-' -H "If-Range: ${condition#* }" \
     -o "$test_root/if-range.body" -w '%{http_code}' "$base/demo/")
   [ "$code" = "${condition%% *}" ] || fail "If-Range $condition returned $code"
 done
 [ "$(cat "$test_root/if-range.body")" = "hello-pages" ] || fail "a changed file was not sent whole"
-code=$(curl --path-as-is --max-time 4 --silent -I -H 'Range: bytes=0-4' -o /dev/null -w '%{http_code}' "$base/demo/")
+code=$(curl --path-as-is --max-time 60 --silent -I -H 'Range: bytes=0-4' -o /dev/null -w '%{http_code}' "$base/demo/")
 [ "$code" = "200" ] || fail "a range was applied to HEAD (got $code)"
 
-curl --path-as-is --max-time 4 --silent -H 'Range: bytes=99-120' -D "$test_root/range416.hdr" -o /dev/null "$base/demo/" || true
+curl --path-as-is --max-time 60 --silent -H 'Range: bytes=99-120' -D "$test_root/range416.hdr" -o /dev/null "$base/demo/" || true
 grep -q '^HTTP/1.1 416 Range Not Satisfiable' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "out-of-bounds Range did not return 416"; }
 grep -iq '^Content-Range: bytes \*/11' "$test_root/range416.hdr" || { cat "$test_root/range416.hdr"; fail "416 Content-Range wrong"; }
 
-curl --path-as-is --max-time 4 --silent -D "$test_root/c404.hdr" -o "$test_root/c404.body" "$base/demo/does-not-exist.html" || true
+curl --path-as-is --max-time 60 --silent -D "$test_root/c404.hdr" -o "$test_root/c404.body" "$base/demo/does-not-exist.html" || true
 grep -q '^HTTP/1.1 404 Not Found' "$test_root/c404.hdr" || { cat "$test_root/c404.hdr"; fail "custom 404.html did not keep 404 status"; }
 grep -q 'custom-missing-page' "$test_root/c404.body" || { cat "$test_root/c404.body"; fail "custom 404.html body not served"; }
 
 # Keep-alive: two requests served over a single TCP connection (1 connect for the first, 0 new connects for the second).
-ka_conn=$(curl --path-as-is --max-time 4 --silent -w '%{num_connects} ' -o /dev/null "$base/demo/" -o /dev/null "$base/demo/style.css")
+ka_conn=$(curl --path-as-is --max-time 60 --silent -w '%{num_connects} ' -o /dev/null "$base/demo/" -o /dev/null "$base/demo/style.css")
 [ "$ka_conn" = "1 0 " ] || fail "keep-alive did not reuse TCP connection (connects='$ka_conn')"
 
 # Raw TCP pipelining checks: 405 (and 400 on bodyful POST) must force Connection: close

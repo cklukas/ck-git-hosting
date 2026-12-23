@@ -1466,7 +1466,8 @@ int runnerCommand(int argc, char* argv[]) {
     });
     std::cout << line;
     std::cerr << "ckgit-admin: registered runner " << name
-              << "; append the line above to the ckgit account's authorized_keys (as root)\n";
+              << ". The line above admits its key; add it as root with\n  ckgit-admin authorized-key --runner --client-id "
+              << name << " --public-key " << public_key->string() << " --install\n";
     return 0;
   }
   if (action == "labels") {

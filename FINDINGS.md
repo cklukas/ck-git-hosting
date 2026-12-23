@@ -335,11 +335,13 @@
 - **Location:** `src/common/markdown.cpp:882-889, 1098, 1886-1934, 2101, 2159-2285`
 - **Details:** Unclosed `<!--` stays open on `Renderer::comment_open_` and deletes all subsequent blocks. `find()` treats `\` before `` ` `` as an escape, breaking `` `foo\` ``. Emphasis, strikethrough, and link scans don't skip inline code spans.
 - **Fix:** Scope HTML comment state per block, follow CommonMark verbatim code-span scanning (no backslash escapes inside backticks), and skip code spans during inline delimiter matching.
+- **Later:** this fix did not hold in every case. The reader was replaced by one that follows CommonMark's algorithm (`fb8fb41`).
 
 ### `WEB-21` `[x]` `[P2]` Markdown: container colon count ignored, `<details>` fence indentation, `?` in relative links, `<a>` in `<label>`
 - **Location:** `src/common/markdown.cpp:163, 587-605, 1501-1518, 1565, 1636, 1957-1960`
 - **Details:** `:::` prematurely closes an outer `::::` container; `detailsEnd` ignores `indentation <= 3` for fence closers; `linkTarget` drops relative links with `?`; `::: tabs` permits `<a>` inside `<label>`.
 - **Fix:** Check `colons >= open_colons`, enforce `<= 3` leading spaces in `detailsEnd`, allow query strings in relative links where safe, and set `allow_links=false` for tab `<label>` text.
+- **Later:** this fix did not hold in every case; see `WEB-20`.
 
 ### `WEB-22` `[x]` `[P2]` Highlighter: interpolation closer mismatch & `#include "http://..."` cut by `//`
 - **Location:** `src/common/highlight.cpp:332-337` (`tokenizeCFamily`), `1351-1360` (`Generic::punctuation`)

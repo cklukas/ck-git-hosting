@@ -45,17 +45,18 @@ Choose the instructions for your runner:
    The machine must meet the [Linux sandbox requirements](ci-runner.md#the-sandbox-and-its-requirements).
 
 2. On the **main host**, use the path where you copied that public key. The
-   command registers the runner and prints a restricted `authorized_keys` line;
-   append that output to the hosting account's configured authorized-keys file:
+   first command registers the runner, the second admits its key, restricted to
+   a runner's work:
 
    ```sh
    sudo -u ckgit ckgit-admin runner add linux-builder --public-key /path/to/linux-builder.pub \
-     --labels linux,amd64 --config /etc/ck-git-hosting/server.ini \
-     | sudo tee -a /etc/ck-git-hosting/authorized_keys
+     --labels linux,amd64 --config /etc/ck-git-hosting/server.ini
+   sudo ckgit-admin authorized-key --runner --client-id linux-builder --public-key /path/to/linux-builder.pub \
+     --install
    ```
 
-   Use `linux,arm64` for an ARM64 runner. If your installation uses different
-   account or authorized-keys paths, use its configured paths instead.
+   Use `linux,arm64` for an ARM64 runner. If your installation uses another
+   account, or another authorized-keys file (`--authorized-keys FILE`), name those.
 
 3. Back on the **runner machine**, start the service and inspect its log:
 

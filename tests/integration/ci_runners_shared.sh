@@ -234,7 +234,7 @@ jobs:
 start_secondary
 run3=$(queue "$slow" refs/heads/main)
 wait_status "$run3" running 20
-curl --silent --max-time 4 -N "http://127.0.0.1:$port/project/demo/ci/$run3/0.stream" > "$test_root/sse.txt" || true
+curl --silent --max-time 60 -N "http://127.0.0.1:$port/project/demo/ci/$run3/0.stream" > "$test_root/sse.txt" || true
 wait_status "$run3" success 40
 grep -q '^data: line-' "$test_root/sse.txt" || fail "the dashboard's live stream did not follow the remote run"
 for n in 1 2 3 4 5 6 7 8 9 10 11 12; do

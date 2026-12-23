@@ -208,8 +208,9 @@ then run on the **main host**, replacing the path with that file:
 
 ```sh
 sudo -u ckgit ckgit-admin runner add windows-builder --public-key /path/to/windows-builder.pub \
-  --labels windows,x64 --config /etc/ck-git-hosting/server.ini \
-  | sudo tee -a /etc/ck-git-hosting/authorized_keys
+  --labels windows,x64 --config /etc/ck-git-hosting/server.ini
+sudo ckgit-admin authorized-key --runner --client-id windows-builder --public-key /path/to/windows-builder.pub \
+  --install
 sudo -u ckgit ckgit-admin runner list --config /etc/ck-git-hosting/server.ini
 sudo -u ckgit ckgit-admin ci enable myproject --config /etc/ck-git-hosting/server.ini
 ```

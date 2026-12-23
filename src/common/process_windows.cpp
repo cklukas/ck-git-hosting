@@ -213,10 +213,10 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
       }
     };
     std::map<std::wstring, std::wstring, Less> environment;
-    const auto inherited = GetEnvironmentStringsW();
-    if (!inherited) fail("read inherited process environment");
-    struct Environment { wchar_t* value; ~Environment() { FreeEnvironmentStringsW(value); } } owner{inherited};
-    for (const wchar_t* item = inherited; *item; item += wcslen(item) + 1) {
+    const auto parent_block = GetEnvironmentStringsW();
+    if (!parent_block) fail("read inherited process environment");
+    struct Environment { wchar_t* value; ~Environment() { FreeEnvironmentStringsW(value); } } owner{parent_block};
+    for (const wchar_t* item = parent_block; *item; item += wcslen(item) + 1) {
       const std::wstring entry(item);
       const auto equals = entry.find(L'=', entry.front() == L'=' ? 1 : 0);
       if (equals != std::wstring::npos) environment[entry.substr(0, equals)] = entry.substr(equals + 1);

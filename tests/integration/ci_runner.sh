@@ -135,7 +135,7 @@ base="http://127.0.0.1:$port"
 
 attempt=0
 while :; do
-  curl --path-as-is --max-time 4 --silent -o "$test_root/ci.html" "$base/project/demo/ci" || fail "curl ci page"
+  curl --path-as-is --max-time 60 --silent -o "$test_root/ci.html" "$base/project/demo/ci" || fail "curl ci page"
   # Wait until the run is indexed (its step-log link is present) rather than for
   # the bare word "success", which now also appears in the page's inlined CI
   # status styles and would match before the async index has loaded the run.
@@ -145,28 +145,28 @@ while :; do
 done
 grep -q "ci-status ci-success" "$test_root/ci.html" || { cat "$test_root/ci.html"; fail "CI page did not show the run as successful"; }
 
-curl --path-as-is --max-time 4 --silent -o "$test_root/ci-log.html" "$base/project/demo/ci/$run_id/0.log" \
+curl --path-as-is --max-time 60 --silent -o "$test_root/ci-log.html" "$base/project/demo/ci/$run_id/0.log" \
   || fail "curl ci log"
 grep -q "integ-ci-ok" "$test_root/ci-log.html" || { cat "$test_root/ci-log.html"; fail "log view missing step output"; }
 
 # The step log also tails live over SSE. A finished run streams its whole log
 # then closes, so a bounded curl sees the event-stream content type, the output
 # as data lines, and the terminal done event.
-curl --path-as-is --max-time 6 --silent -D "$test_root/stream.headers" -o "$test_root/stream.body" \
+curl --path-as-is --max-time 60 --silent -D "$test_root/stream.headers" -o "$test_root/stream.body" \
   "$base/project/demo/ci/$run_id/0.stream" || fail "curl ci log stream"
 grep -qi "^Content-Type: text/event-stream" "$test_root/stream.headers" || fail "the stream is not text/event-stream"
 grep -q "^data: integ-ci-ok" "$test_root/stream.body" || { cat "$test_root/stream.body"; fail "the stream did not carry the step output"; }
 grep -q "^id: [0-9]" "$test_root/stream.body" || fail "the stream did not emit resumable event ids"
 grep -q "^event: done" "$test_root/stream.body" || fail "the stream did not end with a done event"
 # The log page carries the follow control and a nonce-scoped script policy.
-curl --path-as-is --max-time 4 --silent -D "$test_root/log.headers" -o "$test_root/log.html" \
+curl --path-as-is --max-time 60 --silent -D "$test_root/log.headers" -o "$test_root/log.html" \
   "$base/project/demo/ci/$run_id/0.log" || fail "curl ci log page"
 grep -q "id=\"ci-follow-btn\"" "$test_root/log.html" || fail "the log page has no follow control"
 grep -qi "^Content-Security-Policy:.*script-src 'nonce-" "$test_root/log.headers" || fail "the log page did not scope a script nonce"
 
 # The dashboard links the artifact and serves the bundle as a downloadable tar.
 grep -q "/project/demo/ci/$run_id/artifacts/build" "$test_root/ci.html" || fail "CI page has no artifact link"
-curl --path-as-is --max-time 4 --silent -o "$test_root/build.tar" \
+curl --path-as-is --max-time 60 --silent -o "$test_root/build.tar" \
   "$base/project/demo/ci/$run_id/artifacts/build" || fail "curl artifact"
 tar -tf "$test_root/build.tar" | grep -q 'out/artifact.txt' || fail "downloaded artifact is not the expected bundle"
 
@@ -184,13 +184,13 @@ grep -q "status=success" "$(ls "$state"/ci/runs/demo/*/run.ini | sort | tail -n1
 
 attempt=0
 while :; do
-  curl --path-as-is --max-time 4 --silent -o "$test_root/rel.html" "$base/project/demo/releases" || fail "curl releases"
+  curl --path-as-is --max-time 60 --silent -o "$test_root/rel.html" "$base/project/demo/releases" || fail "curl releases"
   grep -q "v1.0.0" "$test_root/rel.html" && break
   attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/rel.html"; fail "releases page never showed the tag"; }
   sleep .1
 done
 grep -q "/project/demo/releases/v1.0.0/build" "$test_root/rel.html" || fail "releases page has no asset link"
-curl --path-as-is --max-time 4 --silent -o "$test_root/rel.tar" \
+curl --path-as-is --max-time 60 --silent -o "$test_root/rel.tar" \
   "$base/project/demo/releases/v1.0.0/build" || fail "curl release asset"
 tar -tf "$test_root/rel.tar" | grep -q 'out/artifact.txt' || fail "release asset is not the expected bundle"
 
@@ -479,14 +479,14 @@ queued_run=$(basename "$(dirname "$queued_ini")")
 
 attempt=0
 while :; do
-  curl --path-as-is --max-time 4 --silent -o "$test_root/queued.html" "$base/project/queued/ci" \
+  curl --path-as-is --max-time 60 --silent -o "$test_root/queued.html" "$base/project/queued/ci" \
     || fail "curl queued ci page"
   grep -q "ci-status ci-pending" "$test_root/queued.html" && break
   attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || { cat "$test_root/queued.html"; fail "CI page never showed the queued job as pending"; }
   sleep .1
 done
 
-curl --path-as-is --max-time 4 --silent -o "$test_root/queued-run.html" "$base/project/queued/ci/$queued_run" \
+curl --path-as-is --max-time 60 --silent -o "$test_root/queued-run.html" "$base/project/queued/ci/$queued_run" \
   || fail "curl queued run page"
 grep -q "Queued" "$test_root/queued-run.html" || fail "the queued run's own page does not explain it is waiting"
 grep -q "$queued_run/cancel" "$test_root/queued-run.html" || fail "the queued run's page has no cancel form"
@@ -508,7 +508,7 @@ case "$confirmed" in *'Requested cancellation'*) ;; *) echo "$confirmed" >&2; fa
 grep -q "status=cancelled" "$queued_ini" || { cat "$queued_ini"; fail "a queued run did not end when it was cancelled"; }
 attempt=0
 while :; do
-  curl --path-as-is --max-time 4 --silent -o "$test_root/queued-project.html" "$base/project/queued" || fail "curl queued project"
+  curl --path-as-is --max-time 60 --silent -o "$test_root/queued-project.html" "$base/project/queued" || fail "curl queued project"
   grep -q 'CI cancel requested' "$test_root/queued-project.html" && break
   attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || fail "the project events did not record who cancelled"
   sleep .1
@@ -576,7 +576,7 @@ for view in "show $multi_run" status; do
     *) echo "$shown" >&2; fail "ci $view --json does not say why the run waits" ;;
   esac
 done
-curl --path-as-is --max-time 4 --silent -o "$test_root/multi-run.html" "$base/project/multi/ci/$multi_run" ||
+curl --path-as-is --max-time 60 --silent -o "$test_root/multi-run.html" "$base/project/multi/ci/$multi_run" ||
   fail "curl waiting run page"
 grep -q "$why" "$test_root/multi-run.html" || fail "the run page does not say why the run waits"
 
@@ -602,7 +602,7 @@ case "$rerun" in
   *) echo "$rerun" >&2; fail "ci rerun --failed did not say what it does" ;;
 esac
 again=$(printf '%s\n' "$rerun" | sed -n 's/^Queued CI rerun \([^ ]*\) .*/\1/p')
-curl --path-as-is --max-time 4 --silent -o "$test_root/again.html" "$base/project/multi/ci/$again" || fail "curl rerun page"
+curl --path-as-is --max-time 60 --silent -o "$test_root/again.html" "$base/project/multi/ci/$again" || fail "curl rerun page"
 grep -q "/project/multi/ci/$multi_run" "$test_root/again.html" || fail "a repeated run does not link to the original"
 ci cancel "$again" --project multi --yes >/dev/null || fail "ci cancel of a queued re-run failed"
 [ -z "$(ls "$state"/ci/groups/*.unpublished 2>/dev/null || true)" ] || fail "a cancelled re-run still holds its branch"

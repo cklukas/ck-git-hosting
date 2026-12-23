@@ -352,9 +352,9 @@ int run(const std::vector<std::string>& args) {
       ckgit::ProcessToolScope transport({}, resolved);
       ckgit::ProcessOptions options;
       options.environment["GIT_SSH_COMMAND"] = "deliberately-unavailable-ssh";
-      const auto result = ckgit::runProcess({"git", "-c", "core.sshCommand=deliberately-unavailable-ssh",
+      const auto fetched = ckgit::runProcess({"git", "-c", "core.sshCommand=deliberately-unavailable-ssh",
           "ls-remote", "ssh://fixture.invalid/repository.git"}, options);
-      require(result.exit_code != 0 && result.output.find("selected SSH transport reached") != std::string::npos,
+      require(fetched.exit_code != 0 && fetched.output.find("selected SSH transport reached") != std::string::npos,
           "real Git invokes selected SSH with literal Unicode, spaces and apostrophe, overriding other selections");
       std::string quoted;
       for (const char character : resolved) {
@@ -412,21 +412,21 @@ int run(const std::vector<std::string>& args) {
       require(transport.negotiate("31") && transport.protocolVersion() == 2 && transport.supportsExecutionReport(), "native SSH transport negotiates v2 and execution reports");
       const auto shim = transport.gitSshCommand("job-test", std::string(32, 'a'));
       require(shim.find("runner'\\''s config.ini") != std::string::npos, "Git shim quotes paths for the Git shell");
-      ckgit::CiRunnerCommand command;
-      command.op = ckgit::CiRunnerOp::kClaim;
-      const auto claimed = transport.run(command, {}, kHangGuard);
+      ckgit::CiRunnerCommand request;
+      request.op = ckgit::CiRunnerOp::kClaim;
+      const auto claimed = transport.run(request, {}, kHangGuard);
       require(claimed.exit_code == 0 && claimed.output == "none\n", "native SSH transport receives claim response");
-      command.op = ckgit::CiRunnerOp::kPut;
-      command.job_id = "job-test";
-      command.token = std::string(32, 'a');
-      command.kind = "artifact";
-      command.name = "binary";
+      request.op = ckgit::CiRunnerOp::kPut;
+      request.job_id = "job-test";
+      request.token = std::string(32, 'a');
+      request.kind = "artifact";
+      request.name = "binary";
       const std::string input("abc\0def", 7);
-      command.total = input.size();
-      command.sha256 = ckgit::sha256Hex(input);
-      const auto uploaded = transport.run(command, input, kHangGuard);
+      request.total = input.size();
+      request.sha256 = ckgit::sha256Hex(input);
+      const auto uploaded = transport.run(request, input, kHangGuard);
       require(uploaded.exit_code == 0 && uploaded.output == input, "native SSH transport preserves binary payload");
-      auto waiting = command;
+      auto waiting = request;
       waiting.job_id = "waiting-transport";
       const auto wait_started = std::chrono::steady_clock::now();
       const auto stopped = transport.run(waiting, input, std::chrono::seconds(30), [&] {
@@ -437,8 +437,8 @@ int run(const std::vector<std::string>& args) {
               "remote transport must interrupt a silent request and stop its process tree");
       require(!transport.negotiate("31", [] { return false; }), "cancelled negotiation cannot continue through protocol fallback");
       require(transport.negotiate("31"), "transport can negotiate again after cancellation");
-      command.op = ckgit::CiRunnerOp::kStream;
-      auto session = transport.open(command);
+      request.op = ckgit::CiRunnerOp::kStream;
+      auto session = transport.open(request);
       require(session->write("heartbeat\n") == 10, "native SSH transport accepts stream frames");
       std::string output;
       const auto deadline = std::chrono::steady_clock::now() + kHangGuard;

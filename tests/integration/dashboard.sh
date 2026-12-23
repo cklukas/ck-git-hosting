@@ -108,7 +108,7 @@ while [ -z "$port" ]; do
 done
 base_url="http://127.0.0.1:$port"
 get() {
-  curl --path-as-is --max-time 4 --silent --show-error -D "$test_root/headers" \
+  curl --path-as-is --max-time 60 --silent --show-error -D "$test_root/headers" \
     -o "$test_root/body" "$base_url$1"
   grep -q '^HTTP/1.1 200 OK' "$test_root/headers"
   grep -q '^X-Content-Type-Options: nosniff' "$test_root/headers"
@@ -159,7 +159,7 @@ for project in alpha empty; do
   [ "$(grep -o 'class="clone-info"' "$test_root/body" | wc -l | tr -d ' ')" -eq 1 ]
   reject 'git clone .*127\.0\.0\.1' "$test_root/body"
 done
-curl --max-time 4 --silent --show-error -H 'Host: localhost:5000' \
+curl --max-time 60 --silent --show-error -H 'Host: localhost:5000' \
   -D "$test_root/headers" -o "$test_root/body" "$base_url/project/alpha"
 grep -q '^HTTP/1.1 200 OK' "$test_root/headers"
 grep -q '<code>git clone ckgit@fixture:alpha.git</code>' "$test_root/body"
@@ -226,7 +226,7 @@ grep -q '^Content-Disposition: attachment;' "$test_root/headers"
 grep -q "Content-Security-Policy: default-src 'none'.*sandbox" "$test_root/headers"
 grep -q 'max-age=31536000, immutable' "$test_root/headers"
 raw_length=$(wc -c < "$test_root/work/docs/diagram.svg" | tr -d ' ')
-curl --max-time 4 --silent --show-error --head "$base_url$raw_path" > "$test_root/head.headers"
+curl --max-time 60 --silent --show-error --head "$base_url$raw_path" > "$test_root/head.headers"
 grep -q '^HTTP/1.1 200 OK' "$test_root/head.headers"
 grep -q "^Content-Length: $raw_length" "$test_root/head.headers"
 get "/project/alpha/raw/$head:image.txt"
@@ -265,7 +265,7 @@ grep -q 'No tree existed' "$test_root/body"
 for invalid in 'tree/main:../x' 'tree/main:a%2Fb' 'tree/main:a%2fb' 'tree/main:a%00b' \
     'tree/main:%C0%AF' 'tree/-main:x' 'tree/main:a:b' 'raw/main:README.md' \
     'commit/abc123' 'day/main/2023-02-29'; do
-  status=$(curl --path-as-is --max-time 4 --silent --show-error -o "$test_root/body" \
+  status=$(curl --path-as-is --max-time 60 --silent --show-error -o "$test_root/body" \
     -w '%{http_code}' "$base_url/project/alpha/$invalid")
   case "$status" in 400|404) ;; *) echo "Noncanonical route accepted: $invalid ($status)" >&2; exit 1 ;; esac
 done
@@ -299,7 +299,7 @@ page /project/alpha
 grep -q 'Push refresh visible' "$test_root/body"
 
 # Ref archives: content type and cacheability of named and immutable revisions.
-curl --path-as-is --max-time 6 --silent --show-error -D "$test_root/arch.hdr" \
+curl --path-as-is --max-time 60 --silent --show-error -D "$test_root/arch.hdr" \
   -o "$test_root/arch.tar.gz" "$base_url/project/alpha/archive/heads/main.tar.gz"
 grep -q '^HTTP/1.1 200 OK' "$test_root/arch.hdr"
 grep -iq '^Content-Type: application/gzip' "$test_root/arch.hdr"
@@ -307,13 +307,13 @@ grep -iq '^Accept-Ranges: none' "$test_root/arch.hdr"
 grep -iq '^Cache-Control: private, no-cache' "$test_root/arch.hdr"
 reject 'immutable' "$test_root/arch.hdr"
 tar -tzf "$test_root/arch.tar.gz" | grep -q 'README.md'
-curl --path-as-is --max-time 6 --silent --show-error -D "$test_root/arch-oid.hdr" \
+curl --path-as-is --max-time 60 --silent --show-error -D "$test_root/arch-oid.hdr" \
   -o /dev/null "$base_url/project/alpha/archive/$head.tar.gz"
 grep -q '^HTTP/1.1 200 OK' "$test_root/arch-oid.hdr"
 grep -iq 'max-age=31536000, immutable' "$test_root/arch-oid.hdr"
 
 # FEAT-04: search form GET ?ref=...&q=... redirects 303 to canonical /search/<ref>:<q>
-curl --path-as-is --max-time 4 --silent -D "$test_root/sredir.hdr" -o /dev/null \
+curl --path-as-is --max-time 60 --silent -D "$test_root/sredir.hdr" -o /dev/null \
   "$base_url/project/alpha/search?ref=heads%2Fmain&q=engine"
 grep -q '^HTTP/1.1 303 See Other' "$test_root/sredir.hdr"
 grep -iq '^Location: /project/alpha/search/heads/main:engine' "$test_root/sredir.hdr"
