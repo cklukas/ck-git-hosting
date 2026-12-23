@@ -30,7 +30,7 @@ fail() { echo "ci_start: $1" >&2; exit 1; }
 
 repos="$test_root/repos"
 state="$test_root/state"
-mkdir -p "$repos" "$state" "$test_root/build" "$test_root/pages" "$test_root/tmp"
+mkdir -p "$repos" "$state" "$test_root/build" "$test_root/cache" "$test_root/pages" "$test_root/tmp"
 chmod 700 "$state"
 TMPDIR="$test_root/tmp"
 export TMPDIR
@@ -46,6 +46,7 @@ http_port=0
 http_hosts=git.example.org
 pages_root=$test_root/pages
 ci_build_root=$test_root/build
+ci_cache_root=$test_root/cache
 ci_allow_degraded=true
 ci_runner_labels=here
 ci_claim_delay_ms=1
@@ -56,11 +57,14 @@ INI
 git init -q --initial-branch=main "$test_root/work"
 work() { git -C "$test_root/work" -c user.name=Test -c user.email=test@example.invalid "$@"; }
 mkdir "$test_root/work/.ckgit"
-# "test" fails until the file "fixed" exists: a failure that is not the commit's
-# fault, the reason to run something again. It checks what "build" made.
+# "test" fails the first time it runs and never again: a failure that is not the
+# commit's fault, the reason to run something again. What it remembers is in a
+# cache, the one place that outlives a run inside the sandbox of a step. It also
+# checks what "build" made.
 cat > "$test_root/work/.ckgit/ci.yml" <<YML
 version: 2
 pages: { job: site, path: out }
+cache: [memory]
 jobs:
   - name: site
     runs_on: [here]
@@ -76,7 +80,7 @@ jobs:
     needs: [build]
     needs_artifacts: [build]
     steps:
-      - run: test -s "\$CKGIT_NEED_BUILD/out/stamp" && test -e "$test_root/fixed"
+      - run: test -s "\$CKGIT_NEED_BUILD/out/stamp" && test -e "\$CKGIT_CACHE_MEMORY/tried" || { touch "\$CKGIT_CACHE_MEMORY/tried"; false; }
   - name: after
     runs_on: [here]
     needs: [test]
@@ -267,7 +271,6 @@ shows "ckgit-admin ci rerun demo $first" "the page does not show the command"
 failed_form=$(form "$run_url/rerun" scope=failed)
 all_form=$(form "$run_url/rerun" scope=all)
 [ -n "$failed_form" ] && [ -n "$all_form" ] || fail "the run cannot be repeated"
-touch "$test_root/fixed"
 press "$run_url/rerun" "$failed_form"
 second=$(landed)
 [ "$second" != "$first" ] || fail "repeating leads to the old run"
