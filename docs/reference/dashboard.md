@@ -7,7 +7,13 @@ For a visual introduction, see the [dashboard tour](../operations/08-web-dashboa
 
 ## Projects and revisions
 
-The project table sorts by the newest commit, with a link to sort by name.
+The project table sorts by the newest commit, with a link to sort by name. Its
+filter keeps the projects whose name contains every given word, in any case,
+and with **Only failing CI** those whose newest finished CI run did not succeed;
+cancelled, queued, and running runs do not count. The filter is a plain form
+(`/?q=<words>&ci=failing`), so it can be bookmarked, and it stays in place when
+the page refreshes itself or the order changes. On a narrow screen a project
+takes two lines: its name and CI result, and its last commit.
 Each overview shows the last commit and author, repository size, dated branch
 and tag lists (with **Compare** links against the default branch), ref archive
 download links, a repository search box, checkout registrations, recent events,
@@ -65,8 +71,17 @@ limit, which also bounds downloads; larger files remain available through Git.
 See [Downloads](#downloads) for ref archives and large files. The sidebar preloads trees up to 5000 entries and 32 path
 components in one bounded Git read. Larger trees fall back to loading the
 current directory and its ancestors; opening another folder loads its contents.
-These expanded listings retain a combined 5000-entry limit. A rendered page is
-limited to 8 MiB of HTML.
+A folder of any size can be browsed: it is listed in pages of up to 500 entries,
+folders first (`?page=<n>`), and an open file is shown among its neighbours. Its README
+appears on every one of these pages. A rendered page is limited to 8 MiB of
+HTML; a longer source file or diff is cut with a note.
+
+File names are shown and linked whatever bytes they contain: spaces, quotes,
+backslashes, line breaks, and names that are not UTF-8 keep their own address.
+A tag that marks a file or a folder instead of a commit is listed without links
+and left out of the branch/tag picker. The first seven or more digits of a
+commit are enough in `/project/<id>/commit/<digits>`; the address redirects to
+the full one.
 
 Commits, per-file History, and Graph show 50 commits per page with a
 server-rendered SVG graph on the Graph view. Lane lines span each row and remain
@@ -76,16 +91,11 @@ backward (`Newest`, `← Newer` via `/after/<oid>`, and `Older →` via
 histories; locating a cursor scans a bounded traversal, so deep paging costs
 more than a single page of work. Commit pages and ref comparison pages
 (`/project/<id>/compare/<base>...<head>`, showing ahead/behind counts and up to
-200 commits between refs) include the message or commit list, file statistics,
+200 commits between refs) include the message or commit list, every changed file,
 and a diff capped at 512 KiB with old and new line-number columns, per-file
 headers, server-side syntax highlighting, and a **Side-by-side diff** toggle
 that pairs removed and added lines across two columns on wide viewports without
-JavaScript. Bounded fixed-string repository search
-(`/project/<id>/search/<ref>:<query>`, with the project search form redirecting
-`GET /project/<id>/search?ref=...&q=...` via `303 See Other`) runs
-`git grep -I -n --fixed-strings` with a 256-byte query cap, a 2-second timeout,
-up to 20 matches per file, and 100 total matches linking directly to `#L<n>`
-anchors. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
+JavaScript. Files past that cap are named without a link. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
 `/source/<oid>:…`, `/blame/<oid>:…`, and `/commit/<oid>`) emit strong `ETag`
 headers, archives a weak one, and all answer
 matching `If-None-Match` requests with `304 Not Modified`. Calendar views show UTC commit activity, and day
@@ -96,8 +106,9 @@ a page's address keeps working because it names the commit it starts at. Each
 page is one walk through the history with a 10-second limit; if a rarely
 changed file in a very long history does not fill a page in that time, the
 commits found so far are shown with a note. Activity counts cover the newest
-200000 commits. Limit notices identify abbreviated output; time and output
-failures return a bounded error.
+200000 commits. Limit notices identify abbreviated output. An error page says
+what kind of failure it is: a permanent limit is a `413` and names the way
+around it, and only what is worth trying again is a `503`.
 
 Every page works without JavaScript and shares one layout with inline CSS;
 active single-job CI run pages additionally attach a small nonce-scoped inline
@@ -109,6 +120,24 @@ per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation; see
 SQLite database; standard bare Git repositories remain the source of truth,
 with disposable per-project index snapshots cached under
 `<state_root>/projects/<name>/index.ini` for fast daemon restarts.
+
+## Search
+
+The search form of a project looks for the exact text, in upper or lower case,
+in the text files of the selected revision; **Match case** makes it literal.
+`GET /project/<id>/search?ref=...&q=...` redirects (`303 See Other`) to
+`/project/<id>/search/<ref>:<query>`, with `?case=exact` for the latter. It runs
+`git grep -I -n --fixed-strings` with a 256-byte query cap, a 5-second limit, up
+to 20 matches per file, and 100 matches in all, each linked to its line. When
+the time runs out, the matches found so far are shown with a note that not every
+file was searched.
+
+`/search?q=<text>` (**Search code** on the project list) does the same in the
+default branch of every project, those with the latest commits first. It shows up
+to 10 lines per project and 200 in all, with a link to the full result of each
+project, and ends after 15 seconds. The projects it did not reach, or only in
+part, are named on the page. At most two such searches run at a time; a further
+one is answered with `503` and `Retry-After`.
 
 ## Downloads
 
@@ -169,6 +198,28 @@ of this is true, otherwise the answer is `403` and nothing changes:
 Pages are sent with `Referrer-Policy: same-origin`: other sites learn nothing
 about the addresses you visit, and browsers still name the origin of the
 dashboard's own forms.
+
+## Monitoring
+
+`GET /healthz` answers in plain text, without reading a repository and without
+naming anything that is stored on the server:
+
+```text
+status: ok
+index: ok
+control: ok
+```
+
+| Line | Meaning |
+| --- | --- |
+| `status` | `ok` with HTTP `200`, or `failing` with `503` when one of the others is |
+| `index` | `ok`; `building` while projects are read for the first time (still `200`); `failing` when the repository folder cannot be read or indexing has made no progress for four minutes |
+| `control` | `ok`, or `failing` when the control socket that `ckgit`, hooks, and the CI runner use does not answer a `ping` within three seconds; asked at most every five seconds |
+
+The request needs one of the [host names](#host-names-and-actions) the server
+answers to, as every other one: `curl -fsS http://127.0.0.1:<http_port>/healthz`
+works on the server itself. No answer at all means that the daemon is not
+running.
 
 ## Dashboard tunnel
 

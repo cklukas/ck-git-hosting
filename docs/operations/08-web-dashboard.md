@@ -24,7 +24,10 @@ before you open it.
 ## Projects at a glance
 
 The project list shows the default branch, most recent commit, and latest CI
-result for each hosted repository. Per-project index snapshots are persisted
+result for each hosted repository. Filter it by name, or tick **Only failing CI**
+to see what needs attention; both work without JavaScript, and the address can be
+bookmarked. **Search code** looks for a text in the default branches of all
+projects. Per-project index snapshots are persisted
 under `<state_root>/projects/<name>/index.ini` (with cached `readme.md`), so
 restarting `ck-git-hostingd` serves the full project table immediately without
 placeholder rows while steady sweeps skip unchanged repositories.
@@ -51,9 +54,10 @@ syntax-highlighted diffs with both unified and side-by-side views.
 
 Commit lists and per-file history pages support bidirectional pagination
 (`Newest`, `← Newer` via `/after/<oid>`, and `Older →` via `/before/<oid>`).
-The project search form submits a `GET` query that redirects (`303 See Other`)
-to the canonical path route `/project/<id>/search/<ref>:<query>` for bounded
-fixed-string repository search without JavaScript. Raw files, CI artifacts, and
+The search form finds an exact text in the selected revision, in upper or lower
+case unless **Match case** is ticked; see
+[Search](../reference/dashboard.md#search). Folders of any size are listed in
+pages. Raw files, CI artifacts, and
 release assets can be continued with HTTP `Range` requests; ref archives of any
 size are passed on while Git writes them. See
 [Downloads](../reference/dashboard.md#downloads).

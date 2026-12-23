@@ -50,6 +50,11 @@ class ProjectIndex {
   // collections. Full snapshots and find() retain every indexed field.
   std::vector<ProjectSummary> tableSnapshot() const;
   std::optional<ProjectSummary> find(std::string_view project_name) const;
+  // Whether the background thread does its work: kFailing when it could not
+  // read the project folder at its last attempt, or came to no result for far
+  // longer than one project may take.
+  enum class Health { kBuilding, kReady, kFailing };
+  Health health() const;
   // Reads one CI step log on demand (bounded), for the read-only log view. It
   // touches only the private state root and never runs Git.
   std::optional<std::string> readCiLog(std::string_view project_name, std::string_view run_id,

@@ -124,7 +124,8 @@ bool isActionRoute(RouteKind kind) {
     case RouteKind::kSearch: case RouteKind::kArchive: case RouteKind::kCalendar: case RouteKind::kDay:
     case RouteKind::kGraph: case RouteKind::kCiRuns: case RouteKind::kCiRun: case RouteKind::kCiLog:
     case RouteKind::kCiLogStream: case RouteKind::kCiArtifact: case RouteKind::kReleases:
-    case RouteKind::kReleaseAsset: case RouteKind::kCiRunners:
+    case RouteKind::kReleaseAsset: case RouteKind::kCiRunners: case RouteKind::kSearchAll:
+    case RouteKind::kHealth:
       return false;
   }
   return false;
@@ -280,6 +281,10 @@ Route parseHttpRoute(std::string_view target) {
   if (target == "/" || target == "/by-name") {
     route.kind = RouteKind::kTable;
     route.sort_by_name = target == "/by-name";
+    return route;
+  }
+  if (target == "/search" || target == "/healthz") {
+    route.kind = target == "/search" ? RouteKind::kSearchAll : RouteKind::kHealth;
     return route;
   }
   if (target == "/ci/runners") {
@@ -578,6 +583,12 @@ void applyRouteQuery(Route& route, std::string_view query_string) {
     if (page.size() <= 7 && parseDecimal(page, page.size(), 1, 9999999, number)) route.page = static_cast<std::size_t>(number);
   } else if (route.kind == RouteKind::kSearch) {
     route.exact_case = parseQueryParameter(query_string, "case") == "exact";
+  } else if (route.kind == RouteKind::kSearchAll) {
+    route.query = parseQueryParameter(query_string, "q").value_or(std::string());
+    route.exact_case = parseQueryParameter(query_string, "case") == "exact";
+  } else if (route.kind == RouteKind::kTable) {
+    route.query = parseQueryParameter(query_string, "q").value_or(std::string());
+    route.only_failing = parseQueryParameter(query_string, "ci") == "failing";
   }
 }
 

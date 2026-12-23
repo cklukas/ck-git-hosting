@@ -25,7 +25,13 @@ struct PageContext {
 };
 
 std::string htmlEscape(std::string_view value);
-std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name = false);
+// The rows of the project list to show: every word has to occur in the name.
+struct ProjectFilter {
+  std::string words;
+  bool only_failing = false;
+};
+std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name = false,
+                               const ProjectFilter& filter = {});
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* context = nullptr);
 // The read-only CI page body: the project's recent runs with per-step status
 // and links to each step's captured log. Wrapped by pageLayout by the caller.
@@ -72,6 +78,9 @@ CiRunDisplay ciRunDisplay(const CiRunRecord& run);
 CiRunDisplay ciRunDisplayAt(const CiRunRecord& run, std::uint64_t now_epoch_seconds);
 // True when any run is still live (drives whether a page auto-refreshes).
 bool ciAnyActiveRun(const std::vector<CiRunRecord>& runs);
+// True when the newest run that came to a result did not succeed. Runs that
+// wait, are at work, or were cancelled say nothing about that.
+bool ciFailing(const std::vector<CiRunRecord>& newest_first);
 // A run's elapsed/total time rendered as "M:SS min" (or "H:MM:SS" past an
 // hour); empty when the time is unknown.
 std::string ciRunTiming(const CiRunDisplay& display);

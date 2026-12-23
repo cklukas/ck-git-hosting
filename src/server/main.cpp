@@ -759,24 +759,36 @@ int bindHttpSocket(unsigned short port, unsigned short* bound_port) {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-// Workers that a long answer may hold, so that downloads cannot starve the
-// dashboard. Artifacts, release assets, archives and large raw files share it.
-class DownloadSlot {
+// Workers that long answers of one kind may hold, so that they cannot starve
+// the dashboard. Taking one more than `maximum` is answered with 503.
+class WorkerSlot {
  public:
-  DownloadSlot() : taken_(active_.fetch_add(1) < kMaximumDownloads) {
-    if (!taken_) active_.fetch_sub(1);
+  WorkerSlot(std::atomic<int>& active, int maximum, const char* busy) : active_(active) {
+    if (active_.fetch_add(1) >= maximum) {
+      active_.fetch_sub(1);
+      throw ckgit::WebError(503, busy);
+    }
   }
-  ~DownloadSlot() { if (taken_) active_.fetch_sub(1); }
-  DownloadSlot(const DownloadSlot&) = delete;
-  DownloadSlot& operator=(const DownloadSlot&) = delete;
-  void require() const {
-    if (!taken_) throw ckgit::WebError(503, "Too many downloads are running. Try again shortly.");
-  }
-  static constexpr int kMaximumDownloads = 3;
+  ~WorkerSlot() { active_.fetch_sub(1); }
+  WorkerSlot(const WorkerSlot&) = delete;
+  WorkerSlot& operator=(const WorkerSlot&) = delete;
 
  private:
-  static inline std::atomic<int> active_{0};
-  bool taken_;
+  std::atomic<int>& active_;
+};
+
+// Artifacts, release assets, archives and large raw files.
+struct DownloadSlot : WorkerSlot {
+  static constexpr int kMaximum = 3;
+  DownloadSlot() : WorkerSlot(running, kMaximum, "Too many downloads are running. Try again shortly.") {}
+  static inline std::atomic<int> running{0};
+};
+
+// A search over all projects keeps a processor busy for up to its time limit.
+struct SiteSearchSlot : WorkerSlot {
+  static constexpr int kMaximum = 2;
+  SiteSearchSlot() : WorkerSlot(running, kMaximum, "Other searches over all projects are running. Try again shortly.") {}
+  static inline std::atomic<int> running{0};
 };
 
 const char* statusReason(int status) {
@@ -900,7 +912,6 @@ void sendArchive(ckgit::HttpConnection& connection, const ckgit::HttpRequest& re
     return;
   }
   const DownloadSlot slot;
-  slot.require();
   connection.allow(ckgit::kHttpDownloadLimit);
   ckgit::HttpStreamedBody body(connection, head, request.http10);
   // Git has no reason to be silent for long; one that is stuck must not keep
@@ -1106,7 +1117,40 @@ struct HttpService {
   std::mutex components_mutex{};
   std::vector<ckgit::RuntimeComponent> components{};
   std::chrono::steady_clock::time_point components_read{};
+  std::mutex health_mutex{};
+  bool control_works{false};
+  std::chrono::steady_clock::time_point control_checked{};
 };
+
+// The answer for monitoring: the two parts that can fail while pages are still
+// served. It names nothing that is stored here. The control socket is asked as
+// a client would ask it, at most every few seconds however often this is
+// requested.
+ckgit::DashboardResponse healthResponse(HttpService& service) {
+  bool control_works;
+  {
+    std::lock_guard lock(service.health_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (service.control_checked.time_since_epoch().count() == 0 || now - service.control_checked >= std::chrono::seconds(5)) {
+      try {
+        service.control_works = ckgit::forwardControlRpc(service.options.control_socket, "healthz", "ping", {}, nullptr, std::chrono::seconds(3));
+      } catch (const std::exception&) {
+        service.control_works = false;
+      }
+      service.control_checked = std::chrono::steady_clock::now();
+    }
+    control_works = service.control_works;
+  }
+  const auto index = service.index.health();
+  const bool index_works = index != ckgit::ProjectIndex::Health::kFailing;
+  ckgit::DashboardResponse response;
+  response.status = index_works && control_works ? 200 : 503;
+  response.content_type = "text/plain; charset=utf-8";
+  response.body = std::string("status: ") + (response.status == 200 ? "ok" : "failing") +
+      "\nindex: " + (!index_works ? "failing" : index == ckgit::ProjectIndex::Health::kBuilding ? "building" : "ok") +
+      "\ncontrol: " + (control_works ? "ok" : "failing") + "\n";
+  return response;
+}
 
 // The About dialog's component list belongs to the thread that renders the
 // page, so every request sets it; the files behind it are read at most every
@@ -1183,6 +1227,7 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
   const auto parsed = ckgit::parseReadOnlyHttpRequest(request);
   ckgit::DashboardResponse response;
   std::optional<ckgit::CiStoredFile> download;
+  std::optional<DownloadSlot> slot;
   if (!parsed) {
     sendHttp(connection, ckgit::HttpRequest{}, ckgit::renderError(400, "The server could not understand this request."));
     connection.drain();
@@ -1217,7 +1262,13 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
     if (route.kind == ckgit::RouteKind::kTable) {
       auto projects = index.tableSnapshot();
       if (route.sort_by_name) std::sort(projects.begin(), projects.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-      response.body = ckgit::renderProjectTable(projects, route.sort_by_name);
+      response.body = ckgit::renderProjectTable(projects, route.sort_by_name, {route.query, route.only_failing});
+    } else if (route.kind == ckgit::RouteKind::kHealth) {
+      response = healthResponse(service);
+    } else if (route.kind == ckgit::RouteKind::kSearchAll) {
+      std::optional<SiteSearchSlot> searching;
+      if (!route.query.empty()) searching.emplace();
+      response = ckgit::renderSiteSearch(route, index.tableSnapshot(), root);
     } else if (route.kind == ckgit::RouteKind::kCiRunners) {
       std::vector<ckgit::CiRunnerRecord> runners;
       std::vector<ckgit::CiClaim> claims;
@@ -1412,6 +1463,9 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
           throw ckgit::WebError(503, "The destination could not be prepared. Try again shortly.");
         }
       }
+      if (!is_head && response.status == 200 && (download || response.body.size() > ckgit::kHttpLargeAnswerBytes)) {
+        slot.emplace();
+      }
     }
   } catch (const ckgit::WebError& error) {
     download.reset();
@@ -1434,9 +1488,9 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
 }
 
 void serveHttp(int listener, HttpService& service) {
-  // Live log streams and downloads hold a worker for their duration; five more
-  // than both together keep ordinary requests responsive.
-  constexpr std::size_t kHttpWorkerCount = kMaxLogStreams + DownloadSlot::kMaximumDownloads + 5;
+  // Live log streams, downloads and searches over all projects hold a worker for
+  // their duration; five more than all of them keep ordinary requests responsive.
+  constexpr std::size_t kHttpWorkerCount = kMaxLogStreams + DownloadSlot::kMaximum + SiteSearchSlot::kMaximum + 5;
   constexpr std::size_t kMaximumQueuedHttpClients = 24;
   struct Client { int descriptor; Deadline deadline; };
   std::deque<Client> queue;

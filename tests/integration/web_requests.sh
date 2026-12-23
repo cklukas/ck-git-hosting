@@ -67,6 +67,35 @@ printf '%040d %s refs/heads/main\n' 0 "$commit" | \
 run_id=$(ls "$state/ci/runs/demo")
 [ -n "$run_id" ] || fail "the push queued no run"
 
+# More than any memory limit of the daemon, and nothing a filter could shrink.
+mkdir "$test_root/large"
+large() { git -C "$test_root/large" -c user.name=Test -c user.email=test@example.invalid "$@"; }
+git init -q --initial-branch=main "$test_root/large"
+for part in 1 2 3; do dd if=/dev/urandom of="$test_root/large/part$part.bin" bs=1048576 count=24 2>/dev/null; done
+printf 'small\n' > "$test_root/large/zz.txt"
+dd if=/dev/urandom of="$test_root/large/raw.bin" bs=1048576 count=6 2>/dev/null
+large add -A
+large commit -q -m large
+"$CKGIT_ADMIN" create large --repo-root "$repos" >/dev/null
+large push -q "$repos/large.git" main
+# Two more: one whose first file is missing in the store, one whose last is.
+for broken in first last; do
+  "$CKGIT_ADMIN" create "broken-$broken" --repo-root "$repos" >/dev/null
+  large push -q "$repos/broken-$broken.git" main
+done
+drop_object() {
+  object=$(large rev-parse "HEAD:$2")
+  git -C "$repos/$1.git" cat-file -e "$object" || fail "the fixture object is not there"
+  if [ ! -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}" ]; then
+    for pack in "$repos/$1.git"/objects/pack/*.pack; do mv "$pack" "$test_root/tmp/moved.pack"; done
+    rm -f "$repos/$1.git"/objects/pack/*
+    git -C "$repos/$1.git" unpack-objects -q < "$test_root/tmp/moved.pack"
+  fi
+  rm -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}"
+}
+drop_object broken-first part1.bin
+drop_object broken-last zz.txt
+
 # started LOG PATTERN PID: waits for the port a server prints.
 started() {
   attempt=0
@@ -159,34 +188,6 @@ grep -qi "^Location: /project/demo/ci/$run_id" "$test_root/headers" || fail "the
 [ -n "$(find "$state/ci" -name '*cancel*' -print)" ] || fail "the accepted request did not cancel the run"
 
 # --- Downloads --------------------------------------------------------------
-# More than any memory limit of the daemon, and nothing a filter could shrink.
-mkdir "$test_root/large"
-large() { git -C "$test_root/large" -c user.name=Test -c user.email=test@example.invalid "$@"; }
-git init -q --initial-branch=main "$test_root/large"
-for part in 1 2 3; do dd if=/dev/urandom of="$test_root/large/part$part.bin" bs=1048576 count=24 2>/dev/null; done
-printf 'small\n' > "$test_root/large/zz.txt"
-dd if=/dev/urandom of="$test_root/large/raw.bin" bs=1048576 count=6 2>/dev/null
-large add -A
-large commit -q -m large
-"$CKGIT_ADMIN" create large --repo-root "$repos" >/dev/null
-large push -q "$repos/large.git" main
-# Two more: one whose first file is missing in the store, one whose last is.
-for broken in first last; do
-  "$CKGIT_ADMIN" create "broken-$broken" --repo-root "$repos" >/dev/null
-  large push -q "$repos/broken-$broken.git" main
-done
-drop_object() {
-  object=$(large rev-parse "HEAD:$2")
-  git -C "$repos/$1.git" cat-file -e "$object" || fail "the fixture object is not there"
-  if [ ! -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}" ]; then
-    for pack in "$repos/$1.git"/objects/pack/*.pack; do mv "$pack" "$test_root/tmp/moved.pack"; done
-    rm -f "$repos/$1.git"/objects/pack/*
-    git -C "$repos/$1.git" unpack-objects -q < "$test_root/tmp/moved.pack"
-  fi
-  rm -f "$repos/$1.git/objects/$(printf %.2s "$object")/${object#??}"
-}
-drop_object broken-first part1.bin
-drop_object broken-last zz.txt
 for project in large broken-first broken-last; do
   attempt=0
   until [ "$(answer "$base/project/$project")" = 200 ]; do
@@ -264,5 +265,37 @@ expect 200 "the rest of another file" "$raw" -H 'Range: bytes=100-' -H 'If-Range
 expect 200 "a weak condition" "$raw" -H 'Range: bytes=100-' -H "If-Range: W/$etag"
 expect 200 "a condition by date" "$raw" -H 'Range: bytes=100-' -H 'If-Range: Wed, 23 Dec 2026 10:00:00 GMT'
 cmp -s "$test_root/body" "$test_root/large/raw.bin" || fail "the raw file differs"
+
+# --- All projects -----------------------------------------------------------
+expect 200 "the filtered list" "$base/?q=DEM"
+grep -q 'href="/project/demo"' "$test_root/body" || fail "the filter lost the project"
+expect 200 "a filter without a match" "$base/by-name?q=nothing-like-this&ci=failing"
+! grep -q 'href="/project/demo"' "$test_root/body" || fail "the filter does not filter"
+expect 200 "a search over all projects" "$base/search?q=NAME%3A%20build"
+grep -q '/project/demo/source/heads/main:.ckgit/ci.yml#L2' "$test_root/body" || fail "the search misses a line"
+expect 303 "the search form of a project" "$base/project/demo/search?ref=heads/main&q=name&case=exact"
+grep -q '^Location: /project/demo/search/heads/main:name?case=exact' "$test_root/headers" || fail "the search form loses its choice"
+expect 200 "the page it leads to" "$base/project/demo/search/heads/main:name?case=exact"
+expect 302 "a short commit name" "$base/project/demo/commit/$(printf '%.8s' "$commit")"
+tr -d '\r' < "$test_root/headers" | grep -qx "Location: /project/demo/commit/$commit" || fail "a short commit name leads elsewhere"
+expect 404 "an unknown address" "$base/nothing"
+grep -q '<h1>Page not found</h1>' "$test_root/body" || fail "an unknown address has the wrong title"
+! grep -qi '^Retry-After' "$test_root/headers" || fail "an unknown address is worth no retry"
+
+# --- Monitoring -------------------------------------------------------------
+expect 200 "the health page" "$base/healthz"
+[ "$(cat "$test_root/body")" = "$(printf 'status: ok\nindex: ok\ncontrol: ok')" ] || { cat "$test_root/body" >&2; fail "unexpected health"; }
+grep -qi '^Cache-Control: no-store' "$test_root/headers" || fail "a health answer may be stored"
+expect 405 "a POST to the health page" "$base/healthz" -d x=1
+expect 421 "the health page under a foreign name" "$base/healthz" -H 'Host: rebind.example'
+mv "$test_root/control.sock" "$test_root/control.away"
+attempt=0
+until [ "$(answer "$base/healthz")" = 503 ]; do
+  attempt=$((attempt + 1)); [ "$attempt" -lt 20 ] || fail "a lost control socket goes unnoticed"
+  sleep .5
+done
+grep -qx 'control: failing' "$test_root/body" && grep -qx 'index: ok' "$test_root/body" || fail "the health page names the wrong part"
+expect 200 "pages without the control socket" "$base/project/demo"
+mv "$test_root/control.away" "$test_root/control.sock"
 
 echo "web requests OK"

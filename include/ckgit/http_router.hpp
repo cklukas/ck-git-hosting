@@ -20,7 +20,7 @@ enum class RouteKind {
   kNotFound, kTable, kOverview, kCommits, kCommit, kTree, kBlob, kSource, kRaw,
   kHistory, kBlame, kCompare, kSearch, kArchive,
   kCalendar, kDay, kGraph, kCiRuns, kCiRun, kCiCancel, kCiLog, kCiLogStream, kCiArtifact, kReleases, kReleaseAsset,
-  kCiRunners
+  kCiRunners, kSearchAll, kHealth
 };
 
 // Whether a route changes something and therefore takes only a guarded POST
@@ -34,9 +34,12 @@ struct Route {
   std::string path;
   std::string cursor;
   bool cursor_after = false;
+  // The text to search for, or the words the project list is filtered by.
   std::string query;
   // Search only: letters match in one case. The default ignores it.
   bool exact_case = false;
+  // Project list only: just the projects whose last finished CI run failed.
+  bool only_failing = false;
   int year = 0;
   int month = 0;
   int day = 0;

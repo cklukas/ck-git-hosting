@@ -12,6 +12,7 @@
 #include "ckgit/http_request.hpp"
 #include "ckgit/markdown.hpp"
 #include "ckgit/web_renderer.hpp"
+#include "search.hpp"
 #include "tree.hpp"
 namespace ckgit {
 namespace {
@@ -314,29 +315,6 @@ std::string sectionForRoute(const Route& route) {
     default: return "commit";
   }
 }
-std::string highlightLiteralMatches(std::string_view text, std::string_view query, bool exact_case) {
-  if (query.empty()) return escapePre(text);
-  // ASCII letters only, as Git compares them here; lengths stay the same.
-  const auto fold = [&](std::string_view value) {
-    std::string folded(value);
-    if (!exact_case) for (char& c : folded) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return folded;
-  };
-  const std::string haystack = fold(text), needle = fold(query);
-  std::string out;
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    const auto found = haystack.find(needle, pos);
-    if (found == std::string::npos) {
-      out += escapePre(text.substr(pos));
-      break;
-    }
-    out += escapePre(text.substr(pos, found - pos));
-    out += "<mark>" + escapePre(text.substr(found, query.size())) + "</mark>";
-    pos = found + query.size();
-  }
-  return out;
-}
 std::string renderBlameTable(const ProjectSummary& project, const std::string& path, const BlamePage& blame) {
   if (blame.lines.empty()) {
     return "<p class=\"muted\">Empty file.</p>";
@@ -525,7 +503,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
       body += "<p class=\"muted\">No default branch is available to search.</p>";
     } else {
       body += renderSearchForm(project.name, default_ref);
-      body += "<p class=\"muted\">Finds this exact text, in upper or lower case, in the text files of the selected revision (up to 100 lines).</p>";
+      body += "<p class=\"muted\">Finds this exact text, in upper or lower case, in the text files of the selected revision (up to 100 lines). "
+              "<a href=\"/search\">Search all projects</a></p>";
     }
     response.body = pageLayout(project.name + " · Search", body, &project, &search_context);
     return response;
@@ -697,18 +676,8 @@ DashboardResponse renderDashboard(const Route& route, const ProjectSummary& proj
     if (results.matches.empty()) {
       body += "<p class=\"muted\">No matching text lines found.</p>";
     } else {
-      body += "<ul class=\"search-results\">";
-      for (const auto& match : results.matches) {
-        // Source view: rendered Markdown has no line numbers to jump to.
-        const std::string url = sourceUrl(project.name, "source", ref, match.path);
-        const std::string line = std::to_string(match.line_number);
-        const bool linked = parseHttpRoute(url).kind != RouteKind::kNotFound;
-        body += "<li class=\"search-match\">" + (linked ? link(url, match.path) + ":" + link(url + "#L" + line, line)
-                                                       : htmlEscape(match.path) + ":" + line) +
-                "<pre><code>" + highlightLiteralMatches(match.text, route.query, route.exact_case) + "</code></pre></li>";
-        bounded(body);
-      }
-      body += "</ul>";
+      body += renderSearchMatches(project.name, ref, route.query, route.exact_case, results.matches, results.matches.size());
+      bounded(body);
     }
   } else if (route.kind == RouteKind::kCommits || route.kind == RouteKind::kGraph) {
     // Both routes render the same commit table with its graph column; only

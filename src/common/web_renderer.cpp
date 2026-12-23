@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <ctime>
+#include <sstream>
 #include "ckgit/http_router.hpp"
 #include "ckgit/server_config.hpp"
 #include "ckgit/server_identity.hpp"
@@ -186,21 +187,52 @@ std::string htmlEscape(std::string_view value) {
   return result;
 }
 
-std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name) {
-  std::string html = "<h1>Projects</h1><p class=\"muted\">Sort <a href=\"/\"" +
-      std::string(sort_by_name ? "" : " aria-current=\"true\"") + ">by last commit</a> · <a href=\"/by-name\"" +
-      std::string(sort_by_name ? " aria-current=\"true\"" : "") + ">by name</a></p>"
-      "<div class=\"project-table\"><table><thead><tr><th>Project</th><th>Default branch</th><th>Branches</th><th>Tags</th>"
-      "<th title=\"Latest commit across every published branch and tag\">Last commit</th>"
-      "<th title=\"Runs in progress and the newest queued run, else the newest run: status and how long it took, or has been running\">Last CI</th>"
-      "<th>Last reported checkout</th></tr></thead><tbody>";
-  if (projects.empty()) html += "<tr><td colspan=\"7\">No projects</td></tr>";
+bool ciFailing(const std::vector<CiRunRecord>& newest_first) {
+  for (const auto& run : newest_first) {
+    const auto display = ciRunDisplay(run);
+    if (display.active || run.status == CiRunStatus::Pending || run.status == CiRunStatus::Cancelled) continue;
+    return run.status != CiRunStatus::Success;
+  }
+  return false;
+}
+
+namespace {
+std::string lowerAscii(std::string value) {
+  for (char& c : value) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+  return value;
+}
+
+bool matches(const ProjectSummary& project, const std::vector<std::string>& words, const ProjectFilter& filter) {
+  if (filter.only_failing && !project.ci_failing) return false;
+  const auto name = lowerAscii(project.name);
+  return std::all_of(words.begin(), words.end(), [&](const auto& word) { return name.find(word) != std::string::npos; });
+}
+}  // namespace
+
+std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name, const ProjectFilter& filter) {
+  std::vector<std::string> words;
+  std::istringstream input(lowerAscii(filter.words));
+  for (std::string word; input >> word;) words.push_back(word);
+  const bool filtered = !words.empty() || filter.only_failing;
+  std::string query;
+  if (filtered) {
+    query = "?q=" + encodeRouteToken(filter.words) + (filter.only_failing ? "&ci=failing" : "");
+  }
+  const std::string here = sort_by_name ? "/by-name" : "/";
+  std::string rows;
   bool any_live = false;
+  std::size_t found = 0, shown = 0;
   for (const auto& project : projects) {
+    if (!matches(project, words, filter)) continue;
+    ++found;
+    // Far more projects than anybody scrolls through; the note below the table
+    // says how to reach the others.
+    if (rows.size() > kMaximumPageBytes / 2) continue;
+    ++shown;
     for (const ckgit::CiRunRecord& run : project.shown_ci_runs) {
       if (ciRunDisplay(run).active) any_live = true;
     }
-    html += "<tr><td class=\"project-name\"><a href=\"/project/" + htmlEscape(project.name) + "\">" +
+    rows += "<tr><td class=\"project-name\"><a href=\"/project/" + htmlEscape(project.name) + "\">" +
             htmlEscape(project.name) + "</a></td><td class=\"project-default " +
             (project.valid_head ? "ok\">" : "warn\">") +
             htmlEscape(project.default_branch.empty() ? "missing" : project.default_branch) + "</td><td class=\"project-branches\">" +
@@ -209,10 +241,27 @@ std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool
             "</td><td class=\"project-last-commit\">" +
             renderLastCommit(project) + "</td><td class=\"project-ci\">" + renderLastCi(project) +
             "</td><td class=\"project-checkout\">" + renderCheckoutSummary(project) + "</td></tr>";
-    if (html.size() > kMaximumPageBytes) throw WebError(413, "Project table exceeds the output limit.");
+  }
+  std::string html = "<h1>Projects</h1><form class=\"search-form project-filter\" method=\"GET\" action=\"" + here + "\">"
+      "<input type=\"search\" name=\"q\" value=\"" + htmlEscape(filter.words) + "\" placeholder=\"Filter by name…\" "
+      "aria-label=\"Filter projects by name\"><label><input type=\"checkbox\" name=\"ci\" value=\"failing\"" +
+      std::string(filter.only_failing ? " checked" : "") + "> Only failing CI</label><button type=\"submit\">Filter</button></form>"
+      "<p class=\"muted\">" + (filtered ? std::to_string(found) + " of " + std::to_string(projects.size()) + " projects · <a href=\"" + here +
+      "\">Show all</a> · " : std::string()) + "Sort <a href=\"" + htmlEscape("/" + query) + "\"" +
+      std::string(sort_by_name ? "" : " aria-current=\"true\"") + ">by last commit</a> · <a href=\"" + htmlEscape("/by-name" + query) + "\"" +
+      std::string(sort_by_name ? " aria-current=\"true\"" : "") + ">by name</a> · <a href=\"/search\">Search code</a></p>"
+      "<div class=\"project-table\"><table><thead><tr><th>Project</th><th>Default branch</th><th>Branches</th><th>Tags</th>"
+      "<th title=\"Latest commit across every published branch and tag\">Last commit</th>"
+      "<th title=\"Runs in progress and the newest queued run, else the newest run: status and how long it took, or has been running\">Last CI</th>"
+      "<th>Last reported checkout</th></tr></thead><tbody>" + rows;
+  if (found == 0) html += "<tr><td colspan=\"7\">" + std::string(projects.empty() ? "No projects" : "No project matches this filter") + "</td></tr>";
+  html += "</tbody></table></div>";
+  if (shown < found) {
+    html += "<p class=\"notice\">The first " + std::to_string(shown) + " of " + std::to_string(found) +
+        " projects are shown. Filter by name to find the others.</p>";
   }
   // Keep the index page live while any project has a run in progress.
-  return pageLayout("Projects", html + "</tbody></table></div>", nullptr, nullptr, any_live ? 5u : 0u);
+  return pageLayout("Projects", html, nullptr, nullptr, any_live ? 5u : 0u);
 }
 
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* requested_context) {

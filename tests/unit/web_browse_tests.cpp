@@ -11,6 +11,7 @@
 
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
+#include "ckgit/web_renderer.hpp"
 #include "web_fixture.hpp"
 
 namespace {

@@ -29,6 +29,7 @@
 #include "ckgit/process.hpp"
 #include "ckgit/repository_store.hpp"
 #include "ckgit/validation.hpp"
+#include "ckgit/web_renderer.hpp"
 
 namespace ckgit {
 namespace {
@@ -36,6 +37,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto kSweepInterval = std::chrono::seconds(60);
 constexpr auto kProjectDeadline = std::chrono::seconds(60);
+// Between two results lie at most one interval and one project.
+constexpr auto kStalledAfter = 2 * (kSweepInterval + kProjectDeadline);
 constexpr std::size_t kRefOutputLimit = 8 * 1024 * 1024;
 constexpr std::size_t kRecordLimit = 64 * 1024;
 constexpr std::size_t kActivityOutputLimit = (kProjectIndexCommitLimit + 1) * 24;
@@ -842,6 +845,7 @@ class ProjectIndex::Impl {
       return;
     }
     stopping_ = false;
+    last_progress_ = Clock::now();
     worker_ = std::thread([this] { run(); });
   }
 
@@ -957,6 +961,7 @@ class ProjectIndex::Impl {
         // Carry only the runs the index page shows (running ones and the
         // newest queued one), not every run's steps in every row.
         row.shown_ci_runs = ciRunsToShow(record.ci_runs, &row.queued_ci_runs);
+        row.ci_failing = ciFailing(record.ci_runs);
         records.push_back(std::move(row));
       }
     }
@@ -972,6 +977,13 @@ class ProjectIndex::Impl {
     std::lock_guard lock(mutex_);
     const auto found = records_.find(std::string(name));
     return found == records_.end() ? std::nullopt : std::optional<ProjectSummary>(found->second);
+  }
+
+  Health health() const {
+    std::lock_guard lock(mutex_);
+    if (sweep_failed_ || Clock::now() - last_progress_ > kStalledAfter) return Health::kFailing;
+    const bool building = std::any_of(records_.begin(), records_.end(), [](const auto& record) { return record.second.indexing; });
+    return building ? Health::kBuilding : Health::kReady;
   }
 
   std::optional<std::string> readCiLog(std::string_view project, std::string_view run_id,
@@ -1029,6 +1041,23 @@ class ProjectIndex::Impl {
   }
 
   void sweep(bool background = false) {
+    try {
+      sweepProjects(background);
+    } catch (const std::exception&) {
+      sweepFinished(false);
+      throw;
+    }
+    sweepFinished(true);
+  }
+
+ private:
+  void sweepFinished(bool success) {
+    std::lock_guard lock(mutex_);
+    sweep_failed_ = !success;
+    last_progress_ = Clock::now();
+  }
+
+  void sweepProjects(bool background) {
     std::lock_guard work_lock(work_mutex_);
     const auto names = inventory(root_);
     {
@@ -1072,7 +1101,6 @@ class ProjectIndex::Impl {
     }
   }
 
- private:
   // Caller holds mutex_. FIFO order ensures a repeatedly refreshed name
   // cannot jump ahead of another project's already-queued hook.
   std::string takeUrgent() {
@@ -1225,6 +1253,7 @@ class ProjectIndex::Impl {
       }
     }
     records_[name] = std::move(summary);
+    last_progress_ = Clock::now();
   }
 
   void run() {
@@ -1281,6 +1310,9 @@ class ProjectIndex::Impl {
   std::set<std::string> urgent_;
   std::deque<std::string> urgent_order_;
   bool stopping_{false};
+  // For health(); guarded by mutex_.
+  bool sweep_failed_{false};
+  Clock::time_point last_progress_{Clock::now()};
   std::thread worker_;
 };
 
@@ -1297,6 +1329,7 @@ void ProjectIndex::erase(std::string_view name) { impl_->erase(name); }
 std::vector<ProjectSummary> ProjectIndex::snapshot() const { return impl_->snapshot(); }
 std::vector<ProjectSummary> ProjectIndex::tableSnapshot() const { return impl_->snapshot(true); }
 std::optional<ProjectSummary> ProjectIndex::find(std::string_view name) const { return impl_->find(name); }
+ProjectIndex::Health ProjectIndex::health() const { return impl_->health(); }
 std::optional<std::string> ProjectIndex::readCiLog(std::string_view project, std::string_view run_id,
                                                    std::size_t step_index) const {
   return impl_->readCiLog(project, run_id, step_index);
