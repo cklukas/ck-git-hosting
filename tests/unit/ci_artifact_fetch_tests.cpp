@@ -206,7 +206,9 @@ void testRunnerFetchesInPartsAndVerifies() {
 }  // namespace
 
 void testCiArtifactFetch() {
-  cilab::runTest("testGrammar", testGrammar);
-  cilab::runTest("testServerHandsOutOnlyWhatIsDeclared", testServerHandsOutOnlyWhatIsDeclared);
-  cilab::runTest("testRunnerFetchesInPartsAndVerifies", testRunnerFetchesInPartsAndVerifies);
+  cilab::runTests({
+      {"testGrammar", testGrammar},
+      {"testServerHandsOutOnlyWhatIsDeclared", testServerHandsOutOnlyWhatIsDeclared},
+      {"testRunnerFetchesInPartsAndVerifies", testRunnerFetchesInPartsAndVerifies},
+  });
 }

@@ -302,13 +302,15 @@ void testInfoReachesTheClient() {
 }  // namespace
 
 void testCiWait() {
-  cilab::runTest("testMissingRunnerIsNamed", testMissingRunnerIsNamed);
-  cilab::runTest("testArtifactFetchIsNamed", testArtifactFetchIsNamed);
-  cilab::runTest("testNeededJobAndEarlierRun", testNeededJobAndEarlierRun);
-  cilab::runTest("testQueueTimeout", testQueueTimeout);
-  cilab::runTest("testQueueTimeoutStartsAnew", testQueueTimeoutStartsAnew);
-  cilab::runTest("testWaitingIsNotCountedAsRunning", testWaitingIsNotCountedAsRunning);
-  cilab::runTest("testFailuresNameJobStepAndOutput", testFailuresNameJobStepAndOutput);
-  cilab::runTest("testHealthNamesWhatIsWrong", testHealthNamesWhatIsWrong);
-  cilab::runTest("testInfoReachesTheClient", testInfoReachesTheClient);
+  cilab::runTests({
+      {"testMissingRunnerIsNamed", testMissingRunnerIsNamed},
+      {"testArtifactFetchIsNamed", testArtifactFetchIsNamed},
+      {"testNeededJobAndEarlierRun", testNeededJobAndEarlierRun},
+      {"testQueueTimeout", testQueueTimeout},
+      {"testQueueTimeoutStartsAnew", testQueueTimeoutStartsAnew},
+      {"testWaitingIsNotCountedAsRunning", testWaitingIsNotCountedAsRunning},
+      {"testFailuresNameJobStepAndOutput", testFailuresNameJobStepAndOutput},
+      {"testHealthNamesWhatIsWrong", testHealthNamesWhatIsWrong},
+      {"testInfoReachesTheClient", testInfoReachesTheClient},
+  });
 }

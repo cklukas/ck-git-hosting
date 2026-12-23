@@ -503,23 +503,25 @@ void testPushReplacesScheduledRun() {
 }  // namespace
 
 void testCiLifecycle() {
-  cilab::runTest("testFinalRecordStands", testFinalRecordStands);
-  cilab::runTest("testAttemptsOwnTheirRecord", testAttemptsOwnTheirRecord);
-  cilab::runTest("testProgressNeverRevivesADeletedRun", testProgressNeverRevivesADeletedRun);
-  cilab::runTest("testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain);
-  cilab::runTest("testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled);
-  cilab::runTest("testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart);
-  cilab::runTest("testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid);
-  cilab::runTest("testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure);
-  cilab::runTest("testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled);
-  cilab::runTest("testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns);
-  cilab::runTest("testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange);
-  cilab::runTest("testDamagedFilesAreSetAside", testDamagedFilesAreSetAside);
-  cilab::runTest("testDamagedWorkflowFiles", testDamagedWorkflowFiles);
-  cilab::runTest("testDamagedRunnerStaysOut", testDamagedRunnerStaysOut);
-  cilab::runTest("testOrphansAreSettled", testOrphansAreSettled);
-  cilab::runTest("testBundlesAreStoredOnce", testBundlesAreStoredOnce);
-  cilab::runTest("testArtifactsOfARunInProgressStay", testArtifactsOfARunInProgressStay);
-  cilab::runTest("testFinalStatesAreNoted", testFinalStatesAreNoted);
-  cilab::runTest("testPushReplacesScheduledRun", testPushReplacesScheduledRun);
+  cilab::runTests({
+      {"testFinalRecordStands", testFinalRecordStands},
+      {"testAttemptsOwnTheirRecord", testAttemptsOwnTheirRecord},
+      {"testProgressNeverRevivesADeletedRun", testProgressNeverRevivesADeletedRun},
+      {"testFinishedJobIsNotRunAgain", testFinishedJobIsNotRunAgain},
+      {"testLateReportOfAnEarlierVersionIsSettled", testLateReportOfAnEarlierVersionIsSettled},
+      {"testPartOfAWorkflowIsPublishedAsAPart", testPartOfAWorkflowIsPublishedAsAPart},
+      {"testPublicationFailureIsLimitedAndSaid", testPublicationFailureIsLimitedAndSaid},
+      {"testPublicationSurvivesAPassingFailure", testPublicationSurvivesAPassingFailure},
+      {"testUnpublishedRunCanBeCancelled", testUnpublishedRunCanBeCancelled},
+      {"testCancelEndsWhatNobodyRuns", testCancelEndsWhatNobodyRuns},
+      {"testNothingIsWrittenWithoutAChange", testNothingIsWrittenWithoutAChange},
+      {"testDamagedFilesAreSetAside", testDamagedFilesAreSetAside},
+      {"testDamagedWorkflowFiles", testDamagedWorkflowFiles},
+      {"testDamagedRunnerStaysOut", testDamagedRunnerStaysOut},
+      {"testOrphansAreSettled", testOrphansAreSettled},
+      {"testBundlesAreStoredOnce", testBundlesAreStoredOnce},
+      {"testArtifactsOfARunInProgressStay", testArtifactsOfARunInProgressStay},
+      {"testFinalStatesAreNoted", testFinalStatesAreNoted},
+      {"testPushReplacesScheduledRun", testPushReplacesScheduledRun},
+  });
 }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "ckgit/ci_results.hpp"
@@ -59,13 +61,17 @@ std::string failureOf(Action action) {
   return {};
 }
 
-// Runs one test and says which one it was when something it calls throws.
-inline void runTest(const char* name, void (*test)()) {
-  try {
-    test();
-  } catch (const std::exception& error) {
-    throw std::runtime_error(std::string(name) + ": " + error.what());
+// Runs every test, also after one has failed, and then names those that did.
+inline void runTests(std::initializer_list<std::pair<const char*, void (*)()>> tests) {
+  std::string failed;
+  for (const auto& [name, test] : tests) {
+    try {
+      test();
+    } catch (const std::exception& error) {
+      failed += std::string(failed.empty() ? "" : "\n  ") + name + ": " + error.what();
+    }
   }
+  if (!failed.empty()) throw std::runtime_error(failed);
 }
 
 class Lab {

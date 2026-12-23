@@ -3486,6 +3486,13 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     if (expired && !entry.kept) deleteEntry(entry);
   }
 
+  // Budget eviction, oldest first, protected artifacts never evicted. Sorted
+  // before anything points at an entry.
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    if (a.created != b.created) return a.created < b.created;
+    return a.run_id < b.run_id;
+  });
+
   // The names of one bundle (a job's artifact and its workflow's are the same
   // file) count once and go together. Bytes that a release also holds are not
   // part of the budget: removing them here would free nothing.
@@ -3507,11 +3514,6 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
     for (Entry* other : names->second) deleteEntry(*other);
   };
 
-  // Budget eviction, oldest first, protected artifacts never evicted.
-  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-    if (a.created != b.created) return a.created < b.created;
-    return a.run_id < b.run_id;
-  });
   const auto liveTotal = [&entries](const std::string* project) {
     std::uint64_t total = 0;
     for (const Entry& entry : entries) {
