@@ -111,7 +111,7 @@ class Repository {
 
  private:
   static std::string run(const std::vector<std::string>& command) {
-    auto result = ckgit::runProcess(command, std::chrono::seconds(30), 32 * 1024 * 1024);
+    auto result = ckgit::runProcess(command, ckgit::kProcessTimeout, 32 * 1024 * 1024);
     require(result.exit_code == 0 && !result.timed_out && !result.output_truncated, "git failed: " + result.output);
     while (!result.output.empty() && result.output.back() == '\n') result.output.pop_back();
     return result.output;

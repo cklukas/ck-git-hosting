@@ -1242,7 +1242,7 @@ std::string hostProject(const Fixture& fixture, const std::string& workflow) {
   const std::filesystem::path bare = fixture.root / "repos" / "demo.git";
   const std::filesystem::path work = fixture.root / "work";
   const auto run = [](const std::vector<std::string>& command) {
-    const auto result = ckgit::runProcess(command, std::chrono::seconds(30));
+    const auto result = ckgit::runProcess(command, ckgit::kProcessTimeout);
     if (result.exit_code != 0) throw std::runtime_error("fixture git failed: " + result.output);
     return result.output;
   };
@@ -1263,7 +1263,7 @@ std::string hostProject(const Fixture& fixture, const std::string& workflow) {
 // A release is published only while its tag names the commit that was built.
 void hostTag(const Fixture& fixture, const std::string& tag, const std::string& commit) {
   const auto result = ckgit::runProcess(
-      {"git", "--git-dir", (fixture.root / "repos" / "demo.git").string(), "tag", tag, commit}, std::chrono::seconds(30));
+      {"git", "--git-dir", (fixture.root / "repos" / "demo.git").string(), "tag", tag, commit}, ckgit::kProcessTimeout);
   if (result.exit_code != 0) throw std::runtime_error("fixture git failed: " + result.output);
 }
 

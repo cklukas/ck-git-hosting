@@ -99,8 +99,8 @@ class Lab {
     std::vector<std::string> command{"git", "-C", directory.string(), "-c", "user.name=Test",
                                      "-c", "user.email=t@example.invalid"};
     command.insert(command.end(), arguments.begin(), arguments.end());
-    const auto result = ckgit::runProcess(command, std::chrono::seconds(20));
-    check(result.exit_code == 0 && !result.timed_out, "test git failed: " + result.output);
+    const auto result = ckgit::runProcess(command, ckgit::kProcessTimeout);
+    check(result.exit_code == 0 && !result.timed_out, "test git " + (result.timed_out ? "took too long: " : "failed with " + std::to_string(result.exit_code) + ": ") + result.output);
     return result.output.substr(0, result.output.find('\n'));
   }
 

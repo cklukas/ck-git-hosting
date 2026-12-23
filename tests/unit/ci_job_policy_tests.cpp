@@ -149,7 +149,7 @@ struct PolicyFixture {
   std::string git(std::vector<std::string> arguments) const {
     std::vector<std::string> argv = {"git", "-C", (root / "repo").string(), "-c", "user.email=t@example.invalid", "-c", "user.name=Test"};
     argv.insert(argv.end(), arguments.begin(), arguments.end());
-    const auto result = ckgit::runProcess(argv, std::chrono::seconds(20));
+    const auto result = ckgit::runProcess(argv, ckgit::kProcessTimeout);
     require(result.exit_code == 0, "git failed: " + result.output);
     return result.output.substr(0, result.output.find('\n'));
   }

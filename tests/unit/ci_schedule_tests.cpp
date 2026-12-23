@@ -97,7 +97,7 @@ struct ScheduleFixture {
 
   static void git(std::vector<std::string> arguments) {
     arguments.insert(arguments.begin(), "git");
-    const auto result = ckgit::runProcess(arguments, std::chrono::seconds(20));
+    const auto result = ckgit::runProcess(arguments, ckgit::kProcessTimeout);
     require(result.exit_code == 0, "git failed: " + result.output);
   }
 

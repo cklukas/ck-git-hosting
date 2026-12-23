@@ -71,7 +71,7 @@ constexpr auto Error = ckgit::DoctorSeverity::Error;
 
 void git(const fs::path& repository, std::vector<std::string> arguments) {
   arguments.insert(arguments.begin(), {"git", "--git-dir", repository.string(), "-c", "user.name=T", "-c", "user.email=t@example.org"});
-  const auto result = ckgit::runProcess(arguments, std::chrono::seconds(30));
+  const auto result = ckgit::runProcess(arguments, ckgit::kProcessTimeout);
   require(result.exit_code == 0, "Git failed: " + result.output);
 }
 

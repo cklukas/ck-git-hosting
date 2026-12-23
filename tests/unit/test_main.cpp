@@ -1018,7 +1018,7 @@ void testDefaultBranch() {
       std::vector<std::string> command{"git", "-C", work.string(), "-c", "user.name=Tests",
                                        "-c", "user.email=tests@example.test"};
       command.insert(command.end(), arguments.begin(), arguments.end());
-      const auto result = ckgit::runProcess(command, std::chrono::seconds(30));
+      const auto result = ckgit::runProcess(command, ckgit::kProcessTimeout);
       if (result.exit_code != 0) throw std::runtime_error("git failed: " + result.output);
     };
     std::filesystem::create_directories(work);

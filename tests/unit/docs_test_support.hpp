@@ -57,7 +57,7 @@ inline std::string git(const fs::path& path, std::vector<std::string> arguments)
   std::vector<std::string> command{"git", "-C", path.string(), "-c", "commit.gpgSign=false", "-c", "user.name=Test",
                                    "-c", "user.email=test@example.invalid", "-c", "protocol.file.allow=always"};
   command.insert(command.end(), arguments.begin(), arguments.end());
-  const auto result = ckgit::runProcess(command, std::chrono::seconds(20), 4 * 1024 * 1024);
+  const auto result = ckgit::runProcess(command, ckgit::kProcessTimeout, 4 * 1024 * 1024);
   if (result.exit_code != 0 || result.timed_out) throw std::runtime_error("docs test: fixture git failed: " + result.output);
   return result.output;
 }

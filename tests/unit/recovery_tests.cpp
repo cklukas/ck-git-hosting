@@ -92,7 +92,7 @@ ckgit::ProcessResult gitResult(const fs::path& directory, const std::vector<std:
   std::vector<std::string> command{"git", "--no-optional-locks", "-C", directory.string(),
                                     "-c", "commit.gpgSign=false"};
   command.insert(command.end(), arguments.begin(), arguments.end());
-  return ckgit::runProcess(command, std::chrono::seconds(30), 4 * 1024 * 1024);
+  return ckgit::runProcess(command, ckgit::kProcessTimeout, 4 * 1024 * 1024);
 }
 
 std::string git(const fs::path& directory, const std::vector<std::string>& arguments) {
