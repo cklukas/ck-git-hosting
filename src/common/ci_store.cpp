@@ -464,10 +464,8 @@ std::string serializeRun(const CiRunRecord& run) {
   // Version 5 adds an optional execution report. Version 6 adds the queue time,
   // the time spent waiting between jobs, and the run this one repeats, and
   // carries each of these (and the report) only when it is known; a record
-  // that knows none of them stays v4 or v5.
-  // parseRun still reads every earlier layout
-  // written by earlier builds so an upgrade never discards a project's run
-  // history.
+  // that knows none of them stays v4 or v5. parseRun still reads every earlier
+  // layout, so an upgrade never discards a project's run history.
   const bool v6 = run.queued_epoch_seconds != 0 || run.idle_seconds != 0 || !run.rerun_of.empty();
   std::string out =
       (v6 ? "schema_version=6\n" : run.execution ? "schema_version=5\n" : "schema_version=4\n") +
@@ -3453,10 +3451,10 @@ std::size_t sweepCiArtifacts(const std::filesystem::path& state_root,
           // Jobs of a run in progress may still fetch it, and its publication
           // collects it.
           entry.kept = active_groups.count(entry.run_id) != 0;
-          entries.push_back(std::move(entry));
           const std::pair candidate(good_groups.count(entry.run_id) != 0, entry.run_id);
           const auto protected_run = newest_run.try_emplace(project, candidate).first;
           protected_run->second = std::max(protected_run->second, candidate);
+          entries.push_back(std::move(entry));
         } catch (const std::exception&) {
         }
       }
