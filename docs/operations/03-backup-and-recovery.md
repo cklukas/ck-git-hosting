@@ -228,7 +228,8 @@ Remove `restore-test` afterwards.
 5. Put the host keys back, or remove the old one from each client with
    `ssh-keygen -R HOST` and confirm the new one. Set up again what the restore
    listed as missing from `state/secrets`, such as the
-   [messages](messages.md#set-it-up), and make a new key for the second copy.
+   [messages](messages.md#set-it-up). Make a new key for the second copy, and
+   [one for each mirror](mirror-to-github.md#the-key).
 
 The state directory must not hold records yet; what a service leaves there when
 it runs for the first time does not matter. Existing projects are never
