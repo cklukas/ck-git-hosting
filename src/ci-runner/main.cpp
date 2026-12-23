@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <charconv>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <ctime>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -32,6 +34,8 @@
 #include "ckgit/ci_manual.hpp"
 #include "ckgit/ci_remote.hpp"
 #include "ckgit/ci_runner.hpp"
+#include "ckgit/ci_schedule.hpp"
+#include "ckgit/ci_step.hpp"
 #include "ckgit/ci_results.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/cli_help.hpp"
@@ -98,6 +102,18 @@ std::filesystem::path validateVmBuildRoot(const std::filesystem::path& build,
 volatile std::sig_atomic_t g_stop = 0;
 void onStop(int) { g_stop = 1; }
 
+// What hides the daemon's control socket from a step, which runs under the
+// same account and could otherwise give the daemon orders. The directory rather
+// than the socket: a daemon that restarts during a step makes a new socket, and
+// a cover on the old one would go with it. A directory that is not the
+// account's own (/run, say) holds other things, so there only the socket goes.
+std::filesystem::path controlSocketCover(const std::filesystem::path& socket) {
+  if (socket.empty()) return {};
+  struct stat info {};
+  const auto parent = socket.parent_path();
+  return ::stat(parent.c_str(), &info) == 0 && info.st_uid == ::geteuid() ? parent : socket;
+}
+
 int usage(std::ostream& out, int code) {
   out << "usage:\n"
          "  ck-ci-runnerd serve --config FILE [--once]\n"
@@ -122,6 +138,49 @@ int usage(std::ostream& out, int code) {
   return code;
 }
 
+// Evaluates `on.schedule` once a minute, whatever job is running meanwhile. The
+// clock is read again after every short wait, so a clock that is set, or a
+// machine that slept, is noticed at once.
+class ScheduleThread {
+ public:
+  ScheduleThread(const std::filesystem::path& state_root, const std::filesystem::path& repo_root)
+      : scheduler_(state_root, repo_root), thread_([this] { run(); }) {}
+  ~ScheduleThread() {
+    stop_ = true;
+    thread_.join();
+  }
+
+ private:
+  void run() {
+    std::optional<std::uint64_t> evaluated;
+    std::string last_failure;
+    while (g_stop == 0 && !stop_) {
+      const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+      if (evaluated != now / 60) {
+        evaluated = now / 60;
+        try {
+          const auto result = scheduler_.evaluate(now);
+          for (const auto& [project, job] : result.queued) say(std::cout, "scheduled " + project + " " + job);
+          for (const auto& problem : result.problems) say(std::cerr, "schedule: " + problem);
+          last_failure.clear();
+        } catch (const std::exception& error) {
+          if (last_failure != error.what()) say(std::cerr, error.what());
+          last_failure = error.what();
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+  }
+  // One write per line: the main thread reports its runs meanwhile.
+  static void say(std::ostream& out, const std::string& line) {
+    out << ("ck-ci-runnerd: " + line + "\n") << std::flush;
+  }
+
+  ckgit::CiScheduler scheduler_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
 // Consumes the spool: claim the oldest job, resolve its bare repository from the
 // configured repo root, run it, then release it. When the spool is empty it
 // waits for a change notification on the queue directories (inotify), with a
@@ -138,9 +197,10 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: serve requires ci_build_root in the configuration\n";
     return 2;
   }
-  if (!ckgit::ciSandboxAvailable() && !config.ci_allow_degraded) {
-    std::cerr << "ck-ci-runnerd: unprivileged namespaces are unavailable on this host; refusing to run jobs "
-                 "without the sandbox (set ci_allow_degraded=true in server.ini to accept that)\n";
+  std::string missing;
+  if (!config.ci_allow_degraded && !ckgit::ciSandboxAvailable(&missing)) {
+    std::cerr << "ck-ci-runnerd: the step sandbox is unavailable on this host (" << missing
+              << "); refusing to run jobs without it (set ci_allow_degraded=true in server.ini to accept that)\n";
     return 1;
   }
   const std::filesystem::path state_root = *config.state_root;
@@ -230,21 +290,12 @@ int serve(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: warning: spool notifications unavailable — rescanning every " << rescan
               << "s\n";
   }
-  // Waits until the queue changes, the next UTC cron minute, the next safety
-  // rescan or maintenance sweep is due, or a stop is requested. Waiting happens
-  // in short slices only so a signal is noticed promptly; the spool itself is
-  // not read while waiting.
-  std::uint64_t last_schedule_minute = nowEpoch() / 60;
+  // Waits until the queue changes, the next safety rescan or maintenance sweep
+  // is due, or a stop is requested. Waiting happens in short slices only so a
+  // signal is noticed promptly; the spool itself is not read while waiting.
   const auto waitForWork = [&]() {
     const auto start = std::chrono::steady_clock::now();
     auto deadline = start + std::chrono::seconds(rescan);
-    if (!once) {
-      // Cap idle sleep at the next UTC minute boundary so `on.schedule` cron
-      // triggers are never skipped while the spool is idle.
-      const auto schedule_in = std::chrono::seconds(
-          ckgit::secondsUntilNextCiScheduleMinute(nowEpoch(), last_schedule_minute));
-      if (start + schedule_in < deadline) deadline = start + schedule_in;
-    }
     if (claim_retry.has_value() && start + *claim_retry < deadline) {
       // A queued job becomes eligible for the primary when its delay is over.
       deadline = start + *claim_retry;
@@ -301,25 +352,13 @@ int serve(const std::filesystem::path& config_path, bool once) {
   publication.artifact_retention_days = config.ci_artifact_retention_days.value_or(7);
   publication.artifact_max_retention_days = config.ci_artifact_max_retention_days.value_or(90);
   publication.artifact_max_bytes = config.ci_artifact_max_bytes.value_or(static_cast<unsigned long long>(256) << 20);
+  // Not with `once`: a pass over what is queued now has no part in what is due.
+  std::optional<ScheduleThread> schedules;
+  if (!once) schedules.emplace(state_root, repo_root);
   bool warned_degraded = false;
   bool warned_loopback = false;
-  bool warned_unmasked = false;
   while (g_stop == 0) {
     reapLeases(false);
-    if (!once) {
-      const std::uint64_t now = nowEpoch();
-      const std::uint64_t current_minute = now / 60;
-      if (current_minute != last_schedule_minute) {
-        last_schedule_minute = current_minute;
-        try {
-          for (const auto& [proj, jid] : ckgit::enqueueScheduledCiWorkflows(state_root, repo_root, now)) {
-            std::cout << "ck-ci-runnerd: scheduled " << proj << " " << jid << "\n";
-          }
-        } catch (const std::exception& error) {
-          std::cerr << "ck-ci-runnerd: schedule scan failed: " << error.what() << "\n";
-        }
-      }
-    }
     try {
       for (const auto& error : ckgit::recoverCiWorkflowResults(publication, repo_root))
         std::cerr << "ck-ci-runnerd: workflow publication: " << error << "\n";
@@ -378,6 +417,10 @@ int serve(const std::filesystem::path& config_path, bool once) {
     options.pages_root = config.pages_root.value_or(std::filesystem::path{});
     options.pages_keep_versions = config.pages_keep_versions.value_or(3);
     options.cache_root = config.ci_cache_root.value_or(std::filesystem::path{});
+    options.require_sandbox = !config.ci_allow_degraded;
+    if (const auto socket = controlSocketCover(config.control_socket); !socket.empty()) {
+      options.hidden_paths.push_back(socket);
+    }
     {
       const std::string job_id = job->job_id;
       options.keep_alive = [state_root, job_id, lease_token, lease_seconds]() {
@@ -412,20 +455,14 @@ int serve(const std::filesystem::path& config_path, bool once) {
       ckgit::CiSandboxReport sandbox;
       const ckgit::CiRunRecord record = ckgit::runCiWorkflow(options, &sandbox);
       if (sandbox.probed && !sandbox.namespaces_available && !warned_degraded) {
-        std::cerr << "ck-ci-runnerd: warning: unprivileged namespaces unavailable — steps run "
-                     "without network/mount isolation\n";
+        std::cerr << "ck-ci-runnerd: warning: the step sandbox is unavailable (" << sandbox.failure
+                  << ") — steps run without network/mount isolation\n";
         warned_degraded = true;
       }
       if (sandbox.namespaces_available && !sandbox.loopback_available && !warned_loopback) {
         std::cerr << "ck-ci-runnerd: warning: could not bring up loopback inside the isolated network "
                      "namespace — steps cannot reach 127.0.0.1/::1\n";
         warned_loopback = true;
-      }
-      if (sandbox.namespaces_available && !sandbox.filesystem_masked && !warned_unmasked) {
-        std::cerr << "ck-ci-runnerd: warning: could not mask the service tree inside the mount "
-                     "namespace — steps may be able to read and write the state root, other "
-                     "projects' releases, and other projects' caches directly\n";
-        warned_unmasked = true;
       }
       std::cout << "ck-ci-runnerd: " << job->project_name << " " << record.run_id << " "
                 << (record.status == ckgit::CiRunStatus::Pending ? std::string("handed back")
@@ -455,27 +492,16 @@ int serve(const std::filesystem::path& config_path, bool once) {
   return 0;
 }
 
-// Empties a directory without removing it (the runner's build root), making
-// read-only directories a step left behind writable first. Returns false when
-// something could not be removed.
+// Empties a directory without removing it (the runner's build root). Returns
+// false when something could not be removed.
 bool emptyDirectory(const std::filesystem::path& directory) {
   std::error_code error;
   if (!std::filesystem::exists(directory, error)) return true;
-  for (auto entry = std::filesystem::recursive_directory_iterator(
-           directory, std::filesystem::directory_options::skip_permission_denied, error);
-       !error && entry != std::filesystem::recursive_directory_iterator(); entry.increment(error)) {
-    if (entry->is_directory(error) && !entry->is_symlink(error)) {
-      std::filesystem::permissions(entry->path(), std::filesystem::perms::owner_all,
-                                   std::filesystem::perm_options::add, error);
-    }
-  }
-  bool clean = true;
-  for (const auto& child : std::filesystem::directory_iterator(directory, error)) {
-    std::error_code remove_error;
-    std::filesystem::remove_all(child.path(), remove_error);
-    if (remove_error) clean = false;
-  }
-  return clean && std::filesystem::is_empty(directory, error);
+  std::vector<std::filesystem::path> children;
+  for (const auto& child : std::filesystem::directory_iterator(directory, error)) children.push_back(child.path());
+  bool clean = !error;
+  for (const auto& child : children) clean = ckgit::removeCiTree(child) && clean;
+  return clean;
 }
 
 // A remote runner (see ci_remote.hpp): claims jobs from the main host over
@@ -558,11 +584,14 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     std::cerr << "ck-ci-runnerd: cannot empty the build root " << config.build_root << "\n";
     return 1;
   }
-  if (!config.macos_native_socket && !vm_active && !ckgit::ciSandboxAvailable() && !config.allow_degraded) {
-    std::cerr << "ck-ci-runnerd: unprivileged namespaces are unavailable on this host; refusing to run jobs "
-                 "without the sandbox (set ci_allow_degraded=true to accept that)\n";
+  std::string missing;
+  if (!config.macos_native_socket && !vm_active && !config.allow_degraded && !ckgit::ciSandboxAvailable(&missing)) {
+    std::cerr << "ck-ci-runnerd: the step sandbox is unavailable on this host (" << missing
+              << "); refusing to run jobs without it (set ci_allow_degraded=true to accept that)\n";
     return 1;
   }
+  // A stop does not wait for the end of a long poll.
+  const std::function<bool()> running = [] { return g_stop == 0; };
   bool negotiated = false;
   unsigned failures = 0;
   while (g_stop == 0) {
@@ -573,7 +602,7 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     claim.op = ckgit::CiRunnerOp::kClaim;
     claim.wait_seconds = once ? 0 : config.claim_wait_seconds;
     if (!negotiated) {
-      negotiated = transport.negotiate(ckgit::hexEncode(ckgit::buildVersion()));
+      negotiated = transport.negotiate(ckgit::hexEncode(ckgit::buildVersion()), running);
       if (negotiated) {
         std::cout << "ck-ci-runnerd: connected to " << config.server << " as " << config.name
                   << " (protocol " << transport.protocolVersion() << ")\n";
@@ -582,7 +611,7 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     // A job in a VM gets its sources staged beforehand; no artifacts yet.
     claim.artifacts = negotiated && transport.supportsArtifactFetch() && !vm_active;
     const auto answer = negotiated
-        ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60))
+        ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60), running)
         : ckgit::CiRemoteTransport::Result{};
 #ifdef __APPLE__
     // A long poll can outlive a mount change. Refuse execution even if the
@@ -599,6 +628,7 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
         ok = false;
       }
     }
+    if (g_stop != 0 && !job) break;
     if (!ok) {
       negotiated = false;
       // Unreachable main host (or asleep, or rebooting): back off, try again.
@@ -630,9 +660,14 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
     execution.allow_network = job->policy.allow_network && config.allow_network;
     execution.artifact_max_bytes = static_cast<std::size_t>(job->policy.artifact_max_bytes);
     execution.cache_root = config.cache_root.value_or(std::filesystem::path{});
+    execution.require_sandbox = !config.macos_native_socket && !config.allow_degraded;
     // The runner's own secrets and OpenSSH ControlMaster sockets: a step must
     // never read the SSH key or connect to a multiplexed control socket that
-    // could impersonate this runner.
+    // could impersonate this runner. Without a configured identity ssh takes
+    // the account's own.
+    if (const struct passwd* account = ::getpwuid(::geteuid()); account != nullptr && account->pw_dir != nullptr) {
+      execution.hidden_paths.push_back(std::filesystem::path(account->pw_dir) / ".ssh");
+    }
     if (config.identity.has_value()) execution.hidden_paths.push_back(config.identity->parent_path());
     if (config.known_hosts.has_value()) execution.hidden_paths.push_back(config.known_hosts->parent_path());
     execution.hidden_paths.push_back(ckgit::ciRemoteSshControlDirectory(config.build_root));
@@ -1004,21 +1039,14 @@ int main(int argc, char** argv) {
     if (!sandbox.probed) {
       // The run ended before anything executed (skipped or cancelled).
     } else if (!sandbox.namespaces_available) {
-      std::cerr << "ck-ci-runnerd: warning: unprivileged namespaces unavailable — steps ran without "
-                   "network/mount isolation"
-                << (ckgit::ciSandboxCompiledIn() ? " (kernel setting?)" : " (not a Linux host)") << "\n";
+      std::cerr << "ck-ci-runnerd: warning: the step sandbox is unavailable (" << sandbox.failure
+                << ") — steps ran without network/mount isolation\n";
     } else if (!sandbox.network_isolated) {
       std::cerr << "ck-ci-runnerd: note: network access was enabled for this run\n";
     } else if (!sandbox.loopback_available) {
       std::cerr << "ck-ci-runnerd: warning: could not bring up loopback inside the isolated network "
                    "namespace — steps could not reach 127.0.0.1/::1\n";
     }
-    if (sandbox.namespaces_available && !sandbox.filesystem_masked) {
-      std::cerr << "ck-ci-runnerd: warning: could not mask the service tree inside the mount "
-                   "namespace — steps may have been able to read and write the state root, other "
-                   "projects' releases, and other projects' caches directly\n";
-    }
-
     std::cout << "run " << record.run_id << ": " << ckgit::ciRunStatusName(record.status);
     if (!record.detail.empty()) std::cout << " (" << record.detail << ")";
     std::cout << "\n";

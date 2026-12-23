@@ -31,6 +31,7 @@ with open(sys.argv[1], 'wb') as f:
     f.truncate((513 << 20) + 7)
 os.chmod(sys.argv[1], 0o600)
 PYTEST
+: >"$root/server.log"  # it is read before the daemon may have opened it
 "$CKGIT_HOSTINGD" --repo-root "$root/repos" --state-root "$root/state" \
   --control-socket "$root/control.sock" --http-port 0 >"$root/server.log" 2>&1 &
 server_pid=$!

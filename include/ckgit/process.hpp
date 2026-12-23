@@ -64,6 +64,10 @@ struct ProcessOptions {
   // terminate the tree before propagating to the caller.
   std::function<void(std::string_view)> on_output;
   std::function<bool()> should_continue;
+  // The result is due when the started process has ended: what it left running
+  // is ended then, rather than waited for because it still holds the output.
+  // Sandboxed jobs always end so.
+  bool end_with_leader{false};
 };
 
 // Executes an argument vector directly, without a shell.  Output is combined

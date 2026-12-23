@@ -334,7 +334,8 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
   const auto deadline = std::chrono::steady_clock::now() + options.timeout;
   std::array<char, 16384> buffer{};
   bool pipe_open = true;
-  bool sandbox_descendants_stopped = false;
+  const bool end_with_leader = sandbox || options.end_with_leader;
+  bool descendants_stopped = false;
   try {
     while (true) {
       DWORD available = 0;
@@ -352,11 +353,11 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
       }
       const DWORD waited = WaitForSingleObject(process.value, 0);
       if (waited == WAIT_FAILED) fail("wait for process");
-      if (sandbox && waited == WAIT_OBJECT_0 && !sandbox_descendants_stopped) {
+      if (end_with_leader && waited == WAIT_OBJECT_0 && !descendants_stopped) {
         // A completed step must not leave background helpers holding stdout
         // open or modifying its workspace while the next step/publisher runs.
-        if (!TerminateJobObject(job.value, 0)) fail("finish sandbox descendants");
-        sandbox_descendants_stopped = true;
+        if (!TerminateJobObject(job.value, 0)) fail("finish process descendants");
+        descendants_stopped = true;
       }
       if (!pipe_open && waited == WAIT_OBJECT_0) break;
       const bool cancelled = options.should_continue && !options.should_continue();
@@ -377,14 +378,14 @@ static ProcessResult runProcessImpl(const std::vector<std::string>& arguments, c
   DWORD exit_code = 0;
   if (!GetExitCodeProcess(process.value, &exit_code)) fail("read process exit code");
   result.exit_code = static_cast<int>(exit_code);
-  if (sandbox) {
-    if (!TerminateJobObject(job.value, 0)) fail("finish sandbox descendants");
+  if (end_with_leader) {
+    if (!TerminateJobObject(job.value, 0)) fail("finish process descendants");
     const auto cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (;;) {
       JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
-      if (!QueryInformationJobObject(job.value, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr)) fail("inspect sandbox descendants");
+      if (!QueryInformationJobObject(job.value, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr)) fail("inspect process descendants");
       if (accounting.ActiveProcesses == 0) break;
-      if (std::chrono::steady_clock::now() >= cleanup_deadline) throw std::runtime_error("sandbox descendants did not stop");
+      if (std::chrono::steady_clock::now() >= cleanup_deadline) throw std::runtime_error("process descendants did not stop");
       Sleep(10);
     }
   }

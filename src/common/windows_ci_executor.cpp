@@ -12,7 +12,9 @@
 #include <chrono>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace ckgit {
 namespace {
@@ -257,8 +259,19 @@ CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecution
       if (job.ref.starts_with("refs/tags/")) environment["CKGIT_TAG"] = job.ref.substr(10);
       std::map<std::wstring, std::wstring> wide_environment;
       for (const auto& [key, value] : environment) wide_environment[utf8ToWide(key)] = utf8ToWide(value);
+      // The first failure decides the run; after it only steps that ask for it run.
+      std::optional<std::pair<CiRunStatus, std::string>> failed;
+      CiJobClock clock(ci_job, options.timeout_seconds);
       for (const auto& step : ci_job.steps) {
+        if (!ciConditionHolds(step.condition, failed.has_value())) continue;
         if (!continuing()) return finish(CiRunStatus::Cancelled, "cancelled before step");
+        const std::string step_name = step.name.empty() ? ci_job.name : step.name;
+        const unsigned limit = clock.limitFor(step);
+        if (limit == 0) {
+          if (!failed) failed.emplace(CiRunStatus::Timeout,
+              "no time was left for step '" + step_name + "' under " + clock.description());
+          break;
+        }
         std::vector<std::string> command = step.argv;
         if (step.usesShell()) {
           const auto shell = step.shell.empty() ? "pwsh" : step.shell;
@@ -270,7 +283,7 @@ CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecution
         command.at(0) = pathToUtf8(resolve(command.at(0)));
         sink.stepStarted(record, index);
         ProcessOptions process;
-        process.timeout = std::chrono::seconds(options.timeout_seconds);
+        process.timeout = std::chrono::seconds(limit);
         process.output_limit = 0;
         std::size_t logged = 0;
         bool truncated = false;
@@ -294,17 +307,21 @@ CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecution
         record.execution = CiExecutionReport{"windows", architecture, "lpac", "denied",
             kWindowsSandboxMemoryBytes, kWindowsSandboxProcessLimit, options.timeout_seconds};
         CiStepResult step_result;
-        step_result.name = step.name.empty() ? ci_job.name : step.name;
+        step_result.name = step_name;
         step_result.exit_code = result.exit_code;
         step_result.timed_out = result.timed_out;
         step_result.output_truncated = truncated;
         record.steps.push_back(step_result);
         sink.stepFinished(record, index++);
         if (result.cancelled) return finish(CiRunStatus::Cancelled, "cancelled during step");
-        if (result.timed_out) return finish(CiRunStatus::Timeout, "step exceeded its time budget");
-        if (result.exit_code) return finish(CiRunStatus::Failure, "step exited " + std::to_string(result.exit_code));
+        if (failed) continue;
+        if (result.timed_out) {
+          failed.emplace(CiRunStatus::Timeout, "step '" + step_name + "' exceeded " + clock.description());
+        } else if (result.exit_code) {
+          failed.emplace(CiRunStatus::Failure, "step '" + step_name + "' exited " + std::to_string(result.exit_code));
+        }
       }
-      if (ci_job.artifact) {
+      if (ci_job.artifact && ciConditionHolds(ci_job.artifact->condition, failed.has_value())) {
         const auto bundle = sandbox->tools().parent_path() / (ci_job.artifact->name + ".tar");
         std::string note;
         try {
@@ -314,9 +331,11 @@ CiRunRecord executeWindowsCiJob(const CiPreparedJob& prepared, const CiExecution
           pack.should_continue = continuing;
           packRegularTreeTar(work, ci_job.artifact->paths, bundle, pack);
         } catch (const std::exception& error) { note = error.what(); }
-        record.artifacts.push_back(sink.putArtifact(*ci_job.artifact, bundle, note, prepared.is_release));
+        // What a failed job leaves is for looking at, never a release asset.
+        record.artifacts.push_back(sink.putArtifact(*ci_job.artifact, bundle, note, prepared.is_release && !failed));
         std::error_code ignored; fs::remove(bundle, ignored);
       }
+      if (failed) return finish(failed->first, failed->second);
     }
     if (!continuing()) return finish(CiRunStatus::Cancelled, "cancelled before publication");
     if (!prepared.is_release && prepared.is_default_branch && prepared.workflow.pages_path) {

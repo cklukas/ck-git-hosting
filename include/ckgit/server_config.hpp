@@ -67,7 +67,8 @@ struct ServerConfig {
   // Artifact retention, enforced by the runner's periodic sweep. Days default
   // and cap bound how long an ephemeral CI artifact is kept; the byte budgets
   // trigger oldest-first eviction; runs_keep bounds how many run directories a
-  // project retains; keep_latest protects each project's newest run's artifacts.
+  // project retains; keep_latest protects the artifacts of each project's newest
+  // successful run (of its newest run while none has succeeded).
   std::optional<unsigned> ci_artifact_retention_days;
   std::optional<unsigned> ci_artifact_max_retention_days;
   std::optional<unsigned long long> ci_artifact_max_bytes;

@@ -70,7 +70,8 @@ jobs:
   patterns (such as `release/*`), while `tags` accepts exact names or a single
   trailing `*` wildcard (such as `v*` or `*`). `workflow_dispatch`
   allows manual triggers via `ckgit-admin ci trigger`; `schedule` accepts
-  5-field UTC cron expressions evaluated on the default branch. Omit `on:`
+  5-field UTC [cron expressions](06-ci-yml-reference.md#cron-expressions)
+  evaluated on the default branch. Omit `on:`
   entirely to build the default branch, allow manual dispatch, and cut a release
   on any tag. A non-triggering ref is recorded `skipped`, as is a commit with no
   `.ckgit/ci.yml`. The default branch is whatever the hosted repository's `HEAD`
@@ -87,8 +88,11 @@ jobs:
   that shell must be available in the job's toolchain. Any step may set `when:`
   (or `if:`) to `on_success` (default), `on_failure`, or `always` for cleanup or
   diagnostic steps.
+- `timeout_minutes:` on a job or a step sets a shorter
+  [time limit](06-ci-yml-reference.md#time-limits) than the server's.
 - `artifacts:` (optional, per job) packs the named `paths` into one bundle after
-  the job's steps succeed. `paths` are relative to the checkout and may not be
+  the job's steps succeed, or, with `when: on_failure` or `when: always`, also
+  [when they failed](06-ci-yml-reference.md#artifacts-of-a-failed-job). `paths` are relative to the checkout and may not be
   absolute or contain `..`; `name` defaults to the job name and may not be
   `release`, which names the release record a tag build writes beside each
   asset's own sidecar; `retention_days` overrides the server default and is
@@ -115,9 +119,10 @@ workflow well under 64 KiB, 64 jobs, and 128 steps per job.
 
 Check a workflow before pushing it: `ckgit ci lint` parses `.ckgit/ci.yml`
 from the working tree (or a file, or a commit with `--rev REV`) with the
-runner's own parser, and prints a summary of its triggers and jobs or the
-first error with its line. It works offline, so it cannot know the server's
-default branch, whether sister projects exist, or the server's limits.
+runner's own parser, and prints a summary of its triggers (with the next times
+of each schedule) and jobs, or the first error with its line. It works offline,
+so it cannot know the server's default branch, whether sister projects exist, or
+the server's limits.
 
 ## Next steps
 
