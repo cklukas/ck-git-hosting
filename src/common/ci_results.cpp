@@ -26,6 +26,7 @@
 #include "ckgit/process.hpp"
 #include "ckgit/text.hpp"
 #include "ckgit/validation.hpp"
+#include "ckgit/web_renderer.hpp"
 
 namespace ckgit {
 namespace {
@@ -776,14 +777,16 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
                                      [&](const auto& item) { return item.name == output.name; });
     // A job that failed may well have failed before there was anything to keep.
     if (failed && artifact == child.artifacts.end()) continue;
-    if (artifact == child.artifacts.end()) output.note = "child did not produce its declared artifact";
+    if (artifact == child.artifacts.end()) output.note = "the job did not produce the artifact it declares";
     else if (!artifact->note.empty()) output.note = artifact->note;
+    else if (artifact->bytes > policy.artifact_max_bytes)
+      output.note = "not kept: it has " + formatBytes(artifact->bytes) + ", and ci_artifact_max_bytes allows " +
+                    formatBytes(policy.artifact_max_bytes);
     else {
       try {
-        if (artifact->bytes > policy.artifact_max_bytes) fail("child artifact exceeds the server cap");
         const auto source = directory.parent_path() / child.run_id / "artifacts" / (output.name + ".tar");
         if (std::filesystem::file_size(source) != artifact->bytes)
-          fail("child artifact no longer matches its recorded size");
+          fail("the artifact no longer matches its recorded size");
         // The same file under a second name: the bytes exist once however many
         // records list them, and go when the last of these does.
         stageCiFile(policy.state_root, project, id,
@@ -791,7 +794,7 @@ std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& polic
         const auto staged = listCiStagedUploads(policy.state_root, project, id);
         const auto copy = std::find_if(staged.begin(), staged.end(), [&](const auto& item) { return item.name == output.name; });
         if (copy == staged.end() || copy->sha256 != artifact->sha256 || copy->held != artifact->bytes)
-          fail("child artifact no longer matches its recorded checksum");
+          fail("the artifact no longer matches its recorded checksum");
       } catch (const std::exception& error) { output.note = firstLine(error.what()); }
     }
     // An optional job never blocks the release: its output joins it when it

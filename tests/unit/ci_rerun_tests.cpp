@@ -330,6 +330,22 @@ void testPublicationNeedsNoTriggerAndNoSister() {
         "the results are published although the sister is gone");
 }
 
+void testTooLargeArtifactSaysWhichLimit() {
+  Lab lab;
+  const auto id = lab.push(lab.commit("version: 2\non: { branches: [main] }\njobs:\n  - name: build\n    runs_on: [primary]\n"
+                                      "    steps:\n      - run: [make]\n    artifacts: { name: out, paths: [out] }\n"));
+  const auto claim = lab.claim();
+  check(claim.has_value(), "the job starts");
+  lab.finish(*claim, CiRunStatus::Success, "bytes", false);
+  auto policy = lab.policy();
+  policy.artifact_max_bytes = 4;
+  ckgit::finalizeCiParentForChild(policy, claim->job);
+  const auto run = lab.run(id);
+  check(run.status == CiRunStatus::Success && run.artifacts.size() == 1 && run.artifacts.front().bytes == 0 &&
+            run.artifacts.front().note == "not kept: it has 5 B, and ci_artifact_max_bytes allows 4 B",
+        "a job's artifact that is too large for the run says so: " + (run.artifacts.empty() ? "" : run.artifacts.front().note));
+}
+
 void testEarlierResultsAreKeptForARerun() {
   Lab lab;
   const auto first = lab.push(lab.commit(kChain));
@@ -360,6 +376,7 @@ void testCiRerun() {
       {"testReleasesOfReruns", testReleasesOfReruns},
       {"testSistersAreFixedWhenQueued", testSistersAreFixedWhenQueued},
       {"testPublicationNeedsNoTriggerAndNoSister", testPublicationNeedsNoTriggerAndNoSister},
+      {"testTooLargeArtifactSaysWhichLimit", testTooLargeArtifactSaysWhichLimit},
       {"testEarlierResultsAreKeptForARerun", testEarlierResultsAreKeptForARerun},
   });
 }

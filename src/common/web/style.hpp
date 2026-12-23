@@ -29,6 +29,7 @@ a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(
 .hl-c{color:#59636e;font-style:italic}.hl-s{color:#0a3069}.hl-k{color:#cf222e}.hl-n{color:#0550ae}.hl-a{color:#116329}.hl-p{color:#8250df}.hl-v{color:#953800}
 @media(prefers-color-scheme:dark){.hl-c{color:#9198a1}.hl-s{color:#a5d6ff}.hl-k{color:#ff7b72}.hl-n{color:#79c0ff}.hl-a{color:#7ee787}.hl-p{color:#d2a8ff}.hl-v{color:#ffa657}}
 @media(max-width:700px){.project-last-commit>.muted:only-child:before{content:'Last commit: '}}
+@media(min-width:701px){.project-table td.project-name{min-width:9.5rem}}
 /* Native disclosures keep the repository tree usable without JavaScript. */
 .tree-pane{padding:.75rem;font-size:.9rem;align-self:start;min-width:0}
 .tree-pane .tree-list{list-style:none;margin:0;padding:0 0 0 1.25rem}
