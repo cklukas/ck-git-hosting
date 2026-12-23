@@ -37,7 +37,11 @@ unset GIT_SSH GIT_SSH_COMMAND
 printf '[user]\n\tname = Safety Tests\n\temail = tests@example.test\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgSign = false\n[protocol "file"]\n\tallow = always\n' \
   >"$GIT_CONFIG_GLOBAL"
 
-fail() { echo "client safety: $*" >&2; exit 1; }
+fail() {
+  echo "client safety: $*" >&2
+  [ ! -s "$test_root/server.log" ] || { echo 'the end of the server log:' >&2; tail -n 20 "$test_root/server.log" >&2; }
+  exit 1
+}
 contains() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in: $1" ;; esac; }
 lacks() { case "$1" in *"$2"*) fail "did not expect '$2' in: $1" ;; esac; }
 capture() {
