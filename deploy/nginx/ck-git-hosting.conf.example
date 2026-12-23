@@ -59,7 +59,10 @@ server {
     }
 
     location / {
-        # Keep the public dashboard read-only unless gated behind proxy auth.
+        # Keep the public dashboard read-only unless gated behind proxy auth. To
+        # start and cancel CI runs through this name, first ask everybody for a
+        # login here (auth_basic, auth_request or client certificates), then
+        # remove limit_except and set http_public_actions=true in server.ini.
         limit_except GET HEAD {
             deny all;
         }

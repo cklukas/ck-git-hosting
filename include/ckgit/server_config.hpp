@@ -20,6 +20,10 @@ struct ServerConfig {
   // Names besides the loopback ones the dashboard answers to, such as the
   // public name of a reverse proxy; a request for any other name is refused.
   std::vector<std::string> http_hosts;
+  // Whether the dashboard's buttons (starting, repeating and cancelling CI runs)
+  // also work through those names. The dashboard has no login of its own, so the
+  // proxy must then ask for one. Off: they work on the loopback address only.
+  bool http_public_actions = false;
   // Public SSH destination used in copyable dashboard clone commands. It is
   // deliberately independent of the loopback HTTP listener or request Host.
   std::optional<std::string> ssh_clone_target{};

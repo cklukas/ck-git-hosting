@@ -197,12 +197,14 @@ ServerConfig loadServerConfig(const std::filesystem::path& path) {
         }
         config.ci_cleanup_interval_seconds = static_cast<unsigned>(number);
       }
-    } else if (key == "ci_allow_network" || key == "ci_allow_degraded" || key == "ci_artifact_keep_latest") {
+    } else if (key == "ci_allow_network" || key == "ci_allow_degraded" || key == "ci_artifact_keep_latest" ||
+               key == "http_public_actions") {
       if (value != "true" && value != "false") {
         configError(path, line_number, std::string(key) + " must be true or false");
       }
       if (key == "ci_allow_network") config.ci_allow_network = value == "true";
       else if (key == "ci_allow_degraded") config.ci_allow_degraded = value == "true";
+      else if (key == "http_public_actions") config.http_public_actions = value == "true";
       else config.ci_artifact_keep_latest = value == "true";
     } else if (key == "ci_runner_labels") {
       const auto labels = parseCiLabelList(value);
@@ -265,6 +267,7 @@ std::string renderServerConfig(const ServerConfig& config) {
   if (!config.http_hosts.empty()) {
     rendered += "http_hosts=" + formatHttpHostList(config.http_hosts) + "\n";
   }
+  if (config.http_public_actions) rendered += "http_public_actions=true\n";
   if (config.ssh_clone_target.has_value()) {
     rendered += "ssh_clone_target=" + *config.ssh_clone_target + "\n";
   }

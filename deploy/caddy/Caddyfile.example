@@ -32,7 +32,10 @@ git.example.org {
     }
 
     # Actions work on the server's loopback address only; the dashboard refuses
-    # them for proxied readers too.
+    # them for proxied readers too. To start and cancel CI runs through this
+    # name, first ask everybody for a login here (basic_auth, forward_auth or
+    # client certificates), then remove this block and set
+    # http_public_actions=true in server.ini.
     @action method POST
     handle @action {
         respond "Forbidden" 403

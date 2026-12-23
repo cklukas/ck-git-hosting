@@ -168,7 +168,10 @@ write_server_ini() {
     fi
     printf '%s\n' '# Public names of the dashboard behind a reverse proxy, comma-separated (loopback' \
       '# names always work; requests for any other name are refused):' \
-      '#http_hosts=git.example.org'
+      '#http_hosts=git.example.org' \
+      '# Let the CI buttons work through these names, too. The dashboard has no login:' \
+      '# set this only when the proxy asks everybody for one.' \
+      '#http_public_actions=true'
     printf '%s\n' '# Advertise the SSH destination used by visitors, not the loopback dashboard address:' \
       '#ssh_clone_target=ckgit@git-server'
     printf '%s\n' '# Uncomment and restart ck-pages.service to serve project sites on the LAN' \
