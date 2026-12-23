@@ -15,7 +15,7 @@ ckgit checkout migrate -h
 ckgit --version
 ckgit version
 
-ckgit setup [--config PATH] [--server USER@HOST] [--client-id ID] [--web-host HOST] [--scan-root DIR] [--git-program PATH] [--ssh-program PATH] [--yes] [--overwrite] [--dry-run]
+ckgit setup [--server USER@HOST] [--client-id ID] [--display-name TEXT] [--scan-root PATH ...] [--remote-name NAME] [--public-path-mode basename|full] [--web-host HOST] [--remote-port PORT] [--git-program PATH] [--ssh-program PATH] [--yes] [--overwrite] [--dry-run]
 ckgit doctor [--web-host HOST] [--remote-port PORT] [--timeout SECONDS] [--json]
 ckgit projects [--json] [--uncloned] [--filter TEXT]
 ckgit scan ROOT [ROOT ...]
@@ -28,11 +28,12 @@ ckgit clone NAME [DESTINATION]
 ckgit clone --all --into DIR [--dry-run] [--yes]
 ckgit clone --project NAME [--project NAME ...] --into DIR [--dry-run] [--yes]
 ckgit fetch [--repo PATH | --project NAME | --all] [--branch NAME ...] [--no-tags] [--dry-run] [--verbose]
-ckgit update [--repo PATH | --project NAME | --all] [--dry-run] [--verbose]
+ckgit update [--repo PATH | --project NAME | --all] [--no-tags] [--dry-run] [--verbose]
 ckgit create NAME [--default-branch BRANCH]
 ckgit default-branch [--project NAME] [BRANCH] [--dry-run] [--yes]
 ckgit publish [--name NAME] [--branch NAME ...] [--no-tags] [--replace-checkout] [--yes] [--dry-run] [--verbose] [REPOSITORY_OR_FOLDER]
 ckgit register [--repo PATH] [--replace-checkout]
+ckgit link NAME [REPOSITORY] [--replace-checkout] [--dry-run]
 ckgit sync [--repo PATH | --scan] [--replace-checkout] [--dry-run] [--verbose] [--json]
 ckgit checkout list [--scan] [--json] [NAME]
 ckgit checkout set-canonical NAME PATH
@@ -109,9 +110,14 @@ help page. Completion uses the same command definitions; load it with
 or in PowerShell with
 `ckgit completion powershell | Out-String | Invoke-Expression`.
 
-`ckgit branches` compares a paired checkout's local branches against the hosted
-branches on the server (`equal`, `local-only`, `server-only`, or `mismatched`)
-without fetching or pushing. `--json` is available on `ckgit status`,
+`ckgit status` shows for each project what exists only on this device and what
+the server has that the checkout lacks; the
+[states and what needs attention](../guides/manage-checkouts.md#inspect-and-select-checkouts)
+are part of its stable behaviour. `ckgit branches` lists every branch of one
+checkout with the commits it is ahead or behind. Neither fetches or pushes. In
+JSON, `relation` compares the exact tips (`equal`, `local-only`, `server-only`,
+or `mismatched`), and `state`, `ahead`, and `behind` explain a mismatch; a number
+that would need commits the checkout does not have is `null`. `--json` is available on `ckgit status`,
 `ckgit branches`, `ckgit checkout list`, `ckgit sync --dry-run`, `ckgit doctor`,
 `ckgit projects`, `ckgit scan`, `ckgit release list`, and the read-only
 `ckgit ci` inspection subcommands, as well as `ckgit-admin doctor`,
@@ -144,6 +150,9 @@ and current job. `ck-git-runner` (from the `ck-git-runner` package) is the runne
 server.
 
 `ckgit` exit codes are stable: `0` success, `1` error, `2` usage, `3` partial
-result or attention needed, and `4` when another sync or publish for the same
-configuration holds the lock. Checkout selection, registration, and cloning
-share that lock when changing the same managed inventory.
+result or attention needed, `4` when another sync or publish for the same
+configuration holds the lock, and `5` when the run that `ckgit ci watch`
+followed finished without success. Checkout selection, registration, linking,
+and cloning share that lock when changing the same managed inventory.
+
+An unknown command or option exits `2` and names the closest known one.

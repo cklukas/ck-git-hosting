@@ -27,9 +27,36 @@ or force-push cannot erase server history or releases.
 
 - To delete a tag or branch intentionally, run Git as the `ckgit` service
   account directly on the server (see [Releases](../operations/releases.md)).
-- For diverged local branches during `ckgit sync`, rebase or merge locally
+- For a diverged local branch during `ckgit sync`, rebase or merge locally
   first (`ckgit fetch`, inspect `git log --oneline --graph --all`, resolve the
-  divergence, then run `ckgit sync` again).
+  divergence, then run `ckgit sync` again). Other branches and tags are uploaded
+  meanwhile.
+- A tag that names another object here than on the server is never replaced in
+  either direction. If the server's tag is right, delete the local one
+  (`git tag -d NAME`) and run `ckgit fetch`; otherwise publish yours under a new
+  name.
+
+## Several projects report the same connection failure
+
+`ckgit status`, `sync`, `fetch`, and `update` try an unreachable server once and
+report the failure for every project. Run `ckgit doctor`; when it succeeds, run
+the command again. Nothing is changed while the server cannot be reached.
+
+## A project with this name already exists
+
+`ckgit publish` never adds a repository to an existing project by itself. If the
+folder is another clone of that project, for example from GitHub, run
+`ckgit link NAME`; otherwise choose another name with `--name`. See
+[Pair a clone that came from elsewhere](manage-checkouts.md#pair-a-clone-that-came-from-elsewhere).
+
+## The client and the server have different versions
+
+`ckgit doctor` and `ckgit version` say when the two releases differ. When the
+client is older, other commands mention it at most once a day, on a terminal
+only. The version comes from your own server; no other host is contacted. Older
+clients and servers keep working together, but some commands need more
+connections, and newer features are missing. [Install the current
+package](../operations/02-packages-and-releases.md) to end the notice.
 
 ## `ck-pages.service` is inactive or refuses to start
 
