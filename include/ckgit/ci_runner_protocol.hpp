@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "ckgit/ci_results.hpp"
 #include "ckgit/ci_runner.hpp"
 #include "ckgit/ci_store.hpp"
 
@@ -21,6 +22,8 @@ namespace ckgit {
 //   ckgit-runner 1 hello <version-hex>
 //   ckgit-runner 1 claim <wait-seconds>
 //   ckgit-runner 1 upload-pack <job-id> <token> <project>
+//   ckgit-runner 1 artifacts <job-id> <token>
+//   ckgit-runner 1 fetch <job-id> <token> <run-id> <name> <offset> <length>
 //   ckgit-runner 1 stream <job-id> <token>
 //   ckgit-runner 1 heartbeat <job-id> <token>
 //   ckgit-runner 1 put <job-id> <token> <kind> <name> <offset> <total> <sha256>
@@ -33,6 +36,14 @@ namespace ckgit {
 // the SSH session's stdin and stdout. Every operation on a job carries the
 // lease token its claim returned; a request with any other token is refused,
 // so a runner that lost its job can never write into the next attempt.
+//
+// What a version gained later is offered by the main host's greeting and used
+// only then: `execution_report=1`, `isolation_claim=1` (an isolation profile
+// behind claim's wait), and `artifact_fetch=1`. A runner that can fetch the
+// artifacts of other jobs answers the last by ending its claims with the word
+// `artifacts`; only such a runner is given a job with `needs_artifacts:`.
+// `artifacts` lists what the job may fetch and `fetch` returns a part of one of
+// those bundles, nothing else.
 
 inline constexpr int kCiRunnerProtocolVersion = 2;
 inline constexpr unsigned kMaximumCiClaimWaitSeconds = 120;
@@ -41,7 +52,13 @@ inline constexpr std::size_t kMaximumCiClaimResponseBytes = 256 * 1024;
 // A stream's log frame carries at most this many bytes.
 inline constexpr std::size_t kMaximumCiLogFrameBytes = 64 * 1024;
 
-enum class CiRunnerOp { kHello, kClaim, kUploadPack, kStream, kHeartbeat, kPut, kFinish, kAbandon, kStartPermit, kConsumePermit };
+// A fetch returns at most this many bytes of an artifact.
+inline constexpr std::uint64_t kMaximumCiFetchChunkBytes = 4u << 20;
+
+enum class CiRunnerOp {
+  kHello, kClaim, kUploadPack, kStream, kHeartbeat, kPut, kFinish, kAbandon, kStartPermit, kConsumePermit,
+  kArtifacts, kFetch
+};
 
 struct CiRunnerCommand {
   unsigned protocol_version = 1;  // legacy default until explicitly negotiated
@@ -49,12 +66,15 @@ struct CiRunnerCommand {
   std::string version_hex;  // hello
   unsigned wait_seconds = 0;  // claim
   std::string isolation;  // claim: empty (legacy), lpac, or hyperv-hcs
+  bool artifacts = false;  // claim: this runner can fetch the artifacts of other jobs
   std::string job_id;
   std::string token;
   std::string project;  // upload-pack
   std::string kind;     // put: artifact, asset, or pages
-  std::string name;     // put
+  std::string name;     // put, fetch
+  std::string run_id;   // fetch: the run that holds the artifact
   std::uint64_t offset = 0;
+  std::uint64_t length = 0;  // fetch
   std::uint64_t total = 0;
   std::string sha256;
   std::string platform;      // start-permit: linux, macos, windows
@@ -89,6 +109,11 @@ std::string formatCiClaimResponse(const CiPreparedJob& prepared, const CiLease& 
                                   unsigned protocol_version = 1);
 // std::nullopt for "none"; throws std::invalid_argument for a malformed answer.
 std::optional<CiRemoteJob> parseCiClaimResponse(std::string_view response);
+
+// `artifacts`' answer: one line for each artifact the job may fetch.
+std::string formatCiNeededArtifacts(const std::vector<CiNeededArtifact>& artifacts);
+// Throws std::invalid_argument for a malformed answer.
+std::vector<CiNeededArtifact> parseCiNeededArtifacts(std::string_view response);
 
 // Experimental wire representation only. Parsing this object neither issues
 // nor consumes a permit; the disabled gateway has no permit operation yet.

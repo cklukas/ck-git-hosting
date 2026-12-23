@@ -201,15 +201,19 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
     parsed.op = CiRunnerOp::kHello;
     ok = hexDecode(tokens[3], 128).has_value();
     parsed.version_hex = std::string(tokens[3]);
-  } else if (op == "claim" && (arguments == 1 || (arguments == 2 && parsed.protocol_version >= 2))) {
+  } else if (op == "claim" && arguments >= 1 && arguments <= (parsed.protocol_version >= 2 ? 3u : 1u)) {
     parsed.op = CiRunnerOp::kClaim;
     const auto wait = canonicalNumber(tokens[3]);
     ok = wait.has_value() && *wait <= kMaximumCiClaimWaitSeconds;
     if (ok) parsed.wait_seconds = static_cast<unsigned>(*wait);
-    if (arguments == 2) {
-      parsed.isolation = std::string(tokens[4]);
-      ok = ok && (parsed.isolation == "lpac" || parsed.isolation == "hyperv-hcs");
+    std::size_t next = 4;
+    if (next < tokens.size() && (tokens[next] == "lpac" || tokens[next] == "hyperv-hcs"))
+      parsed.isolation = std::string(tokens[next++]);
+    if (next < tokens.size() && tokens[next] == "artifacts") {
+      parsed.artifacts = true;
+      ++next;
     }
+    ok = ok && next == tokens.size();
   } else if (op == "upload-pack" && arguments == 3) {
     parsed.op = CiRunnerOp::kUploadPack;
     ok = jobAndToken(3) && isValidProjectName(tokens[5]);
@@ -220,6 +224,21 @@ std::optional<CiRunnerCommand> parseCiRunnerCommand(std::string_view command, st
               : op == "finish" ? CiRunnerOp::kFinish
                                : CiRunnerOp::kAbandon;
     ok = jobAndToken(3);
+  } else if (op == "artifacts" && arguments == 2 && parsed.protocol_version >= 2) {
+    parsed.op = CiRunnerOp::kArtifacts;
+    ok = jobAndToken(3);
+  } else if (op == "fetch" && arguments == 6 && parsed.protocol_version >= 2) {
+    parsed.op = CiRunnerOp::kFetch;
+    const auto offset = canonicalNumber(tokens[7]);
+    const auto length = canonicalNumber(tokens[8]);
+    ok = jobAndToken(3) && isValidCiId(tokens[5]) && isValidCiArtifactName(tokens[6]) && offset && length &&
+         *length >= 1 && *length <= kMaximumCiFetchChunkBytes;
+    if (ok) {
+      parsed.run_id = std::string(tokens[5]);
+      parsed.name = std::string(tokens[6]);
+      parsed.offset = *offset;
+      parsed.length = *length;
+    }
   } else if (op == "start-permit" && arguments == 5 && parsed.protocol_version >= 3) {
     parsed.op = CiRunnerOp::kStartPermit;
     const std::string_view inv = tokens[5];
@@ -268,8 +287,16 @@ std::string formatCiRunnerCommand(const CiRunnerCommand& command) {
       if (!command.isolation.empty() && (command.protocol_version < 2 ||
           (command.isolation != "lpac" && command.isolation != "hyperv-hcs")))
         throw std::invalid_argument("unsupported claim isolation");
+      if (command.artifacts && command.protocol_version < 2)
+        throw std::invalid_argument("fetching artifacts requires protocol 2");
       return line + "claim " + std::to_string(command.wait_seconds) +
-             (command.isolation.empty() ? "" : " " + command.isolation);
+             (command.isolation.empty() ? "" : " " + command.isolation) + (command.artifacts ? " artifacts" : "");
+    case CiRunnerOp::kArtifacts:
+    case CiRunnerOp::kFetch:
+      if (command.protocol_version < 2) throw std::invalid_argument("fetching artifacts requires protocol 2");
+      if (command.op == CiRunnerOp::kArtifacts) return line + "artifacts " + command.job_id + " " + command.token;
+      return line + "fetch " + command.job_id + " " + command.token + " " + command.run_id + " " + command.name + " " +
+             std::to_string(command.offset) + " " + std::to_string(command.length);
     case CiRunnerOp::kUploadPack:
       return line + "upload-pack " + command.job_id + " " + command.token + " " + command.project;
     case CiRunnerOp::kStream: return line + "stream " + command.job_id + " " + command.token;
@@ -399,6 +426,38 @@ std::optional<CiRemoteJob> parseCiClaimResponse(std::string_view response) {
   }
   prepared.sisters = std::move(resolved);
   return remote;
+}
+
+std::string formatCiNeededArtifacts(const std::vector<CiNeededArtifact>& artifacts) {
+  std::string out = "artifacts=" + std::to_string(artifacts.size()) + "\n";
+  for (const auto& item : artifacts)
+    out += item.run_id + " " + item.name + " " + std::to_string(item.bytes) + " " + item.sha256 + " " +
+           hexEncode(item.job) + "\n";
+  return out;
+}
+
+std::vector<CiNeededArtifact> parseCiNeededArtifacts(std::string_view response) {
+  if (response.size() > kMaximumCiClaimResponseBytes) throw std::invalid_argument("artifact list too large");
+  const auto lines = splitLines(response);
+  if (lines.empty()) throw std::invalid_argument("malformed artifact list");
+  const auto count = number(field(lines[0], "artifacts="), "artifact count");
+  if (count > kMaximumCiJobs || lines.size() != count + 1) throw std::invalid_argument("malformed artifact list");
+  std::vector<CiNeededArtifact> artifacts;
+  for (std::size_t index = 1; index < lines.size(); ++index) {
+    const auto parts = splitFields(lines[index], ' ');
+    if (parts.size() != 5) throw std::invalid_argument("malformed artifact list");
+    CiNeededArtifact item;
+    item.run_id = std::string(parts[0]);
+    item.name = std::string(parts[1]);
+    item.bytes = number(parts[2], "artifact size");
+    item.sha256 = std::string(parts[3]);
+    item.job = decodeHex(parts[4], 256, "job name");
+    if (!isValidCiId(item.run_id) || !isValidCiArtifactName(item.name) || !isValidSha256Hex(item.sha256) ||
+        item.job.empty())
+      throw std::invalid_argument("invalid artifact list");
+    artifacts.push_back(std::move(item));
+  }
+  return artifacts;
 }
 
 std::string formatCiFinishReport(const CiFinishReport& report) {

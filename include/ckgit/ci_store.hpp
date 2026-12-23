@@ -76,6 +76,21 @@ std::string_view ciRunStatusIcon(CiRunStatus status);
 // generous enough to survive the dashboard's periodic (60 s) metadata reload.
 inline constexpr std::uint64_t kCiRunStaleSeconds = 90;
 
+// A sister project as it was resolved when the run was queued: every job and
+// every attempt of the run builds this commit, whatever is pushed meanwhile.
+struct CiQueuedSister {
+  std::string name;
+  std::string commit;
+  bool operator==(const CiQueuedSister&) const = default;
+};
+
+// A job of a workflow and the run that holds its result.
+struct CiJobRun {
+  std::string job;     // the job's name
+  std::string run_id;  // its own (child) run
+  bool operator==(const CiJobRun&) const = default;
+};
+
 // A job the hook queued for the runner: enough to check out the exact commit
 // and attribute the run, and nothing the runner should instead read from the
 // commit itself.
@@ -110,6 +125,20 @@ struct CiJobRequest {
   // records of required jobs keep their exact earlier bytes; a record without
   // the line is a required job.
   bool optional = false;
+  // The sister commits the whole run builds against. Empty for a workflow
+  // without sisters and for jobs queued by versions that did not record them;
+  // those are resolved when a runner prepares the job.
+  std::vector<CiQueuedSister> sisters;
+  // Where the artifacts of `needs_artifacts:` come from, one entry per needed
+  // job: usually a sibling, for a re-run also a job of the earlier run. A
+  // runner that cannot fetch them is never given the job.
+  std::vector<CiJobRun> artifact_sources;
+  // A workflow run that repeats only some jobs of an earlier one: the jobs
+  // whose earlier successful results it takes over. Set on the parent only.
+  std::vector<CiJobRun> reused_results;
+  // The first run of the chain when this one repeats an earlier run: what it
+  // publishes ranks with that run, never above a newer one's results.
+  std::string rerun_of;
 };
 
 struct CiStepResult {
@@ -173,6 +202,12 @@ struct CiRunRecord {
   std::string parent_run_id;
   std::string workflow_job;
   std::optional<CiExecutionReport> execution;
+  // When the run was queued (0 in records of older versions), and, for a run
+  // of several jobs, how many seconds between its start and its end no job was
+  // running because the next one waited. Neither counts as build time.
+  std::uint64_t queued_epoch_seconds = 0;
+  std::uint64_t idle_seconds = 0;
+  std::string rerun_of;  // the original run when this one repeats it
 };
 
 // A released version: a tag with durable assets, produced by a tag build.
@@ -227,13 +262,19 @@ void enqueueCiJob(const std::filesystem::path& state_root, const CiJobRequest& r
 // the same parent/children is idempotent; changing an existing graph is refused.
 void enqueueCiWorkflowJobs(const std::filesystem::path& state_root, const CiJobRequest& parent,
                            const std::vector<CiJobRequest>& children);
+// The parent job a workflow run was queued with, and its children, from the
+// definition kept with the run. Nothing for a run of a single job.
+std::optional<CiJobRequest> loadCiWorkflowParent(const std::filesystem::path& state_root,
+                                                 std::string_view project, std::string_view parent_run_id);
 std::vector<CiJobRequest> loadCiWorkflowJobs(const std::filesystem::path& state_root,
                                           std::string_view project, std::string_view parent_run_id);
 // Recover active graphs and update their parent statuses under the queue lock.
 void refreshCiWorkflowGroups(const std::filesystem::path& state_root);
 // Terminal parents whose immutable graph has not completed result publication.
 std::vector<CiJobRequest> listCiUnpublishedWorkflows(const std::filesystem::path& state_root);
-
+// Whether this run is over but its results are not published yet. Such a run
+// can still be cancelled, and later runs of its branch wait for it.
+bool isCiRunUnpublished(const std::filesystem::path& state_root, std::string_view run_id);
 
 // --- runner side ------------------------------------------------------------
 
@@ -282,6 +323,10 @@ inline constexpr unsigned kCiCommitLeaseSeconds = 3600;
 // rescan (300 s) with room to spare; a runner holding a live lease counts as
 // live whatever its last-seen time.
 inline constexpr std::uint64_t kCiOptionalRunnerLiveSeconds = 600;
+// A runner not heard from for this long is shown as offline. A remote runner
+// asks for work at least every two minutes; the server's own wakes at least
+// once a minute.
+inline constexpr std::uint64_t kCiRunnerOfflineSeconds = 180;
 inline constexpr unsigned kCiDefaultMaxAttempts = 2;
 // The runner name the server's own (local) runner uses in leases and records.
 inline constexpr char kCiPrimaryRunnerName[] = "primary";
@@ -318,6 +363,9 @@ struct CiClaimOptions {
   // Empty for legacy and non-Windows claimants. Reserved isolation labels
   // are only claimable by a runner declaring the matching backend.
   std::string isolation;
+  // The runner can fetch the artifacts of other jobs (`needs_artifacts:`). The
+  // primary reads them from the store and always can.
+  bool artifact_fetch = false;
 };
 
 // Claims the oldest eligible queued job and records a fresh lease for
@@ -348,12 +396,18 @@ struct CiReapOptions {
   // Leases held by this runner are treated as lapsed at once: the runner has
   // restarted, so nothing it claimed before is still being worked on.
   std::string restarted_runner;
+  // A queued job that no runner took for this long ends with an error saying
+  // which runner it wanted; 0 waits for ever. Only the time it could have been
+  // taken counts, not the wait for a needed job, an earlier run of the same
+  // branch, or an approval.
+  std::uint64_t queue_timeout_seconds = 0;
 };
 
 struct CiReapResult {
   std::vector<std::string> requeued;  // job ids put back into the spool
   std::vector<std::string> failed;    // job ids recorded as error after the last attempt
   std::vector<std::string> cancelled; // cancelled jobs whose runner was lost; never requeued
+  std::vector<std::string> timed_out; // queued jobs that no runner took in time
   // When the earliest remaining lease lapses, so a caller can sleep until then.
   std::optional<std::uint64_t> next_expiry_epoch_seconds;
 };
@@ -390,8 +444,28 @@ std::filesystem::path prepareCiRunDirectory(const std::filesystem::path& state_r
 std::filesystem::path prepareCiIncomingDirectory(const std::filesystem::path& state_root,
                                                  std::string_view project_name, std::string_view run_id);
 
-// Atomically writes the run record (run.ini) into its run directory.
-void writeCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record);
+// What became of a request to change a run record. Several processes write the
+// same record: the runner's progress stream, its final report, the reaper, a
+// cancellation, the workflow's own bookkeeping. Every write is therefore
+// checked against the record on disk, under one lock per project, and only a
+// legal transition is stored: a final result is never replaced, and an attempt
+// that lost its job never touches the record of the next one.
+enum class CiRecordWrite {
+  kStored,        // the record says this now (or said it already)
+  kFinal,         // refused: the run already has its final result
+  kNewerAttempt,  // refused: a later attempt of the job owns the record
+  kGone,          // refused: the run no longer exists (updateCiRunRecord only)
+};
+
+// Atomically writes the run record (run.ini) into its run directory, creating
+// both when they are missing. An unchanged record is not written again.
+CiRecordWrite writeCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record);
+// The same for a run that must still exist: progress of a job whose run or
+// project was deleted meanwhile must not bring it back.
+CiRecordWrite updateCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record);
+// Records what publishing a finished workflow's outputs led to: the one case in
+// which a final record is amended. The caller holds the publication lock.
+CiRecordWrite publishCiRunRecord(const std::filesystem::path& state_root, const CiRunRecord& record);
 
 // Ensures <run>/artifacts exists (private) and returns it, so the runner can
 // stream a packed artifact bundle (<name>.tar) into it.
@@ -504,6 +578,12 @@ bool requestCiCancel(const std::filesystem::path& state_root, std::string_view p
 bool isCiCancelRequested(const std::filesystem::path& state_root, std::string_view project_name,
                          std::string_view run_id);
 
+// What an operator's cancel does: requests the cancel and ends at once whatever
+// no runner has started, so a run that waits for an absent runner is over
+// immediately rather than when that runner returns. False when the run does not
+// exist.
+bool cancelCiRun(const std::filesystem::path& state_root, std::string_view project_name, std::string_view run_id);
+
 // Removes a run's cancel marker if present. The runner clears it when the run
 // ends so a marker never outlives the run it targeted.
 void clearCiCancel(const std::filesystem::path& state_root, std::string_view project_name,
@@ -549,6 +629,21 @@ std::optional<std::string> readCiReleaseAsset(const std::filesystem::path& state
                                               std::string_view project_name, std::string_view tag,
                                               std::string_view asset_name, std::size_t cap);
 
+// Puts a complete release in place of whatever its tag had, in one step: a
+// reader sees the old release or the new one, never a part of either.
+// `bundles` is a private directory on the state root's file system with
+// `<asset>.tar` for every asset of `release` that has bytes; the records are
+// added to it, everything is made durable, and the directory becomes the
+// release. `still_wanted` is asked last, when nobody else can change this
+// project's releases; false leaves the tag's release as it is. Returns whether
+// the release was published.
+bool publishCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
+                      const CiReleaseRecord& release, const std::filesystem::path& bundles,
+                      const std::function<bool()>& still_wanted);
+// Removes a tag's release if `condition` says so about the release it has;
+// asked under the same lock as publishCiRelease.
+bool removeCiReleaseIf(const std::filesystem::path& state_root, std::string_view project_name, std::string_view tag,
+                       const std::function<bool(const CiReleaseRecord&)>& condition);
 // Deletes a single release and all its assets. Used when a tag is deleted.
 void removeCiRelease(const std::filesystem::path& state_root, std::string_view project_name,
                      std::string_view tag);
@@ -585,6 +680,54 @@ void noteCiRunnerSeen(const std::filesystem::path& state_root, std::string_view 
 
 // Every claimed job with its lease: what each runner is working on now.
 std::vector<CiClaim> listCiClaims(const std::filesystem::path& state_root);
+// Every queued job, oldest first.
+std::vector<CiJobRequest> listCiQueuedJobs(const std::filesystem::path& state_root);
+
+// When the server's own runner last asked for work and the labels it did it
+// with; std::nullopt when it never has.
+struct CiPrimaryRunner {
+  std::uint64_t last_seen_epoch_seconds = 0;
+  std::vector<std::string> labels;
+};
+std::optional<CiPrimaryRunner> loadCiPrimaryRunner(const std::filesystem::path& state_root);
+
+// Whether a remote runner said, when it last asked for work, that it can fetch
+// the artifacts of other jobs. Kept beside its record, best-effort.
+void noteCiRunnerArtifactFetch(const std::filesystem::path& state_root, std::string_view name, bool supported);
+bool ciRunnerFetchesArtifacts(const std::filesystem::path& state_root, std::string_view name);
+
+// --- damaged files ----------------------------------------------------------
+
+// A CI state file that cannot be read as what it should be (malformed, not
+// private, not a regular file) never stops CI: it is renamed to
+// `<name>.rejected`, reported once on stderr, and the work goes on without it.
+// The run it belonged to is restored from a second copy where one exists, and
+// otherwise ends with an error. This counts the files set aside and not yet
+// removed (the retention sweep removes them after a week), for
+// checkCiHealth (ci_health.hpp) and `ckgit-admin doctor`.
+std::size_t countCiSetAsideFiles(const std::filesystem::path& state_root);
+
+// --- final states -----------------------------------------------------------
+
+// Ends the publication of a finished workflow: stores its final record, then
+// the marker that nothing more is to be published, and lets the next run of
+// the branch go ahead. The caller holds the run's publication lock (an
+// exclusive flock on its run directory).
+void completeCiPublication(const std::filesystem::path& state_root, const CiRunRecord& record);
+// Gives up publishing a finished workflow: a success becomes `status` with
+// `reason` as its detail; any other result stands and the reason is added.
+// Takes the publication lock. False when there was nothing left to publish.
+bool abandonCiPublication(const std::filesystem::path& state_root, std::string_view project_name,
+                          std::string_view run_id, CiRunStatus status, const std::string& reason);
+
+// The runs whose final result became known and was not acknowledged yet, oldest
+// first: a run of one job when its result is stored, a workflow when its
+// results are published or given up. Each such run is noted durably before its
+// final record is written, so a reader that acts on a run and then
+// acknowledges it misses none and, after a crash, may see one twice. A note
+// nobody acknowledges is dropped after a week by the retention sweep.
+std::vector<CiRunRecord> listCiFinishedRuns(const std::filesystem::path& state_root);
+void acknowledgeCiFinishedRun(const std::filesystem::path& state_root, std::string_view run_id);
 
 // --- per-project opt-in -----------------------------------------------------
 

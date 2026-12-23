@@ -56,6 +56,51 @@ void RemoteCiSource::checkout(const CiCheckoutRequest& request, const std::files
                   {"GIT_SSH_COMMAND=" + transport_.gitSshCommand(job_id_, token_), "GIT_SSH_VARIANT=ssh"}, {}, should_continue);
 }
 
+std::filesystem::path RemoteCiSource::neededArtifact(const CiPreparedJob&, const std::string& needed,
+                                                     const std::filesystem::path& staging,
+                                                     const std::function<bool()>& should_continue) {
+  CiRunnerCommand command;
+  command.job_id = job_id_;
+  command.token = token_;
+  // Repeats a request the connection lost; a refusal is final.
+  const auto request = [&](std::size_t limit) {
+    for (unsigned failures = 0;;) {
+      const auto result = transport_.run(command, {}, std::chrono::seconds(300), should_continue, limit);
+      if (result.cancelled || (should_continue && !should_continue()))
+        throw std::runtime_error("fetching artifacts was interrupted");
+      if (result.exit_code == 0 && !result.timed_out) return result.output;
+      const std::string reply = firstLine(result.output);
+      if (reply.rfind("error ", 0) == 0) throw std::runtime_error(reply.substr(6));
+      if (++failures > 6) throw std::runtime_error("the artifact of job '" + needed + "' could not be fetched");
+      const auto retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1u << std::min(failures, 5u));
+      while (std::chrono::steady_clock::now() < retry_at) {
+        if (should_continue && !should_continue()) throw std::runtime_error("fetching artifacts was interrupted");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+  };
+  command.op = CiRunnerOp::kArtifacts;
+  const auto offered = parseCiNeededArtifacts(request(kMaximumCiClaimResponseBytes));
+  const auto wanted = std::find_if(offered.begin(), offered.end(), [&](const auto& item) { return item.job == needed; });
+  if (wanted == offered.end()) throw std::runtime_error("the main host offers no artifact of job '" + needed + "'");
+  std::ofstream file(staging, std::ios::binary | std::ios::trunc);
+  command.op = CiRunnerOp::kFetch;
+  command.run_id = wanted->run_id;
+  command.name = wanted->name;
+  while (command.offset < wanted->bytes) {
+    command.length = std::min(kMaximumCiFetchChunkBytes, wanted->bytes - command.offset);
+    const auto part = request(static_cast<std::size_t>(command.length) + 4096);
+    if (part.size() != command.length) throw std::runtime_error("the main host sent a part of the wrong size");
+    file.write(part.data(), static_cast<std::streamsize>(part.size()));
+    command.offset += command.length;
+  }
+  file.close();
+  if (!file) throw std::runtime_error("could not store the artifact of job '" + needed + "'");
+  if (sha256HexOfFile(staging, [&] { return !should_continue || should_continue(); }) != wanted->sha256)
+    throw std::runtime_error("the artifact of job '" + needed + "' arrived damaged");
+  return staging;
+}
+
 // --- remote sink ---------------------------------------------------------------
 
 RemoteCiSink::RemoteCiSink(const CiRemoteTransport& transport, const CiRemoteJob& job,

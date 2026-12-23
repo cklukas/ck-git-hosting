@@ -132,11 +132,13 @@ std::optional<CiClaim> heldClaim(const ServerConfig& config, const std::string& 
   return claim;
 }
 
-CiPreparedJob preparedOrMinimal(const ServerConfig& config, const CiJobRequest& job) {
-  CiPreparation preparation = prepareCiJob(repositoryOf(config, job.project_name), job);
+// What committing a finished job's outputs needs of its workflow. Without it
+// (`problem` says why) the job's own result can still be recorded, but nothing
+// of it can be published.
+CiPreparedJob preparedToCommit(const ServerConfig& config, const CiJobRequest& job, std::string* problem) {
+  CiPreparation preparation = prepareCiPublication(repositoryOf(config, job.project_name), job);
   if (preparation.prepared.has_value()) return std::move(*preparation.prepared);
-  // The workflow can no longer be read (the repository changed under the
-  // run): commit what the runner reported, publishing no release or site.
+  *problem = preparation.detail;
   CiPreparedJob minimal;
   minimal.job = job;
   if (!job.parent_run_id.empty()) {
@@ -161,7 +163,8 @@ int hello(const ServerConfig& config, const std::string& runner, const CiRunnerC
   const std::string admission = command.protocol_version >= 3 ? "permit-v1" : "0";
   writeAll(out, "ok\nprotocol=" + std::to_string(command.protocol_version) + "\nrunner=" + runner +
                     "\nserver_version_hex=" + hexEncode(buildVersion()) +
-                    "\nexecution_report=1\ndependency_admission=" + admission + "\nisolation_claim=1\n");
+                    "\nexecution_report=1\ndependency_admission=" + admission +
+                    "\nisolation_claim=1\nartifact_fetch=1\n");
   return 0;
 }
 
@@ -181,10 +184,13 @@ int claim(const ServerConfig& config, const std::string& runner, const CiRunnerC
   options.runner = runner;
   options.protocol_version = command.protocol_version;
   options.lease_seconds = leaseSeconds(config);
+  options.artifact_fetch = command.artifacts;
+  noteCiRunnerArtifactFetch(state, runner, command.artifacts);
   for (;;) {
     try {
       CiReapOptions reap;
       reap.max_attempts = config.ci_max_attempts.value_or(kCiDefaultMaxAttempts);
+      reap.queue_timeout_seconds = config.ci_queue_timeout_seconds.value_or(0);
       reapCiLeases(state, reap);
       for (const auto& error : recoverCiWorkflowResults(commitPolicyOf(config, "unused"), config.repo_root))
         std::cerr << "ci workflow publication: " << error << "\n";
@@ -264,9 +270,14 @@ int uploadPack(const ServerConfig& config, const std::string& runner, const CiRu
   // Only the job's own project and the sisters its workflow declares.
   bool allowed = command.project == claim->job.project_name;
   if (!allowed) {
-    const CiPreparedJob prepared = preparedOrMinimal(config, claim->job);
-    allowed = std::any_of(prepared.sisters.begin(), prepared.sisters.end(),
-                          [&](const CiResolvedSister& sister) { return sister.name == command.project; });
+    auto sisters = claim->job.sisters;
+    if (sisters.empty()) {
+      // Queued by a version that did not record them.
+      const auto preparation = prepareCiJob(repositoryOf(config, claim->job.project_name), claim->job);
+      if (preparation.prepared) sisters = preparation.prepared->job.sisters;
+    }
+    allowed = std::any_of(sisters.begin(), sisters.end(),
+                          [&](const CiQueuedSister& sister) { return sister.name == command.project; });
   }
   if (!allowed) return refuse(out, "project is not part of this job");
   const std::filesystem::path repository = repositoryOf(config, command.project);
@@ -277,6 +288,54 @@ int uploadPack(const ServerConfig& config, const std::string& runner, const CiRu
   ::execlp("git", "git", "-c", "uploadpack.allowAnySHA1InWant=true", "upload-pack", "--strict",
            repository.c_str(), static_cast<char*>(nullptr));
   return refuse(out, std::string("could not start git-upload-pack: ") + std::strerror(errno));
+}
+
+// The artifacts of other jobs that a claimed job may fetch. They are the ones
+// its workflow names, and nothing else can be asked for.
+std::vector<CiNeededArtifact> neededArtifacts(const ServerConfig& config, const CiJobRequest& job) {
+  const auto preparation = prepareCiPublication(repositoryOf(config, job.project_name), job);
+  if (!preparation.prepared) throw std::runtime_error(preparation.detail);
+  return ciNeededArtifacts(stateRoot(config), job, preparation.prepared->workflow);
+}
+
+int artifacts(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int out) {
+  const std::optional<CiClaim> claim = heldClaim(config, runner, command);
+  if (!claim.has_value()) return refuse(out, "lease-lost");
+  try {
+    writeAll(out, formatCiNeededArtifacts(neededArtifacts(config, claim->job)));
+    return 0;
+  } catch (const std::exception& error) {
+    return refuse(out, error.what());
+  }
+}
+
+int fetch(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int out) {
+  const std::optional<CiClaim> claim = heldClaim(config, runner, command);
+  if (!claim.has_value() || !renewCiLease(stateRoot(config), command.job_id, command.token, leaseSeconds(config)))
+    return refuse(out, "lease-lost");
+  try {
+    const auto offered = neededArtifacts(config, claim->job);
+    const auto wanted = std::find_if(offered.begin(), offered.end(), [&](const auto& item) {
+      return item.run_id == command.run_id && item.name == command.name;
+    });
+    if (wanted == offered.end()) return refuse(out, "the artifact is not part of this job");
+    if (command.length > wanted->bytes || command.offset > wanted->bytes - command.length)
+      return refuse(out, "the requested part is outside the artifact");
+    const auto file = openCiArtifact(stateRoot(config), claim->job.project_name, wanted->run_id, wanted->name);
+    if (!file || file->size() != wanted->bytes) return refuse(out, "the artifact is no longer stored");
+    std::string part(static_cast<std::size_t>(command.length), '\0');
+    for (std::size_t held = 0; held < part.size();) {
+      const ssize_t received = ::pread(file->descriptor(), part.data() + held, part.size() - held,
+                                       static_cast<off_t>(command.offset + held));
+      if (received < 0 && errno == EINTR) continue;
+      if (received <= 0) return refuse(out, "could not read the artifact");
+      held += static_cast<std::size_t>(received);
+    }
+    writeAll(out, part);
+    return 0;
+  } catch (const std::exception& error) {
+    return refuse(out, error.what());
+  }
 }
 
 int heartbeat(const ServerConfig& config, const std::string& runner, const CiRunnerCommand& command, int out) {
@@ -354,12 +413,18 @@ int finish(const ServerConfig& config, const std::string& runner, const CiRunner
     record.execution = report.execution;
     record.finished_epoch_seconds = nowEpoch();
     record.heartbeat_epoch_seconds = record.finished_epoch_seconds;
-    const CiPreparedJob prepared = preparedOrMinimal(config, job);
-    const auto prior = loadCiRun(state, job.project_name, job.job_id);
-    const bool settled_child = !job.parent_run_id.empty() && prior && !ciRunStatusIsActive(prior->status);
+    std::string problem;
+    const CiPreparedJob prepared = preparedToCommit(config, job, &problem);
+    auto outputs = report.outputs;
+    if (!problem.empty()) {
+      if (record.status == CiRunStatus::Success && (job.parent_run_id.empty() || !outputs.empty())) {
+        record.status = CiRunStatus::Error;
+        record.detail = ("steps passed but the results could not be stored: " + problem).substr(0, kMaximumCiDetailBytes);
+      }
+      outputs.clear();
+    }
     const auto policy = commitPolicyOf(config, job.project_name);
-    const CiRunRecord stored = settled_child ? *prior :
-        commitCiRun(policy, prepared, std::move(record), report.outputs);
+    const CiRunRecord stored = commitCiRun(policy, prepared, std::move(record), outputs);
     struct ClaimReleaseGuard {
       const std::filesystem::path& state;
       const std::string& job_id;
@@ -404,7 +469,8 @@ class StreamSession {
                 const CiClaim& claim, int out)
       : config_(config), runner_(runner), command_(command), job_(claim.job), out_(out), state_(stateRoot(config)) {
     max_log_ = config.ci_max_log_bytes.value_or(1u << 20);
-    if (std::optional<CiRunRecord> existing = loadCiRun(state_, job_.project_name, job_.job_id)) {
+    const std::optional<CiRunRecord> existing = loadCiRun(state_, job_.project_name, job_.job_id);
+    if (existing) {
       record_ = *existing;
     } else {
       record_.run_id = job_.job_id;
@@ -418,6 +484,10 @@ class StreamSession {
     record_.runner = runner;
     record_.attempt = job_.attempt;
     run_dir_ = prepareCiRunDirectory(state_, job_.project_name, job_.job_id);
+    // A record that was lost is started anew here, where the lease was just
+    // checked. Later reports only update it: they never bring back a run that
+    // was deleted meanwhile.
+    if (!existing) writeCiRunRecord(state_, record_);
   }
 
   // Tells the runner how much of each step log is already held, so it can
@@ -472,10 +542,7 @@ class StreamSession {
       cancel_sent_ = true;
     }
     const std::optional<CiClaim> claim = loadCiClaim(state_, job_.job_id);
-    if (!claim.has_value() || claim->lease.token != command_.token) {
-      writeAll(out_, "lease-lost\n");
-      return false;
-    }
+    if (!claim.has_value() || claim->lease.token != command_.token) return lost();
     return true;
   }
 
@@ -493,12 +560,15 @@ class StreamSession {
     return run_dir_ / "steps" / (std::to_string(index) + ".log");
   }
 
-  void write(bool force) {
+  // Stores the run's progress. False when it is not this runner's to report any
+  // more: the run has its final result (it was cancelled, or its lease lapsed),
+  // belongs to a later attempt, or was deleted.
+  bool write(bool force) {
     const std::uint64_t now = nowEpoch();
-    if (!force && now - last_write_ < 3) return;
+    if (!force && now - last_write_ < 3) return true;
     last_write_ = now;
     record_.heartbeat_epoch_seconds = now;
-    writeCiRunRecord(state_, record_);
+    if (updateCiRunRecord(state_, record_) != CiRecordWrite::kStored) return false;
     // A distributed parent has no runner of its own. Refresh its aggregate
     // from child heartbeats while long-running jobs are streaming, even if no
     // new queue claim or completion happens for longer than the stale limit.
@@ -506,6 +576,13 @@ class StreamSession {
       refreshCiWorkflowGroups(state_);
       last_parent_refresh_ = now;
     }
+    return true;
+  }
+
+  // Tells the runner to stop, and ends the session.
+  bool lost() {
+    writeAll(out_, "lease-lost\n");
+    return false;
   }
 
   void appendLog(std::size_t index, std::uint64_t offset, std::string_view bytes) {
@@ -548,19 +625,19 @@ class StreamSession {
       const std::uint64_t started = parse(tokens[1]);
       record_.started_epoch_seconds = started != 0 ? started : nowEpoch();
       record_.finished_epoch_seconds = 0;
-      write(true);
+      if (!write(true)) return lost();
       refresh(config_, job_.project_name);
     } else if (kind == "execution" && tokens.size() == 2) {
       if (tokens[1] == "-") record_.execution.reset();
       else record_.execution = parseCiExecutionReport(tokens[1]);
-      write(true);
+      if (!write(true)) return lost();
     } else if (kind == "step-start" && tokens.size() == 3) {
       const std::size_t index = static_cast<std::size_t>(parse(tokens[1]));
       if (index == record_.steps.size()) {
         const int fd = ::open(logPath(index).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) ::close(fd);
         record_.status = CiRunStatus::Running;
-        write(true);
+        if (!write(true)) return lost();
       }
     } else if (kind == "step-end" && tokens.size() == 6) {
       const std::size_t index = static_cast<std::size_t>(parse(tokens[1]));
@@ -589,15 +666,14 @@ class StreamSession {
         if (!name.has_value()) throw std::runtime_error("malformed step name");
         step.name = *name;
         record_.steps.push_back(std::move(step));
-        write(true);
+        if (!write(true)) return lost();
         refresh(config_, job_.project_name);
       }
     } else if (kind == "heartbeat" && tokens.size() == 1) {
       if (!renewCiLease(state_, job_.job_id, command_.token, leaseSeconds(config_))) {
-        writeAll(out_, "lease-lost\n");
-        return false;
+        return lost();
       }
-      write(false);
+      if (!write(false)) return lost();
       // A busy runner is in contact too: keep its last-seen current for the
       // runners page, at most once a minute.
       const std::uint64_t now = nowEpoch();
@@ -609,7 +685,7 @@ class StreamSession {
       const std::optional<std::string> detail = fromHexOrDash(tokens[1], kMaximumCiDetailBytes);
       if (!detail.has_value()) throw std::runtime_error("malformed progress");
       record_.detail = *detail;
-      write(true);
+      if (!write(true)) return lost();
     } else {
       throw std::runtime_error("unknown stream frame '" + kind + "'");
     }
@@ -704,6 +780,8 @@ int runCiGateway(const ServerConfig& config, const std::string& runner, const Ci
       case CiRunnerOp::kHello: return hello(config, runner, command, out);
       case CiRunnerOp::kClaim: return claim(config, runner, command, out);
       case CiRunnerOp::kUploadPack: return uploadPack(config, runner, command, out);
+      case CiRunnerOp::kArtifacts: return artifacts(config, runner, command, out);
+      case CiRunnerOp::kFetch: return fetch(config, runner, command, out);
       case CiRunnerOp::kStream: return stream(config, runner, command, in, out);
       case CiRunnerOp::kHeartbeat: return heartbeat(config, runner, command, out);
       case CiRunnerOp::kPut: return put(config, runner, command, in, out);
