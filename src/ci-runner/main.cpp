@@ -204,6 +204,7 @@ int serve(const std::filesystem::path& config_path, bool once) {
     try {
       ckgit::CiReapOptions reap;
       reap.max_attempts = max_attempts;
+      reap.queue_timeout_seconds = config.ci_queue_timeout_seconds.value_or(0);
       if (restarted) reap.restarted_runner = ckgit::kCiPrimaryRunnerName;
       const ckgit::CiReapResult result = ckgit::reapCiLeases(state_root, reap);
       next_lease_expiry = result.next_expiry_epoch_seconds;
@@ -215,6 +216,9 @@ int serve(const std::filesystem::path& config_path, bool once) {
       }
       for (const std::string& id : result.failed) {
         std::cout << "ck-ci-runnerd: gave up on " << id << " (its runner was lost on the last attempt)\n";
+      }
+      for (const std::string& id : result.timed_out) {
+        std::cout << "ck-ci-runnerd: gave up on " << id << " (no runner took it in time)\n";
       }
     } catch (const std::exception& error) {
       std::cerr << "ck-ci-runnerd: could not check CI leases: " << error.what() << "\n";
@@ -550,6 +554,8 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
                   << " (protocol " << transport.protocolVersion() << ")\n";
       }
     }
+    // A job in a VM gets its sources staged beforehand; no artifacts yet.
+    claim.artifacts = negotiated && transport.supportsArtifactFetch() && !vm_active;
     const auto answer = negotiated
         ? transport.run(claim, {}, std::chrono::seconds(claim.wait_seconds + 60))
         : ckgit::CiRemoteTransport::Result{};

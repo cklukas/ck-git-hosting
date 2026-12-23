@@ -43,6 +43,9 @@ struct ServerConfig {
   // an error (see reapCiLeases).
   std::optional<unsigned> ci_lease_seconds;
   std::optional<unsigned> ci_max_attempts;
+  // Ends a queued job when no runner that could take it was there for this
+  // long; absent or 0 lets it wait.
+  std::optional<unsigned> ci_queue_timeout_seconds;
   // How long the primary runner leaves a newly queued job for a free secondary
   // runner before it claims the job itself (default 1000 ms).
   std::optional<unsigned> ci_claim_delay_ms;

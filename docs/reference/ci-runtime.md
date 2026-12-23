@@ -101,7 +101,7 @@ with `_` otherwise. A sister named `ck-vision.core` is exported as
 `CKGIT_SISTER_CK_VISION_CORE`; a cache named `ccache` is exported as
 `CKGIT_CACHE_CCACHE`; a `needs_artifacts:` entry `build-linux` is extracted
 under `$CKGIT_NEEDS_DIR/build-linux` and exported as
-`CKGIT_NEED_BUILD_LINUX` (on the primary runner in version-2 workflows). A
+`CKGIT_NEED_BUILD_LINUX` (version-2 workflows). A
 `cache[].env` entry binds that same path under its own literal name too,
 unmangled — `env: [CCACHE_DIR]` additionally exports `CCACHE_DIR` pointing at
 the same directory as `CKGIT_CACHE_CCACHE`.
@@ -119,7 +119,7 @@ namespace, on a throwaway checkout under `/mnt`:
 | `/mnt/tmp` | `TMPDIR`; always created, sandboxed or not |
 | `/mnt/<sister-name>` | each declared sister's source, a shallow Git clone of its resolved commit, sibling of `src` — reachable from inside the checkout as `../<sister-name>` |
 | `/mnt/.cache/<cache-name>` | each declared cache, whether persisted across runs (`ci_cache_root` configured) or ephemeral (this run only) |
-| `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (primary runner, version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
+| `/mnt/needs/<job-name>` | each upstream artifact tarball declared via `needs_artifacts:` (version-2 workflows), extracted safely under `CKGIT_NEEDS_DIR` |
 
 **What gets masked.** The step's mount namespace also covers every one of
 the following, when configured, with an empty, private, mode-0700 tmpfs

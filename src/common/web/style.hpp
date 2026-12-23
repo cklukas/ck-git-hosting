@@ -80,6 +80,12 @@ a.ci-status:hover{text-decoration:none;border-color:var(--accent)}
 .project-ci{white-space:normal}
 .ci-run-head{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}.ci-run-meta{margin:1rem 0}
 .ci-steps{margin:.6rem 0;padding-left:1.3rem}.ci-steps li{margin:.3rem 0}.ci-step-running{font-weight:600}
+.ci-run-ref,.ci-run-commit,.ci-job{overflow-wrap:normal}.ci-run-commit,.ci-job{white-space:nowrap}.ci-run-ref{min-width:5rem}.ci-artifacts{margin-top:.35rem;font-size:.9em}.ci-dependencies{overflow:auto}
+.ci-fault{margin:1rem 0;padding:.2rem 1rem 1rem;border:1px solid var(--line);border-left:4px solid #b3261e;border-radius:.4rem;background:var(--panel)}.ci-fault h2{margin:.6rem 0 .2rem}.ci-fault p{margin:.2rem 0 .6rem}
+/* A reversed column is scrolled to its end when the page opens: the last lines of a log say why it failed. */
+.ci-fault-log{display:flex;flex-direction:column-reverse;max-height:24rem;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:.4rem}.ci-fault-log .ci-log{flex:none;margin:0;border:0;max-height:none;overflow:visible}
+/* On a phone a run, and a job of a run, is a card like a project's. */
+@media(max-width:700px){.ci-runs,.ci-runs tbody,.ci-jobs,.ci-jobs tbody{display:block}.ci-runs thead,.ci-jobs thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.ci-runs tr,.ci-jobs tr{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.35rem .8rem;border:1px solid var(--line);background:var(--panel);border-radius:.5rem;padding:.8rem 1rem;margin-bottom:.8rem}.ci-runs td,.ci-jobs td{display:block;padding:0;border:0;min-width:0}.ci-run-ref{text-align:right;font-weight:600;overflow-wrap:break-word}.ci-run-when{text-align:right;color:var(--muted)}.ci-run-parts,.ci-jobs td:nth-child(n+3){grid-column:1/-1}.ci-run-parts:empty,.ci-jobs td:empty{display:none}.ci-jobs td:first-child{font-weight:600}.ci-jobs td:nth-child(2){text-align:right}.ci-jobs td:nth-child(3):before{content:'Labels: ';color:var(--muted)}.ci-jobs td:nth-child(4):before{content:'Runner: ';color:var(--muted)}.ci-jobs td:nth-child(5):before{content:'Attempt: ';color:var(--muted)}.ci-log{padding:.6rem .7rem}}
 .ci-log{background:var(--bg);border:1px solid var(--line);border-radius:.4rem;padding:.8rem 1rem;max-height:34rem;overflow:auto}
 .ci-log-live{border-left:3px solid var(--accent)}
 .ci-cancel{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin:1rem 0}

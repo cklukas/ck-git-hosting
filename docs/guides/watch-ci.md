@@ -57,10 +57,16 @@ A run still queued is cancelled before it starts.
   ckgit ci status --all --enabled  # only the projects that have CI enabled
   ckgit ci list --limit 10         # runs, newest first, with their ids
   ckgit ci show RUN                # runner, steps, exit codes, detail, artifacts
-  ckgit ci log RUN --follow        # the running step's raw log, live, then the next
+  ckgit ci log RUN                 # the log of the running step, or of the one that failed
+  ckgit ci log RUN --follow        # the same live, then the next step and job
   ckgit ci watch                   # wait for the newest active run; exit 0 on success, 5 otherwise
   ckgit ci cancel RUN              # preview, confirm, then request the stop
   ```
+
+  A run that has not started says what it waits for: a runner with certain
+  labels (and which of them are offline or busy), an earlier run of the same
+  branch, or another job; see
+  [Why a run waits](../operations/ci-runner.md#why-a-run-waits).
 
   Statuses follow the dashboard's rules, judged by the server's clock: a
   running run whose runner has not reported for 90 seconds is shown as
@@ -81,10 +87,13 @@ A run still queued is cancelled before it starts.
   ```
 
   `ci runs` lists recent runs with status and timing; `ci log` prints a step's
-  output and, with `--follow`, streams the running step live; `ci cancel`
-  requests cancellation.
+  output (`--job NAME` selects a job of a workflow) and, with `--follow`,
+  streams the running step live; `ci cancel` requests cancellation.
 
-`ckgit ci` uses the five `ci-*` control operations documented in the
+The page of a failed run starts with the failed job and step and the last lines
+of its log, with a link to the full log.
+
+`ckgit ci` uses the `ci-*` control operations documented in the
 [SSH and control protocol](../protocol/01-ssh-and-control-v1.md#ci-operations).
 On the server, the records are also plain files under the state root:
 
@@ -94,8 +103,9 @@ sudo cat /var/lib/ck-git-hosting/state/ci/runs/myproject/<run-id>/run.ini
 ```
 
 For a workflow with multiple jobs, `ckgit ci watch RUN` reports each job's
-status, runner and attempt, and finishes when the overall workflow finishes.
-Use `--job NAME` to watch one job's steps. Summary listings show the overall
+status, runner and attempt, and what a waiting job waits for, and finishes when
+the overall workflow finishes. Use `--job NAME` to watch one job's steps (of the
+newest active run when no RUN is given). Summary listings show the overall
 run status; they do not infer a running step from the number of completed
 steps. With an older server that cannot report job membership, watch shows
 `running` without guessing a step number.

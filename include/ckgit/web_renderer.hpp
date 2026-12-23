@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,24 +28,36 @@ struct PageContext {
 std::string htmlEscape(std::string_view value);
 std::string renderProjectTable(const std::vector<ProjectSummary>& projects, bool sort_by_name = false);
 std::string renderProjectDetail(const ProjectSummary& project, const PageContext* context = nullptr);
-// The read-only CI page body: the project's recent runs with per-step status
-// and links to each step's captured log. Wrapped by pageLayout by the caller.
-std::string renderCiRuns(const ProjectSummary& project);
+// What the list of runs shows beside a run's own record.
+struct CiRunRow {
+  std::vector<CiWorkflowJobSummary> jobs;  // empty for a run of a single job
+  std::string waiting;                     // why the run does not go on; empty when it does
+};
+// The read-only CI page body: the project's recent runs, each with its jobs or
+// steps and links to their logs. Wrapped by pageLayout by the caller. `rows`
+// is keyed by run id; a run without an entry shows what its record says.
+std::string renderCiRuns(const ProjectSummary& project, const std::map<std::string, CiRunRow>& rows = {});
 // The runners page: the server's own runner, every registered remote runner
 // (state, last contact, version), and what each is working on now.
 std::string renderCiRunners(const std::vector<CiRunnerRecord>& runners, const std::vector<CiClaim>& claims,
                             std::uint64_t now, const std::vector<std::string>& primary_labels = {});
-// The live status page for one run: overall status with elapsed/total time,
-// per-step results, the running step's log tail, artifacts, and the cancel
-// affordances. `live_log` is the current step's captured output while the run
-// is active (std::nullopt otherwise); `live_step` is that step's index. While
-// live, the log tail carries the same "Stop"/follow control as the step-log
-// page (see below); `nonce` authorizes that inline script and is ignored
-// (may be empty) when `live_log` is std::nullopt.
-std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& run,
-                              const std::optional<std::string>& live_log, std::size_t live_step,
-                              const std::string& nonce, const std::vector<CiWorkflowJobSummary>& jobs = {},
-                              bool cancel_requested = false);
+// What a run's page shows beside its record. Everything is optional.
+struct CiRunPage {
+  std::vector<CiWorkflowJobSummary> jobs;
+  CiRunInfo info;                    // why it waits, its publication, its re-runs
+  std::vector<CiFailure> failures;   // see loadCiFailures
+  bool cancel_requested = false;
+  // The running step's captured output while the run is active, and that
+  // step's index. The log tail carries the same "Stop"/follow control as the
+  // step-log page (see below); `nonce` authorizes its inline script.
+  std::optional<std::string> live_log;
+  std::size_t live_step = 0;
+  std::string nonce;
+};
+// The live status page for one run: overall status with building and waiting
+// time, what failed or what it waits for, its jobs or steps, the running step's
+// log tail, artifacts, and the cancel affordances.
+std::string renderCiRunDetail(const ProjectSummary& project, const CiRunRecord& run, const CiRunPage& page = {});
 // The step-log page body: the captured output, plus a "Follow live" control that
 // tails the running step over Server-Sent Events. Progressive enhancement — the
 // static log is the whole page without JavaScript. `nonce` authorizes the small
@@ -61,8 +75,11 @@ std::string renderReleases(const ProjectSummary& project);
 struct CiRunDisplay {
   std::string_view icon;
   std::string_view name;   // "running", "success", "interrupted", …
-  std::uint64_t seconds;   // elapsed (active) or total (finished); 0 = unknown
+  std::uint64_t seconds;   // building: elapsed (active) or total (finished); 0 = unknown
   bool active;             // still live: a running run with a fresh heartbeat
+  // Waiting, which `seconds` leaves out: before the run started, and between
+  // jobs when none of them was running. 0 = unknown or none.
+  std::uint64_t waited_seconds = 0;
 };
 CiRunDisplay ciRunDisplay(const CiRunRecord& run);
 // The same view evaluated at an explicit time: the CLI judges a run with the
@@ -74,6 +91,9 @@ bool ciAnyActiveRun(const std::vector<CiRunRecord>& runs);
 // A run's elapsed/total time rendered as "M:SS min" (or "H:MM:SS" past an
 // hour); empty when the time is unknown.
 std::string ciRunTiming(const CiRunDisplay& display);
+// The waiting time in the same form; empty when there was none worth telling
+// (less than ten seconds).
+std::string ciRunWaitTiming(const CiRunDisplay& display);
 
 }  // namespace ckgit
 

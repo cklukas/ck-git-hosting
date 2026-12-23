@@ -152,4 +152,37 @@ grep -q "ci-claimed" "$state"/events/*.log 2>/dev/null || fail "the claim was no
 "$CKGIT_ADMIN" runner list --config "$test_root/server.ini" | grep -q '^uconsole  enabled, last seen [0-9]*s ago' ||
   fail "runner list does not show the runner's last contact"
 
+# A job on the remote runner takes the artifact another job built: the runner
+# fetches it from the main host through the same restricted channel.
+"$CKGIT_ADMIN" runner labels uconsole remote --config "$test_root/server.ini" >/dev/null || fail "runner labels failed"
+cat > "$work/.ckgit/ci.yml" <<'YML'
+version: 2
+jobs:
+  - name: build
+    runs_on: [remote]
+    steps:
+      - run: mkdir -p out && printf bits-of-build > out/bits
+    artifacts: { name: bits, paths: [out] }
+  - name: pack
+    runs_on: [remote]
+    needs: [build]
+    needs_artifacts: [build]
+    steps:
+      - run: cat "$CKGIT_NEEDS_DIR/build/out/bits" && test "$CKGIT_NEED_BUILD" = "$CKGIT_NEEDS_DIR/build"
+YML
+git -C "$work" add -A
+git -C "$work" -c user.email=t@example.invalid -c user.name=Test commit -q -m "two jobs"
+commit=$(git -C "$work" rev-parse HEAD)
+git -C "$work" push -q "$repos/demo.git" main
+printf '%s %s refs/heads/main\n' "$(printf '0%.0s' $(seq 1 40))" "$commit" | \
+  env CKGIT_STATE_ROOT="$state" CKGIT_CLIENT_ID=mac-studio CKGIT_PROJECT_NAME=demo \
+      CKGIT_REPOSITORY_ROOT="$repos" "$CKGIT_POST_RECEIVE" || fail "post-receive hook failed"
+"$CK_CI_RUNNER" serve --remote --config "$test_root/runner.ini" --once > "$test_root/runner.log" 2>&1 ||
+  fail "the remote runner failed on a workflow of two jobs"
+pack=$(grep -l '^workflow_job=pack' "$state"/ci/runs/demo/*/run.ini) || fail "the second job has no record"
+grep -q '^status=success' "$pack" || { cat "$pack" >&2; fail "the second job did not get the artifact of the first"; }
+grep -q '^runner=uconsole' "$pack" || fail "the second job did not run remotely"
+grep -q "bits-of-build" "$(dirname "$pack")/steps/0.log" || fail "the second job read something else"
+[ -z "$(ls -A "$runner_build" 2>/dev/null || true)" ] || fail "the runner kept the fetched artifact"
+
 echo "remote runner integration test passed"

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "ckgit/backup_status.hpp"
+#include "ckgit/ci_health.hpp"
 #include "ckgit/ci_store.hpp"
 #include "ckgit/cli_help.hpp"
 #include "ckgit/control_rpc.hpp"
@@ -70,6 +71,8 @@ constexpr std::uint64_t kDiskWarnShareBelow = 20 * kGiB;
 constexpr std::uint64_t kDiskErrorShareBelow = 2 * kGiB;
 // Every repository gets its turn within this time; see integrity_check.hpp.
 constexpr std::uint64_t kIntegrityMaximumAge = 45 * kDay;
+// How long a CI run may wait for a runner before that is worth a word.
+constexpr std::uint64_t kCiPatience = 60 * 60;
 constexpr std::uint64_t kBackupMaximumDuration = 2 * kDay;
 
 std::string joined(const std::vector<std::string>& items) {
@@ -184,7 +187,7 @@ class Doctor {
       guarded("metadata.consistency", [this] { checkMetadataConsistency(); });
       guarded("metadata.events", [this] { checkMetadataDamage(); });
       guarded("integrity", [this] { checkIntegrity(); });
-      guarded("ci.leases", [this] { checkCiLeases(); });
+      guarded("ci.problems", [this] { checkCiProblems(); });
       guarded("ci.runners", [this] { checkCiRunners(); });
     }
     // What follows describes a running server, so it needs its configuration.
@@ -528,18 +531,53 @@ class Doctor {
     }
   }
 
-  void checkCiLeases() {
-    const auto claims = listCiClaims(state_root_);
-    const auto expired = static_cast<std::size_t>(std::count_if(claims.begin(), claims.end(), [this](const CiClaim& claim) {
-      return claim.lease.expires_epoch_seconds != 0 && claim.lease.expires_epoch_seconds < now_;
-    }));
-    if (expired > 0) {
-      add("ci.leases", DoctorSeverity::Warn,
-          std::to_string(expired) + " expired CI lease(s) found in state/ci/leases/ (out of " + std::to_string(claims.size()) +
-              " active claim(s)).",
-          "Ensure ck-ci-runnerd is running so expired leases are reaped automatically.");
-    } else {
-      add("ci.leases", DoctorSeverity::Ok, "No expired CI leases (" + std::to_string(claims.size()) + " active claim(s)).");
+  // What CI itself finds wrong, as one finding for each kind and project: ten
+  // waiting runs of a project have one cause and need one action.
+  void checkCiProblems() {
+    struct Kind {
+      CiProblemKind kind;
+      std::string id;
+      std::string good;
+      std::string what;
+      std::string remedy;
+    };
+    const std::vector<Kind> kinds{
+        {CiProblemKind::kUnpublished, "ci.publication", "The results of all finished CI runs are published.",
+         "The results of a finished CI run cannot be published",
+         "Remove the cause; the server tries again by itself. `ckgit-admin ci cancel PROJECT RUN` gives up and lets later runs go on."},
+        {CiProblemKind::kSilent, "ci.leases", "No CI job has lost its runner.", "A CI job has lost its runner",
+         "Look at `systemctl status ck-ci-runner`; a runner that asks for work takes the job back."},
+        {CiProblemKind::kWaiting, "ci.waiting", "No CI job waits for a runner that is not there.",
+         "A CI run waits for a runner that is not there",
+         "Start the runner, or end the run with `ckgit-admin ci cancel PROJECT RUN`."},
+        {CiProblemKind::kSetAside, "ci.damaged", "No CI record had to be set aside.", "CI records were damaged",
+         "Their runs were settled without them, and the files are removed after a week. When it happens again, look at the "
+         "disk and at the supply voltage."},
+    };
+    const auto problems = checkCiHealth(state_root_);
+    for (const auto& kind : kinds) {
+      std::map<std::string, std::vector<const CiProblem*>> by_project;
+      for (const auto& problem : problems) {
+        if (problem.kind != kind.kind) continue;
+        // Work that waits is normal, also for a computer that is asleep.
+        if (problem.kind == CiProblemKind::kWaiting &&
+            (!problem.absent_runner || problem.since_epoch_seconds + kCiPatience > now_)) continue;
+        by_project[problem.project].push_back(&problem);
+      }
+      if (by_project.empty()) add(kind.id, DoctorSeverity::Ok, kind.good);
+      for (const auto& [project, found] : by_project) {
+        const auto& first = *found.front();
+        std::string message = kind.what;
+        if (!first.run_id.empty()) message += " (run " + first.run_id + (first.job.empty() ? "" : ", job " + first.job) + ")";
+        message += ": " + first.text + ".";
+        if (first.since_epoch_seconds != 0) message += " This began " + age(now_, first.since_epoch_seconds) + ".";
+        if (found.size() > 1) message += " " + std::to_string(found.size() - 1) + " more in this project.";
+        auto remedy = kind.remedy;
+        if (const auto at = remedy.find("PROJECT RUN"); at != std::string::npos) {
+          remedy.replace(at, std::string_view("PROJECT RUN").size(), project + " " + first.run_id + configArgument());
+        }
+        add(kind.id, DoctorSeverity::Warn, message, remedy, project);
+      }
     }
   }
 

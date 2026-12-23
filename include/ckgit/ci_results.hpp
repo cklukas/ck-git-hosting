@@ -56,9 +56,11 @@ std::uint64_t appendCiStagedUpload(const std::filesystem::path& state_root, std:
                                    std::uint64_t total, std::string_view sha256, std::uint64_t offset,
                                    std::string_view bytes, std::uint64_t max_total);
 
-// Stages a whole local file at once (the primary's path).
+// Stages a whole local file at once (the primary's path). With `share`, `file`
+// is a stored bundle that never changes, and staging gives it a second name
+// instead of copying its bytes.
 void stageCiFile(const std::filesystem::path& state_root, std::string_view project, std::string_view run_id,
-                 CiUploadKind kind, std::string_view name, const std::filesystem::path& file);
+                 CiUploadKind kind, std::string_view name, const std::filesystem::path& file, bool share = false);
 
 std::vector<CiStagedUpload> listCiStagedUploads(const std::filesystem::path& state_root, std::string_view project,
                                                 std::string_view run_id);
@@ -66,6 +68,21 @@ std::vector<CiStagedUpload> listCiStagedUploads(const std::filesystem::path& sta
 // Removes a run's whole staging directory.
 void discardCiStagedUploads(const std::filesystem::path& state_root, std::string_view project,
                             std::string_view run_id);
+
+// An artifact of another job that a job takes (`needs_artifacts:`).
+struct CiNeededArtifact {
+  std::string job;     // the needed job
+  std::string run_id;  // the run that produced it and holds it
+  std::string name;
+  std::uint64_t bytes = 0;
+  std::string sha256;
+};
+
+// The artifacts `job` may take: exactly one for each job named by the
+// `needs_artifacts:` of its workflow. Throws std::runtime_error, naming the
+// job, when one is not there.
+std::vector<CiNeededArtifact> ciNeededArtifacts(const std::filesystem::path& state_root, const CiJobRequest& job,
+                                                const CiWorkflow& workflow);
 
 // The main host's policy for committing results.
 struct CiCommitPolicy {
@@ -81,17 +98,20 @@ struct CiCommitPolicy {
 // Commits a finished run on the main host and writes its terminal record:
 //   - each declared CI artifact (stored even when a later job failed, as
 //     before: it was the output of a job whose steps all passed);
-//   - the release assets and release record, only when the run succeeded --
-//     otherwise any earlier release under the tag is removed, so a release is
-//     always complete;
+//   - the release, whole and in one step, only when the run succeeded and the
+//     tag still names the run's commit. A run that did not succeed leaves a
+//     release of its own commit alone; it removes one of another commit when
+//     the tag now names this one;
 //   - the Pages site, only for a successful default-branch run, and only when
-//     no newer run's site is already live (a slow or requeued older run never
-//     rolls a site back). `site_dir` is the primary's site directory; without
+//     no newer run's site is already live (a slow, requeued or repeated older
+//     run never rolls a site back). `site_dir` is the primary's site directory; without
 //     it a staged site upload is unpacked and published instead.
 // A staged upload that is incomplete or fails its checksum is recorded with a
 // note instead of bytes. A site that fails to publish turns a success into an
 // error. The staging is discarded afterwards and any cancel marker cleared.
-// Returns the record as stored.
+// Every output is durable before the record that lists it. Returns the record as
+// stored: for a run that already has its final result, that one, with nothing
+// of the later one stored.
 CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepared, CiRunRecord record,
                         const std::vector<CiDeclaredOutput>& outputs,
                         const std::optional<std::filesystem::path>& site_dir = std::nullopt);
@@ -99,15 +119,32 @@ CiRunRecord commitCiRun(const CiCommitPolicy& policy, const CiPreparedJob& prepa
 // Collect verified outputs from a completed distributed graph and publish them
 // through the parent. Returns nullopt while any child is active. Idempotent
 // after its durable completion marker; child leases never publish directly.
+//
+// A run that repeats only some jobs takes over the earlier results it was
+// queued with. When these and its own cover every required job of the
+// workflow, it publishes like an ordinary run; otherwise it stores its
+// artifacts and publishes neither a release nor a Pages site.
 std::optional<CiRunRecord> finalizeCiWorkflowResults(const CiCommitPolicy& policy,
                                                     const CiPreparedJob& parent);
 
-// Reconstruct the immutable parent definition for a completed child and attempt
-// group publication. Legacy jobs are a no-op.
+// A finished workflow that could not be published yet. It is tried again a few
+// times, with growing pauses, and then ends with an error that says why: a
+// later run of its branch waits for it, and must not wait for ever.
+inline constexpr unsigned kMaximumCiPublicationAttempts = 6;
+struct CiPublicationState {
+  unsigned attempts = 0;                 // failed so far
+  std::uint64_t next_epoch_seconds = 0;  // not tried again before
+  std::string error;                     // what the last attempt ran into
+};
+std::optional<CiPublicationState> loadCiPublicationState(const std::filesystem::path& state_root,
+                                                         std::string_view project, std::string_view run_id);
+
+// Attempt group publication after a child finished. Legacy jobs are a no-op.
+// Throws what an attempt that will be repeated ran into.
 std::optional<CiRunRecord> finalizeCiParentForChild(const CiCommitPolicy& policy, const CiJobRequest& child);
 
-// Retry interrupted parent publication before claiming more work. Each parent
-// is independent; failures are returned for logging without blocking other refs.
+// Attempt every publication that is due before claiming more work. Each parent
+// is independent; the failures of this pass are returned for logging.
 std::vector<std::string> recoverCiWorkflowResults(const CiCommitPolicy& defaults,
                                                 const std::filesystem::path& repository_root);
 

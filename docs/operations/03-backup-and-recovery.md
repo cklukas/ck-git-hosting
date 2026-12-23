@@ -318,11 +318,12 @@ their existing paired checkouts again after confirming the restored project.
 
 ## When the repositories are not where they were
 
-The server removes what it knows about a project when the repository is gone. A
-disk that is not mounted looks the same, so the repository directory carries an
-identity (`.ckgit-root`), and nothing is removed while that identity is missing or
-another one. The doctor then says so. Mount the disk and everything is as before.
-If you moved the repositories on purpose, tell the server:
+The server removes the checkout registrations, settings and events of a project
+when its repository is gone. A disk that is not mounted looks the same, so the
+repository directory carries an identity (`.ckgit-root`), and nothing is removed
+while that identity is missing or another one. The doctor then says so. Mount the
+disk and everything is as before. If you moved the repositories on purpose, tell
+the server:
 
 ```sh
 sudo -u ckgit ckgit-admin adopt-repo-root --config /etc/ck-git-hosting/server.ini

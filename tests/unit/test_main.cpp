@@ -794,6 +794,12 @@ void testSshCommandGrammar() {
   expect(ci_placement.has_value() && ci_placement->rpc_operation == "ci-placement" &&
              ci_placement->rpc_arguments == std::vector<std::string>{"cworks", run},
          "ci-placement RPC is accepted with a project and run id");
+  const auto ci_info = ckgit::parseSshOriginalCommand("ckgit-rpc 1 ci-run-info cworks " + run, &reason);
+  expect(ci_info.has_value() && ci_info->rpc_arguments == std::vector<std::string>{"cworks", run},
+         "ci-run-info RPC is accepted with a project and run id");
+  const auto ci_status_info = ckgit::parseSshOriginalCommand("ckgit-rpc 1 ci-status-info cworks", &reason);
+  expect(ci_status_info.has_value() && ci_status_info->rpc_arguments == std::vector<std::string>{"cworks"},
+         "ci-status-info RPC is accepted with a project");
   const auto ci_cancel = ckgit::parseSshOriginalCommand("ckgit-rpc 1 ci-cancel cworks " + run, &reason);
   expect(ci_cancel.has_value() && ci_cancel->rpc_operation == "ci-cancel",
          "ci-cancel RPC is accepted with a project and run id");
@@ -809,6 +815,8 @@ void testSshCommandGrammar() {
            "ckgit-rpc 1 ci-status",
            "ckgit-rpc 1 ci-status cworks extra",
            "ckgit-rpc 1 ci-status ../cworks",
+           "ckgit-rpc 1 ci-run-info cworks",
+           "ckgit-rpc 1 ci-status-info cworks " + run,
            "ckgit-rpc 1 ci-run cworks",
            "ckgit-rpc 1 ci-run cworks run/../x",
            "ckgit-rpc 1 ci-run cworks " + run + " extra",
@@ -1247,6 +1255,10 @@ void testCiVmProtocol();
 void testCiStore();
 void testCiRunner();
 void testCiDistributed();
+void testCiLifecycle();
+void testCiRerun();
+void testCiWait();
+void testCiArtifactFetch();
 void testCiWeb();
 void testCiControl();
 void testPagesStore();
@@ -1261,6 +1273,11 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-distributed-only") {
     try { testCiDistributed(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--ci-lifecycle-only") {
+    try { testCiLifecycle(); testCiRerun(); testCiWait(); testCiArtifactFetch(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1301,6 +1318,10 @@ int main(int argc, char** argv) {
     testCiStore();
     testCiRunner();
     testCiDistributed();
+    testCiLifecycle();
+    testCiRerun();
+    testCiWait();
+    testCiArtifactFetch();
     testCiWeb();
     testPagesStore();
     failures += testRecovery();

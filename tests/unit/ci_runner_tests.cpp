@@ -566,6 +566,7 @@ void testReleaseOnTag() {
       "    artifacts:\n"
       "      name: app\n"
       "      paths: [dist]\n");
+  fixture.git({"tag", "v1.0.0"});
   ckgit::CiRunnerOptions opts = fixture.options(id);
   opts.ref = "refs/tags/v1.0.0";
   const ckgit::CiRunRecord record = ckgit::runCiWorkflow(opts);

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <optional>
 
+#include "ci_lab.hpp"
 #include "test_support.hpp"
 
 namespace {
@@ -251,6 +252,33 @@ void testReport(const Server& server) {
           "ssh-keygen prints the same fingerprint: " + printed.output);
 }
 
+void testCi() {
+  cilab::Lab lab;
+  const auto look = [&](std::uint64_t now, const std::string& id, const std::string& project) {
+    ckgit::ServerDoctorOptions options;
+    options.repo_root = lab.repositories;
+    options.state_root = lab.state;
+    options.now_epoch_seconds = now;
+    std::optional<ckgit::ServerDoctorCheck> found;
+    for (const auto& check : ckgit::runServerDoctor(options).checks) if (check.id == id && check.project == project) found = check;
+    require(found.has_value(), "the doctor looks at " + id);
+    return *found;
+  };
+  constexpr std::uint64_t kQueued = 1790000000;  // see Lab::request
+  const std::string job = "    runs_on: [windows, x64]\n    steps:\n      - run: [make]\n";
+  const auto commit = lab.commit("version: 2\non: { branches: [main] }\njobs:\n  - name: win\n" + job);
+  const auto run = lab.push(commit);
+  require(look(kQueued + 600, "ci.waiting", "").severity == Ok, "work that waits for a short time is no problem");
+  const auto waiting = look(kQueued + 3 * 3600, "ci.waiting", "demo");
+  require(waiting.severity == Warn && waiting.message.find("windows, x64") != std::string::npos &&
+              waiting.message.find("3 hours ago") != std::string::npos &&
+              waiting.remediation.find("ci cancel demo " + run) != std::string::npos,
+          "a run that waits for a missing runner is found: " + waiting.message);
+  for (const char* id : {"ci.publication", "ci.leases", "ci.damaged"}) require(look(kQueued, id, "").severity == Ok, std::string("nothing else is wrong: ") + id);
+  writeFile(lab.state / "ci" / "spool" / "x.job.rejected", "?");
+  require(look(kQueued, "ci.damaged", "").severity == Warn, "records that were set aside are found");
+}
+
 }  // namespace
 
 void testServerDoctor() {
@@ -261,4 +289,5 @@ void testServerDoctor() {
   testBackup(server);
   testMachine(server);
   testReport(server);
+  testCi();
 }

@@ -306,7 +306,7 @@ int adoptRepoRoot(int argc, char* argv[]) {
   if (missing.empty()) {
     std::cout << "Every project this server knows is there.\n";
   } else {
-    std::cout << "These projects are not there. Their checkouts, CI runs, releases and events will be deleted for good:\n";
+    std::cout << "These projects are not there. Their checkout registrations, settings and events will be deleted for good:\n";
     for (const auto& project : missing) std::cout << "  " << project << "\n";
   }
   if (!confirmed(arguments)) return 0;

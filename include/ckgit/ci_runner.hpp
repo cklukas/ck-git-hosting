@@ -168,6 +168,12 @@ struct CiPreparation {
 // as siblings of it (<repository's parent>/<name>.git).
 CiPreparation prepareCiJob(const std::filesystem::path& repository, const CiJobRequest& job,
                             bool allow_workflow_parent = false);
+// What publishing a finished run needs of the same: its workflow, and whether
+// it is a release or the default branch's. What has already run is not asked
+// again whether it may, and needs no sisters, so nothing that changed since --
+// a trigger, a deleted sister branch -- can keep its results from being
+// published.
+CiPreparation prepareCiPublication(const std::filesystem::path& repository, const CiJobRequest& job);
 
 // --- executing a job (on any runner) ----------------------------------------
 
@@ -208,6 +214,16 @@ class CiSourceProvider {
     if (should_continue && !should_continue()) throw std::runtime_error("checkout cancelled");
     checkout(request, destination);
     if (should_continue && !should_continue()) throw std::runtime_error("checkout cancelled");
+  }
+  // The bundle of the artifact that job `needed` of this workflow produced,
+  // verified against its recorded size and checksum: a file of the store, or a
+  // copy written to `staging`. A source that cannot do this is never given such
+  // a job by a current server.
+  virtual std::filesystem::path neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                               const std::filesystem::path& staging,
+                                               const std::function<bool()>& should_continue) {
+    (void)prepared; (void)staging; (void)should_continue;
+    throw std::runtime_error("this runner cannot fetch the artifact of job '" + needed + "'");
   }
 };
 
@@ -276,9 +292,6 @@ struct CiExecutionOptions {
   // empty tmpfs inside its mount namespace); the build root's other runs and
   // the cache root's other projects are always added.
   std::vector<std::filesystem::path> hidden_paths;
-  // Optional state root used on the primary runner to materialize cross-job
-  // `needs_artifacts` from completed sibling jobs before steps execute.
-  std::filesystem::path state_root;
 };
 
 // Executes a prepared job: checkout, sisters, caches, steps in the sandbox,
@@ -290,17 +303,22 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
 // --- the primary's direct path ----------------------------------------------
 
 // Reads source straight from the server's bare repositories: `repository` for
-// the project itself, its siblings for sisters.
+// the project itself, its siblings for sisters. The artifacts of other jobs
+// come from `state_root`.
 class LocalCiSource : public CiSourceProvider {
  public:
-  LocalCiSource(std::filesystem::path repository, std::string project_name);
+  LocalCiSource(std::filesystem::path repository, std::string project_name, std::filesystem::path state_root = {});
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination) override;
   void checkout(const CiCheckoutRequest& request, const std::filesystem::path& destination,
                 const std::function<bool()>& should_continue) override;
+  std::filesystem::path neededArtifact(const CiPreparedJob& prepared, const std::string& needed,
+                                       const std::filesystem::path& staging,
+                                       const std::function<bool()>& should_continue) override;
 
  private:
   std::filesystem::path repository_;
   std::string project_name_;
+  std::filesystem::path state_root_;
 };
 
 // Writes progress and results straight into the server's state root, Pages
@@ -337,6 +355,12 @@ class LocalCiSink : public CiResultSink {
   bool lease_lost_ = false;
   std::optional<std::filesystem::path> site_;
 };
+
+// One job of a version 2 workflow as a queue entry of `parent`: its labels,
+// whether it is optional, and the digest of its committed dependency lock. The
+// caller adds what the job needs.
+CiJobRequest ciWorkflowChildRequest(const std::filesystem::path& repository, const CiJobRequest& parent,
+                                    const CiJob& job, std::string id);
 
 // Scheduling policy from the existing workflow at the pushed commit. Missing
 // or invalid workflows use no labels and auto_cancel=true; execution still
