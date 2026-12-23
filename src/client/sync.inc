@@ -383,6 +383,12 @@ int syncCommand(const std::vector<std::string>& arguments) {
     }
   }
 
+  // The reason was printed above; it is the same for every checkout.
+  if (!options.json && ServerAttempt::knownFailure() != nullptr) {
+    std::cerr << "ckgit: nothing was uploaded; retry when the server is reachable\n";
+    return kPartial;
+  }
+
   // Then preview or upload, over one connection when several will be needed.
   std::size_t connections = 0;
   for (const auto& item : items) {

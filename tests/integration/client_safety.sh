@@ -122,6 +122,10 @@ if [ -f "$TEST_ROOT/newer-server" ] && [ "$request" = 'ckgit-rpc 1 checkout-refs
     sed '1s/^ok \([0-9]*\) [^ ]*/ok \1 999.0.0/'
   exit
 fi
+if [ -f "$TEST_ROOT/newer-server" ] && [ "$request" = 'ckgit-rpc 1 versions' ]; then
+  printf 'ok versions\nck-git-hostingd 999.0.0 running 1\n'
+  exit
+fi
 SSH_ORIGINAL_COMMAND="$request" exec "$CK_GIT_SHELL" --client-id "$CKGIT_TEST_CLIENT_ID" \
   --repo-root "$TEST_ROOT/repos" --control-socket "$TEST_ROOT/s" --state-root "$TEST_ROOT/state"
 SH_FIXTURE
@@ -404,6 +408,8 @@ for command in status sync fetch update; do
   expect 3 two "$command"
   contains "$command_output" 'Connection refused'
   [ "$(calls .)" -eq 1 ] || fail "$command tried an unreachable server $(calls .) times"
+  [ "$(printf '%s\n' "$command_output" | grep -c 'Connection refused')" -eq 1 ] ||
+    fail "$command repeated the same failure: $command_output"
 done
 rm "$test_root/offline"
 
@@ -526,7 +532,14 @@ terminal '' "$CKGIT" update --project beta --config "$test_root/two/client.ini"
 contains "$(cat "$test_root/terminal.log")" 'is older than the server (999.0.0)'
 terminal '' "$CKGIT" update --project beta --config "$test_root/two/client.ini"
 lacks "$(cat "$test_root/terminal.log")" 'is older than the server'
+expect 0 two version
+contains "$command_output" 'is older than the server (999.0.0)'
 rm "$test_root/newer-server"
+
+expect 2 "$CKGIT_ADMIN" bakup
+contains "$command_output" "did you mean 'ckgit-admin backup'?"
+expect 2 "$CKGIT_ADMIN" ci logs
+contains "$command_output" "did you mean 'ckgit-admin ci log'?"
 
 # --- shell completion ---------------------------------------------------------
 
