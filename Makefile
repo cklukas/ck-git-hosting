@@ -179,7 +179,7 @@ endif
 CKGIT_MACOS_NATIVE := $(BUILD_DIR_ABS)/bin/ckgit-macos-native
 endif
 PAGES_SERVER_SOURCES := src/pages-server/main.cpp
-CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/mermaid.cpp
+CKDOCS_SOURCES := src/ckdocs/main.cpp src/ckdocs/serve.cpp src/ckdocs/mermaid.cpp
 
 # ckdocs renders Mermaid diagrams with ckplots at the commit pinned in
 # third_party/ckplots/ckplots.cmake, which also finds its source:
@@ -322,6 +322,7 @@ test: test-mermaid $(TEST_BIN) $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/deploy.sh
 	TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/docs.sh
 	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKDOCS=$(CKDOCS) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/docs_site.sh
+	CKGIT_TEST_ROOT=$(BUILD_TEST_ROOT) CKDOCS=$(CKDOCS) TMPDIR=$(BUILD_DIR_ABS)/test-tmp sh tests/integration/docs_serve.sh
 
 .PHONY: test-archive
 test-archive: $(BUILD_DIR_ABS)/bin/ckgit-archive-tests
