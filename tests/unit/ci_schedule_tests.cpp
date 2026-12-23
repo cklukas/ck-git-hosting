@@ -232,10 +232,10 @@ void testScheduleSurvivesTrouble() {
   // A queue that cannot be written: tried again, reported once.
   if (::geteuid() != 0) {
     ::chmod((fixture.state / "ci/spool").c_str(), 0500);
-    require(fixture.at(kMonday0000 + 2 * kHour).empty() && fixture.problems.size() == 2, "a full or broken queue is reported");
-    // A distributed run is queued as soon as its graph is written down; the
-    // runner completes it from there.
-    require(fixture.at(kMonday0000 + 2 * kHour + kMinute) == "v2" && fixture.problems.empty(), "but reported once");
+    // A distributed run counts as queued as soon as its graph is written down;
+    // the runner completes it from there. Only the simple one has to wait.
+    require(fixture.at(kMonday0000 + 2 * kHour) == "v2" && fixture.problems.size() == 1, "a full or broken queue is reported");
+    require(fixture.at(kMonday0000 + 2 * kHour + kMinute).empty() && fixture.problems.empty(), "but reported once");
     ::chmod((fixture.state / "ci/spool").c_str(), 0700);
     require(fixture.at(kMonday0000 + 2 * kHour + 2 * kMinute) == "hourly", "and the run is queued when it works again");
     require(fixture.at(kMonday0000 + 2 * kHour + 3 * kMinute).empty(), "a run that was late is queued once");
