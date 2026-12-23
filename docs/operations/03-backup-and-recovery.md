@@ -245,8 +245,8 @@ Remove `restore-test` afterwards.
    [one for each mirror](mirror-to-github.md#the-key).
 
 The state directory must not hold records yet; what a service leaves there when
-it runs for the first time does not matter. Existing projects are never
-overwritten. `--dry-run` reads the whole backup and changes nothing. A restore
+it runs for the first time does not matter. Otherwise the restore refuses and
+names the first file that is in the way. Existing projects are never overwritten. `--dry-run` reads the whole backup and changes nothing. A restore
 reads its own copy back completely before anything is installed. If installing
 fails, what was installed is moved back out, and the message names where the
 prepared data is; do not delete it before the server is back.
@@ -261,6 +261,23 @@ directories outside the backup, and may be on different filesystems.
 ## A single backup to a place of your choice
 
 Before a risky change, or for a server without the daily backup:
+### When a restore was interrupted
+
+After a power cut or a closed terminal, run the same command with the same backup
+again. It replaces what the interrupted run had installed, unless something
+changed there since: then it names the project or file, and you decide what to
+keep. A backup other than the first one is refused as long as parts of the first
+are installed.
+
+To begin from nothing instead, with the services stopped, remove
+
+- the repositories of the backup from the repository root, and every directory
+  there whose name begins with `.ckgit-recovery-`;
+- everything in the state directory except `runtime`, `outbox` and `secrets`.
+
+Directories named `.ckgit-retained-...` hold what was prepared when installing
+failed for another reason. Nothing removes them but you.
+
 
 ```sh
 sudo -u ckgit ckgit-admin backup --config /etc/ck-git-hosting/server.ini --output /mnt/backup/ck-git-hosting/before-upgrade --dry-run

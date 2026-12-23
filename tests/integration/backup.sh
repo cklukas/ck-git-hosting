@@ -214,3 +214,4 @@ contains "$(git -C "$test_root/new-repos/alpha.git" config --list --local)" 'tra
 admin 1 restore-backup "$test_root/second/$newest" --yes
 
 echo 'backup integration: all checks passed'
+contains "$output" "$test_root/new-state/"

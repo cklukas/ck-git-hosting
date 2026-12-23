@@ -135,6 +135,13 @@ RecoveryPaths validatedPaths(const RecoveryPaths& paths) {
 }
 
 constexpr std::string_view kStagePrefix = ".ckgit-recovery-";
+// What a failed installation leaves on purpose; nobody but the administrator
+// removes it.
+constexpr std::string_view kRetainedPrefix = ".ckgit-retained-";
+
+bool isRecoveryData(const fs::path& name) {
+  return name.string().starts_with(kStagePrefix) || name.string().starts_with(kRetainedPrefix);
+}
 
 class Stage {
  public:
@@ -154,7 +161,16 @@ class Stage {
   Stage(const Stage&) = delete;
   Stage& operator=(const Stage&) = delete;
   const fs::path& path() const { return path_; }
-  void keep() { keep_ = true; }
+  // It was moved to its destination.
+  void published() { keep_ = true; }
+  // Leaves it for the administrator.
+  void retain() {
+    keep_ = true;
+    const auto name = path_.parent_path() / (std::string(kRetainedPrefix) + path_.filename().string().substr(kStagePrefix.size()));
+    std::error_code error;
+    fs::rename(path_, name, error);
+    if (!error) path_ = name;
+  }
  private:
   fs::path path_;
   std::unique_ptr<DirectoryLock> lock_;
@@ -834,12 +850,12 @@ void setRestoredRepositoryModes(const fs::path& repository) {
   setModeOrThrow(repository, 0750);
 }
 
-void install(const RecoveryPaths& paths, Stage& stage, const std::vector<std::string>& names,
+void install(const RecoveryPaths& paths, Stage& stage, const fs::path& repositories, const std::vector<std::string>& names,
              const std::optional<fs::path>& metadata, Stage* state_stage = nullptr) {
   std::vector<std::pair<fs::path,fs::path>> installed;
   try {
     for (const auto& name : names) {
-      const auto from = stage.path() / "repositories" / (name + ".git"), to = paths.repo_root / (name + ".git");
+      const auto from = repositories / (name + ".git"), to = paths.repo_root / (name + ".git");
       setRestoredRepositoryModes(from);
       publishDirectory(from, to);
       installed.emplace_back(from, to);
@@ -864,10 +880,10 @@ void install(const RecoveryPaths& paths, Stage& stage, const std::vector<std::st
     // briefly installed repository before rollback. Only retain state_stage
     // inside state_root if rollback failed; otherwise let ~Stage() clean it so
     // state_root stays empty and a retry can succeed.
-    stage.keep();
+    stage.retain();
     std::string retained = stage.path().string();
     if (!rolled_back && state_stage != nullptr) {
-      state_stage->keep();
+      state_stage->retain();
       retained += " and " + state_stage->path().string();
     }
     throw std::runtime_error(std::string(error.what()) +
@@ -1228,7 +1244,7 @@ BackupSummary backupHostedRepositories(const RecoveryPaths& requested, const fs:
   if (options.progress) options.progress("checking the backup");
   static_cast<void>(verifyBackup(stage.path(), options.check, options.allow_legacy_fsck));
   publishDirectory(stage.path(), destination);
-  stage.keep();
+  stage.published();
   syncDirectory(parent);
   return summary;
 }
@@ -1294,15 +1310,52 @@ BackupSummary verifyBackup(const fs::path& requested, BackupCheck check, bool al
 
 namespace {
 
-// A server that was started once has directories, but no records, in its state
-// directory. They hold nothing, and a restore may take their place.
-bool holdsNoRecords(const fs::path& state) {
+// What the services write into the state directory when they are started for the
+// first time, or while they wait for work.
+bool isServiceBookkeeping(const fs::path& relative) {
+  return relative == "ci/schedule.ini" || relative == "ci/runners/primary.seen";
+}
+
+// The first file in a state directory that holds a record, or nothing. Files of
+// `installed`, by their path in a backup, do not count as long as they are
+// unchanged. A server that was started once has directories, locks and its own
+// bookkeeping, and a restore may take their place.
+std::optional<fs::path> firstRecord(const fs::path& state, const std::map<std::string, BackupFile>& installed) {
   for (auto entry = fs::recursive_directory_iterator(state); entry != fs::recursive_directory_iterator(); ++entry) {
     const auto relative = entry->path().lexically_relative(state);
-    if (isMachineState(relative) && fs::is_directory(entry->symlink_status())) entry.disable_recursion_pending();
-    else if (!fs::is_directory(entry->symlink_status())) return false;
+    const auto status = entry->symlink_status();
+    if (fs::is_directory(status)) {
+      if (isMachineState(relative) || relative.string().starts_with(kStagePrefix)) entry.disable_recursion_pending();
+      continue;
+    }
+    if (fs::is_regular_file(status)) {
+      if (entry->file_size() == 0 || isServiceBookkeeping(relative)) continue;
+      const auto same = installed.find("state/" + relative.generic_string());
+      if (same != installed.end() && entry->file_size() == same->second.bytes && sha256HexOfFile(entry->path()) == same->second.sha256) continue;
+    }
+    return entry->path();
   }
-  return true;
+  return std::nullopt;
+}
+
+// In the stage of a restore, from its first moment: which backup is restored.
+constexpr char kRestoreMark[] = "restoring.txt";
+
+std::string restoreMark(const fs::path& backup) { return "manifest " + sha256Hex(readFile(backup / "manifest.sha256")) + "\n"; }
+
+// Whether a restore of the same backup, or of another one, was killed here.
+struct InterruptedRestore {
+  bool same{false};
+  bool other{false};
+};
+InterruptedRestore interruptedRestore(const fs::path& repo_root, const std::string& mark) {
+  InterruptedRestore result;
+  for (const auto& entry : fs::directory_iterator(repo_root)) {
+    const auto file = entry.path() / kRestoreMark;
+    if (!entry.path().filename().string().starts_with(kStagePrefix) || !fs::is_directory(entry.symlink_status()) || !entryExists(file)) continue;
+    (readFile(file, 4096) == mark ? result.same : result.other) = true;
+  }
+  return result;
 }
 
 }  // namespace
@@ -1328,26 +1381,56 @@ std::vector<std::string> restoreBackup(const RecoveryPaths& requested, const fs:
   }
   const DirectoryLock lifecycle(paths.repo_root);
   const DirectoryLock state_lock(paths.state_root);
-  if (!holdsNoRecords(paths.state_root)) throw std::runtime_error("full restore requires a target metadata directory without records; existing metadata is never overwritten");
-  for (const auto& name : summary.projects) absentDestination(paths.repo_root / (name + ".git"));
+  const auto mark = restoreMark(source);
+  const auto interrupted = interruptedRestore(paths.repo_root, mark);
+  const std::string advice = interrupted.other ? "; a restore of another backup was interrupted here, repeat it with that backup" : "";
+  const auto listed = readBackupManifest(readFile(source / "manifest.sha256"));
+  if (const auto record = firstRecord(paths.state_root, interrupted.same ? listed.files : std::map<std::string, BackupFile>{})) {
+    throw std::runtime_error("full restore requires a state directory without records, and existing ones are never overwritten: " +
+                             record->string() + (interrupted.same ? " is not from the interrupted restore" : " exists") + advice);
+  }
+  // What an interrupted restore had installed. It is made again rather than
+  // examined for what is missing.
+  std::vector<std::string> installed;
+  for (const auto& name : summary.projects) {
+    const auto repository = paths.repo_root / (name + ".git");
+    if (!entryExists(repository)) continue;
+    if (!interrupted.same) throw std::runtime_error("recovery destination already exists: " + repository.string() + advice);
+    if (readRefs(directory(repository)) != readRefs(source / "repositories" / (name + ".git"))) {
+      throw std::runtime_error(repository.string() + " was changed since the restore was interrupted; move it away first");
+    }
+    installed.push_back(name);
+  }
   if (dry_run) return summary.projects;
   const PrivateMask mask;
   Stage stage(paths.repo_root);
-  for (const char* part : {"repositories", "state", "configs"}) copyTree(source / part, stage.path() / part);
-  if (entryExists(source / "server")) copyTree(source / "server", stage.path() / "server");
-  writeFile(stage.path() / "manifest.sha256", readFile(source / "manifest.sha256"));
-  if (verifyBackup(stage.path(), BackupCheck::kFull, allow_legacy_fsck).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
-  for (const auto& name : summary.projects) configureHosted(stage.path() / "repositories" / (name + ".git"), paths.hook_directory);
+  writeFile(stage.path() / kRestoreMark, mark);
+  syncDirectory(stage.path());
+  syncDirectory(paths.repo_root);
+  // Only now: the mark says for the next attempt what the ones before it left.
+  removeAbandonedRecoveryStages(paths.repo_root);
+  removeAbandonedRecoveryStages(paths.state_root);
+  const auto prepared = stage.path() / "backup";
+  privateDirectory(prepared);
+  for (const char* part : {"repositories", "state", "configs"}) copyTree(source / part, prepared / part);
+  if (entryExists(source / "server")) copyTree(source / "server", prepared / "server");
+  writeFile(prepared / "manifest.sha256", readFile(source / "manifest.sha256"));
+  if (verifyBackup(prepared, BackupCheck::kFull, allow_legacy_fsck).projects != summary.projects) throw std::runtime_error("backup changed while preparing restore; retry verification");
+  for (const auto& name : summary.projects) configureHosted(prepared / "repositories" / (name + ".git"), paths.hook_directory);
   syncTree(stage.path());
   // Metadata may reside on a different filesystem from repositories. Its
   // publication must use a same-filesystem staging directory as well.
   Stage state_stage(paths.state_root);
-  copyTree(stage.path() / "state", state_stage.path() / "state");
+  copyTree(prepared / "state", state_stage.path() / "state");
   syncTree(state_stage.path());
   for (const auto& entry : fs::directory_iterator(paths.state_root)) {
-    if (!isMachineState(entry.path().filename()) && entry.path() != state_stage.path()) fs::remove_all(entry.path());
+    if (!isMachineState(entry.path().filename()) && !isRecoveryData(entry.path().filename())) fs::remove_all(entry.path());
   }
-  install(paths, stage, summary.projects, state_stage.path() / "state", &state_stage);
+  if (!installed.empty()) {
+    privateDirectory(stage.path() / "replaced");
+    for (const auto& name : installed) fs::rename(paths.repo_root / (name + ".git"), stage.path() / "replaced" / (name + ".git"));
+  }
+  install(paths, stage, prepared / "repositories", summary.projects, state_stage.path() / "state", &state_stage);
   return summary.projects;
 }
 
@@ -1393,8 +1476,9 @@ fs::path restoreTrashedRepository(const RecoveryPaths& requested, std::string_vi
   static_cast<void>(RepositoryCopy(source, copy, {}, stage.path()));
   configureHosted(copy, paths.hook_directory);
   syncTree(stage.path());
-  install(paths, stage, {project}, std::nullopt);
+  install(paths, stage, stage.path() / "repositories", {project}, std::nullopt);
   return destination;
 }
 
 }  // namespace ckgit
+  removeAbandonedRecoveryStages(paths.repo_root);

@@ -4,8 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstddef>
-#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -129,7 +127,9 @@ class RecoveryScratch {
 void checkRepository(const std::filesystem::path& repository, bool allow_legacy_fsck);
 
 // Full recovery requires target metadata without records and absent project
-// destinations.
+// destinations. What the services write when they are started for the first
+// time is no record. A restore that was interrupted can be repeated with the
+// same backup: what it had installed is replaced if it is still as it was.
 // Target root directories retain their inodes and cross-process locks.
 std::vector<std::string> restoreBackup(const RecoveryPaths& paths,
                                        const std::filesystem::path& backup, bool dry_run = false,

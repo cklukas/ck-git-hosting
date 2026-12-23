@@ -130,8 +130,9 @@ void usage(std::ostream& output) {
          << "--dry-run validates without writing. Existing destinations are never overwritten.\n"
          << "backup saves reachable Git history, all refs/HEAD, original config for review, and private metadata.\n"
          << "verify-backup checks the SHA-256 inventory, Git objects, and metadata without restoring.\n"
-         << "restore-backup requires empty destination metadata; fresh hosting settings replace original Git config.\n"
-         << "restore-project recovers Git from a retained trash entry, keeps that copy, and recreates no metadata.\n"
+         << "restore-backup requires a state directory without records; fresh hosting settings replace original Git config.\n"
+         << "restore-project recovers Git from a retained trash entry, or from a backup with --from; it keeps that copy\n"
+         << "and recreates no metadata.\n"
          << "ci commands read and write the private state root, so run them as the service account that owns\n"
          << "it, for example: sudo -u ckgit ckgit-admin ci enable NAME --config /etc/ck-git-hosting/server.ini\n"
          << "Paired devices inspect runs and cancel them with ckgit ci; enabling CI stays here.\n"
@@ -1962,11 +1963,11 @@ int main(int argc, char* argv[]) {
             return 0;
           }
         }
-      }
     // As in the units of the services: what Git does to the repositories does
     // not depend on the settings of whoever runs a command by hand. Root keeps
     // them, because Git may need its safe.directory there.
     if (geteuid() != 0) setenv("GIT_CONFIG_GLOBAL", "/dev/null", 0);
+      }
     }
     if (const auto result = maintenanceCommand(argc, argv)) return *result;
     if (argc >= 2) {
