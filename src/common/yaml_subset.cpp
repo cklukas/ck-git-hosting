@@ -428,6 +428,7 @@ class Parser {
       if (entry.key == key_string) malformed("duplicate key '" + key_string + "'", line);
     }
     if (node.entries.size() >= dialect_.bounds.mapping_entries) tooLarge("a mapping has too many entries");
+    value.key_line = line;
     node.entries.emplace_back(key_string, std::move(value));
   }
 
@@ -497,7 +498,7 @@ void yamlRejectUnknownKeys(const YamlDialect& dialect, const YamlNode& mapping,
                            std::initializer_list<std::string_view> allowed) {
   for (const auto& entry : mapping.entries) {
     if (std::find(allowed.begin(), allowed.end(), entry.key) == allowed.end()) {
-      yamlMalformed(dialect, "unknown key '" + entry.key + "'", mapping.line);
+      yamlMalformed(dialect, "unknown key '" + entry.key + "'", entry.value.key_line);
     }
   }
 }

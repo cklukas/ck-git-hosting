@@ -157,6 +157,15 @@ void testHelpers() {
     threw = contains(error.what(), "unknown key 'b'");
   }
   require(threw, "unknown keys are named");
+  // The line is the key's own, not the first of the mapping or of its value.
+  const YamlNode nested = parse("a: 1\n\n# note\nzz:\n  - 1\n");
+  std::string message;
+  try {
+    ckgit::yamlRejectUnknownKeys(ckgit::kCiWorkflowYamlDialect, nested, {"a"});
+  } catch (const std::runtime_error& error) {
+    message = error.what();
+  }
+  require(contains(message, "unknown key 'zz' (line 4)"), "an unknown key is reported where it stands: " + message);
   ckgit::yamlRejectUnknownKeys(ckgit::kCiWorkflowYamlDialect, root, {"a", "b", "c"});
   const ckgit::YamlDialect docs{ckgit::kCiWorkflowYamlBounds, "ckdocs config", "the config"};
   bool named = false;
