@@ -222,6 +222,15 @@ std::string commitText(const ckgit::MirrorPreview::Commit& commit) {
   return ckgit::formatUtcTimestamp(commit.epoch_seconds) + "  " + commit.id.substr(0, 10) + "  " + commit.author + ": " + commit.subject;
 }
 
+// The history that comes with a branch or tag: what cannot be taken back.
+void printCommits(const ckgit::MirrorPreview& preview) {
+  std::cout << "  Commits:       " << preview.commits << "\n"
+            << "    oldest       " << commitText(*preview.oldest) << "\n"
+            << "    newest       " << commitText(*preview.newest) << "\n"
+            << "  Size:          " << (preview.bytes ? "about " + bytesText(*preview.bytes) : std::string("unknown")) << "\n"
+            << "  Mail addresses in these commits: " << listText(preview.mail_addresses, 20) << "\n";
+}
+
 // What the destination will hold. Held-back tags are all named: somebody has
 // to notice them.
 void printPreview(const ckgit::MirrorConfig& config, const ckgit::MirrorPreview& preview) {
@@ -234,15 +243,9 @@ void printPreview(const ckgit::MirrorConfig& config, const ckgit::MirrorPreview&
   if (!preview.held_back.empty())
     std::cout << "  Held back:     " << listText(preview.held_back, preview.held_back.size()) << "\n"
               << "                 These tags would publish commits that are in no selected branch.\n";
-  if (preview.commits == 0) {
-    std::cout << "  Commits:       none yet\n";
-    return;
-  }
-  std::cout << "  Commits:       " << preview.commits << "\n"
-            << "    oldest       " << commitText(*preview.oldest) << "\n"
-            << "    newest       " << commitText(*preview.newest) << "\n"
-            << "  Size:          " << (preview.bytes ? "about " + bytesText(*preview.bytes) : std::string("unknown")) << "\n"
-            << "  Mail addresses in these commits: " << listText(preview.mail_addresses, 20) << "\n";
+  if (!preview.left_out.empty()) std::cout << "  Left out:      " << preview.left_out << "\n";
+  if (preview.commits == 0) std::cout << "  Commits:       none yet\n";
+  else printCommits(preview);
 }
 
 void printWarning() {
@@ -413,7 +416,7 @@ int change(const Options& options) {
     host_key = confirmHostKey(options, ckgit::parseMirrorAddress(config.address));
     if (!host_key) return 1;
   }
-  ckgit::updateMirror(options.paths, config, host_key);
+  ckgit::updateMirror(options.paths, before, config, host_key);
   noteEvent(options, "mirror-changed", project);
   if (moved) {
     std::cout << "\nThe mirror has a new destination and a new key. Nothing has been pushed there yet.\n\n";
@@ -444,6 +447,14 @@ int waitForOrder(const Options& options, const std::string& project, const std::
       const auto now = static_cast<std::uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
       return ckgit::mirrorTrouble(*mirror, now) || !ckgit::loadMirrorStatus(state_root, project).request_note.empty() ? 1 : 0;
     }
+    if (state == State::kEnded) {
+      std::cout << "The mirror was removed, or starts over with another key or address. The order is not carried out.\n";
+      return 1;
+    }
+    if (state == State::kReplaced) {
+      std::cout << "A later order took the place of this one before it was carried out. Look at it with\n  ckgit-admin mirror status " << project << "\n";
+      return 1;
+    }
     if (state == State::kFailed) {
       std::cout << "The first attempt failed: " << ckgit::loadMirrorStatus(state_root, project).problem_detail
                 << "\nThe order stays, and the service tries again by itself. Look at it with\n  ckgit-admin mirror status " << project << "\n";
@@ -470,7 +481,21 @@ int waitForOrder(const Options& options, const std::string& project, const std::
   }
 }
 
+// Only the last order is kept. One that was not carried out yet must not
+// disappear without a word.
+void tellReplacedOrder(const Options& options, const std::string& project) {
+  try {
+    const auto earlier = ckgit::loadMirrorRequest(options.paths.state_root, project);
+    if (!earlier || !earlier->replace || earlier->id == ckgit::loadMirrorStatus(options.paths.state_root, project).done_request) return;
+    std::cout << "This order takes the place of the one before it, which was not carried out: "
+              << (earlier->replace->here.empty() ? "delete " : "overwrite ") << ckgit::mirrorPrintable(ckgit::mirrorRefLabel(earlier->replace->ref)) << "\n";
+  } catch (const std::exception&) {
+    // A damaged order is replaced as well.
+  }
+}
+
 int sendOrder(const Options& options, const std::string& project, ckgit::MirrorRequest order) {
+  tellReplacedOrder(options, project);
   ckgit::saveMirrorRequest(options.paths.state_root, project, order);
   ckgit::orderMirrorWork(options.paths.state_root, project);
   if (!options.wait) {
@@ -504,7 +529,7 @@ void printForecast(const ckgit::MirrorConfig& config, const ckgit::MirrorForecas
 
 int push(const Options& options) {
   const auto project = projectOf(options, 1, "push PROJECT [--dry-run] [--no-wait]");
-  auto config = requireMirror(options, project);
+  const auto config = requireMirror(options, project);
   ckgit::MirrorRequest order;
   if (config.mode == ckgit::MirrorMode::kManual) order.approved = ckgit::selectedMirrorRefs(options.paths, config);
   if (options.dry_run) {
@@ -512,8 +537,9 @@ int push(const Options& options) {
     return 0;
   }
   if (!config.started) {
-    config.started = true;
-    ckgit::updateMirror(options.paths, config);
+    auto started = config;
+    started.started = true;
+    ckgit::updateMirror(options.paths, config, started);
   }
   return sendOrder(options, project, std::move(order));
 }
@@ -545,9 +571,26 @@ int replaceRef(const Options& options, bool remove) {
   if (remove && !record->here.empty())
     throw std::runtime_error(label + " still exists on this server. Remove it here first, or take it out of the mirror with `ckgit-admin mirror change`");
   if (!remove && record->here.empty()) throw std::runtime_error(label + " does not exist on this server; `ckgit-admin mirror delete` removes it there");
+  // An order replaces a ref. It never adds history to what was selected and
+  // shown before: that is the matter of `mirror change` and `mirror push`.
+  if (!remove && record->cover == ckgit::MirrorCover::kNowhere)
+    throw std::runtime_error("the commit of " + label + " is in no mirrored branch, and the tag would publish it with its whole history. "
+                             "First mirror a branch that contains it: `ckgit-admin mirror change " + project +
+                             " --add-branch BRANCH` shows what that publishes and asks");
+  if (!remove && record->cover == ckgit::MirrorCover::kHere)
+    throw std::runtime_error("the commit of " + label + " has not reached the destination with its branch, and a tag must not bring it there. "
+                             "First publish the branch with `ckgit-admin mirror push " + project + "`");
   std::cout << (remove ? "Delete " : "Overwrite ") << label << " at " << config.address << ":\n"
             << "  there now:   " << (record->there.empty() ? "nothing" : record->there) << "\n"
             << "  afterwards:  " << (remove ? "nothing" : record->here) << "\n";
+  if (!remove && ref.starts_with("refs/heads/")) {
+    std::vector<std::string> published;
+    for (const auto& item : forecast.refs) if (!item.there.empty()) published.push_back(item.there);
+    if (const auto more = ckgit::previewMirrorObject(options.paths, project, record->here, published); more.commits != 0) {
+      std::cout << "This publishes commits that no mirrored branch or tag has there yet:\n";
+      printCommits(more);
+    }
+  }
   if (!record->there.empty())
     std::cout << "Commits that only the destination has may be lost there. If it changes before the push, nothing happens.\n";
   if (options.dry_run) {
@@ -590,7 +633,7 @@ int hostKey(const Options& options) {
   }
   const auto confirmed_key = confirmHostKey(options, address);
   if (!confirmed_key) return 1;
-  ckgit::replaceMirrorKnownHosts(options.paths, project, *confirmed_key);
+  ckgit::replaceMirrorKnownHosts(options.paths, config, *confirmed_key);
   noteEvent(options, "mirror-changed", project);
   if (config.started) ckgit::orderMirrorWork(options.paths.state_root, project);
   std::cout << "Stored the host key of " << address.host << ".\n";

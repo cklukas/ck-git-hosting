@@ -15,6 +15,10 @@
 
 namespace ckgit {
 
+// A ref with a longer name is left out of every mirror and named as such. The
+// records hold names up to this length, for writing as for reading.
+inline constexpr std::size_t kMaximumMirrorRefBytes = 1024;
+
 // A mirror copies selected branches and tags of one hosted project to one
 // repository on another server, over SSH. What reaches a public repository
 // cannot be taken back, so everything here errs on the side of not pushing:
@@ -103,6 +107,7 @@ enum class MirrorProblem {
   kRepositoryReadOnly,  // archived or otherwise closed for writing
   kOtherRepository,     // the hosted repository is not the confirmed one
   kLocal,               // Git or the disk failed on this server
+  kBusy,                // a ref changed there or was in use during the push
   kUnknown              // tried again by itself, like kNetwork
 };
 std::string_view mirrorProblemName(MirrorProblem problem);
@@ -123,6 +128,7 @@ enum class MirrorRefState {
   kTagDiffers,        // tag: the destination has another one of this name
   kGoneHere,          // mirrored, but no longer present on this server
   kGoneThere,         // mirrored, but removed at the destination
+  kNameTaken,         // the destination has a ref that excludes this name
   kRefused            // the destination refused exactly this object
 };
 std::string_view mirrorRefStateName(MirrorRefState state);
@@ -137,6 +143,17 @@ enum class MirrorRefusal { kNone, kRule, kLargeFile, kSecret, kTooMuchData, kOth
 std::string_view mirrorRefusalName(MirrorRefusal refusal);
 std::optional<MirrorRefusal> parseMirrorRefusal(std::string_view name);
 
+// Where the commit of a tag is, seen from the mirrored branches. A tag carries
+// its whole history along, so it may be sent only when the destination has
+// that history already, whoever asks for it.
+enum class MirrorCover {
+  kThere,   // in what the destination has of a mirrored branch
+  kHere,    // in a mirrored branch, but not at the destination yet
+  kNowhere  // in no mirrored branch, or it names no commit
+};
+std::string_view mirrorCoverName(MirrorCover cover);
+std::optional<MirrorCover> parseMirrorCover(std::string_view name);
+
 struct MirrorRefRecord {
   std::string ref;  // full name: refs/heads/... or refs/tags/...
   MirrorRefState state{MirrorRefState::kWaiting};
@@ -146,6 +163,10 @@ struct MirrorRefRecord {
   std::string attempt;  // written before a push: what the destination may have now
   std::string refused;  // the object the destination refused
   MirrorRefusal refusal{MirrorRefusal::kNone};
+  MirrorCover cover{MirrorCover::kThere};  // of a tag; without meaning for a branch
+  // Runs in a row that sent exactly this object and got an answer that sounds
+  // like a race, with nothing changed on either side in between.
+  unsigned raced{};
   std::uint64_t since_epoch_seconds{};  // when the state began
   std::string detail;                   // one printable line, may be empty
 };
@@ -161,6 +182,7 @@ struct MirrorStatus {
   std::string taken_request;  // id of the order a run has started on
   std::string done_request;   // id of the last order that is finished
   std::string request_note;   // what became of it, when not simply done
+  std::string left_out;       // refs that cannot be mirrored, may be empty
   std::vector<MirrorRefRecord> refs;  // sorted: branches, then tags
 
   const MirrorRefRecord* find(std::string_view ref) const;
@@ -175,8 +197,10 @@ struct MirrorRequest {
   // Refs and the objects approved for them. Used in manual mode only.
   std::map<std::string, std::string> approved;
   // One ref to overwrite or to delete, with the value the administrator saw at
-  // the destination; an order for any other value is void. An empty `there`
-  // recreates a ref that was removed there; an empty `here` deletes it.
+  // the destination and here; an order for any other values is void. An empty
+  // `there` recreates a ref that was removed there; an empty `here` deletes one
+  // that no longer exists here. A tag whose commit is not at the destination
+  // with a mirrored branch stays here in spite of an order.
   struct Replace {
     std::string ref;
     std::string there;
@@ -211,15 +235,18 @@ bool mirrorHasKey(const std::filesystem::path& state_root, std::string_view proj
 // Creates the mirror with a new key pair and binds it to the repository.
 // `known_hosts` is the confirmed host key line. Assigns config.id.
 MirrorConfig createMirror(const MirrorPaths& paths, MirrorConfig config, std::string_view known_hosts);
-// Replaces the configuration of an existing mirror. A new address starts over:
-// a new key pair (a deploy key serves one repository), the given host key, no
-// remembered refs, and not started.
-void updateMirror(const MirrorPaths& paths, const MirrorConfig& config,
+// Replaces the configuration `before` of an existing mirror, and only that one:
+// what somebody confirmed was made from it, and must not undo what another
+// command changed meanwhile. A new address starts over: a new key pair (a
+// deploy key serves one repository), the given host key, no remembered refs,
+// and not started.
+void updateMirror(const MirrorPaths& paths, const MirrorConfig& before, const MirrorConfig& config,
                   const std::optional<std::string>& known_hosts = std::nullopt);
 // Makes a new key pair and binds the mirror to the present repository of this
 // name (after a restore). The mirror is not started afterwards.
 void renewMirrorKey(const MirrorPaths& paths, std::string_view project);
-void replaceMirrorKnownHosts(const MirrorPaths& paths, std::string_view project, std::string_view known_hosts);
+// For the mirror whose host key was confirmed, not for one made since.
+void replaceMirrorKnownHosts(const MirrorPaths& paths, const MirrorConfig& mirror, std::string_view known_hosts);
 // Ends the mirror, waits for a running transfer to stop, and deletes the key.
 // Returns false when there was none.
 bool removeMirror(const MirrorPaths& paths, std::string_view project);
@@ -233,7 +260,8 @@ bool mirrorBelongsToRepository(const std::filesystem::path& repo_root, const Mir
 // Saves what a run found, only while the mirror still has the id the run
 // started with. `should_continue` bounds the wait for the state lock, which a
 // backup may hold for a long time. Returns false when the mirror is gone or
-// another one, or when should_continue asked to stop.
+// another one, or when should_continue asked to stop. A status that could not
+// be read again is refused, and the one before it stays.
 bool saveMirrorStatus(const std::filesystem::path& state_root, std::string_view project, std::string_view mirror_id,
                       const MirrorStatus& status, const std::function<bool()>& should_continue = {});
 void saveMirrorRequest(const std::filesystem::path& state_root, std::string_view project, MirrorRequest& request);

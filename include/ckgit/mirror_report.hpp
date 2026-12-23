@@ -72,7 +72,9 @@ enum class MirrorOrderState {
   kWaiting,  // not begun
   kRunning,  // begun, no attempt has ended yet
   kFailed,   // an attempt ended with a passing problem; the service tries again
-  kDone      // carried out, or ended for good; the status says which
+  kDone,     // carried out, or ended for good; the status says which
+  kReplaced, // a later order took its place before it was carried out
+  kEnded     // the mirror was removed, or starts over with another key
 };
 MirrorOrderState mirrorOrderState(const std::filesystem::path& state_root, std::string_view project, std::string_view order);
 
