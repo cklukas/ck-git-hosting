@@ -62,6 +62,7 @@ Decision decide(const std::filesystem::path& state_root, const std::filesystem::
   if (!isValidProjectName(request.project_name) || !isValidCiId(request.run_id))
     throw std::invalid_argument("invalid project name or run id");
   if (!isValidClientId(request.client_id)) throw std::invalid_argument("invalid client id");
+  if (!request.new_run_id.empty() && !isValidCiId(request.new_run_id)) throw std::invalid_argument("invalid new run id");
   const auto prior = loadCiRun(state_root, request.project_name, request.run_id);
   if (!prior) throw std::runtime_error("CI run '" + request.run_id + "' was not found");
   if (!prior->parent_run_id.empty()) {
@@ -203,7 +204,7 @@ CiRerun rerunCi(const std::filesystem::path& state_root, const std::filesystem::
     throw std::runtime_error("CI is not enabled for project '" + request.project_name + "'");
   auto decision = decide(state_root, repository, request);
   CiJobRequest parent;
-  parent.job_id = generateCiId();
+  parent.job_id = request.new_run_id.empty() ? generateCiId() : request.new_run_id;
   parent.project_name = decision.prior.project_name;
   parent.ref = decision.prior.ref;
   parent.commit_id = decision.prior.commit_id;
@@ -212,6 +213,7 @@ CiRerun rerunCi(const std::filesystem::path& state_root, const std::filesystem::
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   parent.auto_cancel = false;
   parent.rerun_of = decision.plan.original_run_id;
+  parent.origin = request.origin;
   CiRerun rerun{parent.job_id, decision.plan};
   if (!decision.definition) {
     enqueueCiWorkflow(state_root, repository, parent);
