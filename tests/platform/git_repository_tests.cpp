@@ -105,6 +105,9 @@ void testBranchNames(const Git& git, const std::filesystem::path& repo, const st
   audit = ckgit::inspectRepository(repo);
   require(ckgit::branchInUse(audit, "MAIN").has_value() && !ckgit::branchInUse(audit, "OTHER").has_value(),
           "one file holds both spellings on a disk that ignores case");
+  audit.current_branch = "Main";  // what HEAD says after `git checkout Main`
+  audit.checked_out.clear();
+  require(ckgit::branchInUse(audit, "main").value_or("").ends_with(" as Main"), "the branch checked out in other letters");
   git({"config", "core.ignoreCase", "false"});
   require(!ckgit::branchInUse(ckgit::inspectRepository(repo), "MAIN").has_value(), "elsewhere they are two branches");
   git({"config", "--unset", "core.ignoreCase"});

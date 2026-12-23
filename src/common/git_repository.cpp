@@ -672,6 +672,11 @@ RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path, c
 std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch, bool elsewhere) {
   const auto identity = branchIdentity(audit, branch);
   const auto is_branch = [&](const std::string& name) { return !name.empty() && branchIdentity(audit, name) == identity; };
+  // After `git checkout Main` on a disk that ignores case, HEAD says Main while
+  // the branch is listed as main, and Git's listing shows no use of it.
+  if (!elsewhere && !audit.detached_head && is_branch(audit.current_branch)) {
+    return "checked out in " + pathToUtf8(audit.path) + (audit.current_branch == branch ? "" : " as " + audit.current_branch);
+  }
   std::vector<std::pair<std::string, std::string>> users;  // folder and branch name
   for (const auto& [name, folders] : audit.checked_out) {
     if (!is_branch(name)) continue;
