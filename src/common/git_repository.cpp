@@ -4,8 +4,13 @@
 #include "ckgit/git_repository.hpp"
 
 #include <algorithm>
-#include <chrono>
+#include <array>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <fstream>
+#include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -357,81 +362,272 @@ DiscoveryResult discoverImmediateWorkingTrees(const std::filesystem::path& folde
   return result;
 }
 
-RepositoryAudit inspectRepository(const std::filesystem::path& input_path) {
-  const auto path = canonicalDirectory(input_path);
-  const auto inside = requireGitOutput(path, {"rev-parse", "--is-inside-work-tree"},
-                                       "identify a working tree");
-  if (inside != "true") {
-    throw std::runtime_error(pathToUtf8(path) + " is not a Git working tree");
-  }
-  const auto top_level = canonicalDirectory(
-      pathFromUtf8(requireGitOutput(path, {"rev-parse", "--show-toplevel"}, "find repository root")));
+namespace {
 
-  RepositoryAudit audit;
-  audit.path = top_level;
-  std::error_code git_entry_error;
-  audit.linked_worktree = std::filesystem::is_regular_file(
-      std::filesystem::symlink_status(top_level / ".git", git_entry_error));
-  const ProcessResult branch = git(top_level, {"symbolic-ref", "--quiet", "--short", "HEAD"});
-  if (branch.exit_code == 0 && !branch.timed_out && !branch.output_truncated) {
-    audit.current_branch = trimTrailingNewlines(branch.output);
-  } else if (branch.exit_code == 1 && !branch.timed_out) {
-    audit.detached_head = true;
-  } else {
-    throw std::runtime_error("Git could not inspect HEAD for " + pathToUtf8(top_level) + " (" +
-                             describeGitFailure(branch) + ")");
-  }
+// The unfinished operation a working tree's metadata directory records. An
+// unreadable directory is an error, never "nothing in progress".
+std::string operationInProgress(const std::filesystem::path& git_directory) {
+  const auto present = [&](const std::filesystem::path& marker) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(git_directory / marker, error);
+    if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory) {
+      throw std::runtime_error("cannot inspect an unfinished Git operation in " + pathToUtf8(git_directory) + ": " +
+                               error.message());
+    }
+    return std::filesystem::exists(status);
+  };
+  if (present("rebase-merge")) return "rebase";
+  if (present("rebase-apply")) return present(std::filesystem::path("rebase-apply") / "applying") ? "am" : "rebase";
+  if (present("MERGE_HEAD")) return "merge";
+  if (present("CHERRY_PICK_HEAD")) return "cherry-pick";
+  if (present("REVERT_HEAD")) return "revert";
+  // Between two commits of a sequence neither head exists, only the plan.
+  if (present("sequencer")) return "cherry-pick";
+  if (present("BISECT_LOG")) return "bisect";
+  return {};
+}
 
+// First line of a small metadata file; empty when it does not exist.
+std::string firstLine(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  std::string line;
+  if (input && std::getline(input, line) && !line.empty() && line.back() == '\r') line.pop_back();
+  return line;
+}
+
+std::string withoutBranchPrefix(std::string name) {
+  constexpr std::string_view kPrefix{"refs/heads/"};
+  if (name.rfind(kPrefix, 0) == 0) name.erase(0, kPrefix.size());
+  return name;
+}
+
+void readWorkingTreePaths(const std::filesystem::path& path, RepositoryAudit* audit) {
+  const auto answer = requireGitOutput(
+      path, {"rev-parse", "--is-inside-work-tree", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"},
+      "identify a working tree");
+  auto lines = splitLines(answer);
+  if (lines.size() != 4) {
+    // A folder name containing a line break: ask for each value by itself.
+    lines = {requireGitOutput(path, {"rev-parse", "--is-inside-work-tree"}, "identify a working tree"),
+             requireGitOutput(path, {"rev-parse", "--show-toplevel"}, "find the repository root"),
+             requireGitOutput(path, {"rev-parse", "--absolute-git-dir"}, "find the repository metadata"),
+             requireGitOutput(path, {"rev-parse", "--git-common-dir"}, "find the shared repository metadata")};
+  }
+  if (lines[0] != "true") throw std::runtime_error(pathToUtf8(path) + " is not a Git working tree");
+  audit->path = canonicalDirectory(pathFromUtf8(lines[1]));
+  audit->git_directory = canonicalDirectory(pathFromUtf8(lines[2]));
+  auto common = pathFromUtf8(lines[3]);
+  if (common.is_relative()) common = path / common;
+  audit->common_directory = canonicalDirectory(common);
+}
+
+// One status run answers what HEAD is, how much is uncommitted, and how many
+// stashes exist.
+void readWorkingTreeStatus(RepositoryAudit* audit) {
   const ProcessResult porcelain = runProcess(
-      {"git", "--no-optional-locks", "-C", pathToUtf8(top_level), "status", "--porcelain=v1", "--untracked-files=normal"},
+      {"git", "--no-optional-locks", "-C", pathToUtf8(audit->path), "status", "--porcelain=v2", "--branch",
+       "--no-ahead-behind", "--show-stash", "--untracked-files=normal"},
       kInspectionTimeout, kStatusOutputLimit);
   if (porcelain.timed_out || porcelain.exit_code != 0) {
-    throw std::runtime_error("Git could not read worktree status for " + pathToUtf8(top_level) + " (" +
+    throw std::runtime_error("Git could not read worktree status for " + pathToUtf8(audit->path) + " (" +
                              describeGitFailure(porcelain) + ")");
   }
-  // A truncated listing still proves the tree is dirty; only the count is a lower bound.
-  audit.changed_entries = splitLines(porcelain.output).size();
-  audit.changed_entries_truncated = porcelain.output_truncated;
-
-  const auto refs = requireGitOutput(
-      top_level,
-      {"for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads", "refs/tags"},
-      "read local refs");
-  for (const auto& line : splitLines(refs)) {
-    const auto separator = line.find('\t');
-    if (separator == std::string::npos) {
-      throw std::runtime_error("Git returned an invalid ref record for " + pathToUtf8(top_level));
-    }
-    RefTip ref{line.substr(0, separator), line.substr(separator + 1)};
-    if (ref.name.rfind("refs/heads/", 0) == 0) {
-      audit.branches.push_back(std::move(ref));
-    } else if (ref.name.rfind("refs/tags/", 0) == 0) {
-      audit.tags.push_back(std::move(ref));
+  constexpr std::string_view kCommit{"# branch.oid "};
+  constexpr std::string_view kBranch{"# branch.head "};
+  constexpr std::string_view kStash{"# stash "};
+  for (const auto& line : splitLines(porcelain.output)) {
+    if (line.rfind(kCommit, 0) == 0) {
+      const auto commit = line.substr(kCommit.size());
+      if (commit != "(initial)") audit->head_commit = commit;
+    } else if (line.rfind(kBranch, 0) == 0) {
+      const auto branch = line.substr(kBranch.size());
+      if (branch == "(detached)") audit->detached_head = true;
+      else audit->current_branch = branch;
+    } else if (line.rfind(kStash, 0) == 0) {
+      const auto count = line.substr(kStash.size());
+      static_cast<void>(std::from_chars(count.data(), count.data() + count.size(), audit->work.stashes));
+    } else if (line.rfind("1 ", 0) == 0 || line.rfind("2 ", 0) == 0) {
+      ++audit->work.changed;
+    } else if (line.rfind("u ", 0) == 0) {
+      ++audit->work.changed;
+      ++audit->work.conflicted;
+    } else if (line.rfind("? ", 0) == 0) {
+      ++audit->work.untracked;
     }
   }
+  if (!audit->detached_head && audit->current_branch.empty()) {
+    throw std::runtime_error("Git could not inspect HEAD for " + pathToUtf8(audit->path));
+  }
+  // A truncated listing still proves the tree is dirty; only the count is a lower bound.
+  audit->changed_entries = audit->work.changed + audit->work.untracked;
+  audit->changed_entries_truncated = porcelain.output_truncated;
+}
 
-  const auto names = requireGitOutput(top_level, {"remote"}, "read remotes");
-  for (const auto& remote_name : splitLines(names)) {
-    const ProcessResult urls = git(top_level, {"remote", "get-url", "--all", remote_name});
-    if (urls.exit_code != 0 || urls.timed_out || urls.output_truncated) {
-      throw std::runtime_error("Git could not read remote " + remote_name + " for " +
-                               pathToUtf8(top_level) + " (" + describeGitFailure(urls) + ")");
+void readRefs(const std::string& tracking_remote, RepositoryAudit* audit) {
+  std::vector<std::string> command{
+      "git", "-C", pathToUtf8(audit->path), "for-each-ref",
+      "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(symref)%00%(worktreepath)%00",
+      "refs/heads", "refs/tags", "refs/stash"};
+  const std::string tracking_prefix = "refs/remotes/" + tracking_remote + "/";
+  if (!tracking_remote.empty()) command.push_back("refs/remotes/" + tracking_remote);
+  const ProcessResult listing = runProcess(command, kInspectionTimeout, kListingOutputLimit);
+  if (listing.timed_out || listing.output_truncated || listing.exit_code != 0) {
+    throw std::runtime_error("Git could not read local refs for " + pathToUtf8(audit->path) + " (" +
+                             describeGitFailure(listing) + ")");
+  }
+  const std::string& output = listing.output;
+  std::size_t start = 0;
+  while (start < output.size()) {
+    std::array<std::string, 5> fields;
+    for (auto& field : fields) {
+      const auto end = output.find('\0', start);
+      if (end == std::string::npos) {
+        throw std::runtime_error("Git returned an invalid ref record for " + pathToUtf8(audit->path));
+      }
+      field = output.substr(start, end - start);
+      start = end + 1;
     }
-    for (const auto& url : splitLines(urls.output)) {
-      audit.remotes.push_back(parseRemoteUrl(remote_name, url));
+    if (start >= output.size() || output[start] != '\n') {
+      throw std::runtime_error("Git returned an invalid ref record for " + pathToUtf8(audit->path));
     }
+    ++start;
+    auto& [name, object_id, head, symbolic, working_tree] = fields;
+    if (name.rfind("refs/heads/", 0) == 0) {
+      const auto branch = name.substr(11);
+      if (head == "*" && audit->detached_head) {
+        // A branch literally named "(detached)" reads like a detached HEAD in
+        // the status header; the ref listing knows better.
+        audit->detached_head = false;
+        audit->current_branch = branch;
+      }
+      if (!working_tree.empty()) audit->checked_out.emplace(branch, working_tree);
+      audit->branches.push_back({name, object_id});
+    } else if (name.rfind("refs/tags/", 0) == 0) {
+      audit->tags.push_back({name, object_id});
+    } else if (name == "refs/stash") {
+      // Git before 2.35 does not count stashes in its status.
+      audit->work.stashes = std::max<std::size_t>(audit->work.stashes, 1);
+    } else if (!tracking_remote.empty() && name.rfind(tracking_prefix, 0) == 0) {
+      if (!symbolic.empty()) audit->symbolic_tracking.push_back(name);
+      audit->tracking.push_back({name, object_id});
+    }
+  }
+}
+
+void readConfiguredRemotes(RepositoryAudit* audit) {
+  const ProcessResult listing = git(audit->path, {"config", "--null", "--get-regexp",
+      "^(remote\\..*\\.url|url\\..*\\.insteadof|core\\.sshcommand)$"});
+  // Exit status 1 means that nothing matched.
+  if (listing.timed_out || listing.output_truncated || (listing.exit_code != 0 && listing.exit_code != 1)) {
+    throw std::runtime_error("Git could not read remotes for " + pathToUtf8(audit->path) + " (" +
+                             describeGitFailure(listing) + ")");
+  }
+  if (listing.exit_code == 1) return;
+  bool rewrites = false;
+  std::map<std::string, std::vector<std::string>> urls;
+  for (std::size_t start = 0; start < listing.output.size();) {
+    const auto end = listing.output.find('\0', start);
+    if (end == std::string::npos) {
+      throw std::runtime_error("Git returned an invalid configuration record for " + pathToUtf8(audit->path));
+    }
+    const auto record = listing.output.substr(start, end - start);
+    start = end + 1;
+    const auto separator = record.find('\n');
+    const auto key = record.substr(0, separator);
+    const auto value = separator == std::string::npos ? std::string{} : record.substr(separator + 1);
+    if (key == "core.sshcommand") {
+      audit->ssh_command_configured = !value.empty();
+    } else if (key.rfind("url.", 0) == 0) {
+      rewrites = true;
+    } else {
+      auto& known = urls[key.substr(7, key.size() - 7 - 4)];
+      // Since Git 2.46 an empty value clears the addresses given before it.
+      if (value.empty()) known.clear();
+      else known.push_back(value);
+    }
+  }
+  for (const auto& [name, configured] : urls) {
+    if (!rewrites) {
+      for (const auto& url : configured) audit->remotes.push_back(parseRemoteUrl(name, url));
+      continue;
+    }
+    if (configured.empty()) continue;
+    // url.<base>.insteadOf rewrites addresses; only Git knows the result.
+    const auto effective = requireGitOutput(audit->path, {"remote", "get-url", "--all", name}, "read remote " + name);
+    for (const auto& url : splitLines(effective)) audit->remotes.push_back(parseRemoteUrl(name, url));
+  }
+}
+
+}  // namespace
+
+RepositoryAudit inspectRepository(const std::filesystem::path& input_path, const std::string& tracking_remote) {
+  RepositoryAudit audit;
+  readWorkingTreePaths(canonicalDirectory(input_path), &audit);
+  std::error_code error;
+  audit.linked_worktree = std::filesystem::is_regular_file(
+      std::filesystem::symlink_status(audit.path / ".git", error));
+  readWorkingTreeStatus(&audit);
+  readRefs(tracking_remote, &audit);
+  readConfiguredRemotes(&audit);
+  audit.work.operation = operationInProgress(audit.git_directory);
+  error.clear();
+  audit.shallow = std::filesystem::exists(audit.common_directory / "shallow", error) &&
+                  std::filesystem::file_size(audit.common_directory / "shallow", error) != 0;
+  if (audit.detached_head && !audit.head_commit.empty()) {
+    const auto count = requireGitOutput(
+        audit.path, {"rev-list", "--count", audit.head_commit, "--not", "--branches", "--tags", "--remotes"},
+        "count the commits of a detached HEAD");
+    static_cast<void>(std::from_chars(count.data(), count.data() + count.size(), audit.work.detached_commits));
   }
   return audit;
 }
 
-RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path) {
+RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path, const std::string& tracking_remote) {
   const auto requested = canonicalDirectory(path);
-  RepositoryAudit audit = inspectRepository(requested);
+  RepositoryAudit audit = inspectRepository(requested, tracking_remote);
   if (audit.path != requested) {
     throw std::runtime_error(pathToUtf8(requested) + " is not a repository root; its .git entry is stale and Git resolves it to " +
                              pathToUtf8(audit.path));
   }
   return audit;
+}
+
+std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch) {
+  if (const auto found = audit.checked_out.find(branch); found != audit.checked_out.end()) {
+    return "checked out in " + found->second;
+  }
+  std::vector<std::filesystem::path> metadata{audit.common_directory};
+  std::error_code error;
+  std::filesystem::directory_iterator iterator(audit.common_directory / "worktrees", error);
+  for (const std::filesystem::directory_iterator end; !error && iterator != end; iterator.increment(error)) {
+    metadata.push_back(iterator->path());
+  }
+  for (const auto& directory : metadata) {
+    for (const char* rebase : {"rebase-merge", "rebase-apply"}) {
+      if (withoutBranchPrefix(firstLine(directory / rebase / "head-name")) == branch) {
+        return "being rebased (" + pathToUtf8(directory / rebase) + ")";
+      }
+    }
+    // `git rebase --update-refs` moves these branches when it finishes. The
+    // file holds groups of three lines, each starting with the branch.
+    std::ifstream pending(directory / "rebase-merge" / "update-refs", std::ios::binary);
+    std::string line;
+    for (std::size_t index = 0; std::getline(pending, line); ++index) {
+      if (index % 3 == 0 && line == "refs/heads/" + branch) {
+        return "part of an unfinished rebase (" + pathToUtf8(directory / "rebase-merge") + ")";
+      }
+    }
+    if (withoutBranchPrefix(firstLine(directory / "BISECT_START")) == branch) {
+      return "being bisected (" + pathToUtf8(directory) + ")";
+    }
+  }
+  return std::nullopt;
+}
+
+std::string describeOperation(const std::string& operation) {
+  if (operation == "am") return "applying mailed patches (git am)";
+  if (operation == "bisect") return "a bisect";
+  return "a " + operation;
 }
 
 }  // namespace ckgit

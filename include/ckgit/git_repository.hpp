@@ -4,6 +4,8 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,9 +18,25 @@ struct RefTip {
   std::string object_id;
 };
 
+// Work a checkout holds that no push can carry: it exists only in this folder.
+struct CheckoutWork {
+  std::size_t changed{0};     // tracked entries differing from HEAD or the index
+  std::size_t conflicted{0};  // how many of those are unmerged
+  std::size_t untracked{0};
+  std::size_t stashes{0};
+  // Commits only a detached HEAD reaches: on no branch, tag, or
+  // remote-tracking branch, so switching away leaves them unnamed.
+  std::size_t detached_commits{0};
+  // The unfinished Git operation ("merge", "rebase", "am", "cherry-pick",
+  // "revert", or "bisect"); empty when there is none.
+  std::string operation;
+};
+
 struct RepositoryAudit {
   std::filesystem::path path;
   std::string current_branch;
+  // The commit HEAD names; empty on a branch without a commit.
+  std::string head_commit;
   bool detached_head{false};
   // A linked worktree shares its object store with another checkout, so it
   // is a weaker candidate for the canonical checkout of a project.
@@ -27,9 +45,25 @@ struct RepositoryAudit {
   // True when the worktree status was larger than the bounded capture; the
   // count is then a lower bound rather than exact.
   bool changed_entries_truncated{false};
+  CheckoutWork work;
   std::vector<RefTip> branches;
   std::vector<RefTip> tags;
   std::vector<RemoteUrl> remotes;
+  // The remote-tracking branches of the remote named in the inspection, and
+  // those among them that are symbolic (usually only <remote>/HEAD).
+  std::vector<RefTip> tracking;
+  std::vector<std::string> symbolic_tracking;
+  // Branches checked out in any working tree of this repository, with that
+  // working tree's path.
+  std::map<std::string, std::string> checked_out;
+  // This working tree's own metadata directory and the one shared by all
+  // working trees of the repository; equal unless this is a linked worktree.
+  std::filesystem::path git_directory;
+  std::filesystem::path common_directory;
+  // History ends early in a shallow clone.
+  bool shallow{false};
+  // The user chose an SSH command for this repository (core.sshCommand).
+  bool ssh_command_configured{false};
 };
 
 struct DiscoveryResult {
@@ -55,12 +89,23 @@ bool hasRepositoryContext(const std::filesystem::path& path);
 
 // Reads Git state only.  No fetch, refresh, checkout, or configuration write is
 // performed by this function.  Like Git itself, a path inside a working tree
-// resolves to that tree's root.
-RepositoryAudit inspectRepository(const std::filesystem::path& path);
+// resolves to that tree's root. `tracking_remote` also lists that remote's
+// remote-tracking branches. A checkout costs a fixed four Git processes,
+// however many remotes and refs it has.
+RepositoryAudit inspectRepository(const std::filesystem::path& path, const std::string& tracking_remote = {});
 
 // For discovered candidates: the path must be the root of its own working
 // tree.  A stale `.git` entry inside another repository would otherwise be
 // reported as a second checkout of the surrounding project.
-RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path);
+RepositoryAudit inspectDiscoveredRepository(const std::filesystem::path& path,
+                                            const std::string& tracking_remote = {});
+
+// Why moving a local branch would disturb a working tree: it is checked out
+// in one, or an unfinished rebase or bisect there will come back to it.
+// nullopt when no working tree of the repository uses the branch.
+std::optional<std::string> branchInUse(const RepositoryAudit& audit, const std::string& branch);
+
+// A one-line description of the unfinished operation for people ("a rebase").
+std::string describeOperation(const std::string& operation);
 
 }  // namespace ckgit
