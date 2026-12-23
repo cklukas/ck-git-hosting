@@ -20,6 +20,7 @@ web_pid=''
 cleanup() {
   stop_process "$outbox_pid" || true
   stop_process "$web_pid" || true
+  chmod -R u+w "$test_root" 2>/dev/null || true
   rm -rf "$test_root"
 }
 trap cleanup EXIT HUP INT TERM
@@ -188,8 +189,20 @@ ignored=$("$CKGIT_ADMIN" doctor --config "$config" --json 2>/dev/null | tr '{' '
   sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' | grep -v '^messages$' | sort -u | tr '\n' ',') || true
 write_settings
 
+# The unit lets the service write nothing but these two directories, so it has
+# to manage with a state it can only read.
+[ -d "$state/outbox" ] || mkdir -m 0700 "$state/outbox"
+[ -d "$state/runtime" ] || mkdir -m 0700 "$state/runtime"
+read_only() {  # read_only u-w|u+w
+  find "$state" \( -path "$state/outbox" -o -path "$state/runtime" \) -prune -o -exec chmod "$1" {} +
+}
+read_only u-w
 start_service
 wait_for_messages 1 'the failure that existed'
+"$CKGIT_ADMIN" doctor --config "$config" >"$test_root/doctor.log" 2>&1 || true
+read_only u+w
+if grep -v -e ': ready$' -e ': done$' "$test_root/outbox.log"; then fail "the service has trouble with a read-only state"; fi
+if grep 'could not be made' "$test_root/doctor.log"; then fail "the doctor needs more than to read the state"; fi
 last >"$test_root/first.log"
 for part in '"change":"existing"' '"kind":"ci-failed"' '"project":"demo"' '"branch":"main"' '"step":"unit tests"' \
     '"title":"CI failed for demo on main"' '"link":"https://git.example.invalid/project/demo/ci/'; do
