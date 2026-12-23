@@ -50,7 +50,9 @@ tool's to manage (`CCACHE_MAXSIZE` above).
 
 ## Build artifacts and retention
 
-A job's `artifacts:` block collects build outputs when the job succeeds. The
+A job's `artifacts:` block collects build outputs when the job succeeds, or, with
+`when: on_failure` or `when: always`, what a failed job left, such as its test
+logs ([Artifacts of a failed job](06-ci-yml-reference.md#artifacts-of-a-failed-job)). The
 runner packs the declared paths into a single `<name>.tar` bundle stored beside
 the run, checksums it, and shows it on the CI run page with a download link. A
 bundle over `ci_artifact_max_bytes` is dropped and the run notes why; the build

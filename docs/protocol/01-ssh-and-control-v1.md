@@ -537,7 +537,9 @@ run id; `token` is the 32 lowercase hex characters a claim returned; `kind` is
 - `finish` reads the final record from stdin (`status=`, `started_epoch=`,
   `detail_hex=`, then `step=` and `output=` lines), verifies every staged
   upload, commits artifacts, the release and the Pages site, releases the job,
-  and answers `ok <status>`.
+  and answers `ok <status>`. Of a failed job in a version-2 workflow it keeps an
+  artifact only as the artifact's `when:` says, and never as a release asset;
+  another output of such a job is ignored.
 - `abandon` hands the job back to the queue at once.
 
 Every operation on a job is refused (`lease-lost`, or `error lease-lost`)

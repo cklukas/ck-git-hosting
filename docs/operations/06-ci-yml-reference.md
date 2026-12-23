@@ -461,15 +461,16 @@ sisters:
 
 ## Artifacts, releases, and Pages
 
-**Packing.** An `artifacts:` block is packed only after **every** step in
-its job has succeeded — a job with any failed step never has its artifact
-packed, not even partially. Packing runs `tar` over the declared `paths`,
+**Packing.** An `artifacts:` block is packed after **every** step in its job
+has succeeded; unless it says otherwise with
+[`when:`](#artifacts-of-a-failed-job), a job with any failed step never has its
+artifact packed, not even partially. Packing runs `tar` over the declared `paths`,
 relative to the checkout, outside the sandbox (it is the runner's own
 scratch tree being packed, not untrusted step execution), capped at the
 server's configured artifact-bundle byte limit. A bundle over the cap, or a
 `tar` failure (for example a declared path that does not exist), is
 recorded as a failed artifact and nothing is stored — the run itself is
-unaffected by an artifact failure, since it already succeeded.
+unaffected by an artifact failure, since its steps already decided it.
 
 **Branch build vs. tag/release build** — the same `artifacts:` block
 behaves differently depending on what triggered the run:
@@ -479,7 +480,7 @@ behaves differently depending on what triggered the run:
 | Where it lands | the run's own artifact store, alongside its logs | the project's durable release store, under the pushed tag |
 | Expiry | `retention_days` (the workflow's value, or the server default; always capped to the server's maximum) | never — a release asset has no expiry at all |
 | Removed by | the periodic retention sweep (age, per-project or global byte budget, or run-count pruning) | only an explicit tag deletion, or removing the project |
-| A failed run | nothing is packed | **the entire release for that tag is removed** — a failed tag build publishes nothing, even if an earlier attempt at the same tag once succeeded |
+| A failed run | nothing is packed, except with [`when:`](#artifacts-of-a-failed-job) | **the entire release for that tag is removed** — a failed tag build publishes nothing, even if an earlier attempt at the same tag once succeeded |
 
 A tag build additionally writes a release record (the tag, its commit, when
 it was created, and the annotated tag's message as release notes — empty
@@ -488,7 +489,28 @@ for a lightweight tag) alongside the asset. Both a normal CI run record
 successful tag push; they are not the same thing and are not stored in the
 same place.
 
-**Pages.** A `pages: { path: ... }` block publishes only when **all** of
+### Artifacts of a failed job
+
+`when:` in an `artifacts:` block says for which outcome of the job it is packed:
+`on_success` (the default), `on_failure`, or `always`. This keeps the logs or
+core files of a failing test:
+
+```yaml
+    artifacts:
+      name: test-logs
+      paths: [build/test-logs]
+      when: on_failure
+```
+
+A job that timed out counts as failed; of a cancelled one nothing is packed. The
+artifact is an ordinary one of that run, with `retention_days`, also in a tag
+build: what a failed job leaves is never a release asset or a Pages site. The
+declared paths must exist, so create the directory in the first step. A job that
+other jobs name in `needs_artifacts:` cannot use `on_failure`.
+
+### Pages
+
+A `pages: { path: ... }` block publishes only when **all** of
 these hold for a given run: every job's every step succeeded; the build was
 **not** a tag/release build (a tag never publishes Pages, regardless of
 which branch it points at); the server has Pages storage configured at all;

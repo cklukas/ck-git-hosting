@@ -1255,6 +1255,7 @@ void testCiVmProtocol();
 void testCiStore();
 void testCiRunner();
 void testCiStep();
+void testCiJobPolicy();
 int runCiHostileStep(int argc, char** argv);
 void testCiDistributed();
 void testCiWeb();
@@ -1307,6 +1308,7 @@ int main(int argc, char** argv) {
     testCiStore();
     testCiRunner();
     testCiStep();
+    testCiJobPolicy();
     testCiDistributed();
     testCiWeb();
     testPagesStore();
