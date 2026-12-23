@@ -177,7 +177,10 @@ landed() {
 }
 finished() {  # RUN STATUS
   attempt=0
-  until grep -q '^status=\(success\|failure\|error\|cancelled\|skipped\|timeout\)' "$state/ci/runs/demo/$1/run.ini"; do
+  # Its results are published after its status is known, and only then can it be
+  # started again.
+  while ! grep -q '^status=\(success\|failure\|error\|cancelled\|skipped\|timeout\)' "$state/ci/runs/demo/$1/run.ini" ||
+      [ -e "$state/ci/groups/$1.ini" ] || [ -e "$state/ci/groups/$1.unpublished" ]; do
     attempt=$((attempt + 1)); [ "$attempt" -lt 300 ] || { cat "$test_root/runner.log" >&2; fail "run $1 never ended"; }
     sleep .1
   done
