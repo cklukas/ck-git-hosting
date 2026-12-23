@@ -4,9 +4,14 @@
 #include "ckgit/metadata_store.hpp"
 #include "ckgit/mirror.hpp"
 #include "ckgit/mirror_push.hpp"
+#include "ckgit/mirror_report.hpp"
+#include "ckgit/mirror_service.hpp"
+#include "ckgit/outbox.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/repository_store.hpp"
+#include "ckgit/server_doctor.hpp"
 #include "ckgit/temp_directory.hpp"
+#include "ckgit/web_renderer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -954,6 +959,228 @@ void testHostileEnvironment() {
   require(world.there("refs/heads/main") == one, "the push went to the confirmed address");
 }
 
+// --- What people are told
+
+void testReport() {
+  ckgit::MirrorConfig config;
+  config.project = "demo";
+  config.id = std::string(32, 'a');
+  config.address = "git@github.com:o/demo.git";
+  config.branches = {"main"};
+  using ckgit::MirrorHealth;
+  const auto health = [&](const ckgit::MirrorStatus& status) { return ckgit::describeMirror(config, status).health; };
+  const std::uint64_t now = 1000000;
+  require(health({}) == MirrorHealth::kNotStarted, "not started");
+  require(ckgit::describeMirror(config, {}).action.find("mirror push demo") != std::string::npos, "the next step is named");
+  config.started = true;
+  require(health({}) == MirrorHealth::kWaiting, "nothing compared yet");
+  ckgit::MirrorStatus status;
+  status.last_check_epoch_seconds = now;
+  ckgit::MirrorRefRecord main;
+  main.ref = "refs/heads/main";
+  main.here = main.there = main.pushed = std::string(40, '1');
+  main.state = MirrorRefState::kInSync;
+  status.refs = {main};
+  const auto good = status;
+  require(health(status) == MirrorHealth::kInSync && !ckgit::mirrorTrouble(ckgit::describeMirror(config, status), now), "in sync");
+
+  // Every problem and every state says what is the case; the ones that need
+  // somebody say what to do.
+  for (const auto problem : {MirrorProblem::kNetwork, MirrorProblem::kKeyRefused, MirrorProblem::kKeyReadOnly, MirrorProblem::kKeyMissing,
+                             MirrorProblem::kHostKeyUnknown, MirrorProblem::kHostKeyChanged, MirrorProblem::kRepositoryMissing,
+                             MirrorProblem::kRepositoryReadOnly, MirrorProblem::kOtherRepository, MirrorProblem::kLocal, MirrorProblem::kUnknown}) {
+    auto failed = good;
+    failed.problem = problem;
+    failed.problem_since_epoch_seconds = now - 60;
+    const auto mirror = ckgit::describeMirror(config, failed);
+    const std::string name(ckgit::mirrorProblemName(problem));
+    require(!mirror.text.empty() && !mirror.action.empty(), "words for " + name);
+    const bool permanent = ckgit::mirrorProblemIsPermanent(problem);
+    require(mirror.health == (permanent ? MirrorHealth::kFailed : MirrorHealth::kRetrying), "state of " + name);
+    require(ckgit::mirrorTrouble(mirror, now).has_value() == permanent, "only what cannot pass by itself is trouble at once: " + name);
+    require(ckgit::mirrorTrouble(mirror, now + ckgit::kMirrorPatienceSeconds).has_value(), "trouble after hours: " + name);
+  }
+  for (const auto state : {MirrorRefState::kHeldBack, MirrorRefState::kDestinationAhead, MirrorRefState::kDiverged, MirrorRefState::kRewrittenHere,
+                           MirrorRefState::kTagMovedHere, MirrorRefState::kTagDiffers, MirrorRefState::kGoneHere, MirrorRefState::kGoneThere,
+                           MirrorRefState::kRefused}) {
+    auto stopped = good;
+    ckgit::MirrorRefRecord record;
+    record.ref = "refs/heads/it's";
+    record.state = state;
+    record.here = std::string(40, '2');
+    record.there = std::string(40, '3');
+    stopped.refs.push_back(record);
+    const auto mirror = ckgit::describeMirror(config, stopped);
+    const std::string name(ckgit::mirrorRefStateName(state));
+    require(mirror.refs.size() == 1 && !mirror.refs[0].text.empty() && !mirror.refs[0].action.empty(), "words for " + name);
+    require((mirror.health == MirrorHealth::kDecision) == ckgit::mirrorRefStateIsStopped(state), "state of " + name);
+    require(mirror.refs[0].action.find("heads/it's") == std::string::npos, "a name with a quote is quoted in " + name);
+  }
+  {
+    auto ahead = good;
+    ahead.refs[0].state = MirrorRefState::kDestinationAhead;
+    require(!ckgit::mirrorTrouble(ckgit::describeMirror(config, ahead), now), "newer commits there are no trouble");
+  }
+  config.mode = ckgit::MirrorMode::kManual;
+  auto review = good;
+  review.refs[0].state = MirrorRefState::kWaiting;
+  require(health(review) == MirrorHealth::kReview, "manual mode waits for an order");
+  config.mode = ckgit::MirrorMode::kPush;
+
+  // Events: only when something begins or ends.
+  auto refused = good;
+  refused.problem = MirrorProblem::kKeyRefused;
+  refused.last_run_epoch_seconds = now;
+  using Event = std::optional<std::string>;
+  require(ckgit::mirrorRunEvent(config, good, refused, false, now) == Event("mirror-failed"), "the failure begins");
+  require(!ckgit::mirrorRunEvent(config, refused, refused, false, now), "it goes on");
+  require(ckgit::mirrorRunEvent(config, refused, good, true, now) == Event("mirror-recovered"), "it ends");
+  require(ckgit::mirrorRunEvent(config, good, good, true, now) == Event("mirror-pushed") && !ckgit::mirrorRunEvent(config, good, good, false, now), "a push");
+  auto offline = good;
+  offline.problem = MirrorProblem::kNetwork;
+  offline.problem_since_epoch_seconds = now;
+  offline.last_run_epoch_seconds = now;
+  require(!ckgit::mirrorRunEvent(config, good, offline, false, now), "a short outage is no event");
+  require(ckgit::mirrorRunEvent(config, offline, offline, false, now + ckgit::kMirrorPatienceSeconds) == Event("mirror-failed"), "a long one is");
+
+  // Text from the other side reaches no page or terminal unescaped.
+  auto hostile = good;
+  hostile.refs[0].state = MirrorRefState::kRefused;
+  hostile.refs[0].detail = "<script>\"x\"</script>";
+  const auto mirror = ckgit::describeMirror(config, hostile);
+  require(ckgit::renderMirrorSection(mirror).find("<script>") == std::string::npos, "the page escapes");
+  require(ckgit::renderMirrorSection(mirror).find("<code>ckgit-admin mirror push demo</code>") != std::string::npos, "commands are shown as code");
+  require(ckgit::renderMirrorsJson({mirror}).find("\\\"x\\\"") != std::string::npos, "JSON is quoted");
+  require(ckgit::renderMirrorStatusText(mirror).find("heads/main") != std::string::npos, "the text names the ref");
+}
+
+// --- Inside the service
+
+void testService() {
+  World world;
+  const auto state = world.paths().state_root;
+  ckgit::noteMirrorWork(state, "demo");
+  require(!fs::exists(state / "outbox"), "a project without a mirror costs nothing");
+  ckgit::noteMirrorWork(state / "missing", "demo");  // must not throw
+
+  world.commit("one");
+  world.push({"main"});
+  // The service runs the real ssh: against a port of this machine where
+  // nothing listens.
+  ckgit::MirrorConfig closed;
+  closed.address = "ssh://git@127.0.0.1:1/nowhere.git";
+  auto config = world.mirror(closed);
+  ckgit::noteMirrorWork(state, "demo");
+  ckgit::noteMirrorWork(state, "demo");
+  auto queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
+  require(queue.waiting.size() == 1 && queue.waiting[0].payload == "look", "many pushes are one piece of work");
+  ckgit::orderMirrorWork(state, "demo");
+  ckgit::noteMirrorWork(state, "demo");
+  queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
+  require(queue.waiting.size() == 1 && queue.waiting[0].payload == "compare", "an order is not lost among pushes");
+
+  ckgit::OutboxParts parts;
+  ckgit::MirrorServiceOptions options;
+  options.repo_root = world.paths().repo_root;
+  options.state_root = state;
+  ckgit::addMirrorParts(parts, options);
+  require(parts.lanes.size() == 1 && parts.lanes[0].threads == 1 && parts.jobs.size() == 1, "one lane and one job");
+  const ckgit::StopSignal stop;
+  {
+    ckgit::OutboxWorker worker(state, parts.lanes[0]);
+    require(worker.step(stop), "the work is taken");
+  }
+  queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
+  const auto status = ckgit::loadMirrorStatus(state, "demo");
+  require(status.problem == MirrorProblem::kNetwork && queue.waiting.size() == 1 && queue.waiting[0].attempts == 1, "an unreachable host is tried again");
+
+  // The daily comparison finds a mirror that nobody told it about.
+  ckgit::forgetOutboxKey(state, ckgit::kMirrorQueue, "demo");
+  auto old = status;
+  old.problem = MirrorProblem::kNone;
+  old.last_check_epoch_seconds = 1;
+  require(ckgit::saveMirrorStatus(state, "demo", config.id, old), "status saved");
+  static_cast<void>(parts.jobs[0].run(stop));
+  queue = ckgit::readOutboxStatus(state, ckgit::kMirrorQueue);
+  require(queue.waiting.size() == 1 && queue.waiting[0].payload == "compare", "an old comparison is repeated");
+  config.started = false;
+  ckgit::updateMirror(world.paths(), config);
+  ckgit::forgetOutboxKey(state, ckgit::kMirrorQueue, "demo");
+  static_cast<void>(parts.jobs[0].run(stop));
+  require(ckgit::readOutboxStatus(state, ckgit::kMirrorQueue).waiting.empty(), "a mirror that was not started is left alone");
+}
+
+void testDoctorAndDamage() {
+  World world;
+  world.commit("one");
+  world.push({"main"});
+  auto config = world.mirror();
+  requireDone(world.run(), "first push");
+  const auto findings = [&] {
+    ckgit::ServerDoctorOptions options;
+    options.repo_root = world.paths().repo_root;
+    options.state_root = world.paths().state_root;
+    std::map<std::string, ckgit::ServerDoctorCheck> found;
+    for (const auto& check : ckgit::runServerDoctor(options).checks) if (check.id.starts_with("mirror")) found.emplace(check.id, check);
+    return found;
+  };
+  const auto& state = world.paths().state_root;
+  // A push that the service has not seen is not "in sync", and a service that
+  // does not run is said wherever somebody looks.
+  require(ckgit::loadMirrorOverview(state, "demo")->health == ckgit::MirrorHealth::kInSync, "in sync");
+  ckgit::noteMirrorWork(state, "demo");
+  auto overview = ckgit::loadMirrorOverview(state, "demo");
+  require(overview->health == ckgit::MirrorHealth::kWaiting && overview->action.find("ck-outbox.service") != std::string::npos, "the service is missed");
+  require(findings().contains("mirror") && findings().at("mirror").severity == ckgit::DoctorSeverity::Warn, "by the doctor too");
+  ckgit::OutboxParts parts;
+  ckgit::addMirrorParts(parts, {world.paths().repo_root, state, std::nullopt});
+  const ckgit::OutboxWorker service(state, parts.lanes[0]);
+  overview = ckgit::loadMirrorOverview(state, "demo");
+  require(overview->health == ckgit::MirrorHealth::kWaiting && overview->action.empty(), "a running service gets to it");
+  ckgit::forgetOutboxKey(state, ckgit::kMirrorQueue, "demo");
+  require(findings().contains("mirror") && findings().at("mirror").severity == ckgit::DoctorSeverity::Ok, "the doctor counts healthy mirrors");
+  writeFile(world.root() / "fail", "git@example.invalid: Permission denied (publickey).\n");
+  static_cast<void>(world.run());
+  auto found = findings();
+  require(found.contains("mirror.demo") && found.at("mirror.demo").severity == ckgit::DoctorSeverity::Warn &&
+              found.at("mirror.demo").remediation.find("mirror key demo") != std::string::npos, "the doctor names a failing mirror and the way out");
+  fs::remove(world.root() / "fail");
+  requireDone(world.run(), "recovered");
+
+  // A damaged status: nothing is pushed on a guess, everybody is told, and
+  // the mirror can still be removed.
+  const auto directory = ckgit::mirrorDirectory(world.paths().state_root, "demo");
+  writeFile(directory / "status.ini", "schema_version=1\nref=zz\n");
+  world.commit("two");
+  world.push({"main"});
+  require(!refusalOf([&] { static_cast<void>(world.run()); }).empty(), "a damaged status stops the run");
+  const auto damaged = ckgit::loadMirrorOverview(world.paths().state_root, "demo");
+  require(damaged && damaged->health == ckgit::MirrorHealth::kUnreadable && findings().contains("mirror.demo"), "damage is shown");
+  writeFile(directory / "mirror.ini", "nonsense\n");
+  require(ckgit::loadMirrorOverview(world.paths().state_root, "demo")->health == ckgit::MirrorHealth::kUnreadable, "a damaged configuration is shown");
+  require(ckgit::removeMirror(world.paths(), "demo") && !fs::exists(ckgit::mirrorKeyPath(world.paths().state_root, "demo")), "and can be removed with its key");
+}
+
+void testForecast() {
+  World world;
+  world.commit("one");
+  world.work({"tag", "v1"});
+  world.push({"main", "--tags"});
+  ckgit::MirrorConfig config;
+  config.mode = ckgit::MirrorMode::kManual;
+  config = world.mirror(config);
+  ckgit::MirrorRequest request;
+  request.approved = ckgit::selectedMirrorRefs(world.paths(), config);
+  require(request.approved.size() == 2, "a branch and its tag");
+  auto forecast = ckgit::forecastMirrorRun(world.paths(), config, request, world.options());
+  require(forecast.pushes.size() == 2, "both would be pushed");
+  require(world.there("refs/heads/main").empty() && ckgit::loadMirrorStatus(world.paths().state_root, "demo").refs.empty(), "nothing was");
+  requireDone(world.order(request), "order");
+  require(!world.there("refs/heads/main").empty() && !world.there("refs/tags/v1").empty(), "the order does what was shown");
+  forecast = ckgit::forecastMirrorRun(world.paths(), config, request, world.options());
+  require(forecast.pushes.empty(), "nothing more to do");
+}
+
 }  // namespace
 
 void testMirror() {
@@ -963,7 +1190,11 @@ void testMirror() {
   testBranchPlan();
   testTagPlan();
   testMessages();
+  testReport();
   testStore();
+  testService();
+  testDoctorAndDamage();
+  testForecast();
   testFirstPushAndTags();
   testStoppedRefs();
   testDeletionAndRewriteSetting();
