@@ -1267,6 +1267,7 @@ void testCiRerun();
 void testCiWait();
 void testCiArtifactFetch();
 void testCiWeb();
+void testCiManual();
 void testCiControl();
 void testPagesStore();
 int testRecovery();
@@ -1290,6 +1291,11 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::string(argv[1]) == "--ci-dependency-only") {
     try { testCiDependencyLock(); testCiDependencyStore(); testCiDependencyCommit(); testCiProvisionedInventory(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    return failures == 0 ? 0 : 1;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--ci-manual-only") {
+    try { testCiManual(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
   }
@@ -1330,6 +1336,7 @@ int main(int argc, char** argv) {
     testCiWait();
     testCiArtifactFetch();
     testCiWeb();
+    testCiManual();
     testPagesStore();
     failures += testRecovery();
     testValidation();
