@@ -254,29 +254,37 @@ void testReport(const Server& server) {
 
 void testCi() {
   cilab::Lab lab;
-  const auto look = [&](std::uint64_t now, const std::string& id, const std::string& project) {
+  // The findings about CI work. One kind of problem in one project is one finding.
+  const auto look = [&](std::uint64_t now) {
     ckgit::ServerDoctorOptions options;
     options.repo_root = lab.repositories;
     options.state_root = lab.state;
     options.now_epoch_seconds = now;
-    std::optional<ckgit::ServerDoctorCheck> found;
-    for (const auto& check : ckgit::runServerDoctor(options).checks) if (check.id == id && check.project == project) found = check;
-    require(found.has_value(), "the doctor looks at " + id);
-    return *found;
+    std::vector<ckgit::ServerDoctorCheck> found;
+    for (auto& check : ckgit::runServerDoctor(options).checks)
+      if (check.id.starts_with("ci.") && !check.id.starts_with("ci.runner")) found.push_back(std::move(check));
+    return found;
+  };
+  const auto only = [](const std::vector<ckgit::ServerDoctorCheck>& checks, const std::string& id,
+                       ckgit::DoctorSeverity severity, const std::string& project) {
+    std::string seen;
+    for (const auto& check : checks) seen += check.id + " [" + check.project + "] " + check.message + "\n";
+    require(checks.size() == 1 && checks[0].id == id && checks[0].severity == severity && checks[0].project == project,
+            "the doctor reports " + id + " and nothing else, but: " + seen);
+    return checks[0];
   };
   constexpr std::uint64_t kQueued = 1790000000;  // see Lab::request
+  only(look(kQueued), "ci.work", Ok, "");
   const std::string job = "    runs_on: [windows, x64]\n    steps:\n      - run: [make]\n";
   const auto commit = lab.commit("version: 2\non: { branches: [main] }\njobs:\n  - name: win\n" + job);
   const auto run = lab.push(commit);
-  require(look(kQueued + 600, "ci.waiting", "").severity == Ok, "work that waits for a short time is no problem");
-  const auto waiting = look(kQueued + 3 * 3600, "ci.waiting", "demo");
-  require(waiting.severity == Warn && waiting.message.find("windows, x64") != std::string::npos &&
-              waiting.message.find("3 hours ago") != std::string::npos &&
-              waiting.remediation.find("ci cancel demo " + run) != std::string::npos,
-          "a run that waits for a missing runner is found: " + waiting.message);
-  for (const char* id : {"ci.publication", "ci.leases", "ci.damaged"}) require(look(kQueued, id, "").severity == Ok, std::string("nothing else is wrong: ") + id);
+  only(look(kQueued + 600), "ci.work", Ok, "");
+  const auto waiting = only(look(kQueued + 3 * 3600), "ci.waiting", Warn, "demo");
+  require(waiting.message.find("windows, x64") != std::string::npos && waiting.message.find(run) != std::string::npos &&
+              waiting.remediation.find("ci cancel demo RUN") != std::string::npos,
+          "a run that waits for a missing runner is named, with what ends it: " + waiting.message);
   writeFile(lab.state / "ci" / "spool" / "x.job.rejected", "?");
-  require(look(kQueued, "ci.damaged", "").severity == Warn, "records that were set aside are found");
+  only(look(kQueued), "ci.records", Warn, "");
 }
 
 }  // namespace
