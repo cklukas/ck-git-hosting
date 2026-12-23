@@ -59,7 +59,9 @@ mirror() { sudo -u ckgit ckgit-admin mirror "$@" --config /etc/ck-git-hosting/se
    Read the branches, the number of commits, the oldest one, the size and the
    mail addresses. The default branch is selected, and the tags on it. Add
    `--branch NAME` for each branch when you want others; `'release/*'` selects
-   by pattern, and `--no-tags` leaves tags out.
+   by pattern, and `--no-tags` leaves tags out. What is selected stays selected:
+   later commits, new tags on them, and new branches that match a pattern are
+   published without asking again.
 
 3. Run it again without `--dry-run` and answer the two questions. The second
    shows the fingerprint of GitHub's host key. Compare it with the one on
