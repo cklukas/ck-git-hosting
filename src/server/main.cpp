@@ -47,6 +47,8 @@
 #include "ckgit/runtime_status.hpp"
 #include "ckgit/process.hpp"
 #include "ckgit/git_repository.hpp"
+#include "ckgit/hash.hpp"
+#include "ckgit/http_connection.hpp"
 #include "ckgit/http_guard.hpp"
 #include "ckgit/http_request.hpp"
 #include "ckgit/metadata_store.hpp"
@@ -757,72 +759,49 @@ int bindHttpSocket(unsigned short port, unsigned short* bound_port) {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
-bool waitHttp(int descriptor, short events, Deadline deadline) {
-  while (!stop_requested) {
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0) return false;
-    pollfd ready{descriptor, events, 0};
-    const int result = poll(&ready, 1, static_cast<int>(std::min<std::int64_t>(remaining.count(), 250)));
-    if (result > 0) return (ready.revents & events) != 0;
-    if (result < 0 && errno != EINTR) return false;
+// Workers that a long answer may hold, so that downloads cannot starve the
+// dashboard. Artifacts, release assets, archives and large raw files share it.
+class DownloadSlot {
+ public:
+  DownloadSlot() : taken_(active_.fetch_add(1) < kMaximumDownloads) {
+    if (!taken_) active_.fetch_sub(1);
   }
-  return false;
+  ~DownloadSlot() { if (taken_) active_.fetch_sub(1); }
+  DownloadSlot(const DownloadSlot&) = delete;
+  DownloadSlot& operator=(const DownloadSlot&) = delete;
+  void require() const {
+    if (!taken_) throw ckgit::WebError(503, "Too many downloads are running. Try again shortly.");
+  }
+  static constexpr int kMaximumDownloads = 3;
+
+ private:
+  static inline std::atomic<int> active_{0};
+  bool taken_;
+};
+
+const char* statusReason(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 206: return "Partial Content";
+    case 302: return "Found";
+    case 303: return "See Other";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
+    case 413: return "Content Too Large";
+    case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
+    case 421: return "Misdirected Request";
+    default: return "Service Unavailable";
+  }
 }
-bool sendHttpBytes(int descriptor, std::string_view bytes, Deadline deadline) {
-  while (!bytes.empty()) {
-    if (!waitHttp(descriptor, POLLOUT, deadline)) return false;
-    const auto sent = send(descriptor, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent > 0) bytes.remove_prefix(static_cast<std::size_t>(sent));
-    else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
-    else return false;
-  }
-  return true;
-}
-void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool head_only, Deadline deadline,
-              const ckgit::CiStoredFile* file = nullptr, std::string_view range_header = {}) {
-  // A large transfer has a separate total deadline and progress deadline. Limit
-  // the number of long-lived workers so downloads cannot starve the dashboard.
-  static std::atomic<unsigned> downloads{0};
-  struct Slot { std::atomic<unsigned>* count = nullptr; ~Slot() { if (count) --*count; } } slot;
-  if (file && !head_only) {
-    if (downloads.fetch_add(1) >= 3) {
-      --downloads;
-      ckgit::DashboardResponse busy; busy.status = 503; busy.body = "Too many downloads.";
-      sendHttp(descriptor, busy, false, deadline);
-      return;
-    }
-    slot.count = &downloads;
-    deadline = std::chrono::steady_clock::now() + std::chrono::hours(4);
-  }
-  int effective_status = response.status;
-  const std::uint64_t total_length = file ? file->size() : response.body.size();
-  std::uint64_t send_offset = 0;
-  std::uint64_t send_length = total_length;
-  std::string content_range;
-  const bool range_capable = (file != nullptr || response.raw) && response.status == 200;
-  if (range_capable && !range_header.empty()) {
-    const auto parsed_range = ckgit::parseHttpByteRange(range_header, total_length);
-    if (parsed_range.has_value()) {
-      if (!parsed_range->satisfiable) {
-        effective_status = 416;
-        content_range = "bytes */" + std::to_string(total_length);
-        send_length = 0;
-      } else {
-        effective_status = 206;
-        send_offset = parsed_range->start;
-        send_length = parsed_range->end - parsed_range->start + 1;
-        content_range = "bytes " + std::to_string(parsed_range->start) + "-" +
-                        std::to_string(parsed_range->end) + "/" + std::to_string(total_length);
-      }
-    }
-  }
-  const auto reason = effective_status == 200 ? "OK" : effective_status == 206 ? "Partial Content" :
-      effective_status == 302 ? "Found" : effective_status == 303 ? "See Other" :
-      effective_status == 304 ? "Not Modified" : effective_status == 400 ? "Bad Request" : effective_status == 403 ? "Forbidden" :
-      effective_status == 404 ? "Not Found" : effective_status == 405 ? "Method Not Allowed" : effective_status == 409 ? "Conflict" :
-      effective_status == 413 ? "Content Too Large" : effective_status == 415 ? "Unsupported Media Type" :
-      effective_status == 416 ? "Range Not Satisfiable" :
-      effective_status == 421 ? "Misdirected Request" : "Service Unavailable";
+
+// The status line and every header that does not depend on how the body is
+// sent: neither length nor range nor the empty line at the end.
+std::string responseHead(const ckgit::DashboardResponse& response, int status) {
   std::string policy;
   if (!response.csp.empty()) {
     policy = response.csp;  // a page (the log follow view) that needs a scoped relaxation
@@ -831,14 +810,12 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
     if (response.raw) policy += "; sandbox";
     else if (response.body.find("<img ") != std::string::npos) policy += "; img-src 'self'";
   }
-  std::string headers = "HTTP/1.1 " + std::to_string(effective_status) + " " + reason + "\r\nContent-Type: " +
+  std::string headers = "HTTP/1.1 " + std::to_string(status) + " " + statusReason(status) + "\r\nContent-Type: " +
       response.content_type + "\r\nContent-Security-Policy: " + policy;
   // Nothing is told to other sites. "no-referrer" would go too far: it also
   // makes browsers send "Origin: null" with the forms of our own pages.
   headers += "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n";
   if (!response.etag.empty()) headers += "ETag: " + response.etag + "\r\n";
-  if (range_capable) headers += "Accept-Ranges: bytes\r\n";
-  if (!content_range.empty()) headers += "Content-Range: " + content_range + "\r\n";
   if (response.raw) {
     std::string filename;
     for (const unsigned char c : response.filename) {
@@ -856,38 +833,104 @@ void sendHttp(int descriptor, const ckgit::DashboardResponse& response, bool hea
   }
   // Redirects are generated by the dashboard from canonical local routes;
   // validate again at the header boundary to exclude external URLs and CRLF.
-  if ((effective_status == 302 || effective_status == 303) && !response.raw && !response.location.empty() &&
+  if ((status == 302 || status == 303) && !response.raw && !response.location.empty() &&
       ckgit::parseHttpRoute(response.location).kind != ckgit::RouteKind::kNotFound) {
     headers += "Location: " + response.location + "\r\n";
   }
-  if (effective_status == 405 && !response.allow.empty()) {
-    headers += "Allow: " + response.allow + "\r\n";
+  if (status == 405 && !response.allow.empty()) headers += "Allow: " + response.allow + "\r\n";
+  // Every 503 is a matter of time: something is busy, indexing, or took too long.
+  if (status == 503) headers += "Retry-After: 10\r\n";
+  return headers + "Connection: close\r\n";
+}
+
+// Sends an answer whose length is known: a page, a raw file, or a stored file.
+void sendHttp(ckgit::HttpConnection& connection, const ckgit::HttpRequest& request,
+              const ckgit::DashboardResponse& response, const ckgit::CiStoredFile* file = nullptr) {
+  const bool get = request.method == ckgit::HttpMethod::kGet;
+  const std::uint64_t total_length = file ? file->size() : response.body.size();
+  int status = response.status;
+  std::uint64_t send_offset = 0;
+  std::uint64_t send_length = total_length;
+  std::string range_headers;
+  if ((file != nullptr || response.raw) && status == 200) {
+    range_headers = "Accept-Ranges: bytes\r\n";
+    const auto range = get && ckgit::httpRangeApplies(request, response.etag)
+                           ? ckgit::parseHttpByteRange(request.range, total_length) : std::nullopt;
+    if (range && range->satisfiable) {
+      status = 206;
+      send_offset = range->start;
+      send_length = range->end - range->start + 1;
+      range_headers += "Content-Range: bytes " + std::to_string(range->start) + "-" + std::to_string(range->end) + "/" +
+                       std::to_string(total_length) + "\r\n";
+    } else if (range) {
+      status = 416;
+      send_length = 0;
+      range_headers += "Content-Range: bytes */" + std::to_string(total_length) + "\r\n";
+    }
   }
-  headers += "Connection: close\r\n";
-  if (effective_status != 304) {
-    headers += "Content-Length: " + std::to_string(send_length) + "\r\n";
-  }
-  headers += "\r\n";
-  auto idleDeadline = [&] { return std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(30)); };
-  if (!sendHttpBytes(descriptor, headers, file ? idleDeadline() : deadline) || head_only ||
-      effective_status == 304 || effective_status == 416) return;
+  std::string headers = responseHead(response, status) + range_headers;
+  if (status != 304) headers += "Content-Length: " + std::to_string(send_length) + "\r\n";
+  connection.allow(ckgit::httpAnswerLimit(send_length));
+  if (!connection.send(headers + "\r\n") || request.method == ckgit::HttpMethod::kHead || status == 304 || send_length == 0) return;
   if (!file) {
-    sendHttpBytes(descriptor,
-                  std::string_view(response.body).substr(static_cast<std::size_t>(send_offset),
-                                                         static_cast<std::size_t>(send_length)),
-                  deadline);
+    connection.send(std::string_view(response.body).substr(static_cast<std::size_t>(send_offset),
+                                                           static_cast<std::size_t>(send_length)));
     return;
   }
   if (send_offset > 0 && ::lseek(file->descriptor(), static_cast<off_t>(send_offset), SEEK_SET) < 0) return;
   std::array<char, 64 * 1024> chunk{};
-  std::uint64_t remaining = send_length;
-  while (remaining && !stop_requested) {
-    const auto count = ::read(file->descriptor(), chunk.data(), static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size())));
+  while (send_length > 0) {
+    const auto count = ::read(file->descriptor(), chunk.data(), static_cast<std::size_t>(std::min<std::uint64_t>(send_length, chunk.size())));
     if (count < 0 && errno == EINTR) continue;
-    if (count <= 0 || !sendHttpBytes(descriptor, std::string_view(chunk.data(), static_cast<std::size_t>(count)), idleDeadline())) return;
-    remaining -= static_cast<std::uint64_t>(count);
+    if (count <= 0 || !connection.send(std::string_view(chunk.data(), static_cast<std::size_t>(count)))) return;
+    send_length -= static_cast<std::uint64_t>(count);
   }
 }
+
+// Sends a source archive while Git writes it. Git runs at the speed of the
+// client: while the client is slow, Git waits with a full pipe, so neither the
+// archive nor a part of it is ever held here. Throws WebError as long as
+// nothing was sent; a failure after that breaks the connection visibly.
+void sendArchive(ckgit::HttpConnection& connection, const ckgit::HttpRequest& request,
+                 const ckgit::DashboardResponse& response, const std::filesystem::path& repository,
+                 const std::string& commit, const std::string& format, const std::string& prefix) {
+  const std::string head = responseHead(response, 200) + "Accept-Ranges: none\r\n";
+  if (request.method == ckgit::HttpMethod::kHead) {
+    connection.send(head + "\r\n");
+    return;
+  }
+  const DownloadSlot slot;
+  slot.require();
+  connection.allow(ckgit::kHttpDownloadLimit);
+  ckgit::HttpStreamedBody body(connection, head, request.http10);
+  // Git has no reason to be silent for long; one that is stuck must not keep
+  // its slot for hours.
+  constexpr std::chrono::minutes kMaximumSilence{2};
+  auto last_output = std::chrono::steady_clock::now();
+  ckgit::ProcessOptions options;
+  options.timeout = ckgit::kHttpDownloadLimit;
+  options.output_limit = 0;
+  options.inherit_stderr = true;  // the reason of a failure belongs in the log, not in the file
+  options.on_output = [&](std::string_view bytes) {
+    body.write(bytes);
+    last_output = std::chrono::steady_clock::now();
+  };
+  options.should_continue = [&] {
+    return !connection.abandoned() && std::chrono::steady_clock::now() - last_output < kMaximumSilence;
+  };
+  // Files above the threshold are copied in pieces instead of loaded whole.
+  const auto git = ckgit::runProcess({"git", "--no-optional-locks", "-c", "core.bigFileThreshold=1m",
+                                      "--git-dir", repository.string(), "archive", "--format=" + format,
+                                      "--prefix=" + prefix, commit}, options);
+  if (git.exit_code == 0 && !git.cancelled && !git.timed_out) {
+    body.finish();
+  } else if (body.untouched() && !connection.failed()) {
+    throw ckgit::WebError(503, "The archive could not be created. Try again shortly.");
+  } else {
+    body.fail();
+  }
+}
+
 // Live log streams occupy a worker for their whole duration, so cap how many run
 // at once; the fixed worker pool always keeps headroom for ordinary requests.
 std::atomic<int> g_active_log_streams{0};
@@ -910,27 +953,28 @@ std::string generateNonce() {
 // run reaches a terminal state. Each event carries an `id:` byte offset so a
 // reconnect resumes exactly where it left off — no replay, no duplicates. Runs
 // inline on the calling worker (bounded by kMaxLogStreams) and never throws.
-void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& project,
+void streamCiLog(ckgit::HttpConnection& connection, ckgit::ProjectIndex& index, const std::string& project,
                  const std::string& run_id, std::size_t step, std::uint64_t start_offset) noexcept {
   if (g_active_log_streams.fetch_add(1, std::memory_order_relaxed) >= kMaxLogStreams) {
     g_active_log_streams.fetch_sub(1, std::memory_order_relaxed);
     const std::string busy =
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n"
-        "Connection: close\r\nContent-Length: 22\r\n\r\ntoo many live streams\n";
-    sendHttpBytes(descriptor, busy, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        "Retry-After: 10\r\nConnection: close\r\nContent-Length: 22\r\n\r\ntoo many live streams\n";
+    connection.send(busy);
     return;
   }
   struct Release {
     ~Release() { g_active_log_streams.fetch_sub(1, std::memory_order_relaxed); }
   } release;
 
-  const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::minutes(30);
+  constexpr std::chrono::minutes kStreamLimit{30};
+  const Deadline deadline = std::chrono::steady_clock::now() + kStreamLimit;
+  connection.allow(kStreamLimit);
   // `retry` sets the client's reconnect backoff; the opening comment flushes headers.
-  if (!sendHttpBytes(descriptor,
+  if (!connection.send(
                      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                      "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
-                     "retry: 2000\n: stream open\n\n",
-                     deadline)) {
+                     "retry: 2000\n: stream open\n\n")) {
     return;
   }
 
@@ -1002,7 +1046,7 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
       std::string batch;
       drainLines(batch);
       if (!batch.empty()) {
-        if (!sendHttpBytes(descriptor, batch, deadline)) return;
+        if (!connection.send(batch)) return;
         wrote = true;
         idle_ticks = 0;
       }
@@ -1023,15 +1067,15 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
           while (!stop_requested && std::chrono::steady_clock::now() < deadline && pull() != 0) {
             std::string final_batch;
             drainLines(final_batch);
-            if (!final_batch.empty() && !sendHttpBytes(descriptor, final_batch, deadline)) return;
+            if (!final_batch.empty() && !connection.send(final_batch)) return;
           }
           if (!pending.empty()) {  // a final line with no trailing newline
             emitted += pending.size();
             const std::string tail = "id: " + std::to_string(emitted) + "\ndata: " + clean(pending) + "\n\n";
             pending.clear();
-            if (!sendHttpBytes(descriptor, tail, deadline)) return;
+            if (!connection.send(tail)) return;
           }
-          sendHttpBytes(descriptor, "event: done\ndata: end\n\n", deadline);
+          connection.send("event: done\ndata: end\n\n");
           return;
         }
       }
@@ -1042,7 +1086,7 @@ void streamCiLog(int descriptor, ckgit::ProjectIndex& index, const std::string& 
     // to hold the connection and detect a closed client without chatty traffic.
     if (!wrote && ++idle_ticks >= 40) {
       idle_ticks = 0;
-      if (!sendHttpBytes(descriptor, ": ping\n\n", deadline)) return;
+      if (!connection.send(": ping\n\n")) return;
     }
     if (std::chrono::steady_clock::now() >= deadline) return;
     for (int tick = 0; tick < 5 && !stop_requested; ++tick) {  // ~250 ms, shutdown-responsive
@@ -1078,6 +1122,21 @@ void setAboutComponents(HttpService& service) {
   ckgit::setAboutServerComponents(service.components);
 }
 
+// A strong entity tag for a stored bundle. Bundles are written once and moved
+// into place, so another content is always another file.
+std::string storedFileTag(const ckgit::CiStoredFile& file) {
+  struct stat status{};
+  if (::fstat(file.descriptor(), &status) != 0) return {};
+#ifdef __APPLE__
+  const auto changed = status.st_ctimespec;
+#else
+  const auto changed = status.st_ctim;
+#endif
+  const std::string identity = std::to_string(status.st_dev) + ":" + std::to_string(status.st_ino) + ":" +
+      std::to_string(status.st_size) + ":" + std::to_string(changed.tv_sec) + "." + std::to_string(changed.tv_nsec);
+  return "\"file-" + ckgit::sha256Hex(identity).substr(0, 32) + "\"";
+}
+
 // Everything the dashboard can change. Reached only with a request that
 // RequestGuard admitted as an action.
 ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route& route,
@@ -1105,6 +1164,7 @@ ckgit::DashboardResponse performAction(HttpService& service, const ckgit::Route&
 }
 
 void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
+  ckgit::HttpConnection connection(descriptor, stop_requested);
   const auto& root = service.root;
   const auto& state_root = service.state_root;
   auto& index = service.index;
@@ -1114,34 +1174,24 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
   const auto& pages_public_url = service.options.pages_public_url;
   setAboutComponents(service);
   std::string request;
-  std::array<char, 1024> buffer{};
   const auto header_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5));
-  const auto readUpTo = [&](std::size_t limit) {
-    while (true) {
-      if (!waitHttp(descriptor, POLLIN, header_deadline)) return false;
-      const std::size_t room = std::min(buffer.size(), limit - request.size());
-      const ssize_t received = recv(descriptor, buffer.data(), room, MSG_DONTWAIT);
-      if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-      if (received <= 0) return false;
-      request.append(buffer.data(), static_cast<std::size_t>(received));
-      return true;
-    }
-  };
   constexpr std::size_t kMaximumHeaderBytes = 16384;
   std::size_t header_end = std::string::npos;
   while ((header_end = request.find("\r\n\r\n")) == std::string::npos && request.size() < kMaximumHeaderBytes) {
-    if (!readUpTo(kMaximumHeaderBytes)) return;
+    if (!connection.receive(&request, kMaximumHeaderBytes - request.size(), header_deadline)) return;
   }
   const auto parsed = ckgit::parseReadOnlyHttpRequest(request);
   ckgit::DashboardResponse response;
   std::optional<ckgit::CiStoredFile> download;
   if (!parsed) {
     response.status = 400; response.body = ckgit::pageLayout("Bad Request", "<h1>Bad Request</h1>");
-    sendHttp(descriptor, response, false, deadline); return;
+    sendHttp(connection, ckgit::HttpRequest{}, response);
+    connection.drain();
+    return;
   }
   const std::size_t request_end = header_end + 4 + parsed->content_length;
   while (request.size() < request_end) {
-    if (!readUpTo(request_end)) return;
+    if (!connection.receive(&request, request_end - request.size(), header_deadline)) return;
   }
   const std::string_view form = std::string_view(request).substr(header_end + 4, parsed->content_length);
   const bool is_head = parsed->method == ckgit::HttpMethod::kHead;
@@ -1159,7 +1209,7 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
       response.status = 421;
       response.content_type = "text/plain; charset=utf-8";
       response.body = admission.message + "\n";
-      sendHttp(descriptor, response, is_head, deadline);
+      sendHttp(connection, *parsed, response);
       return;
     }
     ckgit::setPageActions(admission.actions_allowed ? std::optional<std::string>(service.guard.formToken()) : std::nullopt);
@@ -1239,7 +1289,7 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
             const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), start_offset);
             if (error != std::errc{} || end != id.data() + id.size()) start_offset = 0;
           }
-          streamCiLog(descriptor, index, route.project, route.run_id,
+          streamCiLog(connection, index, route.project, route.run_id,
                       static_cast<std::size_t>(std::max(0, route.step)), start_offset);
           return;
         }
@@ -1279,12 +1329,14 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
       } else if (route.kind == ckgit::RouteKind::kCiArtifact) {
         if (state_root) download = ckgit::openCiArtifact(*state_root, route.project, route.run_id, route.path);
         if (!download) throw ckgit::WebError(404, "Artifact was not found.");
+        response.etag = storedFileTag(*download);
         response.raw = true;
         response.content_type = "application/x-tar";
         response.filename = route.path + ".tar";
       } else if (route.kind == ckgit::RouteKind::kReleaseAsset) {
         if (state_root) download = ckgit::openCiReleaseAsset(*state_root, route.project, route.run_id, route.path);
         if (!download) throw ckgit::WebError(404, "Release asset was not found.");
+        response.etag = storedFileTag(*download);
         response.raw = true;
         response.content_type = "application/x-tar";
         response.filename = route.path + ".tar";
@@ -1314,28 +1366,19 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
         ckgit::WebRepository repo(repository, deadline);
         const auto resolved = repo.resolve(route.ref);
         const std::string short_id = resolved.id.substr(0, 12);
-        response.etag = "\"archive-" + resolved.id + "-" + route.path + "\"";
+        // The tag names the contents; the bytes also depend on the installed
+        // Git and gzip, which makes it a weak one.
+        response.etag = "W/\"archive-" + resolved.id + "-" + route.path + "\"";
         if (ckgit::httpEtagMatches(parsed->if_none_match, response.etag)) {
           response.status = 304;
         } else {
-          constexpr std::size_t kMaximumArchiveBytes = 64 * 1024 * 1024;
-          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-              deadline - std::chrono::steady_clock::now());
-          if (remaining.count() <= 0) throw ckgit::WebError(503, "Archive request exceeded its time limit.");
-          const auto archived = ckgit::runProcess(
-              {"git", "--no-optional-locks", "--git-dir", repository.string(),
-               "archive", "--format=" + route.path,
-               "--prefix=" + route.project + "-" + short_id + "/",
-               resolved.id},
-              std::min(remaining, std::chrono::milliseconds(20000)), kMaximumArchiveBytes);
-          if (archived.timed_out) throw ckgit::WebError(503, "Archive generation exceeded the time limit.");
-          if (archived.output_truncated) throw ckgit::WebError(413, "Archive exceeds the 64 MiB download limit.");
-          if (archived.exit_code != 0) throw ckgit::WebError(503, "Archive could not be generated.");
           response.raw = true;
           response.mutable_raw = !ckgit::isObjectId(route.ref);
           response.content_type = route.path == "tar.gz" ? "application/gzip" : "application/x-tar";
           response.filename = route.project + "-" + short_id + "." + route.path;
-          response.body = archived.output;
+          sendArchive(connection, *parsed, response, repository, resolved.id, route.path,
+                      route.project + "-" + short_id + "/");
+          return;
         }
       } else if (route.kind == ckgit::RouteKind::kSearch && route.ref.empty() && !parsed->query_string.empty()) {
         const auto q_param = ckgit::parseQueryParameter(parsed->query_string, "q");
@@ -1389,14 +1432,14 @@ void handleHttpClient(int descriptor, HttpService& service, Deadline deadline) {
       response.body = ckgit::pageLayout("View unavailable", "<h1>View unavailable</h1><p>" + message + "</p>");
     }
   }
-  sendHttp(descriptor, response, is_head, deadline, download ? &*download : nullptr, parsed->range);
+  sendHttp(connection, *parsed, response, download ? &*download : nullptr);
 }
 
 void serveHttp(int listener, HttpService& service) {
-  // Live log streams (SSE) hold a worker for their duration, bounded by
-  // kMaxLogStreams; the extra workers keep ordinary requests responsive.
-  constexpr std::size_t kHttpWorkerCount = 8;
-  constexpr std::size_t kMaximumQueuedHttpClients = 12;
+  // Live log streams and downloads hold a worker for their duration; five more
+  // than both together keep ordinary requests responsive.
+  constexpr std::size_t kHttpWorkerCount = kMaxLogStreams + DownloadSlot::kMaximumDownloads + 5;
+  constexpr std::size_t kMaximumQueuedHttpClients = 24;
   struct Client { int descriptor; Deadline deadline; };
   std::deque<Client> queue;
   std::mutex mutex;
@@ -1424,7 +1467,21 @@ void serveHttp(int listener, HttpService& service) {
     fcntl(client, F_SETFD, FD_CLOEXEC);
     {
       std::lock_guard lock(mutex);
-      if (queue.size() >= kMaximumQueuedHttpClients) { close(client); continue; }
+      if (queue.size() >= kMaximumQueuedHttpClients) {
+        // Say so instead of dropping the connection. Nothing may wait here: the
+        // answer fits into the empty send buffer, and what the client has sent
+        // so far is discarded so that closing does not take the answer along.
+        constexpr std::string_view busy =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n"
+            "Retry-After: 10\r\nConnection: close\r\nContent-Length: 47\r\n\r\nThe server is busy. Try again in a few moments.";
+        std::array<char, 4096> discarded{};
+        fcntl(client, F_SETFL, O_NONBLOCK);
+        static_cast<void>(send(client, busy.data(), busy.size(), MSG_NOSIGNAL));
+        shutdown(client, SHUT_WR);
+        while (recv(client, discarded.data(), discarded.size(), 0) > 0) {}
+        close(client);
+        continue;
+      }
       queue.push_back({client, std::chrono::steady_clock::now() + std::chrono::seconds(30)});
     }
     ready.notify_one();

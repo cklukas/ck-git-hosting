@@ -42,6 +42,8 @@ struct HttpRequest {
   std::string query_string;
   // Optional HTTP Range header (e.g. "bytes=0-1023") for 206 Partial Content.
   std::string range;
+  // The validator the client's part belongs to; see httpRangeApplies.
+  std::string if_range;
   // Optional Connection header value for HTTP/1.1 keep-alive handling.
   std::string connection;
   bool http10 = false;
@@ -66,6 +68,12 @@ struct HttpByteRange {
 // (allowing callers to fall back to a full 200 OK). Returns satisfiable=false
 // for an unsatisfiable single byte range (-> 416 Range Not Satisfiable).
 std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, std::uint64_t total_size);
+
+// Whether the Range header counts, by RFC 9110 section 13.1.5. With If-Range it
+// does only while the file is still the one the client has a part of: the
+// entity tag has to be equal and strong. These servers send no Last-Modified, so a date
+// can never confirm that, and the client gets the whole file.
+bool httpRangeApplies(const HttpRequest& request, std::string_view etag);
 
 // True when the client requested (or defaulted to, under HTTP/1.1) connection reuse.
 bool httpKeepAliveRequested(const HttpRequest& request);

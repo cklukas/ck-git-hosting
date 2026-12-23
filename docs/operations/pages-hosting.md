@@ -80,7 +80,7 @@ pool with HTTP/1.1 persistent connections (`keep-alive`, up to 64 requests per
 connection with a 3-second idle timeout), 64 KiB chunked streaming, zero-copy
 `HEAD` inspection, RFC 9110 single-range HTTP `Range` requests (`206 Partial
 Content` / `416 Range Not Satisfiable` with `Accept-Ranges: bytes` for PDF
-seeking and resumable downloads), strong `ETag` and `If-None-Match` (`304 Not
+seeking and resumable downloads, and `If-Range`), strong `ETag` and `If-None-Match` (`304 Not
 Modified`) revalidation, and immutable cache headers for content-hashed diagram
 SVGs. If a project publishes a `404.html` file in its site root (up to 4 MiB),
 `ck-pagesd` serves it with a `404 Not Found` status for missing paths under that

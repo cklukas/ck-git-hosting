@@ -1235,6 +1235,7 @@ void testDocsFeatures();
 void testV1Compatibility();
 void testDeletion();
 void testDashboard();
+void testHttpConnection();
 void testHttpGuard();
 void testWebHistory();
 void testBulkPublishDiscovery();
@@ -1285,6 +1286,7 @@ int main(int argc, char** argv) {
     testDocsSite();
     testDocsFeatures();
     testDeletion();
+    testHttpConnection();
     testHttpGuard();
     testDashboard();
     testWebHistory();

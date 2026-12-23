@@ -236,6 +236,8 @@ std::optional<HttpRequest> parseReadOnlyHttpRequest(std::string_view request, Ht
       append(result.if_none_match, value);
     } else if (equalsIgnoreCase(name, "range")) {
       if (result.range.empty()) result.range = std::string(value);
+    } else if (equalsIgnoreCase(name, "if-range")) {
+      append(result.if_range, value);
     } else if (equalsIgnoreCase(name, "connection")) {
       append(result.connection, value);
     }
@@ -281,6 +283,12 @@ std::optional<HttpByteRange> parseHttpByteRange(std::string_view range_header, s
   if (total_size == 0 || start >= total_size) return HttpByteRange{0, 0, false};
   if (end >= total_size) end = total_size - 1;
   return HttpByteRange{start, end, true};
+}
+
+bool httpRangeApplies(const HttpRequest& request, std::string_view etag) {
+  if (request.range.empty()) return false;
+  if (request.if_range.empty()) return true;
+  return etag.size() >= 2 && etag.front() == '"' && request.if_range == etag;
 }
 
 bool httpKeepAliveRequested(const HttpRequest& request) {

@@ -96,7 +96,7 @@ Download a bundle from the run page or directly (single-range HTTP `Range`
 requests are supported for resumable downloads):
 
 ```text
-curl -O http://<server>:<http_port>/project/myproject/ci/<run-id>/artifacts/<name>
+curl -O http://127.0.0.1:<http_port>/project/myproject/ci/<run-id>/artifacts/<name>
 ```
 
 From a paired device, `ckgit ci artifacts RUN` lists a run's bundles and

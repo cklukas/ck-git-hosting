@@ -100,6 +100,7 @@ COMMON_SOURCES := \
 	src/common/tree_file.cpp \
 	src/common/temp_directory.cpp \
 	src/common/site_file.cpp \
+	src/common/http_connection.cpp \
 	src/common/http_guard.cpp \
 	src/common/http_request.cpp \
 	src/common/http_router.cpp \
@@ -209,7 +210,7 @@ MERMAID_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckdocs-mermaid-tests
 # floating point without contraction: ARM fuses a*b+c into one rounded FMA by
 # default and x86 does not. ckplots' own CMake build sets the same flag.
 CKPLOTS_CXXFLAGS := $(CXXFLAGS) -ffp-contract=off
-TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/http_guard_tests.cpp tests/unit/web_history_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
+TEST_SOURCES := tests/unit/test_main.cpp tests/unit/project_index_tests.cpp tests/unit/router_markdown_tests.cpp tests/unit/deletion_tests.cpp tests/unit/dashboard_tests.cpp tests/unit/http_connection_tests.cpp tests/unit/http_guard_tests.cpp tests/unit/web_history_tests.cpp tests/unit/bulk_publish_tests.cpp tests/unit/cli_help_tests.cpp tests/unit/client_management_tests.cpp tests/unit/setup_tests.cpp tests/unit/recovery_tests.cpp tests/unit/ci_workflow_tests.cpp tests/unit/ci_dependency_lock_tests.cpp tests/unit/ci_dependency_store_tests.cpp tests/unit/ci_dependency_commit_tests.cpp tests/unit/ci_provisioned_inventory_tests.cpp tests/unit/ci_vm_protocol_tests.cpp tests/unit/ci_store_tests.cpp tests/unit/ci_control_tests.cpp tests/unit/ci_runner_tests.cpp tests/unit/ci_distributed_tests.cpp tests/unit/ci_web_tests.cpp tests/unit/pages_store_tests.cpp tests/unit/yaml_subset_tests.cpp tests/unit/highlight_tests.cpp tests/unit/math_tests.cpp tests/unit/markdown_features_tests.cpp tests/unit/emoji_tests.cpp tests/unit/docs_i18n_tests.cpp tests/unit/docs_site_tests.cpp tests/unit/docs_features_tests.cpp tests/unit/v1_compatibility_tests.cpp
 
 CKGIT := $(BUILD_DIR_ABS)/bin/ckgit
 CKGIT_ADMIN := $(BUILD_DIR_ABS)/bin/ckgit-admin

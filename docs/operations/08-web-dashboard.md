@@ -53,9 +53,10 @@ Commit lists and per-file history pages support bidirectional pagination
 (`Newest`, `← Newer` via `/after/<oid>`, and `Older →` via `/before/<oid>`).
 The project search form submits a `GET` query that redirects (`303 See Other`)
 to the canonical path route `/project/<id>/search/<ref>:<query>` for bounded
-fixed-string repository search without JavaScript. Raw file downloads, ref
-archives, CI artifacts, and release assets all support HTTP `Range` requests
-(`206 Partial Content` / `416 Range Not Satisfiable`).
+fixed-string repository search without JavaScript. Raw files, CI artifacts, and
+release assets can be continued with HTTP `Range` requests; ref archives of any
+size are passed on while Git writes them. See
+[Downloads](../reference/dashboard.md#downloads).
 
 ![File browser showing the Garden Notes README and repository tree](../images/web-files.png)
 

@@ -61,13 +61,8 @@ and project/commit rows rearrange for reading. Empty projects explain how to
 start; missing files retain the project, revision picker, and parent links.
 Text and README source previews are limited to 512 KiB. The file preview
 embeds images up to 4 MiB; README image references use the raw route's 16 MiB
-limit, which also bounds downloads. Ref archive downloads
-(`/project/<id>/archive/<ref>.tar.gz` and `/project/<id>/archive/<ref>.tar`)
-stream `git archive` snapshots capped at 64 MiB with `ETag`/`304` support.
-Raw files, ref archives, CI artifacts, and release assets all support RFC 9110
-single-range HTTP `Range` requests (`206 Partial Content` / `416 Range Not
-Satisfiable` with `Accept-Ranges: bytes`). Files beyond these limits remain available
-through Git. The sidebar preloads trees up to 5000 entries and 32 path
+limit, which also bounds downloads; larger files remain available through Git.
+See [Downloads](#downloads) for ref archives and large files. The sidebar preloads trees up to 5000 entries and 32 path
 components in one bounded Git read. Larger trees fall back to loading the
 current directory and its ancestors; opening another folder loads its contents.
 These expanded listings retain a combined 5000-entry limit. A rendered page is
@@ -91,8 +86,8 @@ JavaScript. Bounded fixed-string repository search
 `git grep -I -n --fixed-strings` with a 256-byte query cap, a 2-second timeout,
 up to 20 matches per file, and 100 total matches linking directly to `#L<n>`
 anchors. Immutable object-ID routes (`/raw/<oid>:…`, `/blob/<oid>:…`,
-`/source/<oid>:…`, `/blame/<oid>:…`, `/archive/<oid>.tar[.gz]`, and
-`/commit/<oid>`) emit strong `ETag` headers and answer
+`/source/<oid>:…`, `/blame/<oid>:…`, and `/commit/<oid>`) emit strong `ETag`
+headers, archives a weak one, and all answer
 matching `If-None-Match` requests with `304 Not Modified`. Calendar views show UTC commit activity, and day
 pages list up to 200 commits with a link to the tree at the end of that day.
 Commit lists and per-file histories show 50 commits a page; **Older** and
@@ -114,6 +109,30 @@ per-process CSRF token and `Origin`/`Sec-Fetch-Site` validation; see
 SQLite database; standard bare Git repositories remain the source of truth,
 with disposable per-project index snapshots cached under
 `<state_root>/projects/<name>/index.ini` for fast daemon restarts.
+
+## Downloads
+
+Raw files, ref archives (`/project/<id>/archive/<ref>.tar.gz` and `.tar`), CI
+artifacts, and release assets follow the same rules, whatever their size:
+
+- An answer above 4 MiB may take up to four hours, and a page or small file 30
+  seconds plus one second for every 4 KiB. Either ends when the client takes no
+  data for 30 seconds. A slow line therefore never cuts a file that is still
+  making progress.
+- At most three archives, artifacts, release assets, and raw files above 4 MiB
+  are sent at a time, so that pages stay quick. A further one is answered with
+  `503` and `Retry-After`, as is everything else that is worth trying again;
+  a permanent limit is a `413`.
+- Archives have no size limit. `git archive` writes straight to the client in
+  small pieces and stops with it. Its length is not known in advance, so the
+  archive is sent in chunks. When Git fails halfway, the transfer breaks off
+  visibly instead of leaving a file that looks complete; the reason is in the
+  daemon's log.
+- Raw files, artifacts, and release assets can be continued: they support
+  RFC 9110 single-range `Range` requests (`206 Partial Content` / `416 Range
+  Not Satisfiable`). With `If-Range`, the part is sent only if the strong `ETag`
+  still matches; any other value, including a date, yields the whole file.
+  Archives are created anew each time and cannot be continued.
 
 ## Host names and actions
 

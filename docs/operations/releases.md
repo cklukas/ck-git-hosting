@@ -35,10 +35,11 @@ sudo -u ckgit git --git-dir /srv/ck-git-hosting/repos/myproject.git update-ref -
 sudo -u ckgit rm -rf /var/lib/ck-git-hosting/state/releases/myproject/v1.0.0
 ```
 
-Download a release asset the same way as a CI artifact:
+Download a release asset the same way as a CI artifact, on the server itself or
+through the tunnel that `ckgit web` opens:
 
 ```text
-curl -O http://<server>:<http_port>/project/myproject/releases/<tag>/<name>
+curl -O http://127.0.0.1:<http_port>/project/myproject/releases/<tag>/<name>
 ```
 
 Or from any paired device, without `curl` or a known `http_port`:
