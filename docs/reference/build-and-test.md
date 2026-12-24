@@ -27,7 +27,8 @@ suite), `tests/unit`, the programs in `tests/platform`, the fuzz targets on
 their committed inputs, and the scripts in `tests/integration`. `make
 test-unit`, `test-platform`, `test-mermaid`, `test-fuzz` and `test-integration`
 run one group, `make run-install` runs `tests/integration/install.sh` alone, and
-`make -k check` goes on after a failure. CMake builds the same tests for
+`make -k check` goes on after a failure. The tests also need Git, curl, the
+OpenSSH programs and Python 3; without Node.js the search test is skipped. CMake builds the same tests for
 `ctest`; `ctest -L integration` selects the scripts and `-LE integration`
 leaves them out.
 
