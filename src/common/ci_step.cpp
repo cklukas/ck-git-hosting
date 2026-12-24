@@ -545,7 +545,9 @@ bool makeRuntimeDirectory(const std::string& root, const std::filesystem::path& 
   }
   const std::string run = root + "/run";
   if (::mount("tmpfs", run.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
-  for (const auto& [name, target] : links) static_cast<void>(::symlink(target.c_str(), (run + "/" + name).c_str()));
+  for (const auto& [name, target] : links) {
+    if (::symlink(target.c_str(), (run + "/" + name).c_str()) != 0) return false;
+  }
   const std::string lock = run + "/lock";
   if (::mkdir(lock.c_str(), 01777) == 0) ::chmod(lock.c_str(), 01777);
   if (isWithin(resolver, "/run")) {
