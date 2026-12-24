@@ -57,7 +57,7 @@ env:
   CKPLOTS_REQUIRE_PIN: "ON"
 sisters:
   - name: ckplots
-    ref: ef595c7d30764347286dc0c2fd27ffcb831b07eb
+    ref: 601a5a280d203cfcf7dd97a703bac622e4a497ea
 jobs:
   # Not every Linux runner can do this job. The release that this server keeps
   # must hold the arm64 packages that it installs itself, and the docs step

@@ -1,12 +1,19 @@
 # Changes
 
-## Unreleased
+## 1.2.1 — 2026-12-24
 
 - **A build step has a full-size main disk again.** Since 1.2.0, `/` was a file
   system of 4 MB in memory, and a program that asked for the size or the free
   space of the main disk got that. Now it is the disk the build works on. A step
   still cannot write to `/` itself. `/run` and `/mnt/.cache` have no small limits
   of their own any more.
+- **Diagrams and charts** are drawn with ckplots 0.2.1:
+  - Large Sankey diagrams are quick: 10,000 flows into one node took 8 seconds
+    and take less than a tenth of one. Crowded ones show more names.
+  - Long numbers beside a colour bar are no longer cut off.
+  - The names of points keep off a trend line, too.
+  - A legend inside a chart wraps its labels only when it would take more than
+    half of the width.
 
 ## 1.2.0 — 2026-12-24
 
