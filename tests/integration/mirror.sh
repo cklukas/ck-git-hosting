@@ -237,9 +237,12 @@ stop_process "$service_pid"; service_pid=''
 capture mirror push demo --dry-run; expect_status 0
 contains "$output" 'heads/main  new'; contains "$output" 'tags/v1  new'; contains "$output" 'internal-1'
 [ "$(there refs/heads/main)" = none ] || fail "a dry run pushed something"
+# The service gives itself the same work when it starts. When the order comes in
+# between, the mirror is "waiting" for some seconds more, until it looked again.
+in_sync() { mirror status "$1" 2>&1 | grep -q 'in-sync'; }
 start_service
 capture mirror push demo; expect_status 0
-contains "$output" 'in-sync'
+eventually 60 in_sync demo || fail "the mirror is not in sync after its first push: $(mirror status demo 2>&1)"
 [ "$(there refs/heads/main)" = "$first" ] || fail "the branch did not arrive"
 [ "$(there refs/tags/v1)" = "$first" ] || fail "the tag did not arrive"
 [ "$(there refs/heads/internal)$(there refs/tags/internal-1)" = nonenone ] || fail "an unselected ref was published"
@@ -383,6 +386,7 @@ capture mirror push other --dry-run; expect_status 0
 contains "$output" "$(echo "$theirs" | cut -c1-10) -> "
 capture mirror push other; expect_status 0
 [ "$(there refs/heads/main other)" != "$theirs" ] || fail "an order did not publish"
+for name in demo other; do eventually 60 in_sync "$name" || fail "$name is not in sync: $(mirror status "$name" 2>&1)"; done
 capture mirror list; expect_status 0
 contains "$output" 'demo  in-sync'; contains "$output" 'other  in-sync'
 

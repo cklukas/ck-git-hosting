@@ -59,8 +59,11 @@ sisters:
   - name: ckplots
     ref: ef595c7d30764347286dc0c2fd27ffcb831b07eb
 jobs:
+  # Not every Linux runner can do this job. The release that this server keeps
+  # must hold the arm64 packages that it installs itself, and the docs step
+  # needs Chromium. The name of a runner counts as a label.
   - name: build-test-package
-    runs_on: [linux]
+    runs_on: [uconsole]
     steps:
       - name: build
         script: |
