@@ -13,6 +13,17 @@ if [ ! -x "$sshd" ]; then
   echo "mirror integration: skipped, there is no $sshd"
   exit 0
 fi
+# In a job of the CI runner this is user 0 of a namespace that has no other user.
+# An sshd of user 0 changes to the user who logs in, which is impossible there,
+# so the test goes on as an ordinary user of a namespace of its own.
+if [ "$(id -u)" = 0 ] && [ -r /proc/self/uid_map ] && [ "$(awk '{ users += $3 } END { print users }' /proc/self/uid_map)" = 1 ]; then
+  account=$(awk -F: '$3 > 0 && $7 ~ /\/(ba|da|z)?sh$/ { print $3; exit }' /etc/passwd)
+  if [ -z "$account" ] || ! unshare --user --map-user="$account" --map-group="$account" true 2>/dev/null; then
+    echo "mirror integration: skipped, no sshd can run as the only user of this namespace"
+    exit 0
+  fi
+  exec unshare --user --map-user="$account" --map-group="$account" sh "$0" "$@"
+fi
 test_root_parent=${CKGIT_TEST_ROOT:-${TMPDIR:-/tmp}}
 [ -d "$test_root_parent" ] || { echo 'Approved temporary volume unavailable' >&2; exit 1; }
 case "${TMPDIR:-}" in "$test_root_parent"/*) ;; *) echo 'Explicit approved TMPDIR required' >&2; exit 1 ;; esac

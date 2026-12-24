@@ -9,6 +9,9 @@
 # only shows its usage is asked whether that mentions every option.
 
 set -eu
+# In some languages [a-z] stands for capitals too.
+LC_ALL=C
+export LC_ALL
 test_root_parent=${CKGIT_TEST_ROOT:-${TMPDIR:-/tmp}}
 test_root=$(mktemp -d "$test_root_parent/ckdc.XXXXXX")
 trap 'rm -rf "$test_root"' EXIT

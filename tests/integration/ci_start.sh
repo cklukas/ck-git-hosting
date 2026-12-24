@@ -245,9 +245,11 @@ stop_process "$server_pid"
 start_server
 expect 200 "the waiting page after a restart" "$base$waiting"
 shows 'Waiting for the CI service' "the request was lost"
-start_runner
+# For later: once the run is under way, this page has no button.
 expect 200 "the page to press the button on again" "$base$new_url?ref=refs%2Fheads%2Fmain"
 main_form2=$(form "$start_url")
+[ -n "$main_form2" ] || fail "no button while the request waits"
+start_runner
 attempt=0
 until [ "$(answer "$base$waiting")" = 303 ]; do
   attempt=$((attempt + 1)); [ "$attempt" -lt 600 ] || { cat "$test_root/runner.log" >&2; fail "the request was never handled"; }
