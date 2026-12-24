@@ -191,7 +191,8 @@ for step in "$root"/run/step*.sh; do
   steps=$((steps + 1))
   sed -e "s#/etc/ck-git-hosting#$root/etc#g; s#/mnt/backup#$root/disk#g; s#/volume1/ckgit-backup#$root/nas#g; s#20260105T013000Z#$set_name#g" \
     "$step" >"$step.run"
-  if grep -q '/etc/ck\|/mnt/\|/volume1/\|/var/lib' "$step.run"; then fail "a path of the guide was not replaced: $(cat "$step.run")"; fi
+  # The scratch directory itself may be below one of these, as in a CI job.
+  if sed "s#$root/##g" "$step.run" | grep -q '/etc/ck\|/mnt/\|/volume1/\|/var/lib'; then fail "a path of the guide was not replaced: $(cat "$step.run")"; fi
   # The doctor ends with 1 or higher when it finds anything, and this machine
   # is no complete installation; what it says is looked at below.
   sed 's/^\(sudo .*ckgit-admin doctor .*\)$/\1 || true/' "$step.run" >"$step.checked"

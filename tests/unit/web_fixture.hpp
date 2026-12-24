@@ -73,7 +73,10 @@ class Repository {
     ckgit::ProcessOptions options;
     options.timeout = std::chrono::seconds(60);
     options.input_file = std::filesystem::absolute(input);
-    const auto result = ckgit::runProcess({"git", "-C", path_.string(), "fast-import", "--quiet", "--done"}, options);
+    // On macOS Git compares names without regard to case, which takes a minute
+    // for the test with 30,000 long names in one folder.
+    const auto result = ckgit::runProcess({"git", "-C", path_.string(), "-c", "core.ignorecase=false", "fast-import",
+                                           "--quiet", "--done"}, options);
     require(result.exit_code == 0 && !result.timed_out, "fast-import: " + result.output);
   }
 
