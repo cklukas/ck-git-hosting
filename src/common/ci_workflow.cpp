@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -797,9 +798,9 @@ constexpr std::uint64_t kDaySeconds = 24 * 60 * 60;
 // without a leap year).
 constexpr std::uint64_t kCronHorizonDays = 41 * 366;
 
-using CronNames = std::initializer_list<std::string_view>;
-constexpr CronNames kCronMonths{"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-constexpr CronNames kCronWeekdays{"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+using CronNames = std::span<const std::string_view>;
+constexpr std::string_view kCronMonths[]{"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+constexpr std::string_view kCronWeekdays[]{"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 
 // One value of a cron field: a number, or a name where `names` lists them (the
 // first one standing for `first`).
