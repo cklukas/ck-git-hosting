@@ -3,7 +3,6 @@
 
 #include "ckgit/highlight.hpp"
 
-#include <chrono>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -528,24 +527,6 @@ void testBounds() {
   }
 }
 
-// Hostile input the size of the bound, for every language: unclosed comment
-// and string openers, interpolations and brackets by the ten thousand. A
-// quadratic scan would take minutes here; a linear one milliseconds.
-void testLinearTime() {
-  const std::string_view units[] = {"/*", "\"", "${", "'x ", "<a [`*#{(*\\"};
-  for (const auto unit : units) {
-    std::string input;
-    while (input.size() + unit.size() <= ckgit::kMaximumHighlightBytes) input += unit;
-    for (const auto& entry : ckgit::highlightLanguages()) {
-      const auto start = std::chrono::steady_clock::now();
-      static_cast<void>(ckgit::highlightHtml(input, entry.language));
-      const auto elapsed = std::chrono::steady_clock::now() - start;
-      require(elapsed < std::chrono::seconds(2),
-              std::string(entry.name) + " stays linear on 128 KiB of " + std::string(unit));
-    }
-  }
-}
-
 }  // namespace
 
 void testHighlight() {
@@ -577,5 +558,4 @@ void testHighlight() {
                   std::string::npos,
           "WEB-22: Swift interpolation matches its own closing delimiter");
   testBounds();
-  testLinearTime();
 }

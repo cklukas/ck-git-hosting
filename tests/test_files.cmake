@@ -21,6 +21,8 @@ file(GLOB CKGIT_MERMAID_TESTS ${_ckgit_glob} "${_ckgit_root}/tests/mermaid/*.cpp
 # by hand.
 file(GLOB CKGIT_PLATFORM_TESTS ${_ckgit_glob} "${_ckgit_root}/tests/platform/*_tests.cpp")
 file(GLOB CKGIT_FUZZ_TARGETS ${_ckgit_glob} "${_ckgit_root}/tests/fuzz/*_fuzz.cpp")
+# One program that counts the steps of the sources it tests.
+file(GLOB CKGIT_WORK_TESTS ${_ckgit_glob} "${_ckgit_root}/tests/work/*.cpp")
 # Scripts that take everything they need from the environment.
 # stop_process.sh is what they share, and the macos_ ones take arguments.
 file(GLOB CKGIT_INTEGRATION_TESTS ${_ckgit_glob} "${_ckgit_root}/tests/integration/*.sh")
@@ -28,7 +30,7 @@ list(FILTER CKGIT_INTEGRATION_TESTS EXCLUDE REGEX "/(stop_process|macos_[^/]*)\\
 
 if(CMAKE_SCRIPT_MODE_FILE)
   foreach(_ckgit_file IN LISTS CKGIT_UNIT_TESTS CKGIT_MERMAID_TESTS CKGIT_PLATFORM_TESTS
-      CKGIT_FUZZ_TARGETS CKGIT_INTEGRATION_TESTS)
+      CKGIT_FUZZ_TARGETS CKGIT_WORK_TESTS CKGIT_INTEGRATION_TESTS)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E echo "${_ckgit_file}")
   endforeach()
 endif()

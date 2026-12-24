@@ -3,7 +3,6 @@
 
 #include "ckgit/math.hpp"
 
-#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -367,18 +366,15 @@ void testErrors() {
           "error messages are capped");
 }
 
-// Pathological input of the maximum size must finish quickly with output
-// bounded linearly in the input.
-void testLinearTime() {
+// Pathological input of the maximum size: the output is bounded linearly in the
+// input. (tests/work counts the work.)
+void testLinearOutput() {
   for (const std::string_view unit : {"{", "}", "^", "\\frac", "\\left(", "\\not", "x'", "&", "\\\\", "a_b^c",
                                        "\\sqrt[", "\\text{", "\\begin{matrix}", "\\color{red}"}) {
     std::string input;
     while (input.size() + unit.size() <= ckgit::kMaximumMathSourceBytes) input += unit;
     for (const bool display : {false, true}) {
-      const auto start = std::chrono::steady_clock::now();
       const auto result = ckgit::renderTexMath(input, display);
-      const auto elapsed = std::chrono::steady_clock::now() - start;
-      require(elapsed < std::chrono::seconds(2), "16 KiB of " + std::string(unit) + " converts quickly");
       require(result.html.size() <= 128 * input.size() && result.errors.size() <= ckgit::kMaximumMathErrors + 1,
               "16 KiB of " + std::string(unit) + " stays bounded");
       require(result.html.rfind("<math", 0) == 0 && contains(result.html, "</math>"),
@@ -402,5 +398,5 @@ void testMath() {
   testNegation();
   testColourAndSpacing();
   testErrors();
-  testLinearTime();
+  testLinearOutput();
 }

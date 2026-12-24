@@ -39,7 +39,8 @@ while IFS= read -r file; do
 done <"$test_root/portable"
 
 # Neither may leave out a file that looks like a test.
-for file in tests/unit/*.cpp tests/mermaid/*.cpp tests/fuzz/*_fuzz.cpp tests/platform/*_tests.cpp tests/integration/*.sh; do
+for file in tests/unit/*.cpp tests/mermaid/*.cpp tests/fuzz/*_fuzz.cpp tests/platform/*_tests.cpp tests/work/*.cpp \
+    tests/integration/*.sh; do
   case "$file" in
     tests/integration/stop_process.sh) continue ;;  # what the others share
     tests/integration/macos_*)

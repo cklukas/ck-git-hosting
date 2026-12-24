@@ -262,6 +262,13 @@ if(NOT WIN32)
         "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp" /bin/sh "${CMAKE_SOURCE_DIR}/${script}")
       set_tests_properties(${name} PROPERTIES LABELS integration TIMEOUT 1800)
     endforeach()
+    # A copy of these two sources that counts its steps, for tests/work.
+    add_library(ckgit_counted OBJECT src/common/highlight.cpp src/common/math.cpp)
+    target_link_libraries(ckgit_counted PRIVATE ckgit_options)
+    target_compile_options(ckgit_counted PRIVATE -fsanitize-coverage=trace-pc)
+    add_executable(ckgit-work-tests ${CKGIT_WORK_TESTS} $<TARGET_OBJECTS:ckgit_counted>)
+    target_link_libraries(ckgit-work-tests PRIVATE ckgit_options)
+    add_test(NAME work COMMAND ckgit-work-tests)
     # Every fuzz target runs on its committed inputs. "make fuzz" searches for
     # new ones.
     foreach(source IN LISTS CKGIT_FUZZ_TARGETS)

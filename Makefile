@@ -155,6 +155,7 @@ UNIT_TESTS := $(sort $(wildcard tests/unit/*.cpp))
 MERMAID_TESTS := $(sort $(wildcard tests/mermaid/*.cpp))
 PLATFORM_TESTS := $(sort $(wildcard tests/platform/*_tests.cpp))
 FUZZ_TARGETS := $(sort $(wildcard tests/fuzz/*_fuzz.cpp))
+WORK_TESTS := $(sort $(wildcard tests/work/*.cpp))
 INTEGRATION_TESTS := $(filter-out tests/integration/stop_process.sh tests/integration/macos_%,\
 	$(sort $(wildcard tests/integration/*.sh)))
 
@@ -172,7 +173,7 @@ TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-unit-tests
 PROGRAMS := $(CKGIT) $(CKGIT_ADMIN) $(CK_GIT_SHELL) $(CK_GIT_POST_RECEIVE) $(CK_GIT_HOSTINGD) $(CK_CI_RUNNER) $(CK_PAGES) $(CK_OUTBOX) $(CKDOCS) $(CKGIT_MACOS_NATIVE)
 
 .DEFAULT_GOAL := all
-.PHONY: all client check test test-unit test-fuzz test-platform test-integration list-tests list-sources force-build-version
+.PHONY: all client check test test-unit test-work test-fuzz test-platform test-integration list-tests list-sources force-build-version
 
 all: $(PROGRAMS)
 
@@ -183,7 +184,7 @@ client: $(CKGIT) $(CKDOCS)
 # Everything there is to test. "make run-NAME" runs one script of
 # tests/integration, and "make -k check" does not stop at the first failure.
 check: test
-test: test-mermaid test-unit test-fuzz test-platform test-integration
+test: test-mermaid test-unit test-work test-fuzz test-platform test-integration
 
 # Refresh this small translation unit even in a reused build directory, so a
 # commit or dirty-state change cannot leave --version reporting an older build.
@@ -244,6 +245,20 @@ test-mermaid: $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN)
 TEST_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(UNIT_TESTS))
 $(TEST_BIN): $(COMMON_LINK_INPUTS) $(TEST_OBJECTS) | $(BUILD_DIR_ABS)/bin
 	$(CXX) $(CXXFLAGS) $(COMMON_OBJECTS) $(TEST_OBJECTS) $(ARCHIVE_LIB) $(LDFLAGS) -o $@
+
+# The work tests count the steps of these two sources, in objects of their own.
+WORK_TEST_BIN := $(BUILD_DIR_ABS)/bin/ckgit-work-tests
+WORK_COUNTED := $(patsubst %.cpp,$(BUILD_DIR_ABS)/counted/%.o,src/common/highlight.cpp src/common/math.cpp)
+WORK_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR_ABS)/obj/%.o,$(WORK_TESTS))
+$(WORK_COUNTED): $(BUILD_DIR_ABS)/counted/%.o: %.cpp
+	mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsanitize-coverage=trace-pc -MMD -MP -c $< -o $@
+$(WORK_TEST_BIN): $(WORK_COUNTED) $(WORK_OBJECTS) | $(BUILD_DIR_ABS)/bin
+	$(CXX) $(CXXFLAGS) $(WORK_COUNTED) $(WORK_OBJECTS) $(LDFLAGS) -o $@
+-include $(WORK_COUNTED:.o=.d) $(WORK_OBJECTS:.o=.d)
+
+test-work: $(WORK_TEST_BIN)
+	$(WORK_TEST_BIN)
 
 # A platform test is a program of its own that gets a directory for its files,
 # or what PLATFORM_TEST_ARGUMENTS_<name> says instead.
@@ -328,10 +343,10 @@ endif
 # Only builds what the tests run: "make -j all test-programs" uses every core,
 # and "make check" after it runs one test at a time.
 .PHONY: test-programs
-test-programs: $(TEST_BIN) $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN) $(PLATFORM_TEST_BINS) $(FUZZ_BINS)
+test-programs: $(TEST_BIN) $(WORK_TEST_BIN) $(MERMAID_TEST_BIN) $(CKPLOTS_TEST_BIN) $(PLATFORM_TEST_BINS) $(FUZZ_BINS)
 
 list-tests:
-	@printf '%s\n' $(UNIT_TESTS) $(MERMAID_TESTS) $(PLATFORM_TESTS) $(FUZZ_TARGETS) $(INTEGRATION_TESTS)
+	@printf '%s\n' $(UNIT_TESTS) $(MERMAID_TESTS) $(PLATFORM_TESTS) $(FUZZ_TARGETS) $(WORK_TESTS) $(INTEGRATION_TESTS)
 
 list-sources:
 	@printf '%s\n' $(COMMON_SOURCES)
