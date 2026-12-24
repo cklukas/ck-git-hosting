@@ -522,6 +522,23 @@ void testWorkThatEndsTheService() {
           "it is given up after the limit");
 }
 
+// What the build switches off for GCC 12; see the Makefile. Whether that shows
+// depends on what is done with the value: here it is an argument.
+[[gnu::noinline]] std::int64_t countOf(std::chrono::milliseconds value) { return value.count(); }
+[[gnu::noinline]] std::int64_t keptValue(const std::function<std::chrono::milliseconds()>& call) {
+  std::chrono::milliseconds value{300000};
+  try {
+    value = call();
+  } catch (const std::exception&) {
+  }
+  return countOf(value);
+}
+
+void testKeptValue() {
+  require(keptValue([]() -> std::chrono::milliseconds { throw std::runtime_error("no value"); }) == 300000,
+          "a variable keeps its value when the call for a new one throws; see CXX_GCC_MAJOR in the Makefile");
+}
+
 void testServiceThreads() {
   Fixture fixture;
   ckgit::StopSignal stop;
@@ -553,7 +570,9 @@ void testServiceThreads() {
   fs::create_directory(watched);
   parts.jobs.push_back({"look", [&](const ckgit::StopSignal&) { ++looks; return std::chrono::hours(1); }, {watched},
                         std::chrono::milliseconds(10)});
-  parts.jobs.push_back({"broken", [](const ckgit::StopSignal&) -> std::chrono::milliseconds {
+  std::atomic<int> failures{0};
+  parts.jobs.push_back({"broken", [&](const ckgit::StopSignal&) -> std::chrono::milliseconds {
+    ++failures;
     throw std::runtime_error("this part always fails");
   }, {}, {}});
   ckgit::enqueueOutbox(fixture.root, "slow", "mirror", "hours of work");
@@ -585,6 +604,7 @@ void testServiceThreads() {
   service.join();
   require(std::chrono::steady_clock::now() - before < std::chrono::seconds(3), "the service stops promptly");
   require(!twice, "work for one key is never done twice at once");
+  require(failures == 1, "a part that fails waits before it runs again, but ran " + std::to_string(failures) + " times");
   require(slow_interrupted && ckgit::readOutboxStatus(fixture.root, "slow").waiting.size() == 1,
           "interrupted work waits for the next start");
 }
@@ -676,6 +696,7 @@ void testOutbox() {
   testOneWorkerPerQueue();
   testCrashes();
   testWorkThatEndsTheService();
+  testKeptValue();
   testServiceThreads();
   testJobWatchesDirectory();
   testSecretFiles();

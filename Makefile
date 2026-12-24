@@ -38,6 +38,13 @@ CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2
 CXX_IS_CLANG := $(shell $(CXX) -dM -E -x c++ /dev/null 2>/dev/null | grep -c __clang__)
 ifeq ($(CXX_IS_CLANG),0)
 override CXXFLAGS += -Wno-psabi
+# In `x = a; try { x = f(); } catch (...) {}` GCC 12 drops `x = a` when f returns
+# a small class, a std::chrono duration for instance, although x is still a when
+# f throws. GCC 13 does not. testKeptValue in tests/unit/outbox_tests.cpp.
+CXX_GCC_MAJOR := $(shell echo __GNUC__ | $(CXX) -E -P -x c++ - 2>/dev/null)
+ifneq ($(filter 10 11 12,$(CXX_GCC_MAJOR)),)
+override CXXFLAGS += -fno-tree-dse
+endif
 endif
 LDFLAGS ?= -pthread
 

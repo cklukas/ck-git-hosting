@@ -62,6 +62,12 @@ else()
   target_compile_options(ckgit_options INTERFACE -Wall -Wextra -Wpedantic -Werror)
   target_compile_definitions(ckgit_options INTERFACE _GNU_SOURCE)
 endif()
+# These versions lose an assignment before a call that throws; see the Makefile.
+set(CKGIT_GCC_OPTIONS "")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+  set(CKGIT_GCC_OPTIONS -fno-tree-dse)
+  target_compile_options(ckgit_options INTERFACE ${CKGIT_GCC_OPTIONS})
+endif()
 
 # What only ckdocs and its tests use; ckgit_docs below.
 set(DOCS_SOURCES
@@ -310,7 +316,7 @@ add_subdirectory("${CKGIT_CKPLOTS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_deps/ckplot
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   foreach(target ckplots_base ckplots_cplot ckplots_cdiagram ckplots_tests)
     if(TARGET ${target})
-      target_compile_options(${target} PRIVATE -O2)
+      target_compile_options(${target} PRIVATE -O2 ${CKGIT_GCC_OPTIONS})
     endif()
   endforeach()
 endif()

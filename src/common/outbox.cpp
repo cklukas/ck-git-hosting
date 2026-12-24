@@ -668,11 +668,12 @@ void runJob(const OutboxJob& job, const StopSignal& stop) {
   std::vector<std::filesystem::path> unwatched = job.watch;
   while (!stop.requested()) {
     std::erase_if(unwatched, [&](const auto& directory) { return watch.add(directory); });
-    milliseconds wait = kIdleWait;
+    milliseconds wait{};
     try {
       wait = job.run(stop);
     } catch (const std::exception& error) {
       report(std::cerr, job.name + ": " + singleLine(error.what(), 500));
+      wait = kIdleWait;
     }
     if (!watch.wait(wait, stop.descriptor()) || stop.requested()) continue;
     // Something changed. Let what belongs together arrive before looking.
