@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <optional>
 
+#include <sys/stat.h>
+
 #include "ckgit/client_state.hpp"
 #include "docs_test_support.hpp"
 
@@ -46,7 +48,11 @@ bool alone(const fs::path& out) {
 void testReplacesOnlyItsFiles() {
   Scratch scratch;
   const auto out = scratch.root / "deep/er/site";  // parents are made
+  // The permissions are the user's choice, and this one lets others read. A
+  // service, such as a CI runner, starts the tests with a stricter one.
+  const ::mode_t mask = ::umask(0022);
   put(out, {{"index.html", "1"}, {"a/b.html", "1"}, {"old/c.html", "1"}}, false);
+  ::umask(mask);
   require(listing(out) == std::vector<std::string>({".ckdocs", "a/", "a/b.html", "index.html", "old/", "old/c.html"}) && alone(out), "a first build");
   require((fs::status(out).permissions() & fs::perms::others_read) != fs::perms::none, "a web server can read the output");
   require(!contains(slurp(out / ".ckdocs"), "c.html"), "the record does not disclose addresses");

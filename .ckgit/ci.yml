@@ -161,8 +161,10 @@ jobs:
           case "${CKGIT_REF:-}" in refs/tags/*) echo "done for the same commit on its branch"; exit 0 ;; esac
           make -j2 BUILD_ROOT="$TMPDIR" BUILD_DIR="$TMPDIR/build" test-asan
           make -j2 BUILD_ROOT="$TMPDIR" BUILD_DIR="$TMPDIR/build" FUZZ_SECONDS=5 fuzz
+  # inno-setup is a label for runners that have Inno Setup:
+  #   ckgit-admin runner labels NAME windows,x64,inno-setup --config FILE
   - name: windows-installers
-    runs_on: [windows, x64]
+    runs_on: [windows, x64, inno-setup]
     optional: true
     steps:
       - name: build-native-windows-installers

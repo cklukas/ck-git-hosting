@@ -51,7 +51,9 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'An x64 MSVC toolchain is required' }
-          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $shell = "$vs/Common7/Tools/Launch-VsDevShell.ps1"
+          "VS_DEV_SHELL=$shell" >> $env:GITHUB_ENV
+          & $shell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           if (!(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
             $env:PATH = "$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja;" + $env:PATH
           }
@@ -61,6 +63,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Native process, file safety, diagrams and preview tests
         run: |
+          # One of the tests builds a small project, which needs the compiler's settings.
+          & $env:VS_DEV_SHELL -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           ctest --test-dir "$env:RUNNER_TEMP/build" -C Release --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Package portable ZIP and installer

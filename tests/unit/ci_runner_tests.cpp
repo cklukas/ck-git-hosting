@@ -1034,15 +1034,20 @@ void testPidNamespaceKillsDetachedDescendant() {
       "    steps:\n"
       "      - script: |\n"
       "          if command -v setsid >/dev/null 2>&1; then\n"
-      "            setsid sh -c 'sleep 1; printf escaped > \"$CKGIT_CACHE_PROBE/escaped\"' </dev/null >/dev/null 2>&1 &\n"
+      "            setsid sh -c 'while :; do printf . >> \"$CKGIT_CACHE_PROBE/alive\"; sleep 0.1; done' </dev/null >/dev/null 2>&1 &\n"
+      "            until [ -s \"$CKGIT_CACHE_PROBE/alive\" ]; do sleep 0.1; done\n"
       "          fi\n");
   ckgit::CiRunnerOptions opts = fixture.options(id);
   opts.cache_root = cache_root;
   ckgit::CiSandboxReport sandbox;
   const ckgit::CiRunRecord record = ckgit::runCiWorkflow(opts, &sandbox);
   require(record.status == ckgit::CiRunStatus::Success, "detached-descendant probe step completes");
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-  require(!std::filesystem::exists(cache_root / "demo" / "probe" / "escaped"),
+  // It wrote while the step ran, and must not write any more.
+  const auto alive = cache_root / "demo" / "probe" / "alive";
+  if (!std::filesystem::exists(alive)) return;  // no setsid here
+  const auto written = std::filesystem::file_size(alive);
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  require(std::filesystem::file_size(alive) == written,
           "PID namespace kills detached setsid descendants when the step exits");
 }
 

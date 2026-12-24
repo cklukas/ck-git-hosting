@@ -52,10 +52,12 @@ struct Pair {
   ~Pair() { closeServer(); closeClient(); }
   void closeServer() { if (server >= 0) ::close(server); server = -1; }
   void closeClient() { if (client >= 0) ::close(client); client = -1; }
-  // Reads to the end; `clean` tells an orderly end from a reset.
-  std::string readAll(bool* clean = nullptr, std::size_t piece = 65536, std::chrono::milliseconds pause = 0ms) {
+  // Reads to the end; `clean` tells an orderly end from a reset. A rate keeps
+  // the reader to a clock: a busy machine wakes it late, and it catches up.
+  std::string readAll(bool* clean = nullptr, std::size_t bytes_per_second = 0) {
     std::string all;
-    std::string buffer(piece, '\0');
+    std::string buffer(bytes_per_second == 0 ? 65536 : 16384, '\0');
+    const auto start = Clock::now();
     while (true) {
       const auto count = ::recv(client, buffer.data(), buffer.size(), 0);
       if (count <= 0) {
@@ -63,7 +65,9 @@ struct Pair {
         return all;
       }
       all.append(buffer.data(), static_cast<std::size_t>(count));
-      std::this_thread::sleep_for(pause);
+      if (bytes_per_second != 0) {
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(all.size() * 1000 / bytes_per_second));
+      }
     }
   }
 };
@@ -71,13 +75,16 @@ struct Pair {
 void testTime() {
   require(ckgit::httpAnswerLimit(0) == 30s && ckgit::httpAnswerLimit(4 * 1024 * 1024) > 17min &&
               ckgit::httpAnswerLimit(4 * 1024 * 1024 + 1) == 4h, "the time for an answer grows with its size");
-  const std::string body(2 * 1024 * 1024, 'x');
+  const std::string body(4 * 1024 * 1024, 'x');
   {
     // A slow reader who makes progress gets everything, however long it takes.
+    // macOS takes more bytes only after about 300 KiB were read, which this
+    // reader does in a sixth of the idle limit.
     Pair pair;
     std::string received;
-    std::thread reader([&] { received = pair.readAll(nullptr, 16 * 1024, 40ms); });
+    std::thread reader([&] { received = pair.readAll(nullptr, 1024 * 1024); });
     HttpConnection connection(pair.server, kRunning, 2s);
+    connection.allow(5min);
     const auto start = Clock::now();
     const bool sent = connection.send(body);
     const auto took = Clock::now() - start;
@@ -98,7 +105,7 @@ void testTime() {
   {
     // Progress alone does not extend the limit of the whole answer.
     Pair pair;
-    std::thread reader([&] { pair.readAll(nullptr, 1024, 50ms); });
+    std::thread reader([&] { pair.readAll(nullptr, 20 * 1024); });
     HttpConnection connection(pair.server, kRunning, 60s);
     connection.allow(1s);
     const auto start = Clock::now();

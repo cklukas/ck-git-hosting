@@ -724,12 +724,28 @@ void testProcessTimeoutKillsTree() {
   leader.timeout = std::chrono::seconds(20);
   leader.end_with_leader = true;
   const auto begun = std::chrono::steady_clock::now();
-  const auto left = ckgit::runProcess({"sh", "-c", "sleep 30 & sleep 31 >/dev/null 2>&1 & echo $!; exit 3"}, leader);
+  // What is left holds the pipe open, so the end of the pipe is its end. Its
+  // process number would not do: a container may have nobody who collects the
+  // processes that have ended, and then the number stays.
+  const auto directory = std::filesystem::temp_directory_path() / ("ckgit-left-" + std::to_string(::getpid()));
+  std::filesystem::create_directory(directory);
+  const auto held = directory / "held";
+  expect(::mkfifo(held.c_str(), 0600) == 0, "a named pipe can be made");
+  const int pipe = ::open(held.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  const auto left = ckgit::runProcess(
+      {"sh", "-c", "exec 3>\"$1\"; echo held >&3; sleep 30 & sleep 31 >/dev/null 2>&1 & exit 3", "sh", held.string()}, leader);
   expect(left.exit_code == 3 && !left.timed_out && std::chrono::steady_clock::now() - begun < std::chrono::seconds(10),
          "end_with_leader does not wait for what the process left running");
-  const auto alive = [&] { return ckgit::runProcess({"sh", "-c", "kill -0 " + left.output}).exit_code == 0; };
-  for (int tick = 0; tick < 50 && alive(); ++tick) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  expect(!left.output.empty() && !alive(), "end_with_leader ends what the process left running");
+  char text[8];
+  expect(pipe >= 0 && ::read(pipe, text, sizeof(text)) == 5, "what the process left running held the pipe");
+  ssize_t rest = -1;
+  for (int tick = 0; tick < 500 && rest != 0; ++tick) {
+    rest = ::read(pipe, text, sizeof(text));
+    if (rest != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  expect(rest == 0, "end_with_leader ends what the process left running");
+  ::close(pipe);
+  std::filesystem::remove_all(directory);
 }
 
 void testSshCommandGrammar() {
