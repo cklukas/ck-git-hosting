@@ -74,7 +74,7 @@ int execute(){Winsock winsock;Socket listener,connection;try{
   // Pre-job startup diagnostics stay on the dedicated development disk. If
   // V: cannot be established, preserve the SCM error code and write nowhere.
   try{auto work=findVolume(L"CKGIT_WORK");if(!work.path.empty() && !(work.flags&FILE_READ_ONLY_VOLUME)){manageVolumes();mount(L"V:\\",work);fs::create_directory(L"V:\\tmp");std::ofstream log(fs::path(L"V:\\tmp\\ckgit-guest-startup-error.txt"),std::ios::binary);log<<std::string(error.what()).substr(0,300)<<'\n';}}catch(...){}
-  std::cerr<<error.what()<<'\n';if(connection.value!=INVALID_SOCKET){try{ckgit::CiVmChannel channel(connection.value);channel.send(ckgit::CiVmFrameType::Error,std::string(error.what()).substr(0,200),std::chrono::seconds(2));}catch(...){}}return 1;}}
+  std::cerr<<error.what()<<'\n';if(connection.value!=INVALID_SOCKET){try{ckgit::refuseWindowsVmJob(connection.value,error.what(),std::chrono::minutes(2));}catch(...){}}return 1;}}
 void WINAPI serviceMain(DWORD,LPWSTR*){service_handle=RegisterServiceCtrlHandlerExW(L"ckgit-vm-guest",control,nullptr);if(!service_handle)return;status(SERVICE_RUNNING);auto result=execute();status(SERVICE_STOPPED,result?ERROR_SERVICE_SPECIFIC_ERROR:NO_ERROR);}
 }
 int wmain(int argc,wchar_t** argv){if(argc!=2 || std::wstring(argv[1])!=L"--service"){std::cerr<<"This executable is the offline Windows VM guest service.\n";return 2;}SERVICE_TABLE_ENTRYW table[]={{const_cast<LPWSTR>(L"ckgit-vm-guest"),serviceMain},{nullptr,nullptr}};return StartServiceCtrlDispatcherW(table)?0:1;}

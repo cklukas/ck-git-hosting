@@ -1,14 +1,16 @@
 # Copyright (c) 2026 C. Klukas. All rights reserved.
 # SPDX-License-Identifier: MIT
-# Explicit, operator-run preparation of a new, offline HCS runner image.
+# Explicit, operator-run preparation of a new, offline HCS runner image, and
+# renewal of the guest program in a copy of an existing one (UpdateGuest).
 [CmdletBinding()]
 param(
- [Parameter(Mandatory=$true)][ValidateSet('Prepare','Complete')][string]$Phase,
+ [Parameter(Mandatory=$true)][ValidateSet('Prepare','Complete','UpdateGuest')][string]$Phase,
  [Parameter(Mandatory=$true)][string]$Destination,
  [Parameter(Mandatory=$true)][string]$Scratch,
  [string]$Iso,
  [ValidatePattern('^[a-f0-9]{64}$')][string]$IsoSha256,
  [string]$SdkDisk,
+ [string]$ImageProfile,
  [ValidatePattern('^[a-f0-9]{64}$')][string]$AcceptedLicenseSha256,
  [ValidatePattern('^(|[a-f0-9]{64})$')][string]$ExpectedLicenseSha256='',
  [ValidateRange(1,64)][int]$ImageIndex=1,
@@ -45,6 +47,58 @@ if($Phase -eq 'Prepare') {
  Write-Output 'Then run Complete with -AcceptedLicenseSha256 set to that reviewed license hash and an operator-prepared SDK disk.'
  return
 }
+$installRoot=Split-Path -Parent $PSScriptRoot
+$binaryRoot=$installRoot
+# The installer keeps executables beside hcs/; the portable ZIP uses bin/.
+if(!(Test-Path -LiteralPath (Join-Path $binaryRoot 'ckgit-windows-vm-guest.exe') -PathType Leaf)){$binaryRoot=Join-Path $installRoot 'bin'}
+$guest=Join-Path $binaryRoot 'ckgit-windows-vm-guest.exe'
+$hostCheck=Join-Path $binaryRoot 'ckgit-windows-vm-host-check.exe'
+if($Phase -eq 'UpdateGuest') {
+ if(!$ImageProfile){throw 'UpdateGuest requires -ImageProfile, the images.ini the runner uses now'}
+ Check-LocalPath $ImageProfile $true
+ if(Test-Path -LiteralPath $Destination){throw 'Choose a new destination; existing images are never modified'}
+ foreach($p in @($guest,$hostCheck)){if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Installed HCS binaries must exist'}}
+ $lines=[IO.File]::ReadAllLines($ImageProfile); $fields=@{}
+ foreach($line in $lines){if($line -match '^([a-z0-9_]+)=(.+)$'){$fields[$Matches[1]]=$Matches[2]}}
+ $oldOs=$fields['os_disk']
+ if($fields['schema_version'] -cne '1' -or !$oldOs -or $fields['os_sha256'] -cnotmatch '^[a-f0-9]{64}$'){throw 'This is not an image profile of a Windows VM runner'}
+ Check-LocalPath $oldOs $true
+ if((Get-VHD -Path $oldOs).Attached){throw 'The OS disk is attached; no disk was modified'}
+ if((Get-Volume -DriveLetter $destDrive).SizeRemaining -lt ((Get-Item -LiteralPath $oldOs).Length + [long]$MinimumFreeGiB * 1GB)){throw 'Insufficient free space for a copy of the OS disk and the selected reserve'}
+ New-Item -ItemType Directory -Path $Destination | Out-Null
+ # Whoever may read the old image, the runner's account above all, may read the new one.
+ Set-Acl -LiteralPath $Destination -AclObject (Get-Acl -LiteralPath (Split-Path -Parent $oldOs))
+ $os=Join-Path $Destination 'os.vhdx'; Copy-Item -LiteralPath $oldOs -Destination $os
+ if((Get-FileHash -LiteralPath $os -Algorithm SHA256).Hash.ToLowerInvariant() -cne $fields['os_sha256']){throw 'The OS disk differs from its profile; it is not a base to build on'}
+ $mounted=$false
+ try {
+  $disk=Mount-VHD -Path $os -NoDriveLetter -PassThru | Get-Disk; $mounted=$true
+  $parts=@(Get-Partition -DiskNumber $disk.Number | Where-Object GptType -EQ '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}')
+  if($parts.Count -ne 1){throw 'OS disk partition layout differs'}
+  $volume=$parts[0] | Get-Volume; $root=$volume.Path; if(!$root){$root=$volume.UniqueId}
+  $target=Join-Path $root 'Program Files\ckgit-ci\ckgit-windows-vm-guest.exe'
+  if(!(Test-Path -LiteralPath $target -PathType Leaf)){throw 'This image has no guest program to replace'}
+  Copy-Item -LiteralPath $guest -Destination $target -Force
+  if((Get-FileHash -LiteralPath $guest).Hash -cne (Get-FileHash -LiteralPath $target).Hash){throw 'Guest copy verification failed'}
+ } finally {if($mounted){Dismount-VHD -Path $os -ErrorAction Stop}}
+ Set-Acl -LiteralPath $os -AclObject (Get-Acl -LiteralPath $oldOs)
+ $osHash=(Get-FileHash -LiteralPath $os -Algorithm SHA256).Hash.ToLowerInvariant()
+ @{guest_sha256=(Get-FileHash -LiteralPath $guest).Hash.ToLowerInvariant();os_disk=$os;made_from=$oldOs} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Destination 'guest-installed.json') -Encoding UTF8
+ $lines=@($lines | ForEach-Object {if($_ -cmatch '^os_disk='){'os_disk='+$os}elseif($_ -cmatch '^os_sha256='){'os_sha256='+$osHash}else{$_}})
+ $pending=Join-Path $Destination 'images.pending.ini'; [IO.File]::WriteAllLines($pending,$lines,(New-Object Text.UTF8Encoding($false)))
+ $verify=Join-Path $Destination 'storage-check'; New-Item -ItemType Directory -Path $verify | Out-Null
+ try {
+  & $hostCheck --storage-check $pending $verify
+  if($LASTEXITCODE){throw 'Storage verification failed; keep the runner on its present image'}
+  Move-Item -LiteralPath $pending -Destination (Join-Path $Destination 'images.ini')
+ } finally {
+  Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $verify -Force -ErrorAction SilentlyContinue
+ }
+ Write-Output ('Image with the current guest program ready: '+(Join-Path $Destination 'images.ini'))
+ Write-Output 'Name it in ci_windows_vm_profile and restart the runner. The former image is unchanged.'
+ return
+}
 if(!$SdkDisk -or !$AcceptedLicenseSha256){throw 'Complete requires -SdkDisk and the reviewed -AcceptedLicenseSha256'}
 Check-LocalPath $SdkDisk $true
 $record=Get-Content -LiteralPath (Join-Path $Destination 'base-expansion.json') -Raw | ConvertFrom-Json
@@ -59,12 +113,6 @@ if(!(Test-Path -LiteralPath $preparedHashPath -PathType Leaf)){throw 'Prepared O
 $preparedHash=[IO.File]::ReadAllText($preparedHashPath).Trim()
 if($preparedHash -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $os -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preparedHash){throw 'Prepared OS image differs from the verified expansion'}
 if($ExpectedLicenseSha256 -and $actualLicense -cne $ExpectedLicenseSha256){throw 'Reviewed license hash differs from -ExpectedLicenseSha256'}
-$installRoot=Split-Path -Parent $PSScriptRoot
-$binaryRoot=$installRoot
-# The installer keeps executables beside hcs/; the portable ZIP uses bin/.
-if(!(Test-Path -LiteralPath (Join-Path $binaryRoot 'ckgit-windows-vm-guest.exe') -PathType Leaf)){$binaryRoot=Join-Path $installRoot 'bin'}
-$guest=Join-Path $binaryRoot 'ckgit-windows-vm-guest.exe'
-$hostCheck=Join-Path $binaryRoot 'ckgit-windows-vm-host-check.exe'
 foreach($p in @($guest,$hostCheck,$SdkDisk)){if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Installed HCS binaries and SDK disk must exist'}}
 $work=Join-Path $Destination 'work-template.vhdx'; $profile=Join-Path $Destination 'images.ini'; $accept=Join-Path $Destination 'windows-license-acceptance.json'
 foreach($p in @($work,$profile,$accept,(Join-Path $Destination 'guest-installed.json'))){if(Test-Path -LiteralPath $p){throw 'Preparation already started; inspect the destination instead of overwriting it'}}

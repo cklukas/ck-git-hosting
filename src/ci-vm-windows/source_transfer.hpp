@@ -11,4 +11,6 @@ void sendWindowsVmSources(CiVmChannel&,const CiPreparedJob&,const std::vector<st
                           const std::function<bool()>& keep = {});
 std::vector<std::filesystem::path> receiveWindowsVmSources(CiVmChannel&,const CiPreparedJob&,
                           const std::filesystem::path& empty_root,const std::function<bool()>& keep = {});
+// Tells the host why this guest does not take the job and waits until the host has read it.
+void refuseWindowsVmJob(CiVmSocket connection,std::string_view why,std::chrono::milliseconds patience);
 }

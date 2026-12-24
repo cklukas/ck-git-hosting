@@ -42,5 +42,11 @@ int main(){try{
   require(extracted.size()==2 && fs::file_size(extracted[1]/"file with space.txt")==200000,"source transfer lost assigned checkout");
  }
  {Pair p;CiVmChannel host(p.fd[0]),guest(p.fd[1]);auto destination=root/"invalid";fs::create_directory(destination);host.send(CiVmFrameType::Event,"source 99 0 "+std::string(64,'0'),std::chrono::seconds(1));require(rejects([&]{receiveWindowsVmSources(guest,job,destination);}) && guest.failed(),"wrong source ordinal accepted");}
+ // A guest that refuses the job while megabytes are on their way: its words arrive, not a socket error.
+ {Pair p;CiVmChannel host(p.fd[0]);job.sisters.clear();auto source=root/"large";fs::create_directory(source);std::ofstream(source/"large.bin",std::ios::binary)<<std::string(8*1024*1024,'x');auto tar=root/"large.tar";TarPackOptions options;options.max_bytes=kWindowsVmSourceBytes;packRegularTreeTar(source,{"."},tar,options);
+  std::jthread worker([&]{refuseWindowsVmJob(p.fd[1],"ci workflow: unknown key 'later' (line 3)",std::chrono::seconds(20));closesocket(p.fd[1]);p.fd[1]=INVALID_SOCKET;});
+  std::string said;try{sendWindowsVmSources(host,job,{tar});}catch(const std::exception& e){said=e.what();}closesocket(p.fd[0]);p.fd[0]=INVALID_SOCKET;worker.join();
+  require(said=="the guest program of the VM image refuses this job: ci workflow: unknown key 'later' (line 3)","the guest's reason was lost");
+ }
  std::cout<<"PASS: restricted handshake, binary framing, EOF/timeout/cancellation, ordinal source archives\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

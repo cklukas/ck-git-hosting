@@ -116,6 +116,9 @@
 - macOS: a native runner survives updates of macOS, which move its build account
   into another group. It waits for a missing disk or SDK instead of ending every
   ten seconds, says why, and has a log.
+- Windows VM runners: `setup-windows-hcs.ps1 -Phase UpdateGuest` puts the current
+  guest program into a copy of the image. An older one refuses newer workflows; the
+  run now says so instead of `VM socket write failed: Winsock 10054`.
 - Windows runners follow a step's `when:` and no longer open an SSH connection
   every five seconds.
 - A runner's key goes in with `ckgit-admin authorized-key --runner --install`.

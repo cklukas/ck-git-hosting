@@ -1,5 +1,6 @@
 // Copyright (c) 2026 C. Klukas. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include <winsock2.h>
 #include "source_transfer.hpp"
 #include "ckgit/archive.hpp"
 #include "ckgit/hash.hpp"
@@ -26,9 +27,24 @@ void sendWindowsVmSources(CiVmChannel& channel,const CiPreparedJob& assigned,con
    while(left){check(keep);auto count=static_cast<std::streamsize>(std::min<std::uint64_t>(left,bytes.size()));file.read(bytes.data(),count);if(file.gcount()!=count)throw std::runtime_error("VM source changed while reading");channel.send(CiVmFrameType::Chunk,{bytes.data(),static_cast<std::size_t>(count)},timeout,keep);left-=static_cast<std::uint64_t>(count);}
    if(file.peek()!=std::char_traits<char>::eof())throw std::runtime_error("VM source grew during transfer");
    channel.send(CiVmFrameType::Done,{},timeout,keep);auto ack=channel.receive(timeout,keep);
+   if(ack.type==CiVmFrameType::Error)throw std::runtime_error("the guest program of the VM image refuses this job: "+ack.payload.substr(0,200));
    if(ack.type!=CiVmFrameType::Event || ack.payload!="source-ready "+std::to_string(i))throw std::runtime_error("invalid VM source acknowledgement");
   }
  }catch(...){channel.invalidate();throw;}
+}
+void refuseWindowsVmJob(CiVmSocket connection,std::string_view why,std::chrono::milliseconds patience) {
+ const auto end=std::chrono::steady_clock::now()+patience;
+ {CiVmChannel channel(connection);channel.send(CiVmFrameType::Error,why.substr(0,200),std::chrono::seconds(2));}
+ // The host may still be sending its sources. Closing a socket with unread
+ // data resets it, and the reason would be lost with everything on its way.
+ if(shutdown(connection,SD_SEND))return;
+ std::array<char,64*1024> unread{};
+ while(std::chrono::steady_clock::now()<end){
+  fd_set readable;FD_ZERO(&readable);FD_SET(connection,&readable);timeval wait{0,100000};
+  const auto ready=select(0,&readable,nullptr,nullptr,&wait);if(ready==SOCKET_ERROR)return;if(!ready)continue;
+  const auto count=recv(connection,unread.data(),static_cast<int>(unread.size()),0);
+  if(!count || (count<0 && WSAGetLastError()!=WSAEWOULDBLOCK))return;
+ }
 }
 std::vector<fs::path> receiveWindowsVmSources(CiVmChannel& channel,const CiPreparedJob& assigned,const fs::path& root,const std::function<bool()>& keep) {
  try {

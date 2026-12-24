@@ -183,7 +183,10 @@ begin
           if CompareText(Service.State, 'Running') = 0 then Break;
           Sleep(250);
         end;
-        if CompareText(Service.State, 'Running') <> 0 then begin
+        { A runner with a virtual machine first reads its images of many gigabytes. }
+        if CompareText(Service.State, 'Start Pending') = 0 then
+          Log('Runner service is still starting: ' + StoppedRunnerServices[I])
+        else if CompareText(Service.State, 'Running') <> 0 then begin
           RunnerRestartFailed := True;
           Log('Runner service did not reach Running: ' + StoppedRunnerServices[I]);
         end;

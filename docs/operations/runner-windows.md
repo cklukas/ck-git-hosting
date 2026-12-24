@@ -50,6 +50,10 @@ ci_toolchain_env.INCLUDE=${TOOLS}/msvc/include;${TOOLS}/sdk/include/ucrt;${TOOLS
 ci_toolchain_env.LIB=${TOOLS}/msvc/lib/x64;${TOOLS}/sdk/lib/ucrt/x64;${TOOLS}/sdk/lib/um/x64
 ```
 
+Leave out `INCLUDE` and `LIB` only if every job finds the compiler's files by
+itself, as MSBuild does. CMake with Ninja does not: such a job ends with `cannot
+open input file 'kernel32.lib'`.
+
 In an elevated PowerShell, set the paths to your own inputs. `$inventory` is
 the SHA-256 of the staged toolchain's `toolchain.sha256`, and `$isoHash` is the
 SHA-256 of the Windows ISO you have independently obtained and reviewed:
@@ -124,6 +128,27 @@ Run the installed `ck-ci-runnerd.exe check --config <runner.ini>` under the
 same account before starting it. A job selects this backend with
 `runs_on: [windows, x64, hyperv-hcs]`. The work disk is cleaned after confirmed
 VM shutdown; immutable base and SDK images remain for later jobs.
+
+### Update the guest program
+
+A part of the runner lives in the image: the guest program that runs the job
+inside the VM. Installing a newer runner does not change it, and an older guest
+refuses workflows with keys it does not know. The run then ends with an error
+that says so: `the guest program of the VM image refuses this job: …`. After
+every update of the runner, put the new guest into a copy of the image, from
+elevated PowerShell:
+
+```powershell
+& "$hcs\setup-windows-hcs.ps1" -Phase UpdateGuest `
+  -ImageProfile 'D:\ci-runner\hcs-base\images.ini' `
+  -Destination 'D:\ci-runner\hcs-base-2' -Scratch $scratch
+```
+
+The present image stays as it is and can still be used. The new one is readable
+by the same accounts; it needs no ISO, license or first boot. Name its profile in
+`runner.ini`, `ci_windows_vm_profile=D:/ci-runner/hcs-base-2/images.ini`, and
+restart the runner. It reads all its images before it takes the first job, which
+takes some minutes.
 
 ## Before you start
 
