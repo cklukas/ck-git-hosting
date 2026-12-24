@@ -229,7 +229,9 @@ Nothing else of the machine exists for it: no home directories, no `/srv`, no
 `/media`, no logs, no other disks. `/tmp` and `/var/tmp` lie beside the run's
 scratch checkout under `ci_build_root`, so a large build fills that disk rather
 than memory; every step of a run sees the same ones, and they are removed with
-the run.
+the run. The root directory `/` is made on the same disk, anew for each step: a
+program that looks at the machine's main disk finds that one, with its size and
+its free space, but cannot write to `/` itself.
 
 Left out of the directories above are the places of the service itself:
 

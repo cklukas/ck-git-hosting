@@ -370,7 +370,7 @@ std::filesystem::path resolvePath(const std::filesystem::path& path, std::vector
   return real;
 }
 
-// Builds what a step sees of the host at `root`, an empty file system of the
+// Builds what a step sees of the host at `root`, an empty directory of the
 // sandbox's own: what is to be visible is bound into it, and a directory with
 // something hidden in it is made anew, with everything else it holds. The
 // hidden is thus not covered but absent, and there is nothing underneath. A
@@ -426,7 +426,7 @@ class HostView {
     return ::lstat((root_ + path.string()).c_str(), &info) == 0;
   }
 
-  // Only ever makes one in the sandbox's own file system: a directory of the
+  // Only ever makes one in the sandbox's own directory: a directory of the
   // host that is shown whole has everything it has there.
   bool makeDirectory(const std::filesystem::path& path) const {
     std::string made = root_;
@@ -544,7 +544,7 @@ bool makeRuntimeDirectory(const std::string& root, const std::filesystem::path& 
     if (!link_error) links.emplace_back(entry->path().filename().string(), target.string());
   }
   const std::string run = root + "/run";
-  if (::mount("tmpfs", run.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
+  if (::mount("tmpfs", run.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) return false;
   for (const auto& [name, target] : links) {
     if (::symlink(target.c_str(), (run + "/" + name).c_str()) != 0) return false;
   }
@@ -558,6 +558,16 @@ bool makeRuntimeDirectory(const std::string& root, const std::filesystem::path& 
   return true;
 }
 
+// A new, empty directory in `parent`, opened. Its name is not used again: what
+// an earlier step's root holds stays out of this one.
+Descriptor makeStepDirectory(const std::filesystem::path& parent, const char* name) {
+  std::string path = (parent / (std::string(name) + "-XXXXXX")).string();
+  if (::mkdtemp(path.data()) == nullptr) return Descriptor();
+  Descriptor directory(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  if (directory && ::fchmod(directory.get(), 0755) != 0) directory.reset();
+  return directory;
+}
+
 // Arranges the whole mount tree the step will see, in the supervisor's own
 // mount namespace, and makes it the root directory. `uid` and `gid` are the
 // account's outside. Returns the stage that failed (errno set) or kStageNone.
@@ -567,7 +577,7 @@ int arrangeMounts(const CiStepSandbox& sandbox, uid_t uid, gid_t gid) {
 
   // Open the job's directories before the first mount can cover them.
   constexpr int kSourceFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-  Descriptor workspace, private_tmp, private_var_tmp;
+  Descriptor workspace, private_tmp, private_var_tmp, own_root, shelf;
   if (!sandbox.workspace.empty()) {
     workspace.reset(::open(sandbox.workspace.c_str(), kSourceFlags | O_NOFOLLOW));
     if (!workspace) return kStageWorkspace;
@@ -576,6 +586,12 @@ int arrangeMounts(const CiStepSandbox& sandbox, uid_t uid, gid_t gid) {
     private_tmp.reset(::open(sandbox.private_tmp.c_str(), kSourceFlags | O_NOFOLLOW));
     private_var_tmp.reset(::open(sandbox.private_var_tmp.c_str(), kSourceFlags | O_NOFOLLOW));
     if (!private_tmp || !private_var_tmp) return kStagePrivateDirectory;
+  }
+  if (!sandbox.private_root.empty()) {
+    own_root = makeStepDirectory(sandbox.private_root, "root");
+    if (!own_root) return kStagePrivateDirectory;
+    if (!sandbox.caches.empty()) shelf = makeStepDirectory(sandbox.private_root, "cache");
+    if (!sandbox.caches.empty() && !shelf) return kStagePrivateDirectory;
   }
   std::vector<std::pair<Descriptor, std::string>> caches;
   for (const auto& [real, name] : sandbox.caches) {
@@ -592,9 +608,14 @@ int arrangeMounts(const CiStepSandbox& sandbox, uid_t uid, gid_t gid) {
   }
 
   // The new root is put together at a directory every host has. What is there
-  // on the host is not shown anyway: a step finds its workspace there.
+  // on the host is not shown anyway: a step finds its workspace there. It is a
+  // directory of the job's disk, because programs ask how large the disk at "/"
+  // is and how much room it has.
   const std::string root = kCiSandboxRoot;
-  if (::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=4m") != 0) return kStageHost;
+  if (own_root ? !bindDescriptor(own_root, root)
+               : ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) {
+    return kStageHost;
+  }
   HostView view(root, sandbox, uid != 0, gid != 0);
   if (!view.build()) return kStageHost;
   if (!resolver_text.empty() && !isOwnDirectory(resolver) && !view.contains(resolver)) {
@@ -608,12 +629,15 @@ int arrangeMounts(const CiStepSandbox& sandbox, uid_t uid, gid_t gid) {
     const std::string target = root + kCiSandboxRoot;
     if (!bindDescriptor(workspace, target)) return kStageWorkspace;
     if (!caches.empty()) {
-      // The mount points live on a tmpfs of their own rather than in the
+      // The mount points live in a directory of their own rather than in the
       // workspace, which an earlier step could have rearranged.
-      const std::string shelf = target + "/.cache";
-      if (::mount("tmpfs", shelf.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") != 0) return kStageCache;
+      const std::string all = target + "/.cache";
+      if (shelf ? !bindDescriptor(shelf, all)
+                : ::mount("tmpfs", all.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) {
+        return kStageCache;
+      }
       for (const auto& [source, name] : caches) {
-        const std::string place = shelf + "/" + name;
+        const std::string place = all + "/" + name;
         if (::mkdir(place.c_str(), 0755) != 0 || !bindDescriptor(source, place)) return kStageCache;
       }
     }
@@ -704,20 +728,33 @@ int enterStepNamespaces(bool allow_network, bool& loopback) {
   return kStageNone;
 }
 
+// Which mount a path is on, or -1. The sandbox's own directories are on the one
+// at "/"; whatever is shown of the host is on another, also when both are on
+// the same disk.
+int mountOf(const char* path) {
+  const Descriptor at(::open(path, O_PATH | O_CLOEXEC));
+  if (!at) return -1;
+  std::ifstream info("/proc/self/fdinfo/" + std::to_string(at.get()));
+  for (std::string name; info >> name;) {
+    if (int id = -1; name == "mnt_id:" && info >> id) return id;
+  }
+  return -1;
+}
+
 // For probeCiStepIsolation, in place of the step: whether what was arranged is
 // in effect and stays so. Exit status 0 when it is.
 [[noreturn]] void verifySandbox(const CiStepSandbox& sandbox, bool pid_namespace) {
   if (::getuid() != 0) ::_exit(2);
   if (!sandbox.workspace.empty() && ::access(kCiSandboxRoot, R_OK | W_OK | X_OK) != 0) ::_exit(3);
-  struct stat root {};
+  const int own = mountOf("/");
   struct statvfs options {};
-  if (::stat("/", &root) != 0 || ::statvfs("/", &options) != 0 || (options.f_flag & ST_RDONLY) == 0) ::_exit(4);
+  if (own < 0 || ::statvfs("/", &options) != 0 || (options.f_flag & ST_RDONLY) == 0) ::_exit(4);
   for (const auto& path : sandbox.hidden) {
     // Absent, or a directory made only for something `visible` names in it.
     struct stat info {};
     const auto real = resolvePath(path);
     if (path.empty() || isOwnDirectory(real) || ::stat(real.c_str(), &info) != 0) continue;
-    if (!S_ISDIR(info.st_mode) || info.st_dev != root.st_dev) ::_exit(4);
+    if (!S_ISDIR(info.st_mode) || mountOf(real.c_str()) != own) ::_exit(4);
   }
   for (const char* path : kHostSoftware) {
     if (::statvfs(path, &options) == 0 && (options.f_flag & ST_RDONLY) == 0) ::_exit(4);

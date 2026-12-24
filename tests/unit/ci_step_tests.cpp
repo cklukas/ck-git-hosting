@@ -33,6 +33,7 @@
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
+#include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -58,7 +59,7 @@ struct StepFixture {
     require(::mkdtemp(pattern.data()) != nullptr, "could not create the fixture");
     root = std::filesystem::canonical(pattern);
     for (const char* name : {"build/run/src", "build/run/home", "build/run/tmp", "build/run/.cache", "build/run.private/tmp",
-                             "build/run.private/var-tmp", "build/other-run", "state/ci", "cache/kept"}) {
+                             "build/run.private/var-tmp", "build/run.private/roots", "build/other-run", "state/ci", "cache/kept"}) {
       std::filesystem::create_directories(root / name);
     }
     std::ofstream(root / "state/ci/secret") << "secret";
@@ -70,6 +71,7 @@ struct StepFixture {
     sandbox.workspace = root / "build/run";
     sandbox.private_tmp = root / "build/run.private/tmp";
     sandbox.private_var_tmp = root / "build/run.private/var-tmp";
+    sandbox.private_root = root / "build/run.private/roots";
     sandbox.caches = {{root / "cache/kept", "kept"}};
     // All of this directory is shown except for the service's places in it;
     // the state directory is known only by the symbolic link that leads to it.
@@ -466,7 +468,21 @@ struct Found {
   std::set<std::string> top;
 };
 
-void lookAround(const std::string& directory, dev_t own_file_system, Found& found, int depth = 0) {
+// The mount a path is on: another one for each thing that is bound into the
+// sandbox's root, also when it comes from the same disk.
+int mountOf(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  std::ifstream info("/proc/self/fdinfo/" + std::to_string(fd));
+  int id = -1;
+  for (std::string name; info >> name;) {
+    if (name == "mnt_id:") info >> id;
+  }
+  ::close(fd);
+  return id;
+}
+
+void lookAround(const std::string& directory, int own_mount, Found& found, int depth = 0) {
   DIR* stream = ::opendir(directory.c_str());
   if (stream == nullptr) return;
   std::vector<std::string> below;
@@ -481,21 +497,19 @@ void lookAround(const std::string& directory, dev_t own_file_system, Found& foun
     if (path == "/var/tmp") continue;
     struct stat info {};
     if (::lstat(path.c_str(), &info) != 0) continue;
-    // The sandbox's own root, on a file system of its own, is the step's.
+    // The sandbox's own root, a mount of its own, is the step's.
     const bool software = !path.starts_with("/etc") && !path.starts_with("/var");
-    if (info.st_uid == 0 && info.st_dev != own_file_system && !software) found.service_owned.push_back(path);
+    if (info.st_uid == 0 && !software && mountOf(path) != own_mount) found.service_owned.push_back(path);
     if (!S_ISLNK(info.st_mode) && ::access(path.c_str(), W_OK) == 0) found.writable.push_back(path);
     if (S_ISDIR(info.st_mode)) below.push_back(path);
   }
   ::closedir(stream);
-  for (const auto& path : below) lookAround(path, own_file_system, found, depth + 1);
+  for (const auto& path : below) lookAround(path, own_mount, found, depth + 1);
 }
 
 int curiousStep() {
   Found found;
-  struct stat root {};
-  ::stat("/", &root);
-  lookAround("/", root.st_dev, found);
+  lookAround("/", mountOf("/"), found);
   for (const auto& path : found.service_owned) std::cout << "SERVICE " << path << "\n";
   for (const auto& path : found.writable) std::cout << "WRITABLE " << path << "\n";
   std::cout << "TOP";
@@ -651,6 +665,56 @@ void testSandboxedStepStillWorks() {
   }
 }
 
+// Programs ask how large the disk at "/" is and how much room it has. A step
+// finds the disk the job works on there, whole, and can write as much as fits on
+// it at every place that is its own.
+void testMainDisk() {
+  const StepFixture fixture;
+  struct statvfs disk {};
+  require(::statvfs(fixture.root.c_str(), &disk) == 0, "could not look at the disk of this test");
+  const auto megabytes = [&](unsigned long long blocks) { return blocks * disk.f_frsize / 1000000; };
+  for (const Mode& mode : modes(fixture)) {
+    if (!mode.sandboxed) continue;
+    const Ran ran = run(commandIn(
+        fixture, mode,
+        "for d in / /mnt /mnt/.cache /mnt/.cache/kept /tmp /var/tmp; do\n"
+        "  stat -f -c '%b %S %a' $d | { read blocks size free; echo \"$d $((blocks * size / 1000000)) $((free * size / 1000000))\"; }\n"
+        "done\n"
+        "while read -r id parent device root point options rest; do\n"
+        "  if [ \"$point\" = / ]; then echo \"options $options\"; fi\n"
+        "done </proc/self/mountinfo\n"
+        "if ( : >/planted ) 2>/dev/null || mkdir /planted 2>/dev/null; then echo wrote; fi\n"
+        "head -c 20000000 /dev/zero >/run/large && head -c 8000000 /dev/zero >/mnt/.cache/large && echo fits\n"));
+    std::istringstream lines(ran.output);
+    int seen = 0;
+    bool read_only = false, fits = false;
+    for (std::string line; std::getline(lines, line);) {
+      std::istringstream fields(line);
+      std::string what, options;
+      unsigned long long size = 0, room = 0;
+      fields >> what;
+      if (what == "options") {
+        fields >> options;
+        read_only = options.starts_with("ro");
+      } else if (what == "fits") {
+        fits = true;
+      } else if (fields >> size >> room) {
+        ++seen;
+        // Others use the disk meanwhile; its size stays.
+        require(size == megabytes(disk.f_blocks), what + " is not the job's disk " + mode.name + ": " + ran.output);
+        require(room > 0 || megabytes(disk.f_bavail) == 0, what + " has no room " + mode.name + ": " + ran.output);
+      }
+    }
+    require(ran.outcome.exit_code == 0 && seen == 6 && read_only && fits && ran.output.find("wrote") == std::string::npos,
+            "the main disk of a step " + mode.name + ": " + ran.outcome.spawn_detail + ran.output);
+  }
+  // Nothing a step did lies in the root of another, or in the job's checkout.
+  for (const auto& made : std::filesystem::directory_iterator(fixture.root / "build/run.private/roots")) {
+    require(!std::filesystem::exists(made.path() / "planted"), "a step wrote to its root directory");
+  }
+  require(!std::filesystem::exists(fixture.root / "build/run/.cache/large"), "the caches' shelf is not in the workspace");
+}
+
 // A step may end the supervisor that watches it where neither a PID namespace
 // nor Landlock keeps it from doing so. It must not outlive that.
 void testStepThatEndsItsSupervisor() {
@@ -703,6 +767,7 @@ void testCiStep() {
   testRemoveCiTree();
 #if defined(__linux__)
   testSandboxedStepStillWorks();
+  testMainDisk();
   // What a step sees of the host is not tested in a step (CKGIT_CI): the only
   // places it may write are its own in any sandbox, and what it finds in the
   // others belongs to the sandbox around it.

@@ -52,6 +52,10 @@ struct CiStepSandbox {
   std::filesystem::path workspace;        // seen at kCiSandboxRoot
   std::filesystem::path private_tmp;      // the job's own /tmp
   std::filesystem::path private_var_tmp;  // the job's own /var/tmp
+  // Where the root directory of each step is made. It should be on the disk
+  // the job works on: what a step finds at "/" is then a disk of that size and
+  // with that much room. Without one, "/" is in memory.
+  std::filesystem::path private_root;
   // Persistent caches: the real directory, and the name under
   // kCiSandboxRoot/.cache where the step sees it.
   std::vector<std::pair<std::filesystem::path, std::string>> caches;

@@ -124,6 +124,7 @@ namespace, on a throwaway checkout under `/mnt`:
 | `/mnt/home` | `HOME`; always created, sandboxed or not |
 | `/mnt/tmp` | `TMPDIR`; always created, sandboxed or not |
 | `/tmp`, `/var/tmp` | empty at the start of the run, shared by its steps, removed with it; on the disk of `ci_build_root`, not in memory |
+| `/` | the disk of `ci_build_root`, read-only: a program that asks finds its size and free space |
 | `/run`, `/dev/shm` | empty at the start of each step, in memory; `/run` keeps only what the host's `/etc/resolv.conf` points to |
 | `/mnt/<sister-name>` | each declared sister's source, a shallow Git clone of its resolved commit, sibling of `src` — reachable from inside the checkout as `../<sister-name>` |
 | `/mnt/.cache/<cache-name>` | each declared cache, whether persisted across runs (`ci_cache_root` configured) or ephemeral (this run only) |

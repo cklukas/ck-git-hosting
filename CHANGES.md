@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- **A build step has a full-size main disk again.** Since 1.2.0, `/` was a file
+  system of 4 MB in memory, and a program that asked for the size or the free
+  space of the main disk got that. Now it is the disk the build works on. A step
+  still cannot write to `/` itself. `/run` and `/mnt/.cache` have no small limits
+  of their own any more.
+
 ## 1.2.0 — 2026-12-24
 
 ### Before you update a server

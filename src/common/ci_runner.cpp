@@ -653,8 +653,8 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
   record.started_epoch_seconds = nowEpoch();
 
   std::filesystem::path scratch;
-  // The job's own /tmp and /var/tmp, on the same disk as the checkout so a
-  // large build fits. Beside the scratch rather than in it: a step can replace
+  // The job's own /tmp and /var/tmp, and the root directories of its steps, on
+  // the same disk as the checkout so a large build fits. Beside the scratch rather than in it: a step can replace
   // anything in the tree it sees at /mnt, and the runner binds these by path.
   std::filesystem::path private_directories;
   const auto removeScratch = [&]() {
@@ -742,14 +742,15 @@ CiRunRecord executeCiJob(const CiPreparedJob& prepared, const CiExecutionOptions
   sandbox_plan.visible = options.visible_paths;
   if (ciSandboxCompiledIn()) {
     std::error_code error;
-    const auto privateDirectory = [&](const char* name) {
+    const auto privateDirectory = [&](const char* name, mode_t permissions = 01777) {  // what programs expect of /tmp
       const auto directory = private_directories / name;
       std::filesystem::create_directories(directory, error);
-      ::chmod(directory.c_str(), 01777);  // what programs expect of /tmp
+      ::chmod(directory.c_str(), permissions);
       return directory;
     };
     sandbox_plan.private_tmp = privateDirectory("tmp");
     sandbox_plan.private_var_tmp = privateDirectory("var-tmp");
+    sandbox_plan.private_root = privateDirectory("roots", 0700);
     ::chmod(private_directories.c_str(), 0700);
   }
   const CiStepIsolation isolation = probeCiStepIsolation(sandbox_plan);
