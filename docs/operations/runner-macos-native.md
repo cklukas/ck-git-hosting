@@ -88,12 +88,13 @@ of confinement when manually set outside this runner.
 An operator-managed read-only SDK disk image can additionally be bound to a
 native runner by setting all three fields in its root-owned installed
 `runner.ini`: `ci_macos_sdk_mount`, `ci_macos_sdk_image`, and
-`ci_macos_sdk_sha256`. The guard verifies the image digest at startup and
-checks the read-only, ownership-enforced mount, backing image identity, and
-device association before and after every claim poll. If any check fails,
-the broker takes no job and waits until the check succeeds; its log names the
-reason. The image and mount must already have been provisioned and
-the mount path separately approved in the supervisor's root configuration;
+`ci_macos_sdk_sha256`. The guard checks the read-only, ownership-enforced mount,
+backing image identity, and device association at startup and before and after
+every claim poll. Once the supervisor is ready it also reads the whole image and
+compares its digest; the broker keeps the result for as long as the file is
+unchanged. If any check fails, the broker takes no job and waits until the check
+succeeds; its log names the reason. The image and mount must already have been
+provisioned and the mount path separately approved in the supervisor's root configuration;
 these settings do not provision dependencies or approve dependency-lock jobs.
 The broker and operator are trusted; the separate sandboxed build identity
 must not be able to modify the image or its mounted contents.
@@ -163,7 +164,8 @@ reconciliation succeeds. Do not rerun setup over a partial installation.
 
 Both services wait for what they need instead of ending: a volume that is not
 mounted yet, the SDK's disk image, each other. They look again every 30 seconds
-and write the reason to their logs once:
+and write the reason to their logs once. The runner's log repeats what the
+supervisor refuses for:
 
 ```sh
 sudo tail '/Library/Application Support/ckgit-native/<name>/supervisor.stderr'
@@ -177,6 +179,7 @@ The main host shows such a runner as offline. With
 20 (`staff`), the build account too. The supervisor recognizes its own account,
 puts it back into its own group and says so in its log. An account that differs
 in anything else is refused: compare it with the setup's description above.
+The self-test counts for one macOS build only, so [repeat it](#repeat-the-self-test).
 
 **After a restart of the Mac** an SDK disk image must be attached again; this is
 the operator's task, for example with a launchd service of your own.
@@ -184,7 +187,8 @@ the operator's task, for example with a launchd service of your own.
 ### Replace the programs of an installed runner
 
 Setup never replaces an installation. To install a newer version, stop both
-services, copy the two programs, and start the services again:
+services, copy the two programs, start the supervisor, let it pass its self-test
+again, and start the runner:
 
 ```sh
 name=<name>
@@ -193,8 +197,19 @@ sudo launchctl bootout system/org.ckgit.runner.$name
 sudo launchctl bootout system/org.ckgit.native.$name
 sudo install -o root -g wheel -m 755 build/bin/ck-ci-runnerd build/bin/ckgit-macos-native "$helper/"
 sudo launchctl bootstrap system /Library/LaunchDaemons/org.ckgit.native.$name.plist
+sudo "$helper/ckgit-macos-native" qualify "/Library/Application Support/ckgit-native/$name"
 sudo launchctl bootstrap system /Library/LaunchDaemons/org.ckgit.runner.$name.plist
 ```
+
+If the self-test fails, leave the runner stopped: it would take no jobs.
+
+If the job work directory is on an external or removable volume, macOS may refuse
+the replaced supervisor access to it, because it ties that permission to the exact
+program. The self-test then fails because the supervisor does not start, and the
+supervisor's log says "Operation not permitted". Under System Settings, Privacy &
+Security, Full Disk Access, remove the entry `ckgit-macos-native` and add the
+installed program again. The supervisor notices within 30 seconds; then repeat the
+self-test and start the runner.
 
 Installations made before version 1.2.0 have no log for the runner. Add it while
 the services are stopped; `<broker>` is the account that runs the runner:
@@ -206,6 +221,25 @@ sudo install -o <broker> -m 600 /dev/null "$log"
 sudo plutil -insert StandardOutPath -string "$log" "$plist"
 sudo plutil -insert StandardErrorPath -string "$log" "$plist"
 ```
+
+### Repeat the self-test
+
+The supervisor lets the runner take jobs only when its self-test has passed for
+exactly this supervisor program, its configuration and this macOS build. After a
+change of any of them, stop the runner, but not the supervisor, and run it again:
+
+```sh
+name=<name>
+helper=/Library/PrivilegedHelperTools/org.ckgit.native.$name
+sudo launchctl bootout system/org.ckgit.runner.$name
+sudo "$helper/ckgit-macos-native" qualify "/Library/Application Support/ckgit-native/$name"
+sudo launchctl bootstrap system /Library/LaunchDaemons/org.ckgit.runner.$name.plist
+```
+
+It runs the same checks as the setup. A self-test that failed or was interrupted can
+leave folders named `qualification-*` in the job work directory, and the file
+`ckgit-qualification-sentinel-<name>` beside that directory. Delete them before the
+next one.
 
 ## Development validation
 

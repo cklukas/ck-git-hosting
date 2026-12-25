@@ -6,8 +6,12 @@ std::string qualificationIdentity(const Config& c) {
   return ckgit::sha256Hex(readFile(c.state/"config",65536)+ckgit::sha256HexOfFile(executablePath())+std::string(version));
 }
 void assertQualified(const Config& c) {
-  rootFile(c.state/"qualified",false);
-  check(readFile(c.state/"qualified",128) == qualificationIdentity(c), "native setup needs qualification for this helper/config/macOS build");
+  const auto record = c.state/"qualified";
+  const bool present = fs::symlink_status(record).type() != fs::file_type::not_found;
+  if (present) rootFile(record,false);
+  if (!present || readFile(record,128) != qualificationIdentity(c))
+    throw std::runtime_error("the self-test has not passed for this supervisor, its configuration and this macOS build; "
+                             "stop the runner and run as root: '"+executablePath().string()+"' qualify '"+c.state.string()+"'");
 }
 int jobProbe(int argc, char** argv) {
   check(argc >= 3, "missing job probe mode");

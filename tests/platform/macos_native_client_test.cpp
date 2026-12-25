@@ -66,10 +66,24 @@ void testUntilReady() {
                            [&] { return calls == 2; }, soon) && calls == 2, "a stop ends the waiting");
 }
 
+std::string refusal(const std::string& answer) {
+  try { checkReady(answer); } catch (const std::exception& error) { return error.what(); }
+  return {};
+}
+
+void testReadyAnswer() {
+  check(refusal("ready-v1").empty(), "a ready supervisor is accepted");
+  check(refusal("Ethe self-test has not passed") == "native supervisor: the self-test has not passed",
+        "the supervisor's own reason is passed on");
+  for (const std::string answer : {"", "E", "ready-v2", "O"})
+    check(refusal(answer).find("unknown answer") != std::string::npos, "any other answer is refused");
+}
+
 }  // namespace
 
 int main() {
   try {
+    testReadyAnswer();
     testBuildAccount();
     testUntilReady();
   } catch (const std::exception& error) { std::cerr << "failed: " << error.what() << '\n'; return 1; }

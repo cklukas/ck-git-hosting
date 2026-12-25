@@ -65,6 +65,13 @@ inline std::vector<std::string> decode(const std::string& text) {
   }
   return fields;
 }
+// The answer to a health request: "ready-v1", or 'E' and what the supervisor
+// refuses for. Only that reason tells the operator what to do.
+inline void checkReady(const std::string& answer) {
+  if (answer == "ready-v1") return;
+  if (answer.size() > 1 && answer.front() == 'E') throw std::runtime_error("native supervisor: " + answer.substr(1));
+  throw std::runtime_error("native supervisor gave an unknown answer; the runner and the supervisor must be of the same version");
+}
 inline sockaddr_un address(const std::string& path) {
   sockaddr_un addr{}; addr.sun_family = AF_UNIX;
   check(!path.empty() && path.size() < sizeof(addr.sun_path), "native socket path too long");

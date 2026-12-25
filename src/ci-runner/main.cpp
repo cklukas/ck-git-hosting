@@ -66,16 +66,24 @@ struct BrokerLock {
 };
 
 // Shared by serve and check: readiness and exclusive ownership must follow the
-// same path. The optional SDK guard is verified immediately before claims.
+// same path. The optional SDK guard is verified immediately before claims. What
+// is quick comes first: reading the SDK image takes minutes, and a supervisor
+// that is not ready must be able to say so before that.
 void prepareNativeBroker(const ckgit::RunnerConfig& config, const std::filesystem::path& config_path,
-                         BrokerLock& lock, std::unique_ptr<ckgit::MacosSdkGuard>& sdk_guard) {
+                         ckgit::MacosImageDigest& image_digest, BrokerLock& lock,
+                         std::unique_ptr<ckgit::MacosSdkGuard>& sdk_guard) {
   if (!config.macos_native_socket) throw std::runtime_error("native macOS supervisor is not configured");
   if (lock.fd >= 0) { ::close(lock.fd); lock.fd = -1; }
+  sdk_guard.reset();
   if (config.macos_sdk_mount) {
     sdk_guard = std::make_unique<ckgit::MacosSdkGuard>(config_path, *config.macos_sdk_mount,
                                                       *config.macos_sdk_image, *config.macos_sdk_sha256);
   }
   ckgit::macNativeReady(*config.macos_native_socket, config.build_root);
+  if (sdk_guard) {
+    sdk_guard->verifyImage(image_digest);
+    ckgit::macNativeReady(*config.macos_native_socket, config.build_root);  // Still, after those minutes.
+  }
   lock.fd = ::open((config.macos_native_socket->string()+".broker-lock").c_str(), O_RDWR|O_NOFOLLOW|O_CLOEXEC);
   struct stat info{};
   if (lock.fd < 0 || ::fstat(lock.fd,&info)!=0 || !S_ISREG(info.st_mode) ||
@@ -536,15 +544,16 @@ int serveRemote(const std::filesystem::path& config_path, bool once) {
   BrokerLock broker_lock;
   std::unique_ptr<ckgit::MacosVmRunnerLock> vm_lock;
   std::unique_ptr<ckgit::MacosSdkGuard> sdk_guard;
+  ckgit::MacosImageDigest image_digest;
   std::filesystem::path vm_helper;
   if (config.macos_native_socket && once) {
-    prepareNativeBroker(config, config_path, broker_lock, sdk_guard);
+    prepareNativeBroker(config, config_path, image_digest, broker_lock, sdk_guard);
   } else if (config.macos_native_socket) {
     // After a restart of the Mac the runner may be here before the supervisor
     // or the SDK's disk image. What it waits for may be in its configuration.
     const auto prepare = [&] {
       auto current = ckgit::loadRunnerConfig(config_path);
-      prepareNativeBroker(current, config_path, broker_lock, sdk_guard);
+      prepareNativeBroker(current, config_path, image_digest, broker_lock, sdk_guard);
       config = std::move(current);
     };
     if (!ckgit::untilReady(std::cerr, "ck-ci-runnerd", prepare, [] { return g_stop != 0; })) return 0;
@@ -873,7 +882,8 @@ int main(int argc, char** argv) {
         throw std::runtime_error("check requires native macOS supervisor and protected SDK configuration");
       BrokerLock lock;
       std::unique_ptr<ckgit::MacosSdkGuard> guard;
-      prepareNativeBroker(config, argv[3], lock, guard);
+      ckgit::MacosImageDigest image_digest;
+      prepareNativeBroker(config, argv[3], image_digest, lock, guard);
       guard->verify();
       std::cout << "native macOS runner and protected SDK ready\n";
       return 0;

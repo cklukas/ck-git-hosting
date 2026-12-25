@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits.h>
 #include <stdexcept>
+#include <utility>
 
 #include "ckgit/hash.hpp"
 #include "ckgit/process.hpp"
@@ -110,8 +111,22 @@ struct statfs mountStat(const std::filesystem::path& mount) {
   return fs;
 }
 }  // namespace
+MacosImageDigest::MacosImageDigest() : MacosImageDigest([](const auto& image) { return sha256HexOfFile(image); }) {}
+MacosImageDigest::MacosImageDigest(Hash hash) : hash_(std::move(hash)) {}
+const std::string& MacosImageDigest::of(const std::filesystem::path& image) {
+  struct stat before{}, after{};
+  if (::lstat(image.c_str(), &before)) fail("cannot inspect the image file");
+  if (!sha256_.empty() && sameFile(before, file_)) return sha256_;
+  sha256_.clear();
+  auto sha256 = hash_(image);
+  if (::lstat(image.c_str(), &after) || !sameFile(before, after)) fail("the image changed while it was read");
+  file_ = after; sha256_ = std::move(sha256);
+  return sha256_;
+}
 struct MacosSdkGuard::State {
   std::filesystem::path config, mount, image;
+  std::string sha256;
+  bool image_verified = false;
   struct stat file{};
   struct statfs filesystem{};
   std::string device;
@@ -120,17 +135,21 @@ MacosSdkGuard::MacosSdkGuard(const std::filesystem::path& config, const std::fil
                              const std::filesystem::path& image, const std::string& sha256)
     : state_(std::make_unique<State>()) {
   if (!isValidSha256Hex(sha256)) fail("invalid image digest");
-  state_->config = config; state_->mount = mount; state_->image = image;
+  state_->config = config; state_->mount = mount; state_->image = image; state_->sha256 = sha256;
   protectedConfig(config);
   state_->file = imageStat(image);
   state_->filesystem = mountStat(mount);
   state_->device = imageDevice(image, mount);
-  if (state_->device != state_->filesystem.f_mntfromname || sha256HexOfFile(image) != sha256)
-    fail("SDK backing device or image digest mismatch");
-  verify();
+  if (state_->device != state_->filesystem.f_mntfromname) fail("the SDK mount does not come from the image");
 }
 MacosSdkGuard::~MacosSdkGuard() = default;
+void MacosSdkGuard::verifyImage(MacosImageDigest& digest) {
+  if (digest.of(state_->image) != state_->sha256) fail("the SDK image does not have the SHA-256 of ci_macos_sdk_sha256");
+  state_->image_verified = true;
+  verify();  // The bytes read are those of the file that was checked and is mounted.
+}
 void MacosSdkGuard::verify() const {
+  if (!state_->image_verified) fail("the SDK image was not compared with its digest");
   protectedConfig(state_->config);
   const auto file = imageStat(state_->image); const auto fs = mountStat(state_->mount);
   if (!sameFile(file, state_->file) || std::memcmp(&fs.f_fsid, &state_->filesystem.f_fsid, sizeof(fs.f_fsid)) ||

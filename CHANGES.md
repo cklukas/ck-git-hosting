@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+- **Native macOS runner:**
+  - The guide for replacing its programs left out the self-test, without which the
+    runner takes no jobs. The test is also needed after every macOS update.
+  - The runner's log says why the supervisor refuses, with the command to run,
+    instead of "native supervisor not ready or build root mismatch".
+  - A runner that waits for its supervisor no longer reads the whole SDK image at
+    every try. The image is read once, after the supervisor is ready.
+
 ## 1.2.1 — 2026-12-24
 
 - **A build step has a full-size main disk again.** Since 1.2.0, `/` was a file

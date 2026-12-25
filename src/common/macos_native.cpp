@@ -25,7 +25,7 @@ int connectNative(const std::filesystem::path& path) {
 void macNativeReady(const std::filesystem::path& socket, const std::filesystem::path& build_root) {
   native::Fd fd(connectNative(socket));
   native::send(fd.value, native::encode({"health", build_root.string()}));
-  native::check(native::receive(fd.value) == "ready-v1", "native supervisor not ready or build root mismatch");
+  native::checkReady(native::receive(fd.value));
 }
 MacNativeResult runMacNative(const std::filesystem::path& socket,
     const std::filesystem::path& workspace, const std::vector<std::string>& argv,

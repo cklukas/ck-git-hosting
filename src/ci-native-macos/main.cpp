@@ -504,19 +504,27 @@ void serve(const fs::path& state) {
   check(::bind(listener.value, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
         ::chown(c.socket.c_str(), c.broker, c.broker_group) == 0 && ::chmod(c.socket.c_str(),0600) == 0 &&
         ::listen(listener.value,4) == 0, "cannot bind native supervisor socket");
+  // The runner asks again every 30 seconds: log why it is refused once, and
+  // again only when the reason changes.
+  std::string refused;
   while (!stopping) {
     pollfd p{listener.value,POLLIN,0}; if (::poll(&p,1,200) <= 0) continue;
     Fd client(::accept(listener.value,nullptr,nullptr)); if (client.value < 0) continue;
     if (!prepareClient(client.value,c.broker)) continue;
+    bool asked = false;
     try {
       const auto fields = decode(receive(client.value));
-      if (fields.size() == 2 && (fields[0] == "health" || fields[0] == "probe") && fields[1] == c.work.string()) {
-        recover(c); if (fields[0] == "health") assertQualified(c); send(client.value,"ready-v1");
+      asked = fields.size() == 2 && (fields[0] == "health" || fields[0] == "probe");
+      if (asked) {
+        if (fields[1] != c.work.string())
+          throw std::runtime_error("the runner's ci_build_root is not the supervisor's work folder "+c.work.string());
+        recover(c); if (fields[0] == "health") { assertQualified(c); refused.clear(); } send(client.value,"ready-v1");
       }
       else if (fields[0] == "run") execute(c,client.value,fields);
       else throw std::runtime_error("invalid native operation");
     } catch (const std::exception& error) {
-      std::cerr << "native request: " << error.what() << '\n';
+      if (!asked || refused != error.what()) std::cerr << "native request: " << error.what() << '\n';
+      if (asked) refused = error.what();
       recover(c); // A failed recovery escapes: the socket goes, and serving starts over from the checks.
       try { send(client.value,"E"+std::string(error.what())); } catch (...) {}
     }

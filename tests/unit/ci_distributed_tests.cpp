@@ -1756,6 +1756,24 @@ void testRunnerConfig() {
   write(sdk);
   require(throws([&] { ckgit::MacosSdkGuard guard(file, "/opt/orthomap", "/sdk/image.dmg", std::string(64, 'a')); }),
           "SDK guard refuses a user-owned runner configuration");
+  {
+    const auto image = fixture.root / "image.dmg";
+    const auto put = [&](const std::string& text) { std::ofstream(image, std::ios::binary | std::ios::trunc) << text; };
+    put("first");
+    int reads = 0;
+    ckgit::MacosImageDigest digest([&](const auto& path) { ++reads; return ckgit::sha256HexOfFile(path); });
+    const auto first = digest.of(image);
+    require(first == ckgit::sha256Hex("first") && digest.of(image) == first && reads == 1,
+            "an unchanged SDK image is read once, however often the runner tries");
+    put("second image");
+    require(digest.of(image) == ckgit::sha256Hex("second image") && reads == 2, "a changed SDK image is read again");
+    ckgit::MacosImageDigest changing([&](const auto& path) {
+      const auto sha256 = ckgit::sha256HexOfFile(path);
+      put("changed while it was read");
+      return sha256;
+    });
+    require(throws([&] { (void)changing.of(image); }), "an SDK image that changes while it is read is refused");
+  }
   const std::string entity = "<dict><key>image-path</key><string>/sdk/image.dmg</string>"
       "<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9s1</string>"
       "<key>mount-point</key><string>/opt/orthomap</string></dict></array></dict>";
