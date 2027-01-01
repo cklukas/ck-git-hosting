@@ -1596,9 +1596,89 @@ void testHomeLayout() {
   require(!warnings.empty() && contains(warnings.front(), "hero.actions"), "invalid structured metadata names its field");
 }
 
+void testScripts() {
+  Scratch scratch;
+  const auto root = scratch.root / "repo";
+  write(root / "docs/index.md", "# Home\n\nPlain page.\n");
+  write(root / "docs/app.md",
+        "---\n"
+        "title: Interactive\n"
+        "scripts:\n"
+        "  - scripts/data.js\n"
+        "  - /docs/scripts/widget.mjs\n"
+        "  - scripts/data.js\n"
+        "---\n"
+        "# Interactive\n\n<script>alert(1)</script>\n");
+  write(root / "docs/nested/single.md",
+        "---\n"
+        "script: ../scripts/data.js\n"
+        "---\n"
+        "# Nested\n");
+  write(root / "docs/scripts/site.js", "window.__site = 1;\n");
+  write(root / "docs/scripts/data.js", "window.__data = [1, 2, 3];\n");
+  write(root / "docs/scripts/widget.mjs", "export const ok = true;\n");
+
+  const auto config = ckgit::parseDocsConfig(
+      "version: 1\n"
+      "site:\n"
+      "  title: Scripts Fixture\n"
+      "  script: docs/scripts/site.js\n");
+  require(config.script == "docs/scripts/site.js", "site.script parsed from ckdocs.yml");
+
+  std::vector<std::string> warnings;
+  const auto model = ckgit::loadDocsSite(root, config, &warnings);
+  require(warnings.empty(), "valid script/scripts front matter produces zero warnings");
+
+  const auto out = scratch.root / "out";
+  ckgit::DocsBuildReport report;
+  ckgit::buildDocsSite(model, out, {}, &report);
+  require(report.warnings.empty() && report.broken_links.empty(), "valid scripts build cleanly");
+
+  const auto home_html = slurp(out / "index.html");
+  const auto app_html = slurp(out / "app.html");
+  const auto nested_html = slurp(out / "nested/single.html");
+  require(contains(home_html, "<script defer src=\"scripts/site.js\"></script>"), "site.script emitted on home page");
+  require(!contains(home_html, "scripts/data.js"), "page-only scripts stay off other pages");
+  require(contains(app_html, "<script defer src=\"scripts/site.js\"></script>"
+                             "<script defer src=\"scripts/data.js\"></script>"
+                             "<script type=\"module\" src=\"scripts/widget.mjs\"></script>"),
+          "site and page scripts emitted in order, deduplicated, with defer for .js and module for .mjs");
+  require(contains(app_html, "&lt;script&gt;alert(1)&lt;/script&gt;"), "inline raw <script> in Markdown remains escaped");
+  require(contains(nested_html, "<script defer src=\"../scripts/site.js\"></script>"
+                                "<script defer src=\"../scripts/data.js\"></script>"),
+          "nested page links scripts with relative URLs");
+  require(slurp(out / "scripts/site.js") == "window.__site = 1;\n", "site.script bytes copied");
+  require(slurp(out / "scripts/widget.mjs") == "export const ok = true;\n", "page .mjs bytes copied");
+
+  bool bad_ext_rejected = false;
+  try {
+    static_cast<void>(ckgit::parseDocsConfig("version: 1\nsite:\n  title: Bad\n  script: docs/index.md\n"));
+  } catch (const std::exception&) {
+    bad_ext_rejected = true;
+  }
+  require(bad_ext_rejected, "non-.js/.mjs site.script is rejected");
+
+  // Missing page script and non-JS front-matter entry produce warnings.
+  write(root / "docs/broken.md",
+        "---\n"
+        "scripts:\n"
+        "  - scripts/missing.js\n"
+        "  - scripts/bad.txt\n"
+        "---\n"
+        "# Broken\n");
+  warnings.clear();
+  const auto broken_model = ckgit::loadDocsSite(root, config, &warnings);
+  require(!warnings.empty() && contains(warnings.front(), "bad.txt"), "non-js front-matter script warns");
+  ckgit::DocsBuildOptions clean;
+  clean.clean = true;
+  ckgit::buildDocsSite(broken_model, out, clean, &report);
+  require(!report.warnings.empty() && contains(report.warnings.front(), "missing.js"), "missing page script warns");
+}
+
 }  // namespace
 
 void testDocsSite() {
+  testScripts();
   testNavigationGroupsWithTheirOwnPage();
   testNavigationDisclosures();
   testHomeLayout();

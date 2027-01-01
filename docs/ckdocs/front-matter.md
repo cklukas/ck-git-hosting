@@ -55,6 +55,7 @@ over unchanged.
 | `toc_min_heading_level`, `toc_max_heading_level` | 1–6 | The heading levels "On this page" lists, instead of the site's ([`toc`](configuration.md#ckdocsyml-reference) in ckdocs.yml, else 2 and 3). `outline: [2, 4]`, `outline: 3` (that level only) and `outline: deep` (2 to 6) say the same in VitePress's spelling. |
 | `hide_title` | `true`/`false` | Drops the page's leading `#` heading; the title still names the page in navigation, the browser's tab and search. |
 | `page_class` | class names | Extra classes on the page's `<body>`, for a site stylesheet to target. |
+| `script`, `scripts` | path, or list of ≤ 16 | Page-owned `.js` (`defer`) or `.mjs` (`type="module"`) scripts, resolved relative to the page (or repository-rooted with `/`), checked by the same publishing rules as images and copied into the site. |
 | `hero`, `features` | mapping, list | The home page's banner and cards; see [Home layout](#home-layout). |
 
 A value ckdocs cannot use — an empty or over-long `title`, a `nav_order` that

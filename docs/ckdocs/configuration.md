@@ -26,6 +26,7 @@ line can override two settings for one run: `--source` (the page tree) and
 | `site.selector.icon_size` | integer, 12–48 | `20` | Size in CSS pixels for icons in the site selector. |
 | `site.selector.links` | list of `{title, url, icon?}` | none | External destinations in the left-side site selector; up to 8, with absolute `http://` or `https://` URLs and optional icons. In a portal these follow the generated sites; in a standalone site they are the selector's entries. See [Portals](portals.md#the-header-of-a-sites-pages). |
 | `site.stylesheet` | path | none | An extra stylesheet, copied as-is and linked after the built-in one. |
+| `site.script` | path | none | An extra `.js` (linked with `defer`) or `.mjs` (`type="module"`) script, copied as-is from the repository and loaded on every page. |
 | `site.image` | path | none | The picture a link preview shows for every page of the site, copied into it. Used with `site.url`; see [Search engines and link previews](publishing.md#search-engines-and-link-previews). |
 | `site.edit_url` | `http://` or `https://` URL with `{path}` | none | Adds "Edit this page" below every page; `{path}` is the page's path in the repository. See [The source of a page](publishing.md#the-source-of-a-page). |
 | `site.last_changed` | `true`/`false` | `false` | Shows below every page the day its file last changed, as Git's history has it. See [The source of a page](publishing.md#the-source-of-a-page). |

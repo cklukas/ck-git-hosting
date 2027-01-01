@@ -814,8 +814,8 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
   const Node* site = findEntry(root, "site");
   if (site == nullptr) malformed("the config is missing 'site'", root.line);
   requireKind(*site, Node::Kind::Mapping, "site to be a mapping");
-  rejectUnknownKeys(*site, {"title", "brand", "logo", "favicon", "description", "footer", "links", "selector", "stylesheet", "url", "lang",
-                            "image", "edit_url", "last_changed"});
+  rejectUnknownKeys(*site, {"title", "brand", "logo", "favicon", "description", "footer", "links", "selector", "stylesheet", "script",
+                            "url", "lang", "image", "edit_url", "last_changed"});
   if (const Node* lang = findEntry(*site, "lang")) config.lang = languageOf(*lang, "site.lang");
   if (const Node* url = findEntry(*site, "url")) {
     config.url = scalarOf(*url, "site.url");
@@ -833,6 +833,13 @@ DocsConfig parseDocsConfig(std::string_view yaml) {
   if (const Node* logo = findEntry(*site, "logo")) config.logo = pathOf(*logo, "site.logo");
   if (const Node* favicon = findEntry(*site, "favicon")) config.favicon = pathOf(*favicon, "site.favicon");
   if (const Node* stylesheet = findEntry(*site, "stylesheet")) config.stylesheet = pathOf(*stylesheet, "site.stylesheet");
+  if (const Node* script = findEntry(*site, "script")) {
+    config.script = pathOf(*script, "site.script");
+    const auto lowered = lowerAscii(config.script);
+    if (!(lowered.size() > 3 && lowered.ends_with(".js")) && !(lowered.size() > 4 && lowered.ends_with(".mjs"))) {
+      malformed("site.script must name a .js or .mjs file", script->line);
+    }
+  }
   if (const Node* image = findEntry(*site, "image")) config.image = pathOf(*image, "site.image");
   if (sites != nullptr) {
     for (const auto* key : {"edit_url", "last_changed"}) {
@@ -1203,6 +1210,29 @@ class FrontMatterReader {
       if (const auto lang = scalar(key, value)) {
         if (isValidDocsLanguageTag(*lang)) page_.lang = *lang;
         else problem("lang '" + *lang + "' is not a language tag such as en, de or pt-BR; ignored");
+      }
+    } else if ((key == "script" || key == "scripts") && !foreign(key)) {
+      std::vector<const YamlNode*> items;
+      if (value.kind == YamlNode::Kind::Sequence) {
+        for (const auto& item : value.items) items.push_back(&item);
+      } else {
+        items.push_back(&value);
+      }
+      for (const YamlNode* item : items) {
+        if (page_.scripts.size() >= kMaximumDocsPageScripts) {
+          problem(key + " has more than " + std::to_string(kMaximumDocsPageScripts) + " entries; the rest are ignored");
+          break;
+        }
+        if (item->kind != YamlNode::Kind::Scalar || item->scalar.empty() || !isValidDocsText(item->scalar)) {
+          problem("a " + key + " entry is not a valid path; ignored");
+          continue;
+        }
+        const auto lowered = lowerAscii(item->scalar);
+        if (!(lowered.size() > 3 && lowered.ends_with(".js")) && !(lowered.size() > 4 && lowered.ends_with(".mjs"))) {
+          problem(key + " entry '" + item->scalar + "' must name a .js or .mjs file; ignored");
+          continue;
+        }
+        page_.scripts.push_back(item->scalar);
       }
     } else if (key == "redirect_from" && !foreign(key)) {
       std::vector<const YamlNode*> items;
@@ -1791,6 +1821,7 @@ struct PortalShell {
   std::string logo_output;             // the portal's copied logo, or ""
   std::string favicon_output;          // the portal's copied browser icon, or ""
   std::string stylesheet_output;       // the portal's copied stylesheet, or ""
+  std::string script_output;           // the portal's copied script, or ""
   DocsUiText ui;                       // the portal's own interface text (its welcome page, its selector)
 };
 
@@ -1801,6 +1832,8 @@ struct SiteContext {
   std::string logo_output;        // site-relative path of the copied logo, or ""
   std::string favicon_output;     // site-relative path of the copied browser icon, or ""
   std::string stylesheet_output;  // site-relative path of the copied stylesheet, or ""
+  std::string script_output;      // site-relative path of the copied site.script, or ""
+  std::vector<std::vector<std::string>> page_script_outputs;  // per page, copied front-matter script outputs
   std::vector<std::string> selector_link_icons;  // standalone site.selector.links[].icon outputs
   std::vector<std::vector<MarkdownHeading>> outlines;  // per page, filled while rendering
   std::string prefix;                   // where the site sits in the output: "" or "<id>/" (and "<lang>/" for a translation)
@@ -2854,7 +2887,24 @@ std::string renderShell(const SiteContext& context, const ShellInput& in) {
   // The copy buttons' script, only where there is code to copy.
   out += "</footer><script>";
   out += pageScript({kDocsUiScript, in.article.find("<pre") != std::string::npos ? kDocsCodeScript : std::string_view()});
-  return out + "</script></body></html>";
+  out += "</script>";
+  const auto emitExternalScript = [&](const std::string& href, std::string_view output_path) {
+    const auto lowered = lowerAscii(output_path);
+    const bool is_module = lowered.size() > 4 && lowered.ends_with(".mjs");
+    out += is_module ? "<script type=\"module\" src=\"" + href + "\"></script>"
+                     : "<script defer src=\"" + href + "\"></script>";
+  };
+  if (!context.script_output.empty()) {
+    emitExternalScript(url(context.script_output), context.script_output);
+  } else if (portal != nullptr && !portal->script_output.empty()) {
+    emitExternalScript(portalUrl(portal->script_output), portal->script_output);
+  }
+  if (in.page && *in.page < context.page_script_outputs.size()) {
+    for (const auto& script_out : context.page_script_outputs[*in.page]) {
+      emitExternalScript(url(script_out), script_out);
+    }
+  }
+  return out + "</body></html>";
 }
 
 std::string renderSiteSelector(const DocsPortalModel& portal, std::optional<std::size_t> current, std::string_view from_dir,
@@ -3202,6 +3252,8 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
   if (!model.config.logo.empty()) context.logo_output = addAsset(model.config.logo, "site.logo");
   if (!model.config.favicon.empty()) context.favicon_output = addAsset(model.config.favicon, "site.favicon");
   if (!model.config.stylesheet.empty()) context.stylesheet_output = addAsset(model.config.stylesheet, "site.stylesheet");
+  if (!model.config.script.empty()) context.script_output = addAsset(model.config.script, "site.script");
+  context.page_script_outputs.resize(model.pages.size());
   if (!model.config.image.empty()) context.image_output = prefix + addAsset(model.config.image, "site.image");
   else if (portal != nullptr) context.image_output = portal->portal->config.image;
   if (portal == nullptr && !model.config.selector.links.empty()) {
@@ -3364,6 +3416,39 @@ void renderSite(const DocsSiteModel& model, Build& build, const std::string& pre
                           plain ? banner + withByline(withTitle(*plain), page) : input.article);
     }
     document.finish();
+    if (!page.scripts.empty()) {
+      const std::string page_dir(directoryOf(page.source));
+      auto& outs = context.page_script_outputs[index];
+      for (const auto& raw : page.scripts) {
+        const auto normalized = normalizePath(raw.starts_with('/') ? raw.substr(1) : joinPath(page_dir, raw));
+        if (!normalized) {
+          build.warn(page.source + ": script '" + raw + "' leaves the repository");
+          continue;
+        }
+        std::string target_file;
+        const auto direct = model.root / pathFromUtf8(*normalized);
+        std::error_code fs_err;
+        if (fs::is_regular_file(direct, fs_err) || fs::is_symlink(direct, fs_err)) {
+          target_file = *normalized;
+        } else if (raw.starts_with('/') && !model.source.empty()) {
+          const auto public_file = model.source + "/public/" + *normalized;
+          const auto pub_path = model.root / pathFromUtf8(public_file);
+          if (fs::is_regular_file(pub_path, fs_err) || fs::is_symlink(pub_path, fs_err)) target_file = public_file;
+        }
+        if (target_file.empty()) {
+          build.read(direct);
+          build.warn(page.source + ": script '" + raw + "' does not exist");
+          continue;
+        }
+        std::string output;
+        if (const auto problem = placeAsset(target_file, output); !problem.empty()) {
+          build.warn(page.source + ": script '" + raw + "' " + problem);
+          continue;
+        }
+        if (output == context.script_output) continue;
+        if (std::find(outs.begin(), outs.end(), output) == outs.end()) outs.push_back(std::move(output));
+      }
+    }
     writeFile(page.output, renderShell(context, input));
     ++result.pages_written;
   }
@@ -3809,7 +3894,14 @@ std::string renderPortalPage(const DocsPortalModel& portal, const PortalShell& s
   if (llms) out += "<a href=\"index.html.md\" title=\"" + escapeHtml(ui.markdown_version) + "\">Markdown</a>";
   out += "</footer><script>";
   out += pageScript({kDocsUiScript, has_code ? kDocsCodeScript : std::string_view()});
-  return out + "</script></body></html>";
+  out += "</script>";
+  if (!shell.script_output.empty()) {
+    const auto lowered = lowerAscii(shell.script_output);
+    const bool is_module = lowered.size() > 4 && lowered.ends_with(".mjs");
+    out += is_module ? "<script type=\"module\" src=\"" + url(shell.script_output) + "\"></script>"
+                     : "<script defer src=\"" + url(shell.script_output) + "\"></script>";
+  }
+  return out + "</body></html>";
 }
 
 }  // namespace
@@ -3935,6 +4027,7 @@ void buildDocsPortal(const DocsPortalModel& portal, const fs::path& out_path, co
   if (!portal.config.logo.empty()) shell.logo_output = addPortalAsset(portal.config.logo, "site.logo");
   if (!portal.config.favicon.empty()) shell.favicon_output = addPortalAsset(portal.config.favicon, "site.favicon");
   if (!portal.config.stylesheet.empty()) shell.stylesheet_output = addPortalAsset(portal.config.stylesheet, "site.stylesheet");
+  if (!portal.config.script.empty()) shell.script_output = addPortalAsset(portal.config.script, "site.script");
   if (!portal.config.image.empty()) addPortalAsset(portal.config.image, "site.image");
   for (const auto& site : portal.sites) {
     if (!site.entry.icon.empty()) addPortalAsset(site.entry.icon, "site icon");

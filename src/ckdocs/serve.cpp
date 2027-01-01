@@ -111,8 +111,10 @@ function showError(text){
   banner.appendChild(title);banner.appendChild(document.createTextNode(text));document.body.appendChild(banner);
 }
 function swap(){
+  if(document.querySelector('script[src]')){location.reload();return}
   fetch(location.href,{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text()}).then(function(html){
     var doc=new DOMParser().parseFromString(html,'text/html'),x=window.scrollX,y=window.scrollY;
+    if(doc.querySelector('script[src]')){location.reload();return}
     if(window.__ckdocsAbort){try{window.__ckdocsAbort.abort();}catch(e){}}
     window.__ckdocsAbort=window.AbortController?new AbortController():null;
     document.title=doc.title;
@@ -135,6 +137,10 @@ function swap(){
   })['catch'](function(){location.reload()});
 }
 function refresh(changed,n){
+  var scripts=document.querySelectorAll('script[src]');
+  for(var s=0;s<scripts.length;s++){
+    if(changed.indexOf(pathOf(scripts[s].getAttribute('src')))>=0){location.reload();return}
+  }
   var nodes=document.querySelectorAll('img[src],link[rel=stylesheet][href],source[srcset]');
   for(var i=0;i<nodes.length;i++){
     var node=nodes[i],attribute=node.tagName==='LINK'?'href':node.tagName==='SOURCE'?'srcset':'src',value=node.getAttribute(attribute);

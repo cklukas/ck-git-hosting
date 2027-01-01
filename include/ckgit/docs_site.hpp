@@ -45,6 +45,7 @@ inline constexpr std::size_t kMaximumDocsTagBytes = 64;
 inline constexpr std::size_t kMaximumDocsHeroActions = 8;   // buttons in a landing page's hero
 inline constexpr std::size_t kMaximumDocsRedirects = 4096;   // of a site, in ckdocs.yml
 inline constexpr std::size_t kMaximumDocsPageRedirects = 32;  // redirect_from of one page
+inline constexpr std::size_t kMaximumDocsPageScripts = 16;    // script / scripts of one page
 // A page's menus list every page of the site up to this many entries. Beyond
 // it they are cut down to what leads on from the page, or else the menus of a
 // site of n pages would hold n * n links.
@@ -171,6 +172,7 @@ struct DocsConfig {
   std::vector<DocsLink> links;  // header links
   DocsSelectorConfig selector; // portal site-selector appearance and external links
   std::string stylesheet;       // an extra stylesheet, copied as-is
+  std::string script;           // an extra script (.js/.mjs), copied as-is
   std::string image;            // the picture link previews show, copied into the site
   // Where a page's source can be edited, with `{path}` for its path in the
   // repository; empty = no link.
@@ -271,6 +273,8 @@ struct DocsPage {
   std::string slug;       // front matter `slug`, as written; `output` already follows it
   // Front matter `redirect_from`: addresses the page had before, as written.
   std::vector<std::string> redirect_from;
+  // Front matter `script` / `scripts`: page-owned .js/.mjs assets, as written.
+  std::vector<std::string> scripts;
   // The page a web server shows for an address without one (404.md): it is
   // read under any address, so its links begin at the server's root.
   bool not_found = false;
