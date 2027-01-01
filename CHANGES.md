@@ -1,7 +1,16 @@
 # Changes
 
-## Unreleased
+## 1.3.0 — 2027-01-01
 
+- **Documentation sites (`ckdocs`) — site and per-page scripts:**
+  - `site.script` in `ckdocs.yml` and `script` / `scripts` in page front matter
+    (single path or up to 16 entries) copy `.js` / `.mjs` assets through the
+    same repository-only, no-symlink, Git-tracked/`publish` rules as
+    `site.stylesheet`, linking `.js` with `defer` (working offline over
+    `file://`) and `.mjs` as `type="module"`.
+  - `ckdocs serve` detects changes to linked external scripts and reloads open
+    pages cleanly. Markdown body HTML remains escaped, builds execute nothing,
+    and the read-only `ckgit` dashboard never loads site or page scripts.
 - **Native macOS runner:**
   - The guide for replacing its programs left out the self-test, without which the
     runner takes no jobs. The test is also needed after every macOS update.
